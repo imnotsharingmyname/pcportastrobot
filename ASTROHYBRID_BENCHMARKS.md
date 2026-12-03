@@ -54,9 +54,9 @@
 
 ## Proton gameplay on the i9-14900K and RTX 5080
 
-Core i9-14900K, GeForce RTX 5080, NVIDIA 620.73.04, GE-Proton11-12. Both arms used AstroHybrid v1.2.33, the same `AstroBot-NonRT-SoftAssert.exe` and title revision 01.019.000, a requested 3840 × 2160 fullscreen mode, Mailbox presentation at the default 60 Hz virtual vblank, DLSS Super Resolution with the Quality model family and game-selected dynamic resolution, faster lighting, Reflex, and 100% game speed. DLSS and FSR frame generation were disabled. Both arms used the normal release presets and a warm pipeline cache. Toolchain builds and fixture tests ran separately from gameplay.
+Core i9-14900K, GeForce RTX 5080, NVIDIA 620.73.04, GE-Proton11-12. Both arms used AstroHybrid v1.2.33, the same `AstroBot-NonRT-SoftAssert.exe` and title revision 01.019.000. The launcher requested 3840 × 2160 fullscreen and Mailbox presentation. Both arms used the default 60 Hz virtual vblank, DLSS Super Resolution with the Quality model family and game-selected dynamic resolution, faster lighting, Reflex, and 100% game speed. DLSS and FSR frame generation were disabled. Both arms used the normal release presets and a warm pipeline cache. Toolchain builds and fixture tests ran separately from gameplay.
 
-The fullscreen setting requests 3840 × 2160. In a later Sky Garden replay, the desktop reported a physical 4096 × 2160 mode at 119.88 Hz, and fractional scaling gave the Xwayland game window 4608 × 2430 pixels. The release log records the dimensions of the guest DLSS pass and leaves the final Vulkan swapchain extent unreported. Native FPS counts game flips on the virtual 60 Hz timing path.
+The desktop reported 4096 × 2160 at 119.88 Hz and the Xwayland window measured 4608 × 2430 under fractional scaling. In a separate Sky Garden diagnostic with the same launcher settings, all three Vulkan swapchain creations succeeded at **4608 × 2430, FIFO, four images, SDR**. The first drawable was 3840 × 2160, but Vulkan already reported a fixed 4608 × 2430 surface extent. Earlier scored boots logged the guest DLSS pass dimensions only. Native FPS counts game flips on the virtual 60 Hz timing path.
 
 During Sky Garden, the DLSS log sampled 1920 × 1080 input and 2432 × 1368 output on the control. The patched renderer sampled 2432 × 1368 input and 2432 × 1368 or 3840 × 2160 output. Each ten-second log entry records the most recent temporal pass dimensions.
 
@@ -223,6 +223,17 @@ The following seven routes used the same tuned 0102 renderer with the backing ca
 The first Chewy attempt reached the arena during a dust-covered slam and failed the visual start check. The repeat began with the purple floor visible and Chewy's fist raised. The first Trapped in Time attempt reached the blue checkpoint but ended on a transition screen and was excluded. The scored repeat started the same input sequence when the descending board matched the angle of the earlier successful replay. Both the end capture and a second capture 0.30 s later showed Astro grounded on the left of the spike strip.
 
 Az-Tech Trail was also scouted from normal entry. The ship flew in over the level and Astro landed on the leafy pad in front of the carved yellow doorway. Three jump inputs produced visible takeoffs and landings. This establishes a controllable start for a future timed route.
+
+#### Sky Garden CPU and GPU timing
+
+A separate diagnostic used the five-change renderer described above, the 0102 backing cache and the same frozen inputs and display requests. It recorded the actual swapchain configuration and enabled calibrated timestamps on guest GPU command buffers. The first timing window began about 19 ms before the end of the 433 ms startup frame and ended at landing. The second covers the on-foot route ending on the pink path.
+
+| Diagnostic window | Command-processor flips | Wall ms/flip | Command processor busy ms/flip | Guest GPU command-buffer spans, ms/flip | Gap before the next native dispatch, ms/flip |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fly-in through landing | 768 | 17.95 | 17.91 | 11.65 | 5.98 |
+| On-foot traversal | 1,080 | 16.74 | 15.68 | 11.70 | 4.28 |
+
+Guest GPU spans are the union of completed command-buffer intervals. Fence completion made those timestamps visible with a median delay of 5.46 ms, so phase boundaries are approximate. The times exclude the dedicated presenter, desktop compositor and scanout. Across the replay, the CPU portion of the host present call took 0.22 ms median and 0.41 ms p95. The larger command-processor cost and the gaps before dispatch support further work on CPU submission during the fly-in.
 
 ### Vulkan driver-cache saves
 
