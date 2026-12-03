@@ -41,7 +41,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
 | Crash Site — Normal entry to the desert plaza facing the console | --- | 59.11 (57.4) |
-| Great Master Challenge | --- | --- |
+| Great Master Challenge — Normal entry to the four-symbol pad | --- | 58.64 (57.3) |
 
 ### Gorilla Nebula
 
@@ -74,7 +74,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Pumpkin Peril — Normal entry to the pad beneath the pumpkin enemies | --- | 58.38 (56.1) |
 | Dashing Dillo — Mounted landing on the rotating disk with depressed spikes | --- | 60.00 (59.9) |
 | Fragile Frenzy — Normal entry to the pad facing the narrow floating slabs | --- | 58.50 (55.6) |
-| Wako Tako | --- | --- |
+| Wako Tako — Normal entry to the water beside the red enemies’ beach | --- | 59.71 (58.9) |
 | Bot Of War | --- | --- |
 
 ### Serpent Starway
@@ -126,11 +126,11 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Crumble Rumble 5 — Normal entry to the starting circle facing the orange arena | --- | 58.96 (56.3) |
 | Retro Rampage 5 — Normal entry to the purple terrace below the chest and dark door | --- | 59.68 (58.7) |
 | Djinny's Revenge — Normal entry to the snowy path facing the giant lamp | --- | 59.98 (59.8) |
-| Lost Cross Void | --- | --- |
-| Slowdown Showdown | --- | --- |
-| Shocking Behavior | --- | --- |
-| To The Beat! | --- | --- |
-| Birdy Barrage | --- | --- |
+| Lost Cross Void — Normal entry to the blue gateway above its cross platforms | --- | 59.89 (59.5) |
+| Slowdown Showdown — Normal entry to the pad facing the yellow enemy platform | --- | 59.29 (57.4) |
+| Shocking Behavior — Normal entry to the pad facing the electric chains | --- | 59.81 (59.2) |
+| To The Beat! — Normal entry to the pad facing the rhythm spikes | --- | 59.31 (57.5) |
+| Birdy Barrage — Normal entry to the pad facing the glowing floor tiles | --- | 59.07 (57.4) |
 | Falcon Mcfly | --- | --- |
 | Machine Learning | --- | --- |
 
