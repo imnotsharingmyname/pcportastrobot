@@ -180,6 +180,21 @@ KYTY_TRACKER_LOCKFREE_DIRTY=1 KYTY_TRACKER_DIRTY_WALK=1
 
 All three boots completed the real fly-in and the following on-foot replay. The first enabled boot’s 516 ms startup interval straddled the start acknowledgement. The repeat’s 500 ms interval fell inside the scored window. Both enabled boots improved on the middle control after recovery. The on-foot route averaged 60.0 native FPS on all three boots. A separate verification replay compared 15,466,496 draw handoffs and 262,144 region-range decisions with their original paths and recorded zero mismatches.
 
+#### Retraining the integrated renderer
+
+With the five changes above and the 0102 guest backing cache enabled, the compiler could no longer attach the original profile to five procedures. They accounted for about 26% of sampled command-processor cycles across two Sky Garden captures. We collected fresh counters on Sky Garden, added the five matching records to the optional tuned profile, and verified that all 23,004 previous records retained their counts. Both release DLLs used identical source and renderer settings. Each test boot restored the same five warm cache files and passed the external compilation check.
+
+| Sky Garden, in boot order | Full startup frame (ms) | Full fly-in mean / slowest 10 s FPS | Recovery to landing FPS | Final 10 s FPS | CP ms/flip in the acknowledged fly-in |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original tuned profile | 432.91 | 54.864 / 54.2 | 56.525 | 57.7 | 17.595 |
+| Five records added | 433.37 | 55.437 / 54.6 | 57.153 | 58.2 | 17.338 |
+| Five records added | 431.39 | 55.650 / 54.8 | 57.330 | 58.4 | 17.661 |
+| Original tuned profile | 430.70 | 55.191 / 54.2 | 56.852 | 58.1 | 17.971 |
+
+The full fly-in gained 0.57 and 0.46 FPS in the two orders. All four boots reached the same pink path and averaged 60.00 FPS on foot. The first attempt with each DLL stopped before landing with NVIDIA Xid 109 for the game process. The table uses their completed retries.
+
+Az-Tech Trail supplied a separate check on a level held out of training. From normal entry through the first jump, the original and retrained renderers measured **57.611 / 55.9** and **58.067 / 55.9 FPS** including the complete opening frame. That frame measured 466.55 and 466.59 ms. Recovery through the grounded doorway endpoint rose from 58.93 to 59.36 FPS. The final ten seconds rose from 59.3 to 60.0 FPS. These comparisons apply to the five-PR combination with 0102. The ordinary 0102 release has different compiler profile identities in these procedures. [Rebuild the tested profile from five named counter records](Source/kyty-pgo/README.md#supplemental-profile-for-the-five-pr-renderer)
+
 ### Sky Garden startup and guest backing aliases
 
 Sky Garden's first large upload burst repeatedly asked for a host pointer into guest physical memory. A separate instrumented boot recorded 1,707 requests during a 516 ms frame. Waiting for the guest mapping lock took 149 ms across the requests. The mapping lookups themselves took 0.032 ms. Reusing a thread-local mapping while its generation and address range remained valid reduced that frame to 433 ms.
@@ -240,6 +255,21 @@ python Tests/replay_opening_route.py az-tech-trail-first-jump-01 benchmark-run -
 ```
 
 The follower queues one guest timeline on the named entry acknowledgement, sends Cross at +17.5 s and requests the end acknowledgement at +19.5 s. The two runs above used the same input bytes in a private harness. A third run using this public command reached the grounded doorway endpoint at **59.322 / 58.6 FPS**. Including the entire 466.665 ms startup frame gives **57.975 / 55.8 FPS**. The final ten seconds averaged 60.0 FPS. To recover both windows, pass the frame CSV, host log and `--startup-phases START_ID:END_ID` to `Tests/native_frame_windows.py` using the IDs printed by the follower.
+
+#### Az-Tech Trail with programs saved on a previous visit
+
+The reference seed contains 608 shader sources and 668 permutations from earlier gameplay. A successful visit to Az-Tech Trail added nine sources and nine permutations. We compared the original program file with that player's saved file in both orders on the same tuned 0102 release. All 1,276 existing records matched byte for byte. Only the program file changed between the two inputs. The Vulkan driver cache, other restored cache files, game save, route and renderer settings matched.
+
+| Az-Tech Trail, in boot order | Whole startup frame (ms) | Full mean / slowest 10 s FPS | Recovery through endpoint FPS |
+| --- | ---: | ---: | ---: |
+| Reference seed | 483.37 | 57.847 / 55.3 | 59.138 |
+| Programs from a prior visit | 333.28 | 58.197 / 56.4 | 59.134 |
+| Programs from a prior visit | 350.06 | 58.341 / 56.7 | 59.335 |
+| Reference seed | 447.59 | 58.052 / 56.1 | 59.322 |
+
+The saved programs shortened the opening frame by 150 ms in the first comparison and 98 ms in the reverse comparison. The complete ten-second floor still fell below 57 FPS. In the first order the host requested the endpoint 32.88 and 30.27 seconds after launch. In the reverse order it requested it at 30.28 and 32.13 seconds. These times include loading and the harness's acknowledgement and capture work. Each reference-seed run wrote the expanded program cache on a background thread during the later part of the route. The two prior-visit runs reused the locally generated file without rewriting it.
+
+In a separate diagnostic pair, the opening frame fell from 489.28 to 350.04 ms. On the reference seed, draw-preparation workers finished all nine new shaders during that frame. At least one of those workers was preparing a shader for 173.90 ms of the frame. The longest shader took 104.86 ms. Five slow draw-setup calls on the command processor ended within 0.11 ms of a worker publishing a program. With the saved programs, measured command-processor time in draw setup after the trace trigger fell from 166.99 to 14.38 ms. The worker and command-processor spans overlap. Their alignment points to the command processor waiting for prepared draws, although individual draw-to-shader dependencies were outside the trace.
 
 #### Where the opening frames spent time
 
