@@ -3,15 +3,20 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "Tools" / "hybrid" / "stage_zar_dump.py"
+SPEC = importlib.util.spec_from_file_location("stage_zar_dump", SCRIPT)
+staging = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(staging)
 
 
 def hashes(path):
@@ -160,6 +165,51 @@ def check(tool):
 
 
 class ZarStagingTests(unittest.TestCase):
+    def test_failed_stage_removes_private_read_only_files_and_preserves_references(self):
+        with TemporaryDirectory(prefix="zar-cleanup-") as scratch:
+            root = Path(scratch)
+            source = root / "source"
+            source.mkdir()
+            original = source / "untouched.prx"
+            original.write_bytes(b"original")
+            original.chmod(0o400)
+            source.chmod(0o500)
+            before = source.stat().st_mode, original.stat().st_mode
+            destination = root / "output"
+            destination.mkdir()
+
+            def fail_after_copy(source_root, dump, selected_pools, *, top):
+                private = dump / "sce_module"
+                private.mkdir(parents=True)
+                shutil.copy2(original, private / original.name)
+                if os.name != "nt":
+                    (private / "reference").symlink_to(source_root, target_is_directory=True)
+                    (private / "original.prx").symlink_to(original)
+                private.chmod(0o500)
+                raise RuntimeError("packing failed")
+
+            with mock.patch.object(staging, "reference_layout", side_effect=fail_after_copy):
+                with self.assertRaisesRegex(RuntimeError, "packing failed") as failure:
+                    staging.stage(source, destination, None, "background", [], {}, [], set(), True)
+            self.assertEqual(list(destination.iterdir()), [])
+            self.assertFalse(getattr(failure.exception, "__notes__", ()))
+            self.assertEqual((source.stat().st_mode, original.stat().st_mode), before)
+            self.assertEqual(original.read_bytes(), b"original")
+            source.chmod(0o700)
+            original.chmod(0o600)
+
+    def test_failed_cleanup_reports_generated_folder(self):
+        with TemporaryDirectory(prefix="zar-cleanup-") as scratch:
+            destination = Path(scratch)
+            with (mock.patch.object(staging, "reference_layout", side_effect=ValueError("packing failed")),
+                  mock.patch.object(staging, "discard_generation", side_effect=PermissionError("folder busy"))):
+                with self.assertRaisesRegex(ValueError, "packing failed") as error:
+                    staging.stage(destination, destination, None, "background", [], {}, [], set(), True)
+            leftover, = destination.iterdir()
+            note, = error.exception.__notes__
+            self.assertIn(str(leftover), note)
+            self.assertIn("folder busy", note)
+
     def test_read_only_plan_without_zarchive(self):
         with TemporaryDirectory(prefix="zar-plan-") as scratch:
             root = Path(scratch)

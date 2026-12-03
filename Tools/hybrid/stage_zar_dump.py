@@ -26,6 +26,11 @@ def file_hash(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def is_link_or_reparse(metadata):
+    return (stat.S_ISLNK(metadata.st_mode)
+            or bool(getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
 def snapshot(root):
     directories, files = [], {}
     pending = [root]
@@ -34,7 +39,7 @@ def snapshot(root):
         for entry in sorted(current.iterdir()):
             metadata = entry.lstat()
             relative = entry.relative_to(root).as_posix()
-            if entry.is_symlink() or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            if is_link_or_reparse(metadata):
                 raise ValueError(f"Source includes a link or junction: {relative}")
             if stat.S_ISDIR(metadata.st_mode):
                 pending.append(entry)
@@ -173,6 +178,33 @@ def reference_layout(source, target, remaining, top=False):
         raise ValueError(f"Source directory membership changed: {source}")
 
 
+def discard_generation(generation):
+    try:
+        shutil.rmtree(generation)
+        return
+    except PermissionError:
+        pass
+
+    # Windows can refuse to unlink read-only files. On POSIX, removing a child
+    # requires write/traverse access to its directory. Only loosen private paths.
+    pending = [generation]
+    while pending:
+        path = pending.pop()
+        metadata = path.lstat()
+        if is_link_or_reparse(metadata):
+            continue
+        mode = stat.S_IMODE(metadata.st_mode)
+        if stat.S_ISDIR(metadata.st_mode):
+            writable = mode | stat.S_IRWXU
+            if mode != writable:
+                path.chmod(writable)
+            pending.extend(path.iterdir())
+        elif os.name == "nt" and stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
+            if not mode & stat.S_IWUSR:
+                path.chmod(mode | stat.S_IWUSR)
+    shutil.rmtree(generation)
+
+
 def stage(source, parent, tool, profile, directories, files, pools, selected, reference):
     generation = Path(mkdtemp(prefix=f"AstroHybrid-{profile}-", dir=parent))
     try:
@@ -247,8 +279,11 @@ def stage(source, parent, tool, profile, directories, files, pools, selected, re
             handle.write("\n")
         temporary_info.replace(generation / "verified.json")
         return dump
-    except BaseException:
-        shutil.rmtree(generation, ignore_errors=True)
+    except BaseException as build_error:
+        try:
+            discard_generation(generation)
+        except OSError as cleanup_error:
+            build_error.add_note(f"Failed to remove generated folder {generation}: {cleanup_error}")
         raise
 
 
