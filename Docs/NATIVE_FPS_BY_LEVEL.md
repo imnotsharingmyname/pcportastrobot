@@ -86,8 +86,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Free Big Brother! — Normal entry to the rain-soaked path facing the chained robot | --- | 58.59 (55.0) |
 | Trapped in Time — Blue checkpoint to topmost rotating board | --- | 60.00 (59.9) |
 | Crumble Rumble 3 — Normal entry to the pad facing the round combat platform | --- | 58.99 (56.3) |
-| Retro Rampage 3 | --- | --- |
-| Rolling Star Luna | --- | --- |
+| Retro Rampage 3 — Normal entry to the pink terrace below the blue chest | --- | 58.61 (56.4) |
+| Rolling Star Luna — Normal entry to the nighttime ring before mounting the armadillo | --- | 59.70 (58.8) |
 | Lost Circle Void | --- | --- |
 | Rolling Rampage | --- | --- |
 | Swinging Sentries | --- | --- |
@@ -104,8 +104,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Balloon Breeze — Normal entry to the garden path beneath the giant flowerpots | --- | 58.69 (56.3) |
 | Bubbling Under — Normal entry to the penguin beach by the wooden ramp | --- | 59.18 (57.0) |
 | Spooky Time — Normal entry to the rainy opening pad facing the cemetery gate | --- | 58.70 (55.2) |
-| Crumble Rumble 4 | --- | --- |
-| Retro Rampage 4 | --- | --- |
+| Crumble Rumble 4 — Normal entry to the starting circle facing the square arena | --- | 58.72 (55.8) |
+| Retro Rampage 4 — Normal entry to the blue terrace below the recessed wall | --- | 59.56 (58.3) |
 | Lost Square Void | --- | --- |
 | Follow The Light | --- | --- |
 | Boing! Bonanza | --- | --- |
@@ -123,9 +123,9 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Frozen Meal — Normal entry to the snowy boardwalk by the ice cliffs | --- | 57.86 (52.3) |
 | Orbital Blitz — Normal entry to the yellow launch pad facing the rock platforms | --- | 55.33 (50.0) |
 | Cannon Brawl — Normal entry to the rock path surrounded by lava | --- | 59.30 (57.7) |
-| Crumble Rumble 5 | --- | --- |
-| Retro Rampage 5 | --- | --- |
-| Djinny's Revenge | --- | --- |
+| Crumble Rumble 5 — Normal entry to the starting circle facing the orange arena | --- | 58.96 (56.3) |
+| Retro Rampage 5 — Normal entry to the purple terrace below the chest and dark door | --- | 59.68 (58.7) |
+| Djinny's Revenge — Normal entry to the snowy path facing the giant lamp | --- | 59.98 (59.8) |
 | Lost Cross Void | --- | --- |
 | Slowdown Showdown | --- | --- |
 | Shocking Behavior | --- | --- |
