@@ -54,6 +54,8 @@
 
 ## Proton gameplay on the i9-14900K and RTX 5080
 
+The level-by-level report lists original and current FPS, the lowest ten-second windows, and every untested stage. [Original and current FPS by level](Docs/NATIVE_FPS_BY_LEVEL.md)
+
 Core i9-14900K, GeForce RTX 5080, NVIDIA 620.73.04, GE-Proton11-12. Both arms used AstroHybrid v1.2.33, the same `AstroBot-NonRT-SoftAssert.exe` and title revision 01.019.000. The launcher requested 3840 × 2160 fullscreen and Mailbox presentation. Both arms used the default 60 Hz virtual vblank, DLSS Super Resolution with the Quality model family and game-selected dynamic resolution, faster lighting, Reflex, and 100% game speed. DLSS and FSR frame generation were disabled. Both arms used the normal release presets and a warm pipeline cache. Toolchain builds and fixture tests ran separately from gameplay.
 
 The desktop reported 4096 × 2160 at 119.88 Hz and the Xwayland window measured 4608 × 2430 under fractional scaling. In a separate Sky Garden diagnostic with the same launcher settings, all three Vulkan swapchain creations succeeded at **4608 × 2430, FIFO, four images, SDR**. The first drawable was 3840 × 2160, but Vulkan already reported a fixed 4608 × 2430 surface extent. Earlier scored boots logged the guest DLSS pass dimensions only. Native FPS counts game flips on the virtual 60 Hz timing path.
@@ -278,6 +280,21 @@ The reference seed contains 608 shader sources and 668 permutations from earlier
 The saved programs shortened the opening frame by 150 ms in the first comparison and 98 ms in the reverse comparison. The complete ten-second floor still fell below 57 FPS. In the first order the host requested the endpoint 32.88 and 30.27 seconds after launch. In the reverse order it requested it at 30.28 and 32.13 seconds. These times include loading and the harness's acknowledgement and capture work. Each reference-seed run wrote the expanded program cache on a background thread during the later part of the route. The two prior-visit runs reused the locally generated file without rewriting it.
 
 In a separate diagnostic pair, the opening frame fell from 489.28 to 350.04 ms. On the reference seed, draw-preparation workers finished all nine new shaders during that frame. At least one of those workers was preparing a shader for 173.90 ms of the frame. The longest shader took 104.86 ms. Five slow draw-setup calls on the command processor ended within 0.11 ms of a worker publishing a program. With the saved programs, measured command-processor time in draw setup after the trace trigger fell from 166.99 to 14.38 ms. The worker and command-processor spans overlap. Their alignment points to the command processor waiting for prepared draws, although individual draw-to-shader dependencies were outside the trace.
+
+#### Az-Tech Trail on first play after shader preparation
+
+The supplemental list from PR #480 identifies shaders in the player's own game files. Its pinned revision `bbd761e9` includes all nine Az-Tech shader sources and their nine exact permutations. We ran the tuned 0102 renderer's preparation helper on our usual driver-warm seed before playing the level. It reported 6.9 seconds of preparation, with 8.67 seconds from launcher log creation to the final helper log. The Proton wrapper detached early. The helper logged its save and completion, then aborted during teardown. We verified the saved files before using them. [Upstream shader preparation list](https://github.com/imnotsharingmyname/pcportastrobot/pull/480)
+
+Preparation increased the program cache from 1,276 to 1,630 records and the known-pipeline list from 4,641 to 5,256 entries. The driver blob and both journals matched the reference byte for byte. Each prepared arm below restored the complete output of the helper. Each reference arm used the original seed. All four first-jump runs passed the external compilation check and ended with Astro grounded at the carved doorway.
+
+| First gameplay after restoring each input, in boot order | Startup frame (ms) | Full mean / slowest 10 s FPS | Recovery through endpoint FPS |
+| --- | ---: | ---: | ---: |
+| Reference seed | 466.56 | 58.138 / 56.0 | 59.381 |
+| Supplemental preparation | 333.01 | 58.393 / 56.8 | 59.335 |
+| Supplemental preparation | 349.89 | 58.347 / 56.7 | 59.337 |
+| Reference seed | 449.99 | 58.022 / 56.0 | 59.292 |
+
+Preparing shaders before the level shortened the first-play opening frame by 134 and 100 ms in opposite orders. Every arm reached 60.0 FPS over the final ten seconds. The startup-inclusive ten-second floor still missed the 57 FPS target in both prepared arms.
 
 #### Where the opening frames spent time
 

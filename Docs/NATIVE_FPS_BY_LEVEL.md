@@ -1,0 +1,223 @@
+# Native FPS by level
+
+December 3, 2026. Eight distinct base-game destinations and the opening ship have scored runs. Eight gameplay sections across seven destinations meet our target of **58 native FPS on average and 57 FPS in every complete ten-second window**. Sky Garden’s fly-in and Az-Tech Trail’s first-play opening remain below target. Two of the four ordinary 0102 opening-ship boots met the target. The latest separate integration check also passed. A whole-level or whole-game completion percentage would exceed what these routes cover.
+
+**Read each cell as mean native FPS (slowest complete 10 seconds).** A range gives the observed spread across runs. Original gives the two-run mean and the lower rolling floor for the pre-PR control built on v1.2.33. Current PR gives the published reference-route results for tuned 0102 with the guest backing cache enabled. All use an i9-14900K, RTX 5080, Proton, a 60 FPS cap, DLSS Quality, and frame generation off. The launcher requested 4K fullscreen. The current configuration also uses early NGX initialization and the seven-directory asset archive. The later column identifies separate opt-in configurations. A cell containing `---` means there is no scored result for that route and configuration.
+
+Fly-ins and the ship include the entire opening frame, even when it began before the start acknowledgement. On the original ship, the acknowledged two-run mean was 37.77 FPS and the same raw records give **37.35 FPS** when the entire opening frame is included. The current ordinary ship range covers its three cache-enabled boots. One additional cache-disabled comparison gave **58.51 (52.4)**. The original fly-in’s two opening frames fell entirely inside the acknowledged route. [Benchmarks and test settings](../ASTROHYBRID_BENCHMARKS.md#proton-gameplay-on-the-i9-14900k-and-rtx-5080)
+
+## Scored routes
+
+| Level | Measured section | Original FPS | Current PR FPS | Other tested configuration FPS |
+| --- | --- | ---: | ---: | --- |
+| Opening ship | First minute through the saucer | 37.35 (5.3) | 57.74–59.91 (48.0–59.5) | 59.60 (58.7), retrained integration |
+| Sky Garden | Fly-in through landing | 39.70 (37.5) | 54.72–54.99 (53.8–54.2) | 55.44–55.65 (54.6–54.8), retrained integration |
+| Sky Garden | Timed on-foot movement and four jumps | 44.83 (42.2) | 60.00 (59.9) | 60.00 (59.9), retrained integration |
+| Sky Garden | Underwater coral to fish school | --- | 60.02 (59.9) | --- |
+| Az-Tech Trail | Normal entry through first jump and landing | --- | 57.95–58.02 (55.8–56.0) | 58.35–58.39 (56.7–56.8), advance preparation |
+| Creamy Canyon | Snowy trench to sprinkle-platform checkpoint | --- | 60.00 (59.9) | --- |
+| Final Encore | Opening floor to raised gift shelf | --- | 59.42 (58.8) | --- |
+| Turtles in Trash | Offshore shell to beach rock and football | --- | 59.95 (59.8) | --- |
+| Dashing Dillo | Mounted landing on the rotating disk with depressed spikes | --- | 60.00 (59.9) | --- |
+| Mighty Chewy | First main-arena minion wave | --- | 60.00 (59.9) | --- |
+| Trapped in Time | Blue checkpoint to topmost rotating board | --- | 60.00 (59.9) | --- |
+
+The retrained integration includes five separately credited renderer PRs. In its held-out Az-Tech run, the first jump measured **58.07 (55.9)** with the whole opening frame. The advance-preparation result in the table used the ordinary 0102 renderer and the supplemental list from PR #480 on a driver-warm seed. The Dillo numbers cover the pictured mounted landing. The reported continuous camera shake remains unresolved. [Integrated results](../ASTROHYBRID_BENCHMARKS.md#retraining-the-integrated-renderer) · [Az-Tech preparation results](../ASTROHYBRID_BENCHMARKS.md#az-tech-trail-on-first-play-after-shader-preparation) · [Dillo investigation](https://github.com/imnotsharingmyname/pcportastrobot/issues/402)
+
+## All catalogued levels and sections
+
+The installed catalogue has 80 base-game destinations or sections and 16 add-on courses. The opening ship is listed above and in the additional-scenes group below. Mini levels, void gateways, and distinct finale scene files each have their own row. Sky Garden’s three measurements have separate rows so its underwater score cannot obscure its fly-in. The shared finale file also hosts the Credits Clash save entry.
+
+### Crash Site and unlocks
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Crash Site | --- | --- |
+| Great Master Challenge | --- | --- |
+
+### Gorilla Nebula
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Sky Garden — Fly-in through landing | 39.70 (37.5) | 54.72–54.99 (53.8–54.2) |
+| Sky Garden — Timed on-foot movement and four jumps | 44.83 (42.2) | 60.00 (59.9) |
+| Sky Garden — Underwater coral to fish school | --- | 60.02 (59.9) |
+| Creamy Canyon — Snowy trench to sprinkle-platform checkpoint | --- | 60.00 (59.9) |
+| Az-Tech Trail — Normal entry through first jump and landing | --- | 57.95–58.02 (55.8–56.0) |
+| Construction Derby | --- | --- |
+| Crumble Rumble 1 | --- | --- |
+| Retro Rampage 1 | --- | --- |
+| Rolling Star Sola | --- | --- |
+| Mighty Chewy — First main-arena minion wave | --- | 60.00 (59.9) |
+| Apes On The Loose | --- | --- |
+
+### Tentacle System
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Go-Go Archipelago! | --- | --- |
+| Downsize Surprise | --- | --- |
+| Trunk Of Funk | --- | --- |
+| Wormy Passage | --- | --- |
+| Crumble Rumble 2 | --- | --- |
+| Retro Rampage 2 | --- | --- |
+| Lost Triangle Void | --- | --- |
+| Cut 'N Grind | --- | --- |
+| Pumpkin Peril | --- | --- |
+| Dashing Dillo — Mounted landing on the rotating disk with depressed spikes | --- | 60.00 (59.9) |
+| Fragile Frenzy | --- | --- |
+| Wako Tako | --- | --- |
+| Bot Of War | --- | --- |
+
+### Serpent Starway
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Slo-Mo Casino | --- | --- |
+| Bathhouse Battle | --- | --- |
+| Free Big Brother! | --- | --- |
+| Trapped in Time — Blue checkpoint to topmost rotating board | --- | 60.00 (59.9) |
+| Crumble Rumble 3 | --- | --- |
+| Retro Rampage 3 | --- | --- |
+| Rolling Star Luna | --- | --- |
+| Lost Circle Void | --- | --- |
+| Rolling Rampage | --- | --- |
+| Swinging Sentries | --- | --- |
+| Magnetic Mayhem | --- | --- |
+| Ropeway Rally | --- | --- |
+| Lady Venomara | --- | --- |
+| Dude Raiding | --- | --- |
+
+### Camo Cosmos
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Hieroglitch Pyramid | --- | --- |
+| Balloon Breeze | --- | --- |
+| Bubbling Under | --- | --- |
+| Spooky Time | --- | --- |
+| Crumble Rumble 4 | --- | --- |
+| Retro Rampage 4 | --- | --- |
+| Lost Square Void | --- | --- |
+| Follow The Light | --- | --- |
+| Boing! Bonanza | --- | --- |
+| Vertical Velocity | --- | --- |
+| Splashing Sprint | --- | --- |
+| Mecha Leon | --- | --- |
+| Going Loco | --- | --- |
+
+### Feather Cluster
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Djinny Of The Lamp | --- | --- |
+| Luna Sola | --- | --- |
+| Frozen Meal | --- | --- |
+| Orbital Blitz | --- | --- |
+| Cannon Brawl | --- | --- |
+| Crumble Rumble 5 | --- | --- |
+| Retro Rampage 5 | --- | --- |
+| Djinny's Revenge | --- | --- |
+| Lost Cross Void | --- | --- |
+| Slowdown Showdown | --- | --- |
+| Shocking Behavior | --- | --- |
+| To The Beat! | --- | --- |
+| Birdy Barrage | --- | --- |
+| Falcon Mcfly | --- | --- |
+| Machine Learning | --- | --- |
+
+### Lost Galaxy
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Funky Fungi | --- | --- |
+| Fan Club | --- | --- |
+| Light Bulb Limbo | --- | --- |
+| Boxel Bust-Up | --- | --- |
+| Furnace Fever | --- | --- |
+| Ghouls & Bots | --- | --- |
+| Danger Dojo | --- | --- |
+| Rocket Pull Power! | --- | --- |
+| Turtles in Trash — Offshore shell to beach rock and football | --- | 59.95 (59.8) |
+| High-Suction Hero | --- | --- |
+| Final Encore — Opening floor to raised gift shelf | --- | 59.42 (58.8) |
+
+### Finale / replay
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| PlaySquadron Go! | --- | --- |
+| Final Stage / shared finale file | --- | --- |
+| Space Bully Nebulax | --- | --- |
+
+### Stellar Speedway
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Building Speed | --- | --- |
+| Let It Slide | --- | --- |
+| Spring-Loaded Run | --- | --- |
+| Helium Heights | --- | --- |
+| Rising Heat | --- | --- |
+
+### Holiday update
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Winter Wonder | --- | --- |
+
+### Vicious Void
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Tick-Tock Shock | --- | --- |
+| Thrust or Bust | --- | --- |
+| Cock-A-Doodle-Doom | --- | --- |
+| Hard to Bear | --- | --- |
+| Armored Hardcore | --- | --- |
+| Twin-Frog Trouble | --- | --- |
+| Suck It Up | --- | --- |
+| Handhold Havoc | --- | --- |
+| High Inflation | --- | --- |
+| Megamix Mastery | --- | --- |
+
+## Additional scenes in the installed catalogue
+
+These 29 entries include the prologue, map, menus, dioramas and parts-building rooms.
+
+| Level or scene | Original FPS | Current PR FPS |
+| --- | ---: | ---: |
+| Title | --- | --- |
+| Opening ship — First minute through the saucer | 37.35 (5.3) | 57.74–59.91 (48.0–59.5) |
+| World Map | --- | --- |
+| Robot Builder | --- | --- |
+| Interactive Credits | --- | --- |
+| Non Interactive Credits | --- | --- |
+| Ending Boss After Credit | --- | --- |
+| Pause Menu (In Game) | --- | --- |
+| Pause Menu (Hub) | --- | --- |
+| Pause Menu (Simple) | --- | --- |
+| Pause Menu (Cinematics) | --- | --- |
+| PS Logo | --- | --- |
+| Team Logo | --- | --- |
+| Collectible Viewer | --- | --- |
+| VIP Bots | --- | --- |
+| Astro Skin | --- | --- |
+| Controller Skin | --- | --- |
+| Photo Mode UI | --- | --- |
+| Blueprint UI | --- | --- |
+| Camera Reset UI | --- | --- |
+| Diorama 1 - Gatcha | --- | --- |
+| Diorama 2 - Controller Ship Skin | --- | --- |
+| Diorama 3 - Astro Skin | --- | --- |
+| Diorama 4 - Zoo | --- | --- |
+| G1 - Memory | --- | --- |
+| G2 - SSD | --- | --- |
+| G3 - GPU | --- | --- |
+| G4 - Cooling | --- | --- |
+| G5 - Plate | --- | --- |
+
+
+## Earlier measurements on different hardware
+
+Older Ryzen 5 5500 / RTX 5060 measurements provide context for four stage names. Creamy Canyon’s starting area ran at **43.1–44.3 FPS**, Turtles in Trash at **51.0–53.0 FPS**, and Final Encore’s starting room at **37.7–38.5 FPS** in uncapped 720p captures. Sky Garden’s dense underwater foliage ran at **29.5–31.6 FPS**. The older AnyPS5 backend also recorded **7.2 FPS** on a ship cutscene, **8.3–8.8 FPS** in the Crash Site desert and **8.8–10.0 FPS** across galaxy-map setups. Those captures used different routes or test conditions. The original column above uses only same-host, same-route controls. [Historical renderer benchmarks](../ASTROHYBRID_BENCHMARKS.md#historical-baselines-existing-valid-measurements) · [Earlier backend measurements](PERFORMANCE.md) · [Crash Site movement](../PROGRESS.md)
