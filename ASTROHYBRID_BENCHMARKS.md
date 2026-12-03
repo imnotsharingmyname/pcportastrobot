@@ -77,7 +77,7 @@ Before the cap fix, three uncapped pairs with the same CP and filesystem changes
 
 The first 30 seconds of the uncapped opening ship averaged 20.7 FPS on the control and 46.6 FPS on the patched build. The level-start acknowledgement arrived 162 and 59 seconds after the renderer clock started, respectively. That loading time is excluded from gameplay FPS.
 
-Both capped on-foot replays held at least 59.9 FPS in every ten-second window. The fly-in and the opening ship still fall below 60 native FPS in sustained windows. One patched capped ship replay included a 717 ms frame in its first second. A separately instrumented fly-in identified roughly 2,900–3,100 draws per frame in the main five-color pass, with buffer rebinding and descriptor work on the renderer CPU. The slow opening starfield still issues frequent missing-file probes under Wine. Detailed profiles ran outside the comparisons above.
+Both capped on-foot replays held at least 59.9 FPS in every ten-second window. On this earlier build the fly-in and opening ship fell below 60 native FPS in sustained windows. One patched capped ship replay included a 717 ms frame in its first second. A separately instrumented fly-in identified roughly 2,900–3,100 draws per frame in the main five-color pass, with buffer rebinding and descriptor work on the renderer CPU. The slow opening starfield still issues frequent missing-file probes under Wine. Detailed profiles ran outside the comparisons above.
 
 ### Opening-ship follow-up with AnyPS5 0042
 
@@ -158,6 +158,25 @@ The native start marker sometimes landed on different sides of the startup pause
 Using the locally regenerated profile on Kyty 0101 with early NGX initialization, the seven-directory archive and the public 0043 pad, the **opening ship averaged 59.86 native FPS** over its first minute with a **59.4 FPS** ten-second floor, 16.92 ms p99 and a 46.4 FPS 1% low. The saucer encounter was visible at the end. On those same settings, the **Sky Garden fly-in averaged 50.53 FPS** with a **49.1 FPS** ten-second floor and a 532.95 ms startup interval. The last ten seconds to landing averaged 53.5 FPS. The on-foot path averaged **59.39 FPS** with a **58.9 FPS** floor. All three windows passed the external shader-worker check.
 
 We then booted the same Kyty 0101 source with the stock int21 compiler profile. The save, five cache files, archive, display and early NGX settings matched. The stock renderer averaged **51.32 FPS** over the acknowledged fly-in with a **51.2 FPS** ten-second floor. Its 529 ms startup interval began about half a second before its start acknowledgement. The tuned renderer’s 533 ms interval fell inside its acknowledged window. Counting from before the pause through landing gave **49.53 FPS stock and 50.53 FPS tuned**. The final ten seconds to the same landing marker measured **52.3 and 53.5 FPS**, respectively. On foot, stock measured 58.39 FPS with a 57.5 FPS floor. This pair shows about a one-FPS improvement after startup on the indexed layout. Both fly-in runs remained below target.
+
+#### Comparison with five open renderer changes
+
+We also built Kyty 0101 with the tuned profile and the changes in [459](https://github.com/imnotsharingmyname/pcportastrobot/pull/459), [460](https://github.com/imnotsharingmyname/pcportastrobot/pull/460), [465](https://github.com/imnotsharingmyname/pcportastrobot/pull/465), [466](https://github.com/imnotsharingmyname/pcportastrobot/pull/466) and [467](https://github.com/imnotsharingmyname/pcportastrobot/pull/467). The three boots below used one integrated DLL, the same warm cache seed, save, archive and controller replay. The first and third boots used the settings below. The middle boot set each of these switches to zero. These five source changes belong to the linked PRs.
+
+```text
+KYTY_POP_READY_FAST=2 KYTY_LAZY_FIND_BUFFER=1 KYTY_REBIND_LEAN=1
+KYTY_SKIP_TARGETS_MEMO=1 KYTY_STATIC_ONCE_FAST=1 KYTY_CERT_COUNT_LAZY=1
+KYTY_CERT_PREFETCH=2 KYTY_CLEAN_UNTOUCHED_RANGES=1 KYTY_BK_HANDOVER=1
+KYTY_TRACKER_LOCKFREE_DIRTY=1 KYTY_TRACKER_DIRTY_WALK=1
+```
+
+| Sky Garden fly-in (boot order) | Acknowledged mean FPS | Including whole pause | Recovery to landing | Last 10 s to landing | Fly-in CP ms per flip |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Switches on | 55.45 | 53.48 | 55.41 | 56.8 | 17.97 |
+| Switches off | 53.55 | 51.76 | 53.52 | 54.7 | 18.59 |
+| Switches on again | 54.85 | 54.85 | 56.79 | 57.9 | 18.11 |
+
+All three boots completed the real fly-in and the following on-foot replay. The first enabled boot’s 516 ms startup interval straddled the start acknowledgement. The repeat’s 500 ms interval fell inside the scored window. Both enabled boots improved on the middle control after recovery. The on-foot route averaged 60.0 native FPS on all three boots. A separate verification replay compared 15,466,496 draw handoffs and 262,144 region-range decisions with their original paths and recorded zero mismatches.
 
 ### Vulkan driver-cache saves
 
