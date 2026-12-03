@@ -69,11 +69,11 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Wormy Passage — Normal entry to the opening cavern below the round gate | --- | 58.52 (54.7) |
 | Crumble Rumble 2 — Normal entry to the pad facing the twin flames | --- | 57.71 (54.9) |
 | Retro Rampage 2 — Normal entry to the yellow approach facing the green enemy | --- | 59.51 (58.2) |
-| Lost Triangle Void | --- | --- |
-| Cut 'N Grind | --- | --- |
-| Pumpkin Peril | --- | --- |
+| Lost Triangle Void — Normal entry to the green gateway’s first platform | --- | 59.38 (58.3) |
+| Cut 'N Grind — Normal entry to the pad facing the fire-ring hazard | --- | 59.76 (59.0) |
+| Pumpkin Peril — Normal entry to the pad beneath the pumpkin enemies | --- | 58.38 (56.1) |
 | Dashing Dillo — Mounted landing on the rotating disk with depressed spikes | --- | 60.00 (59.9) |
-| Fragile Frenzy | --- | --- |
+| Fragile Frenzy — Normal entry to the pad facing the narrow floating slabs | --- | 58.50 (55.6) |
 | Wako Tako | --- | --- |
 | Bot Of War | --- | --- |
 
@@ -88,9 +88,9 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Crumble Rumble 3 — Normal entry to the pad facing the round combat platform | --- | 58.99 (56.3) |
 | Retro Rampage 3 — Normal entry to the pink terrace below the blue chest | --- | 58.61 (56.4) |
 | Rolling Star Luna — Normal entry to the nighttime ring before mounting the armadillo | --- | 59.70 (58.8) |
-| Lost Circle Void | --- | --- |
-| Rolling Rampage | --- | --- |
-| Swinging Sentries | --- | --- |
+| Lost Circle Void — Normal entry to the red gateway’s first disk | --- | 59.83 (59.3) |
+| Rolling Rampage — Normal entry to the pad facing the rollers and spiked ball | --- | 59.53 (58.9) |
+| Swinging Sentries — Normal entry to the pad facing the swinging mace platforms | --- | 59.38 (57.7) |
 | Magnetic Mayhem | --- | --- |
 | Ropeway Rally | --- | --- |
 | Lady Venomara | --- | --- |
