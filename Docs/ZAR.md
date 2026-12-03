@@ -42,6 +42,39 @@ Build/RunHybrid/
 
 Setup places the archive **beside** `app0`, not inside it. Loose entries take precedence over archived entries at the same guest path. Removing or reinstalling the game removes the runtime's links/copies, not the original dump.
 
+## Optional indexed asset pools
+
+If you have a loose dump, you can build a separate dump folder with seven indexed ODX pools under `data/prein`. The `observed-odx` profile selects `bg`, `characters`, `common`, `effects`, `proto`, `text` and `ui`. The smaller `background` profile selects only `bg`. The script rejects case-insensitive name collisions and reserved DOS filenames in the selected pools. It preserves the accepted guest paths and file bytes, then unpacks the new archive to verify them before reporting a usable folder. [Windows filename rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
+
+Build the ZArchive CLI from the revision used by the runtime. On Linux, the following commands require Git, CMake, a C++20 compiler and the zstd development package. [Pinned ZArchive source](https://github.com/Exzap/ZArchive/tree/965b66c8d67b6b7e30fd63b3b75aa91a99ff303b)
+
+```sh
+git clone https://github.com/Exzap/ZArchive.git
+git -C ZArchive checkout 965b66c8d67b6b7e30fd63b3b75aa91a99ff303b
+cmake -S ZArchive -B ZArchive/build -DCMAKE_BUILD_TYPE=Release
+cmake --build ZArchive/build --config Release --target zarchiveTool
+```
+
+With Python 3.11 or newer, preview the required free space before staging. Use an existing writable output directory outside your dump. The commands below use symbolic links to keep the generated folder small.
+
+```sh
+python3 Tools/hybrid/stage_zar_dump.py "/path/to/original-dump" "/path/to/stages" --profile observed-odx --reference-original --plan
+python3 Tools/hybrid/stage_zar_dump.py "/path/to/original-dump" "/path/to/stages" --profile observed-odx --reference-original --zarchive ZArchive/build/zarchive
+```
+
+In Windows setup, choose **Browse folder...** and select the new `dump` folder printed by the script. It contains the normal loose startup files and the partial archive. Use it as the game source for Install, Repair or Rebuild.
+
+For command-line Proton setups, start with a working relinked runtime for the same game build. Set `RELINKED_APP0` to its `app0`, `NEW_DUMP` to the folder printed by the script and `RUNTIME` to the prepared runtime directory you want to launch. Allow space for the generated guest modules in addition to the staging estimate. Copy those modules into the new dump’s private `sce_module` and apply the mixed layout.
+
+```sh
+cp --remove-destination -- "$RELINKED_APP0/sce_module/"*.guest.prx "$NEW_DUMP/sce_module/"
+python3 Tools/hybrid/make_run_hybrid.py --layout-only --game "$NEW_DUMP" --output "$RUNTIME"
+```
+
+The **reference** layout keeps private copies of `sce_module` and any `args.txt`. It links unrelated loose assets back to the original dump. Writes through those links also reach the original. Keep the source in place, use the usual mods overlay for edits, and generate a fresh folder after a game update or source edit. Loose files in the new stage still override matching archived entries. Omit `--reference-original` for an **independent** copy where loose edits stay in the generated folder. That mode requires space for a full copy during staging, plus temporary archive verification. It can use copy-on-write filesystem clones on Linux when available. The plan reports the copy and reference estimates before writing files.
+
+To roll back, select the original dump in setup and rebuild before deleting the generated stage. Each run creates a separate stage. Keep any mods you added directly to that stage before deleting it.
+
 ## Paths inside the archive
 
 Pack the **contents of the app0/dump root**, not its parent directory:
