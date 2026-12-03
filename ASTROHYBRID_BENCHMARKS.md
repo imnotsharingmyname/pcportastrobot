@@ -136,6 +136,8 @@ We then compared early NGX initialization on and off with the same instrumented 
 
 SDK initialization took 498 ms on the first draw and 587 ms when run early. The latter finished before the first native flip. Creating the first feature took about 64 ms in both boots. The first flip arrived 2.94–3.09 seconds after the pre-launch host observation on the usual path and 2.56–2.61 seconds on the early path.
 
+We repeated the opening with the release build of Kyty 0101, its original compiler profile, the generated seven-directory archive and `ASTROHYBRID_DLSS_WARM_START=1`. The 60.12-second window averaged **59.70 native FPS**. The slowest ten seconds ran at **58.9 FPS**, p99 was 16.91 ms and the 1% low was 39.1 FPS. A 144.66 ms interval straddled the start acknowledgement. Including that entire interval gives 59.57 FPS through the same endpoint. From the very first native flip through the endpoint the average was 59.04 FPS. The game reached the saucer, read eight distinct archive positions during the measured minute and passed the external shader-compilation check.
+
 #### Sky Garden with the same indexed directories
 
 On Sky Garden, indexing the same seven directories brought the named level start forward by 8.6 seconds in one boot order and 10.4 seconds in the other. In the reverse pair, the game reached the landing acknowledgement 24.1 seconds after launch with the archive and 34.5 seconds with the loose layout. Both replays reached the same path with matching scenery. The final ten seconds of the fly-in measured 54.3 FPS with the archive and 54.8 FPS loose. Both boots averaged 59.9–60.0 FPS on foot. The previous pair’s final fly-in windows measured 50.4 and 55.1 FPS respectively. The loading gain repeated, while the archive showed no consistent improvement in sustained fly-in throughput.
@@ -186,11 +188,12 @@ The following fresh boots all used Kyty 0100, AnyPS5 0042 libc and libkernel, th
 | Measured route | Mean native FPS | Slowest 10 s FPS | 1% low FPS | p99 interval | Longest interval |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Final Encore, low dais to raised gift shelf | 57.87 | 55.9 | 13.8 | 17.06 ms | 633.44 ms |
+| Final Encore, repeat with identical inputs | 59.64 | 59.2 | 37.4 | 16.94 ms | 133.42 ms |
 | Creamy Canyon, landing trench to sprinkle platform | 59.21 | 58.4 | 26.4 | 17.18 ms | 183.36 ms |
 | Turtles in Trash, turtle shell to the football by the beach rock | 60.00 | 59.9 | 58.3 | 17.04 ms | 17.26 ms |
 | Sky Garden underwater, coral and kelp to the sandy fish lane | 59.69 | 59.4 | 38.3 | 17.28 ms | 49.55 ms |
 
-One interval accounted for most of the Final Encore shortfall. It ended 9.85 seconds into the run. The 9.22 seconds before it averaged 60.0 FPS, and the 9.23 seconds after it averaged 59.6 FPS. Both DLSS features already existed at the start. The cause remains open. The table includes the entire interval in the score.
+One interval accounted for most of the first Final Encore boot’s shortfall. It ended 9.85 seconds into the run. The 9.22 seconds before it averaged 60.0 FPS, and the 9.23 seconds after it averaged 59.6 FPS. Both DLSS features already existed at the start. The repeat reached the same gift shelf, and its longest interval was 133.42 ms. The cause of the longer hitch remains open. Both scores include their longest intervals.
 
 ### Rotating platforms and Mighty Chewy
 
@@ -218,7 +221,7 @@ We also repeated a mounted landing with one jump followed by neutral input. At 6
 
 To check the effect of delivered FPS alone, we kept the virtual refresh and cap at 60 and added a test-only delay to the command processor. On a successful inboard landing, the contact window averaged 44.85 native FPS across 50 intervals near 16.7 ms and 24 near 33.3 ms. The rider and ball stayed together for at least 2.43 seconds. The genuine 45 Hz boots delivered nearly uniform 22.2 ms intervals. A purple contact effect appeared more than a second before the large particle burst in the delayed 60 Hz recording. The comparison leaves both timestep and the position of the nearby wire relevant.
 
-The issue reporter saw the problem clear after turning DLSS off and reaching stable 60 FPS. We tried their upscaler setting while keeping the 45 Hz cap, input and landing approach fixed. The run delivered 45.00 native FPS with both frame generators and DLSS Super Resolution disabled. The spikes flattened under the mounted pair at 13.82–14.10 seconds, the ball rose above the rider at 14.25 seconds, and the bright wire burst appeared around 15.55 seconds. This particular separation also occurs with the game's original upscale path. [Reporter’s follow-up](https://github.com/imnotsharingmyname/pcportastrobot/issues/402#issuecomment-7355183912)
+The issue reporter saw the problem clear after turning DLSS off and reaching stable 60 FPS. We tried their upscaler setting while keeping the 45 Hz cap, input and landing approach fixed. Two further boots each delivered 45.00 native FPS with both frame generators and DLSS Super Resolution disabled. In both, the spikes flattened under the mounted pair at 13.82–14.10 seconds, the ball rose above the rider at 14.25 seconds, and the bright wire burst appeared around 15.55 seconds. This particular separation also occurs with the game's original upscale path. [Reporter’s follow-up](https://github.com/imnotsharingmyname/pcportastrobot/issues/402#issuecomment-7355183912)
 
 In Mighty Chewy, the 0042 libc and libkernel and the same renderer delivered 662 native flips over 11.03 seconds at 60.0 FPS. The slowest ten seconds held 59.9 FPS, p99 was 16.8 ms, and the 1% low was 59.1 FPS. All 661 complete frame intervals were under 33.3 ms. Astro crossed the collapsing roof with the Bulldog Booster, reached the first enemy rooftop and survived the first girder attack. The boss was visible at both endpoints. Two controller-file writes landed 0.33 and 0.42 seconds later than scheduled in that boot. A later scout landed on the second enemy rooftop and survived the next girder strike. Another reached the third cracked rooftop beside the electric minion at 24.2 seconds. A subsequent electrical hit ended that attempt. The main arena beyond the next girder still needs a separate run.
 
