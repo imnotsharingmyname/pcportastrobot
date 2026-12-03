@@ -64,8 +64,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
 | Go-Go Archipelago! — Normal entry to the beach below the pirate gate | --- | 48.18 (46.5) |
-| Downsize Surprise | --- | --- |
-| Trunk Of Funk | --- | --- |
+| Downsize Surprise — Normal entry to the pad facing the yellow clock tower | --- | 58.32 (53.9) |
+| Trunk Of Funk — Normal entry to the muddy clearing below the stone wall | --- | 56.12 (50.5) |
 | Wormy Passage | --- | --- |
 | Crumble Rumble 2 | --- | --- |
 | Retro Rampage 2 | --- | --- |
