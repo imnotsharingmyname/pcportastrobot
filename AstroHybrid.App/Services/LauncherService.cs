@@ -48,6 +48,12 @@ namespace AstroHybrid.App.Services
                 throw new FileNotFoundException("AstroBot.exe not found in RunHybrid", runHybridPath);
             }
 
+            // An installation moved into a deeper folder after its setup: the game would stop at the first of its
+            // files whose path Windows refuses (GameSetup.MaxGameFilePath), so say where to move the folder instead.
+            var tooLongPath = GameSetup.DescribeTooLongGameFilePath(_rootDirectory);
+            if (tooLongPath != null)
+                throw new InvalidOperationException(tooLongPath + ".");
+
             // Auto-heal any 01.007.000 AstroBot-NonRT*.exe created by v1.2.15-1.2.22 with the shifted .ahpat header.
             Patch0107.RepairCorruptedHeaderIfNeeded(runHybridPath);
 
