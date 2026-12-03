@@ -195,6 +195,14 @@ The full fly-in gained 0.57 and 0.46 FPS in the two orders. All four boots reach
 
 Az-Tech Trail supplied a separate check on a level held out of training. From normal entry through the first jump, the original and retrained renderers measured **57.611 / 55.9** and **58.067 / 55.9 FPS** including the complete opening frame. That frame measured 466.55 and 466.59 ms. Recovery through the grounded doorway endpoint rose from 58.93 to 59.36 FPS. The final ten seconds rose from 59.3 to 60.0 FPS. These comparisons apply to the five-PR combination with 0102. The ordinary 0102 release has different compiler profile identities in these procedures. [Rebuild the tested profile from five named counter records](Source/kyty-pgo/README.md#supplemental-profile-for-the-five-pr-renderer)
 
+On the opening ship, both integrated builds reached the saucer. Counting the entire 183.2 ms opening frame, the first minute measured **59.67 / 58.8 FPS** with the original profile and **59.60 / 58.7 FPS** with the five records added. The longest complete frames inside the acknowledged minute were 83.47 and 133.32 ms. Both ended with 60.0 FPS over the final ten seconds. The earlier 0102 opening runs below still show the range of intermittent stalls.
+
+#### Missed refresh intervals after Sky Garden's opening frame
+
+The two ordinary retrained runs each had 14 frames of at least 25 ms in the first 2.8 seconds after the opening pause. Those frames added 300 and 317 ms above the nominal 16.67 ms interval. From 11 seconds after recovery to landing, seven and nine such frames added another 117 and 167 ms. The median interval across each recovered fly-in was 16.67–16.68 ms.
+
+A separate diagnostic with the same trained renderer settings linked virtual display decisions to individual guest flip requests and host presentation calls. Across one recovered fly-in it recorded 32 missed 60 Hz display opportunities. At 19, the request was registered and the prepared frame had yet to become ready. At another 12, the renderer had yet to reserve a frame for that refresh. Two of those overlapped a 30.84 ms DLSS feature creation. A 33.21 ms host presentation call covered the remaining missed refresh. In the slowest early frame, the guest had already queued work, and a 37.90 ms command-processor slice on a compute queue spanned the first three missed refreshes. This trace identifies where frames became late and leaves the cost inside that compute slice unresolved.
+
 ### Sky Garden startup and guest backing aliases
 
 Sky Garden's first large upload burst repeatedly asked for a host pointer into guest physical memory. A separate instrumented boot recorded 1,707 requests during a 516 ms frame. Waiting for the guest mapping lock took 149 ms across the requests. The mapping lookups themselves took 0.032 ms. Reusing a thread-local mapping while its generation and address range remained valid reduced that frame to 433 ms.
