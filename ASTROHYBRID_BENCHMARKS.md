@@ -54,7 +54,9 @@
 
 ## Proton gameplay on the i9-14900K and RTX 5080
 
-Core i9-14900K, GeForce RTX 5080, NVIDIA 620.73.04, GE-Proton11-12. Both arms used AstroHybrid v1.2.33, the same `AstroBot-NonRT-SoftAssert.exe` and title revision 01.019.000, 3840 × 2160 fullscreen output, Mailbox presentation at the default 60 Hz virtual vblank, DLSS Super Resolution with the Quality model family and game-selected dynamic resolution, faster lighting, Reflex, and 100% game speed. DLSS and FSR frame generation were disabled. Both arms used the normal release presets and a warm pipeline cache. Toolchain builds and fixture tests ran separately from gameplay.
+Core i9-14900K, GeForce RTX 5080, NVIDIA 620.73.04, GE-Proton11-12. Both arms used AstroHybrid v1.2.33, the same `AstroBot-NonRT-SoftAssert.exe` and title revision 01.019.000, a requested 3840 × 2160 fullscreen mode, Mailbox presentation at the default 60 Hz virtual vblank, DLSS Super Resolution with the Quality model family and game-selected dynamic resolution, faster lighting, Reflex, and 100% game speed. DLSS and FSR frame generation were disabled. Both arms used the normal release presets and a warm pipeline cache. Toolchain builds and fixture tests ran separately from gameplay.
+
+The fullscreen setting requests 3840 × 2160. In a later Sky Garden replay, the desktop reported a physical 4096 × 2160 mode at 119.88 Hz, and fractional scaling gave the Xwayland game window 4608 × 2430 pixels. The release log records the dimensions of the guest DLSS pass and leaves the final Vulkan swapchain extent unreported. Native FPS counts game flips on the virtual 60 Hz timing path.
 
 During Sky Garden, the DLSS log sampled 1920 × 1080 input and 2432 × 1368 output on the control. The patched renderer sampled 2432 × 1368 input and 2432 × 1368 or 3840 × 2160 output. Each ten-second log entry records the most recent temporal pass dimensions.
 
@@ -119,13 +121,32 @@ For the third indexed boot, we generated a fresh reference layout from the origi
 
 A separate timing build measured the long frame directly. A 683.29 ms interval began 33.22 ms after the level-start acknowledgement. Within that interval, initializing NVIDIA NGX took 484.10 ms, creating the first DLSS feature took 62.62 ms, and the capabilities query and first evaluation took 0.12 ms combined. Those operations accounted for 80% of the time between the two native flips. The ten seconds immediately after delivery resumed ran at 59.8 FPS.
 
+We then compared early NGX initialization on and off with the same instrumented renderer, private save, pipeline-cache seed and seven-directory archive. The on arm ran first. Both boots reached the saucer, read the archive during the scored minute, and passed the external shader-compilation check. The renderer initializes the SDK on the command-processor thread before it begins processing submissions. The first actual DLSS draw still creates its feature with the game's dimensions and inputs.
+
+| Opening ship | Usual first-draw initialization | Early initialization |
+| --- | ---: | ---: |
+| First-minute native FPS | 58.86 | **59.68** |
+| Slowest ten-second native FPS | 55.7 | **58.6** |
+| 1% low FPS | 20.5 | 38.0 |
+| p99 interval | 16.87 ms | 16.90 ms |
+| Longest interval near the opening marker | 700.01 ms | **199.83 ms** |
+| Native FPS from first flip through the minute's endpoint | 58.36 | 59.04 |
+| Elapsed from launch observer to opening marker | 11.77 s | 11.17 s |
+| Elapsed from launch observer to scored endpoint | 72.17 s | 71.48 s |
+
+SDK initialization took 498 ms on the first draw and 587 ms when run early. The latter finished before the first native flip. Creating the first feature took about 64 ms in both boots. The first flip arrived 2.94–3.09 seconds after the pre-launch host observation on the usual path and 2.56–2.61 seconds on the early path.
+
+#### Sky Garden with the same indexed directories
+
+On Sky Garden, indexing the same seven directories brought the named level start forward by 8.6 seconds in one boot order and 10.4 seconds in the other. In the reverse pair, the game reached the landing acknowledgement 24.1 seconds after launch with the archive and 34.5 seconds with the loose layout. Both replays reached the same path with matching scenery. The final ten seconds of the fly-in measured 54.3 FPS with the archive and 54.8 FPS loose. Both boots averaged 59.9–60.0 FPS on foot. The previous pair’s final fly-in windows measured 50.4 and 55.1 FPS respectively. The loading gain repeated, while the archive showed no consistent improvement in sustained fly-in throughput.
+
 ### Vulkan driver-cache saves
 
 The driver can serialize an identical cache after creating new pipeline handles. The save path compares the full file size, device signature and stored hash, then checks every serialized byte in 64 KiB chunks. It flushes the sealed known-pipeline list after a successful comparison and retains the existing write and recovery path for other snapshots.
 
 A separate native I/O fixture used the full 147,734,402-byte warm cache as input. Three exact comparisons took 14.2–15.1 ms. Rewriting and flushing the same file, including the atomic rename, took 2.64–2.71 s. These timings exclude Vulkan serialization and gameplay.
 
-The strict 0042 Sky Garden replay used the same landing marker and traversal as the historical synced-cap control at 3840 × 2160 with DLSS, a 60 FPS native cap and frame generation off. The control wrote three complete cache files in 2.24, 2.62 and 2.50 s. Patch 0100 completed two periodic comparisons and one at exit in 30.6, 329.0 and 25.4 ms, with zero driver-cache replacements. This avoided 443,203,206 bytes of driver-cache writes, including headers. The staged cache retained the same SHA-256, inode, length and modification time. Separate Vulkan serialization still took 23.6, 59.2 and 22.7 ms.
+The strict 0042 Sky Garden replay used the same landing marker and traversal as the historical synced-cap control with the launcher set to 3840 × 2160, DLSS, a 60 FPS native cap and frame generation off. The control wrote three complete cache files in 2.24, 2.62 and 2.50 s. Patch 0100 completed two periodic comparisons and one at exit in 30.6, 329.0 and 25.4 ms, with zero driver-cache replacements. This avoided 443,203,206 bytes of driver-cache writes, including headers. The staged cache retained the same SHA-256, inode, length and modification time. Separate Vulkan serialization still took 23.6, 59.2 and 22.7 ms.
 
 Both scored windows qualified with no observed Steam compilation workers. Periodic cache saves run on a background thread. The 18-second traversal averaged 59.66 FPS with the comparison and 59.83 FPS on the historical control. The disk measurements establish the avoided writes.
 
@@ -158,6 +179,18 @@ We measured two sections inside `underwater_aerial_garden` using the 60 FPS-cap 
 | Coral and kelp to the fish school | 1 | 59.0 | 58.3 | 33.3 | 30.0 | 8 / 1,257 |
 | Aquarium floor beside the shield and sea grass | 1 | 59.8 | 59.4 | 17.1 | 42.7 | 3 / 1,274 |
 
+### Regional replays on one build and storage layout
+
+The following fresh boots all used Kyty 0100, AnyPS5 0042 libc and libkernel, the 0043 controller library, the seven-directory archive, and copies of the same save and pipeline-cache seed. Each run requested 4K fullscreen and used DLSS Quality, a 60 FPS cap and frame generation off. The three openings used the public controller replay. We checked the start and finish images and sampled the host for external shader compilation throughout each timed window.
+
+| Measured route | Mean native FPS | Slowest 10 s FPS | 1% low FPS | p99 interval | Longest interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Final Encore, low dais to raised gift shelf | 57.87 | 55.9 | 13.8 | 17.06 ms | 633.44 ms |
+| Creamy Canyon, landing trench to sprinkle platform | 59.21 | 58.4 | 26.4 | 17.18 ms | 183.36 ms |
+| Turtles in Trash, turtle shell to the football by the beach rock | 60.00 | 59.9 | 58.3 | 17.04 ms | 17.26 ms |
+
+One interval accounted for most of the Final Encore shortfall. It ended 9.85 seconds into the run. The 9.22 seconds before it averaged 60.0 FPS, and the 9.23 seconds after it averaged 59.6 FPS. Both DLSS features already existed at the start. The cause remains open. The table includes the entire interval in the score.
+
 ### Rotating platforms and Mighty Chewy
 
 With the same 60 FPS cap, an approximately 20.3-second Trapped in Time tower route averaged 51.2 native FPS. The slowest ten seconds ran at 50.7 FPS, p99 was 33.5 ms, and the 1% low was 29.7 FPS. Astro boosted repeatedly under the lower moving flipper, then returned to the patterned floor. The command processor was busy for 19.51 ms per flip. This private start fixture activates the final tower geometry. A separate scout started inside the preceding cave and exited through the sand warp. The game log confirmed that the tower, exterior mountain and goal loaded and the cave suspended. In the same 4.65 seconds after the warp, two scouts delivered 53.1 and 60.0 FPS respectively. The second initialized three regions to the suspension states the game sets earlier in the level. Both produced the same logged exit transitions. This short ledge segment ends before the upper flippers. A full climb is still being validated.
@@ -180,7 +213,11 @@ In Dashing Dillo, the private start placed the original armadillo and Astro on t
 
 A forward-direction Dillo scout used prequeued inputs with a private controller-library build. Astro and the ball reached the first round spiked disk together. The next jump cleared the foreground wire, then the rider and ball fell below the far wedge. The sampled images and clip show a commanded jump from the first disk. A later forward scout centered the approach and landed Astro on both spiked disks. The spikes flattened under the mounted character on the first disk at 7.70–8.15 seconds and on the second at 9.00–9.45 seconds. Another commanded hop returned to a rotating wedge at 10.60 seconds. A separate attempt cleared the second wire and collected coins before falling beside the exit triangle. The reported sustained shaking and ejection remain unconfirmed. The public frame-window reporter counted 843 and 844 native flips in the two successful forward scouts, respectively. Each averaged 60.0 native FPS with a 59.9 FPS ten-second floor and 16.78 ms p99. The runs took 21 and 12 stills and a five-second clip during their respective scored windows. A host observer sampled no external shader workers in either window, with quiet enforcement disabled. These measurements include capture overhead.
 
-We also repeated a mounted landing with one jump followed by neutral input. At 60 Hz and 60 native FPS, the rider and ball stayed together on the depressed spikes for at least 2.85 seconds before a later wire hit. In two 45 Hz runs delivering 45.0 native FPS at 100% game speed, both initially landed together. The ball then rose relative to the rider, the wedge and the wire before the first visible electrical burst. In the repeat they separated around 14.38 seconds and the burst appeared at 15.20 seconds. The nearby wire could have triggered the response earlier. Changing the virtual refresh also changes the guest's timestep. The recordings establish an earlier separation under these conditions. The cause and the reported continuous shaking remain open. [Issue #402](https://github.com/imnotsharingmyname/pcportastrobot/issues/402)
+We also repeated a mounted landing with one jump followed by neutral input. At 60 Hz and 60 native FPS, the rider and ball stayed together on the depressed spikes for at least 2.85 seconds before a later wire hit. In two 45 Hz runs delivering 45.0 native FPS at 100% game speed, both initially landed together. The ball then rose relative to the rider, the wedge and the wire. The bright electrical burst followed the first clearly visible separation by 1.17 seconds in both clips. The nearby wire could have triggered damage earlier. Changing the virtual refresh also changes the guest's timestep. The cause and the reported continuous shaking remain open. [Issue #402](https://github.com/imnotsharingmyname/pcportastrobot/issues/402)
+
+To check the effect of delivered FPS alone, we kept the virtual refresh and cap at 60 and added a test-only delay to the command processor. On a successful inboard landing, the contact window averaged 44.85 native FPS across 50 intervals near 16.7 ms and 24 near 33.3 ms. The rider and ball stayed together for at least 2.43 seconds. The genuine 45 Hz boots delivered nearly uniform 22.2 ms intervals. A purple contact effect appeared more than a second before the large particle burst in the delayed 60 Hz recording. The comparison leaves both timestep and the position of the nearby wire relevant.
+
+The issue reporter saw the problem clear after turning DLSS off and reaching stable 60 FPS. We tried their upscaler setting while keeping the 45 Hz cap, input and landing approach fixed. The run delivered 45.00 native FPS with both frame generators and DLSS Super Resolution disabled. The spikes flattened under the mounted pair at 13.82–14.10 seconds, the ball rose above the rider at 14.25 seconds, and the bright wire burst appeared around 15.55 seconds. This particular separation also occurs with the game's original upscale path. [Reporter’s follow-up](https://github.com/imnotsharingmyname/pcportastrobot/issues/402#issuecomment-7355183912)
 
 In Mighty Chewy, the 0042 libc and libkernel and the same renderer delivered 662 native flips over 11.03 seconds at 60.0 FPS. The slowest ten seconds held 59.9 FPS, p99 was 16.8 ms, and the 1% low was 59.1 FPS. All 661 complete frame intervals were under 33.3 ms. Astro crossed the collapsing roof with the Bulldog Booster, reached the first enemy rooftop and survived the first girder attack. The boss was visible at both endpoints. Two controller-file writes landed 0.33 and 0.42 seconds later than scheduled in that boot. A later scout landed on the second enemy rooftop and survived the next girder strike. Another reached the third cracked rooftop beside the electric minion at 24.2 seconds. A subsequent electrical hit ended that attempt. The main arena beyond the next girder still needs a separate run.
 
