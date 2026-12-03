@@ -142,12 +142,12 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Fan Club — Normal entry to the fan platform facing the red bridge | --- | 59.09 (57.1) |
 | Light Bulb Limbo — Normal entry to the dark garden before the light-bulb pickup | --- | 58.85 (56.6) |
 | Boxel Bust-Up — Normal entry to the blue-tiled opening terrace | --- | 58.30 (56.6) |
-| Furnace Fever | --- | --- |
-| Ghouls & Bots | --- | --- |
-| Danger Dojo | --- | --- |
-| Rocket Pull Power! | --- | --- |
+| Furnace Fever — Normal entry to the rock shelf facing the volcano | --- | 58.74 (57.0) |
+| Ghouls & Bots — Normal entry to the moonlit stone path between graves | --- | 58.44 (54.3) |
+| Danger Dojo — Normal entry to the stepping stones before the red bridge | --- | 49.38 (48.3) |
+| Rocket Pull Power! — Normal entry to the blue chest on the snowy lift | --- | 58.52 (55.0) |
 | Turtles in Trash — Offshore shell to beach rock and football | --- | 59.95 (59.8) |
-| High-Suction Hero | --- | --- |
+| High-Suction Hero — Normal entry to the red pad facing the hovering saucer | --- | 57.00 (49.1) |
 | Final Encore — Opening floor to raised gift shelf | --- | 59.42 (58.8) |
 
 ### Finale / replay
