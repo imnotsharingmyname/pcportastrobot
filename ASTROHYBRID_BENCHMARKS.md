@@ -231,7 +231,7 @@ Two 0102 boots used the same normal entry, restored cache and queued input. The 
 | First | 59.285 / 58.6 | 466.59 | 57.951 / 55.8 | 59.283 | 60.0 |
 | Repeat | 59.286 / 58.5 | 450.13 | 58.016 / 56.0 | 59.290 | 60.0 |
 
-The start acknowledgements arrived only 16–18 ms before the ends of those frames. Both runs cleared the target in the acknowledged window, while both missed the 57 FPS ten-second floor when the whole interruption was included. The logs put first DLSS feature creation near that boundary. Its duration on this route remains unmeasured.
+The start acknowledgements arrived only 16–18 ms before the ends of those frames. Both runs cleared the target in the acknowledged window, while both missed the 57 FPS ten-second floor when the whole interruption was included.
 
 To replay this route with the public follower, use the 0043 or later AnyPS5 pad library and the same dedicated command and frame-log files described below. Start the follower before launching the normal Az-Tech Trail entry (`spring_punch_sky_aztec`) with a fresh log. The initial fade normally appears black.
 
@@ -240,6 +240,21 @@ python Tests/replay_opening_route.py az-tech-trail-first-jump-01 benchmark-run -
 ```
 
 The follower queues one guest timeline on the named entry acknowledgement, sends Cross at +17.5 s and requests the end acknowledgement at +19.5 s. The two runs above used the same input bytes in a private harness. A third run using this public command reached the grounded doorway endpoint at **59.322 / 58.6 FPS**. Including the entire 466.665 ms startup frame gives **57.975 / 55.8 FPS**. The final ten seconds averaged 60.0 FPS. To recover both windows, pass the frame CSV, host log and `--startup-phases START_ID:END_ID` to `Tests/native_frame_windows.py` using the IDs printed by the follower.
+
+#### Where the opening frames spent time
+
+Separate diagnostic boots used the tuned 0102 renderer with the backing cache enabled, early NGX initialization and the same seven-directory archive. In both levels the first DLSS feature creation occurred inside the native frame that crossed the start acknowledgement. The draw and remaining command-processor columns partition command-processor wall time. The DLSS column measures an operation within the same frame and overlaps those timings.
+
+| Normal entry | Whole native frame (ms) | Command processor in ordered draws (ms) | Remaining command-processor time (ms) | First DLSS feature creation (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Sky Garden | 449.64 | 361.59 | 88.02 | 62.33 |
+| Az-Tech Trail | 475.07 | 247.54 | 227.50 | 61.50 |
+
+In Sky Garden, one 144 MiB depth-image upload took 49.92 ms, including 18.93 ms to allocate staging storage and 30.74 ms to read guest memory. In Az-Tech Trail, all measured texture uploads within the opening frame totaled 31.53 ms. The largest single upload took 8.96 ms. These are observations from one instrumented boot per level. The tables above report the ordinary release runs.
+
+#### Routes still open for benchmarking
+
+Construction Derby's landing through the first booster traversal would add a second streaming workload. Crash Site's spawn-to-plaza route would cover a populated hub if the save, rescued-bot count and camera path are fixed. Wako Tako's first attack cycle would provide a boss comparison for Mighty Chewy. Building Speed offers an in-game timer and a visible finish line. Rolling Star Sola or Rolling Star Luna would give the Dashing Dillo mounted-hazard investigation a second course. These sections have no scored run in this PR.
 
 #### Sky Garden CPU and GPU timing
 
