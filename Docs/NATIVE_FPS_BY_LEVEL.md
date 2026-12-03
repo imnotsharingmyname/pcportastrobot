@@ -53,9 +53,9 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Creamy Canyon — Snowy trench to sprinkle-platform checkpoint | --- | 60.00 (59.9) |
 | Az-Tech Trail — Normal entry through first jump and landing | --- | 57.95–58.02 (55.8–56.0) |
 | Construction Derby — Normal entry through two opening-pad jumps | --- | 58.19 (54.2) |
-| Crumble Rumble 1 | --- | --- |
-| Retro Rampage 1 | --- | --- |
-| Rolling Star Sola | --- | --- |
+| Crumble Rumble 1 — Normal entry to the pad facing three yellow enemies | --- | 58.88 (55.9) |
+| Retro Rampage 1 — Normal entry to the green approach between the flower rows | --- | 58.91 (57.6) |
+| Rolling Star Sola — Normal entry to the yellow ring before mounting the armadillo | --- | 59.73 (58.9) |
 | Mighty Chewy — First main-arena minion wave | --- | 60.00 (59.9) |
 | Apes On The Loose — Normal entry to the checkered opening pad | --- | 56.10 (50.3) |
 
@@ -67,8 +67,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Downsize Surprise — Normal entry to the pad facing the yellow clock tower | --- | 58.32 (53.9) |
 | Trunk Of Funk — Normal entry to the muddy clearing below the stone wall | --- | 56.12 (50.5) |
 | Wormy Passage — Normal entry to the opening cavern below the round gate | --- | 58.52 (54.7) |
-| Crumble Rumble 2 | --- | --- |
-| Retro Rampage 2 | --- | --- |
+| Crumble Rumble 2 — Normal entry to the pad facing the twin flames | --- | 57.71 (54.9) |
+| Retro Rampage 2 — Normal entry to the yellow approach facing the green enemy | --- | 59.51 (58.2) |
 | Lost Triangle Void | --- | --- |
 | Cut 'N Grind | --- | --- |
 | Pumpkin Peril | --- | --- |
@@ -85,7 +85,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Bathhouse Battle — Normal entry to the steaming pond beside the rubber duck | --- | 54.72 (51.5) |
 | Free Big Brother! — Normal entry to the rain-soaked path facing the chained robot | --- | 58.59 (55.0) |
 | Trapped in Time — Blue checkpoint to topmost rotating board | --- | 60.00 (59.9) |
-| Crumble Rumble 3 | --- | --- |
+| Crumble Rumble 3 — Normal entry to the pad facing the round combat platform | --- | 58.99 (56.3) |
 | Retro Rampage 3 | --- | --- |
 | Rolling Star Luna | --- | --- |
 | Lost Circle Void | --- | --- |
