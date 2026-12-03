@@ -10,6 +10,8 @@ import time
 
 TOWER_ROUTE = "trapped-in-time-first-board-01"
 TOWER_CHECKPOINT_ROUTE = "trapped-in-time-final-checkpoint-01"
+DILLO_ROUTE = "dashing-dillo-wedge-01"
+DILLO_PREQUEUE_TAIL_MS = 350
 
 
 # Each row contains the offset, hold time (both in ms), button mask and left stick X/Y.
@@ -83,7 +85,7 @@ ROUTES = {
         (12900, 400, 0, 128, 56),
         (17500, 500, 0, 128, 128),
     ),
-    "dashing-dillo-wedge-01": (
+    DILLO_ROUTE: (
         (450, 200, 0, 128, 128),
         (2280, 125, 0, 94, 128),
         (2900, 125, 0, 162, 128),
@@ -135,7 +137,7 @@ LEVELS = {
     "creamy-canyon-01": ("bumper_enemy_snowy_canyon", 26),
     "turtles-in-trash-01": ("hoover_beach", 28),
     "encore-shelf-01": ("cymbal_party_land", 2),
-    "dashing-dillo-wedge-01": ("symbol_challenge_triangle3", 0),
+    DILLO_ROUTE: ("symbol_challenge_triangle3", 0),
     "mighty-chewy-roof-01": ("enemy_gorilla", 0),
     TOWER_ROUTE: ("rocket_hourglass", 0),
     TOWER_CHECKPOINT_ROUTE: ("rocket_hourglass", 0),
@@ -143,7 +145,7 @@ LEVELS = {
 REGIONAL_TAIL_MS = {
     TOWER_ROUTE: 0,
     TOWER_CHECKPOINT_ROUTE: 0,
-    "dashing-dillo-wedge-01": 100,
+    DILLO_ROUTE: 100,
     "mighty-chewy-roof-01": 350,
 }
 ENCORE_LANDING = (
@@ -303,10 +305,10 @@ def check_tower_handoff(line):
         raise RuntimeError("cave state changed again after suspension")
 
 
-def watch_tower(log):
+def watch_route(log, guard):
     while (entry := log.read_line()) is not None:
         _, line = entry
-        check_tower_handoff(line)
+        guard(line)
         if b"(exit, serialize" in line:
             raise RuntimeError("game exited during the route")
 
@@ -341,14 +343,14 @@ def play(path, sequence, current, events, on_start, before_pulse=None):
         publish(path, current, command(sequence + 1))
 
 
-def play_timeline(path, sequence, current, events, watch):
+def play_timeline(path, sequence, current, events, watch, tail_ms=PAD_POLL_MARGIN_MS):
     replacement = timeline_command(sequence, events)
     offset, hold, *_ = events[-1]
     submitted = False
     try:
         publish(path, current, replacement)
         submitted = True
-        deadline = time.monotonic_ns() + (offset + hold + PAD_POLL_MARGIN_MS) * 1_000_000
+        deadline = time.monotonic_ns() + (offset + hold + tail_ms) * 1_000_000
         while time.monotonic_ns() < deadline:
             watch()
             wait_until(min(deadline, time.monotonic_ns() + 100_000_000))
@@ -384,6 +386,8 @@ def replay(args, run_dir):
     with open_log(log_path) as stream:
         log = RunLog(stream)
         checkpoint = args.route == TOWER_CHECKPOINT_ROUTE
+        prequeue = checkpoint or args.prequeue
+        dillo_prequeue = args.route == DILLO_ROUTE and args.prequeue
         tower = checkpoint or args.route == TOWER_ROUTE
         guard = check_tower_handoff if tower else check_level
         level, delay = LEVELS[args.route]
@@ -397,30 +401,34 @@ def replay(args, run_dir):
                 log.wait(ENCORE_LANDING, 180, guard=check_level)
             if tower:
                 arm_tower(log)
-                watch_tower(log)
+                watch_route(log, guard)
             elif args.manual:
                 input("Expected level started. Press Enter at the route's start landmark. ")
             else:
                 wait_until(time.monotonic_ns() + delay * SECOND)
             if args.measure:
                 start_seq, live = mark(log, live_path, live, guard)
-            requirement = " with queued analog input (requires AnyPS5 patch 0043)" if checkpoint else ""
+            requirement = " with queued analog input (requires AnyPS5 patch 0043)" if prequeue else ""
             print(f"Replaying {args.route}{requirement}", flush=True)
 
-        if checkpoint:
+        if prequeue:
             on_start()
-            play_timeline(pad_path, sequence, current, events, lambda: watch_tower(log))
+            tail_ms = DILLO_PREQUEUE_TAIL_MS if dillo_prequeue else PAD_POLL_MARGIN_MS
+            play_timeline(pad_path, sequence, current, events, lambda: watch_route(log, guard), tail_ms)
         else:
             play(pad_path, sequence, current, events, on_start,
-                 (lambda: watch_tower(log)) if tower else None)
+                 (lambda: watch_route(log, guard)) if tower else None)
         if args.measure:
-            tail_ms = REGIONAL_TAIL_MS.get(args.route, 1000)
+            tail_ms = 0 if dillo_prequeue else REGIONAL_TAIL_MS.get(args.route, 1000)
             wait_until(time.monotonic_ns() + tail_ms * 1_000_000)
             if tower:
-                watch_tower(log)
+                watch_route(log, guard)
             end_seq, _ = mark(log, live_path, live, guard)
             if checkpoint:
                 print("Check that Astro is on the patterned floor and the final checkpoint marker is lit blue.",
+                      flush=True)
+            elif dillo_prequeue:
+                print("Check that Astro is still mounted on the rotating disk with flattened spikes.",
                       flush=True)
             print(f"Traversal window {start_seq}:{end_seq}", flush=True)
 
@@ -428,7 +436,7 @@ def replay(args, run_dir):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog=f"{TOWER_CHECKPOINT_ROUTE} requires libScePad from AnyPS5 patch 0043 or later.",
+        epilog=f"{TOWER_CHECKPOINT_ROUTE} and {DILLO_ROUTE} --prequeue require libScePad from AnyPS5 patch 0043 or later.",
     )
     parser.add_argument("route", choices=ROUTES)
     parser.add_argument("run_dir", type=Path, help="existing directory for this run's command files")
@@ -436,7 +444,11 @@ def main():
     parser.add_argument("--manual", action="store_true",
                         help="press Enter at the route landmark to start or arm the replay")
     parser.add_argument("--measure", action="store_true", help="acknowledge traversal through KYTY_LIVE_FILE")
+    parser.add_argument("--prequeue", action="store_true",
+                        help="send one analog timeline for the Dillo route using AnyPS5 patch 0043 or later")
     args = parser.parse_args()
+    if args.prequeue and args.route != DILLO_ROUTE:
+        parser.error(f"--prequeue is available only for {DILLO_ROUTE}")
     if args.route in REGIONAL_TAIL_MS:
         if not (args.manual and args.log and args.measure):
             parser.error("regional routes require --manual, --log and --measure")

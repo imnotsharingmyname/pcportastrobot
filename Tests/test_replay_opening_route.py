@@ -61,9 +61,9 @@ class ReplayTest(unittest.TestCase):
             self.append_log(replay.ENCORE_LANDING)
         return self.log.open("rb")
 
-    def run_route(self, route, *, manual=True, measure=True):
+    def run_route(self, route, *, manual=True, measure=True, prequeue=False):
         args = argparse.Namespace(route=route, manual=manual, measure=measure,
-                                  log=self.log if measure else None)
+                                  log=self.log if measure else None, prequeue=prequeue)
         with patch.object(replay, "open_log", side_effect=lambda _: self.level_log(route)):
             replay.replay(args, self.run_dir)
 
@@ -262,6 +262,40 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(first_pulse[1], self.pad)
         self.assertEqual(release[2].split()[1:], replay.command(1).split()[1:])
         self.assertNotIn("Traversal window", self.output.getvalue())
+
+    def test_dillo_prequeue_preserves_all_events_and_neutral_tail(self):
+        def ready(_):
+            self.assertFalse(self.pad.exists())
+            self.assertFalse(self.live.exists())
+            self.advance(5 * replay.SECOND)
+
+        with patch("builtins.input", side_effect=ready) as prompt:
+            self.run_route(replay.DILLO_ROUTE, prequeue=True)
+        prompt.assert_called_once()
+        start, timeline, release, end = self.writes
+        self.assertEqual((start[1], timeline[1], release[1], end[1]),
+                         (self.live, self.pad, self.pad, self.live))
+        self.assertEqual(timeline[0], start[0])
+        self.assertEqual(start[0], 15 * replay.SECOND)
+        header, *rows = timeline[2].splitlines()
+        self.assertEqual(header, b"APS5_PAD_TIMELINE 1 10000000000 10")
+        self.assertEqual(rows, [
+            f"{offset} {hold} {buttons} {x} {y} 128 128".encode("ascii")
+            for offset, hold, buttons, x, y in replay.ROUTES[replay.DILLO_ROUTE]
+        ])
+        self.assertEqual(release[0] - timeline[0], 14_610_000_000)
+        self.assertEqual(release[2], replay.command(10_000_000_001))
+        self.assertEqual(end[0], release[0])
+        self.assertIn("still mounted on the rotating disk", self.output.getvalue())
+
+    def test_prequeue_flag_is_restricted_to_dillo(self):
+        argv = ["replay", replay.TOWER_CHECKPOINT_ROUTE, str(self.run_dir),
+                "--manual", "--log", str(self.log), "--measure", "--prequeue"]
+        stderr = io.StringIO()
+        with patch("sys.argv", argv), contextlib.redirect_stderr(stderr):
+            with self.assertRaisesRegex(SystemExit, "2"):
+                replay.main()
+        self.assertIn("--prequeue is available only for dashing-dillo-wedge-01", stderr.getvalue())
 
     def test_checkpoint_publishes_one_timeline_between_acknowledgements(self):
         def arm(_):
