@@ -40,7 +40,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| Crash Site | --- | --- |
+| Crash Site — Normal entry to the desert plaza facing the console | --- | 59.11 (57.4) |
 | Great Master Challenge | --- | --- |
 
 ### Gorilla Nebula
@@ -122,7 +122,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Luna Sola — Normal entry to the daytime path filled with colored balls | --- | 58.03 (52.8) |
 | Frozen Meal — Normal entry to the snowy boardwalk by the ice cliffs | --- | 57.86 (52.3) |
 | Orbital Blitz — Normal entry to the yellow launch pad facing the rock platforms | --- | 55.33 (50.0) |
-| Cannon Brawl | --- | --- |
+| Cannon Brawl — Normal entry to the rock path surrounded by lava | --- | 59.30 (57.7) |
 | Crumble Rumble 5 | --- | --- |
 | Retro Rampage 5 | --- | --- |
 | Djinny's Revenge | --- | --- |
@@ -138,10 +138,10 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| Funky Fungi | --- | --- |
-| Fan Club | --- | --- |
-| Light Bulb Limbo | --- | --- |
-| Boxel Bust-Up | --- | --- |
+| Funky Fungi — Normal entry to the turquoise cavern floor | --- | 59.04 (57.2) |
+| Fan Club — Normal entry to the fan platform facing the red bridge | --- | 59.09 (57.1) |
+| Light Bulb Limbo — Normal entry to the dark garden before the light-bulb pickup | --- | 58.85 (56.6) |
+| Boxel Bust-Up — Normal entry to the blue-tiled opening terrace | --- | 58.30 (56.6) |
 | Furnace Fever | --- | --- |
 | Ghouls & Bots | --- | --- |
 | Danger Dojo | --- | --- |
