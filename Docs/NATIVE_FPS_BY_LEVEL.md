@@ -91,8 +91,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Lost Circle Void — Normal entry to the red gateway’s first disk | --- | 59.83 (59.3) |
 | Rolling Rampage — Normal entry to the pad facing the rollers and spiked ball | --- | 59.53 (58.9) |
 | Swinging Sentries — Normal entry to the pad facing the swinging mace platforms | --- | 59.38 (57.7) |
-| Magnetic Mayhem | --- | --- |
-| Ropeway Rally | --- | --- |
+| Magnetic Mayhem — Normal entry to the pad facing the spiked red disk | --- | 59.63 (59.0) |
+| Ropeway Rally — Normal entry to the pad facing the red stepping disks | --- | 58.17 (55.5) |
 | Lady Venomara | --- | --- |
 | Dude Raiding | --- | --- |
 
@@ -106,11 +106,11 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Spooky Time — Normal entry to the rainy opening pad facing the cemetery gate | --- | 58.70 (55.2) |
 | Crumble Rumble 4 — Normal entry to the starting circle facing the square arena | --- | 58.72 (55.8) |
 | Retro Rampage 4 — Normal entry to the blue terrace below the recessed wall | --- | 59.56 (58.3) |
-| Lost Square Void | --- | --- |
-| Follow The Light | --- | --- |
-| Boing! Bonanza | --- | --- |
-| Vertical Velocity | --- | --- |
-| Splashing Sprint | --- | --- |
+| Lost Square Void — Normal entry to the purple gateway’s rocky path | --- | 59.75 (59.0) |
+| Follow The Light — Normal entry to the dark pad facing the blue light | --- | 58.37 (55.4) |
+| Boing! Bonanza — Normal entry to the pad facing the spring platform | --- | 59.57 (59.1) |
+| Vertical Velocity — Normal entry to the pad facing the vertical boost wall | --- | 59.30 (57.4) |
+| Splashing Sprint — Normal entry to the pad facing the lava and rotating bars | --- | 59.67 (58.7) |
 | Mecha Leon | --- | --- |
 | Going Loco | --- | --- |
 
