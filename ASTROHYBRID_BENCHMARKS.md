@@ -205,9 +205,20 @@ The opening ship reached the saucer in all three boots using the same tuned 0102
 | Second | Off | 58.68 | 52.4 | 16.88 | 916.83 |
 | Third | On | 59.91 | 59.5 | 16.88 | 49.84 |
 
-The 1.75 s interruption began 23.27 s into the scored minute. The cache-off boot had interruptions of 917 ms at 21.74 s and 317 ms at 26.96 s. Including the entire startup frame changes the second boot's mean to 58.51 FPS. The first and third means are unchanged. The two misses and the passing repeat leave the cause of the intermittent ship stalls open.
+The 1.75 s interruption began 23.27 s into the scored minute. By shutdown the renderer reported 2,594 skipped draws and 2,668 ms of cumulative pipeline-worker time on that boot. Both subsequent boots reported zero skipped draws and 56–60 ms of cumulative pipeline-worker time. The cache-off boot still had interruptions of 917 ms at 21.74 s and 317 ms at 26.96 s. Including the entire startup frame changes the second boot's mean to 58.51 FPS. The first and third means are unchanged. The cause of the intermittent stalls remains open.
 
-With the cache enabled, Final Encore's opening room through the raised gift shelf averaged 59.42 FPS with 58.8 FPS in its slowest ten seconds and a 200 ms longest frame. Dashing Dillo's green triangle through the mounted landing on the depressed spikes averaged 60.00 FPS with a 59.9 FPS floor and a 30.48 ms longest frame. One Mighty Chewy replay reached the main arena during a dust-covered slam and failed the visual start check. That attempt has no fight score.
+The following six routes used the same tuned 0102 renderer with the backing cache enabled. Each passed the external compilation check and reached its documented gameplay endpoint.
+
+| Measured route | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | Longest complete frame (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Final Encore, opening-room floor to the raised gift shelf | 59.42 | 58.8 | 16.93 | 200.16 |
+| Dashing Dillo, green triangle to a mounted landing on the depressed spikes | 60.00 | 59.9 | 16.80 | 30.48 |
+| Creamy Canyon, snowy trench to the checkpoint beside the sprinkle platform | 60.00 | 59.9 | 17.09 | 17.30 |
+| Turtles in Trash, first offshore shell to the right-hand rock and football | 59.95 | 59.8 | 17.03 | 33.24 |
+| Sky Garden underwater, from the coral to the sandy lane beside the fish school | 60.02 | 59.9 | 17.12 | 17.85 |
+| Mighty Chewy, first main-arena wave, ending with Astro airborne beside a live minion | 60.00 | 59.9 | 16.78 | 16.87 |
+
+The first Chewy attempt reached the arena during a dust-covered slam and failed the visual start check. The repeat began with the purple floor visible and Chewy's fist raised. An attempt on Trapped in Time reached the blue checkpoint, then finished on a transition screen. We excluded that attempt from the top-board results.
 
 ### Vulkan driver-cache saves
 
