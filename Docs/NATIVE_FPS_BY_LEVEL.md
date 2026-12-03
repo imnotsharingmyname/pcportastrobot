@@ -66,7 +66,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Go-Go Archipelago! — Normal entry to the beach below the pirate gate | --- | 48.18 (46.5) |
 | Downsize Surprise — Normal entry to the pad facing the yellow clock tower | --- | 58.32 (53.9) |
 | Trunk Of Funk — Normal entry to the muddy clearing below the stone wall | --- | 56.12 (50.5) |
-| Wormy Passage | --- | --- |
+| Wormy Passage — Normal entry to the opening cavern below the round gate | --- | 58.52 (54.7) |
 | Crumble Rumble 2 | --- | --- |
 | Retro Rampage 2 | --- | --- |
 | Lost Triangle Void | --- | --- |
@@ -82,7 +82,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
 | Slo-Mo Casino — Normal entry to the gold platform outside the casino | --- | 59.50 (58.3) |
-| Bathhouse Battle | --- | --- |
+| Bathhouse Battle — Normal entry to the steaming pond beside the rubber duck | --- | 54.72 (51.5) |
 | Free Big Brother! | --- | --- |
 | Trapped in Time — Blue checkpoint to topmost rotating board | --- | 60.00 (59.9) |
 | Crumble Rumble 3 | --- | --- |
