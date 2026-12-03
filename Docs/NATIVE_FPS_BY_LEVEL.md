@@ -81,7 +81,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| Slo-Mo Casino | --- | --- |
+| Slo-Mo Casino — Normal entry to the gold platform outside the casino | --- | 59.50 (58.3) |
 | Bathhouse Battle | --- | --- |
 | Free Big Brother! | --- | --- |
 | Trapped in Time — Blue checkpoint to topmost rotating board | --- | 60.00 (59.9) |
