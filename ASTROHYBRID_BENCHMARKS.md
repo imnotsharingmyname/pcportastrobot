@@ -222,7 +222,16 @@ The following seven routes used the same tuned 0102 renderer with the backing ca
 
 The first Chewy attempt reached the arena during a dust-covered slam and failed the visual start check. The repeat began with the purple floor visible and Chewy's fist raised. The first Trapped in Time attempt reached the blue checkpoint but ended on a transition screen and was excluded. The scored repeat started the same input sequence when the descending board matched the angle of the earlier successful replay. Both the end capture and a second capture 0.30 s later showed Astro grounded on the left of the spike strip.
 
-Az-Tech Trail was also scouted from normal entry. The ship flew in over the level and Astro landed on the leafy pad in front of the carved yellow doorway. Three jump inputs produced visible takeoffs and landings. This establishes a controllable start for a future timed route.
+#### Az-Tech Trail opening and first jump
+
+Two 0102 boots used the same normal entry, restored cache and queued input. The window began at the renderer acknowledgement after the game announced Az-Tech Trail. It covered the opening fade, ship fly-in, landing on the leafy pad, a pause and the first jump at +17.5 s. Both end captures showed Astro back on the pad at the carved yellow doorway. The pre-start captures were black during the fade. A separate run with the same input showed the ship in flight, Astro grounded, the jump, and the landing. An earlier visual test froze before landing with NVIDIA Xid 109 for the game process and was excluded.
+
+| Boot | Acknowledged mean / slowest 10 s FPS | Whole startup frame (ms) | Mean / slowest 10 s FPS including that frame | Recovery through endpoint FPS | Final 10 s FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 59.285 / 58.6 | 466.59 | 57.951 / 55.8 | 59.283 | 60.0 |
+| Repeat | 59.286 / 58.5 | 450.13 | 58.016 / 56.0 | 59.290 | 60.0 |
+
+The start acknowledgements arrived only 16–18 ms before the ends of those frames. Both runs cleared the target in the acknowledged window, while both missed the 57 FPS ten-second floor when the whole interruption was included. The logs put first DLSS feature creation near that boundary. Its duration on this route remains unmeasured.
 
 #### Sky Garden CPU and GPU timing
 
