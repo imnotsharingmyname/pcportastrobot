@@ -119,9 +119,9 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
 | Djinny Of The Lamp — Normal entry to the sandy plaza below the palace | --- | 56.40 (54.1) |
-| Luna Sola | --- | --- |
-| Frozen Meal | --- | --- |
-| Orbital Blitz | --- | --- |
+| Luna Sola — Normal entry to the daytime path filled with colored balls | --- | 58.03 (52.8) |
+| Frozen Meal — Normal entry to the snowy boardwalk by the ice cliffs | --- | 57.86 (52.3) |
+| Orbital Blitz — Normal entry to the yellow launch pad facing the rock platforms | --- | 55.33 (50.0) |
 | Cannon Brawl | --- | --- |
 | Crumble Rumble 5 | --- | --- |
 | Retro Rampage 5 | --- | --- |
