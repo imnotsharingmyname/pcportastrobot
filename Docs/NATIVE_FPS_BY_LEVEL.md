@@ -57,13 +57,13 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Retro Rampage 1 | --- | --- |
 | Rolling Star Sola | --- | --- |
 | Mighty Chewy — First main-arena minion wave | --- | 60.00 (59.9) |
-| Apes On The Loose | --- | --- |
+| Apes On The Loose — Normal entry to the checkered opening pad | --- | 56.10 (50.3) |
 
 ### Tentacle System
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| Go-Go Archipelago! | --- | --- |
+| Go-Go Archipelago! — Normal entry to the beach below the pirate gate | --- | 48.18 (46.5) |
 | Downsize Surprise | --- | --- |
 | Trunk Of Funk | --- | --- |
 | Wormy Passage | --- | --- |
