@@ -43,6 +43,69 @@ if ($LASTEXITCODE) { throw "PGO profile recomposition failed" }
 
 Pass the generated path to CMake as `-DKYTY_PGO_USE` and use it for every profiled object in the ThinLTO link.
 
+## Supplemental profile for the five-PR renderer
+
+For the renderer with the five int22 backports and 0102, `int21-int22-0102-additions.tsv` adds five trained function identities to the existing tuned profile. The overlay uses the exact tuned index with SHA-256 `b3b340511a34ea9c6be18f2287b6e462e122da733fdbb7846cf5cc9ad9a3023a` as its base. It preserves all 23,004 base records and verifies both the full set of 23,009 output records and the output index SHA-256 `5e340456888c109989732b62e34c66e6aaed8a62df50685f1627f22ca19e6704`. The ordinary 0102 renderer uses different identities for these five functions. Keep using the usual int21 or tuned profile for that source tree.
+
+The backports are mauroalvare's contributions from Jetsku's int22 updates. Apply the common patch series through 0101 in a clean Kyty checkout, then use the [composer](../../Tools/hybrid/prepare-int22.py) to fetch and apply the five pinned public revisions. Apply 0102 after those patches. [PR #459](https://github.com/imnotsharingmyname/pcportastrobot/pull/459), [PR #460](https://github.com/imnotsharingmyname/pcportastrobot/pull/460), [PR #465](https://github.com/imnotsharingmyname/pcportastrobot/pull/465), [PR #466](https://github.com/imnotsharingmyname/pcportastrobot/pull/466), [PR #467](https://github.com/imnotsharingmyname/pcportastrobot/pull/467)
+
+Run the source steps from the AstroHybrid checkout. On POSIX, set `KYTY_SRC` to the absolute path of the Kyty checkout at 0101.
+
+```sh
+python3 -I Tools/hybrid/prepare-int22.py "$KYTY_SRC" int22.mbox --fetch &&
+git -C "$KYTY_SRC" am --3way --keep-cr "$PWD/int22.mbox" &&
+git -C "$KYTY_SRC" am --keep-cr "$PWD/Source/kyty-hybrid/0102-perf-memory-opt-in-backing-alias-cache.patch" &&
+test "$(git -C "$KYTY_SRC" rev-parse 'HEAD^{tree}')" = 8bddceec08520bf88ea88a5bb5ecec2ae7b9b7f7
+```
+
+On Windows, run the source steps in PowerShell with `$KytySource` pointing to the Kyty checkout at 0101. The resolved native paths work with Windows Python and Git.
+
+```powershell
+$KytySource = (Resolve-Path -LiteralPath $KytySource -ErrorAction Stop).Path
+$mailbox = Join-Path $PWD.Path "int22.mbox"
+$aliasPatch = Join-Path $PWD.Path "Source\kyty-hybrid\0102-perf-memory-opt-in-backing-alias-cache.patch"
+python -I Tools/hybrid/prepare-int22.py $KytySource $mailbox --fetch
+if ($LASTEXITCODE) { throw "int22 patch composition failed" }
+git -C $KytySource am --3way --keep-cr $mailbox
+if ($LASTEXITCODE) { throw "int22 patch application failed" }
+git -C $KytySource am --keep-cr $aliasPatch
+if ($LASTEXITCODE) { throw "0102 patch application failed" }
+$tree = git -C $KytySource rev-parse 'HEAD^{tree}'
+if ($LASTEXITCODE -or $tree -ne '8bddceec08520bf88ea88a5bb5ecec2ae7b9b7f7') {
+    throw "Unexpected renderer source tree"
+}
+```
+
+Use the LLVM 22.1.3 tool and the build paths from the direct-build example above. If you already generated the standard tuned index with `KYTY_PGO_PROFILE=tuned`, set `$tuned` to that file and skip the first recomposition.
+
+```powershell
+$tuned = Join-Path $KytyBuild "pgo\int21-renderer-v1.profdata"
+$profile = Join-Path $KytyBuild "pgo\int21-int22-0102.profdata"
+python -I Tools/hybrid/renderer_pgo_profile.py --llvm-profdata $tool recompose `
+    $base Source/kyty-pgo/int21-renderer-counts.tsv $tuned
+if ($LASTEXITCODE) { throw "Base PGO profile recomposition failed" }
+python -I Tools/hybrid/renderer_pgo_profile.py --llvm-profdata $tool recompose `
+    $tuned Source/kyty-pgo/int21-int22-0102-additions.tsv $profile
+if ($LASTEXITCODE) { throw "Supplemental PGO profile recomposition failed" }
+$env:KYTY_BUILD_DIR = $KytyBuild
+$env:KYTY_PGO_PROFILE = $profile
+.\Tools\hybrid\build-kyty-pgo.cmd configure
+```
+
+On POSIX, set `KYTY_BUILD` to the absolute build directory and `LLVM_BIN` to the LLVM 22.1.3 bin directory. Use the generated `$profile` as `KYTY_PGO_USE` with the canonical source operand in the Windows cross-build. If you have a standard tuned index, set `tuned` to its path and skip the first recomposition.
+
+```sh
+base="$KYTY_SRC/tools/pgo/u59-int21-1.profdata"
+tuned="$KYTY_BUILD/pgo/int21-renderer-v1.profdata"
+profile="$KYTY_BUILD/pgo/int21-int22-0102.profdata"
+python3 -I Tools/hybrid/renderer_pgo_profile.py --llvm-profdata "$LLVM_BIN/llvm-profdata" recompose \
+    "$base" Source/kyty-pgo/int21-renderer-counts.tsv "$tuned" &&
+python3 -I Tools/hybrid/renderer_pgo_profile.py --llvm-profdata "$LLVM_BIN/llvm-profdata" recompose \
+    "$tuned" Source/kyty-pgo/int21-int22-0102-additions.tsv "$profile"
+```
+
+The supplemental file records four renderer translation-unit hashes and five sets of named frontend counts. The counts use a weight of 1097, derived from the median count ratio across seven unchanged profiled functions. Clang uses a row when its function name and control-flow hash match the source it compiles.
+
 ## Data provenance
 
 The counter input describes the thirteen renderer translation units recorded from two separately completed training runs in a local game installation. The header identifies the checked renderer source tree, relative translation-unit hashes, recorded scene categories and raw-dump checksums. The entries are Microsoft-mangled LLVM frontend names, unsigned CFG hashes and integer execution counts. The recorded name and CFG must both match to replace a shipped record. The tested merge retains the remaining shipped records and weights the fresh counters by 991.

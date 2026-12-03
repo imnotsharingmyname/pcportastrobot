@@ -10,6 +10,7 @@ import tempfile
 
 VERSION = "22.1.3"
 FORMAT = "kyty-clang-frontend-counters-v1"
+APPEND_FORMAT = "kyty-clang-frontend-append-v1"
 UINT64 = (1 << 64) - 1
 NAME = re.compile(r"(?:(?P<leaf>[A-Za-z][A-Za-z0-9_]*\.cpp):)?\?[?@$<>.0-9A-Za-z_]+")
 TAG = re.compile(r"\?A0x[0-9A-F]{1,8}@")
@@ -19,6 +20,7 @@ PROVENANCE = {
     "renderer_upstream_commit", "renderer_training_tree", "translation_units",
     "canonical_anonymous_hashes", "training_routes", "count_weight",
 }
+APPEND_PROVENANCE = PROVENANCE - {"training_routes"}
 PROFILE_FIELDS = {
     "format", "llvm", "base_sha256", "reference_index_sha256", "reference_semantic_sha256",
     "fresh_identities", "replaces",
@@ -28,7 +30,7 @@ SCENE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 GIT_SHA = re.compile(r"[0-9a-f]{40}")
 
-def validate_provenance(metadata):
+def validate_provenance(metadata, append_only=False):
     if not all(GIT_SHA.fullmatch(metadata[key])
                for key in ("renderer_upstream_commit", "renderer_training_tree")):
         raise ValueError("Unexpected renderer provenance hash")
@@ -40,8 +42,12 @@ def validate_provenance(metadata):
             raise ValueError("Unexpected source fingerprint")
         sources.add(entry["source"].rsplit("/", 1)[1])
     tags = set(metadata["canonical_anonymous_hashes"])
-    if not sources or not tags or any(not TAG.fullmatch(tag) for tag in tags):
+    if not sources or (not tags and not append_only) or any(not TAG.fullmatch(tag) for tag in tags):
         raise ValueError("Missing renderer provenance or invalid canonical namespace tag")
+    if unsigned(str(metadata["count_weight"])) < 1:
+        raise ValueError("Profile weight must be positive")
+    if append_only:
+        return sources, tags
     scenes = set()
     for entry in metadata["training_routes"]:
         if (entry.keys() != {"scene", "raw_sha256"} or not SCENE.fullmatch(entry["scene"])
@@ -52,8 +58,6 @@ def validate_provenance(metadata):
         scenes.add(entry["scene"])
     if not scenes:
         raise ValueError("At least one training scene is required")
-    if unsigned(str(metadata["count_weight"])) < 1:
-        raise ValueError("Profile weight must be positive")
     return sources, tags
 
 def digest(path):
@@ -93,20 +97,25 @@ def validate_name(name, sources, tags):
     if set(TAG.findall(name)) - tags:
         raise ValueError("Unexpected canonical anonymous namespace hash")
 
-def write_delta(tool, base, fresh, reference, output, metadata_file):
+def write_delta(tool, base, fresh, reference, output, metadata_file, append_only=False):
     metadata = json.loads(metadata_file.read_text())
-    if metadata.keys() != PROVENANCE:
+    provenance = APPEND_PROVENANCE if append_only else PROVENANCE
+    if metadata.keys() != provenance:
         raise ValueError("Unexpected profile provenance fields")
-    sources, tags = validate_provenance(metadata)
+    sources, tags = validate_provenance(metadata, append_only)
     additions = read_records(tool, fresh)
     shipped = read_records(tool, base)
     rebuilt = read_records(tool, reference)
     if rebuilt.keys() != (additions.keys() | shipped.keys()):
         raise ValueError("Reference index has a different identity set")
+    replacements = len(additions.keys() & shipped.keys())
+    if append_only and replacements:
+        raise ValueError("Append-only profile contains a base identity")
     metadata.update({
-        "format": FORMAT, "llvm": VERSION, "base_sha256": digest(base),
+        "format": APPEND_FORMAT if append_only else FORMAT, "llvm": VERSION,
+        "base_sha256": digest(base),
         "reference_index_sha256": digest(reference), "reference_semantic_sha256": semantic_hash(rebuilt),
-        "fresh_identities": len(additions), "replaces": len(additions.keys() & shipped.keys()),
+        "fresh_identities": len(additions), "replaces": replacements,
     })
     with output.open("x", encoding="ascii", newline="\n") as stream:
         stream.write(json.dumps(metadata, ensure_ascii=True, separators=(",", ":")) + "\n")
@@ -122,14 +131,18 @@ def write_delta(tool, base, fresh, reference, output, metadata_file):
 def load_delta(delta):
     with delta.open(encoding="ascii", newline="") as stream:
         metadata = json.loads(stream.readline())
-        if metadata.keys() != (PROVENANCE | PROFILE_FIELDS):
-            raise ValueError("Unexpected profile header fields")
-        if metadata["format"] != FORMAT or metadata["llvm"] != VERSION:
+        if metadata.get("format") not in (FORMAT, APPEND_FORMAT) or metadata.get("llvm") != VERSION:
             raise ValueError("Unexpected portable profile format or LLVM version")
+        append_only = metadata["format"] == APPEND_FORMAT
+        provenance = APPEND_PROVENANCE if append_only else PROVENANCE
+        if metadata.keys() != (provenance | PROFILE_FIELDS):
+            raise ValueError("Unexpected profile header fields")
+        if append_only and metadata["replaces"] != 0:
+            raise ValueError("Append-only profile cannot replace base identities")
         for key in ("base_sha256", "reference_index_sha256", "reference_semantic_sha256"):
             if not SHA256.fullmatch(metadata[key]):
                 raise ValueError("Malformed profile SHA-256")
-        sources, tags = validate_provenance(metadata)
+        sources, tags = validate_provenance(metadata, append_only)
         records = {}
         for line in stream:
             name, cfg, data = line.rstrip("\r\n").split("\t")
@@ -147,6 +160,12 @@ def load_delta(delta):
 def write_text(path, records):
     path.write_bytes(("\n\n".join(records) + "\n").encode("utf-8"))
 
+def verify_profile(tool, profile, metadata):
+    if semantic_hash(read_records(tool, profile)) != metadata["reference_semantic_sha256"]:
+        raise ValueError(f"Profile differs from the tested name, CFG and count records: {profile.name}")
+    if metadata["format"] == APPEND_FORMAT and digest(profile) != metadata["reference_index_sha256"]:
+        raise ValueError(f"Profile differs from the tested index SHA-256: {profile.name}")
+
 def recompose(tool, base, delta, output):
     metadata, additions = load_delta(delta)
     if digest(base) != metadata["base_sha256"]:
@@ -155,21 +174,23 @@ def recompose(tool, base, delta, output):
         raise ValueError("Choose a new output profile path when changing profile inputs")
     shipped = read_records(tool, base)
     if len(additions.keys() & shipped.keys()) != metadata["replaces"]:
-        raise ValueError("Unexpected number of exact shipped identities replaced")
+        raise ValueError("Unexpected number of exact base identities replaced")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix="pgo-compose-") as scratch:
         scratch = Path(scratch)
-        remainder, counter_text = [scratch / path for path in ("base.proftext", "fresh.proftext")]
+        counter_text = scratch / "fresh.proftext"
         result = scratch / "recomposed.profdata"
-        write_text(remainder, (text for key, text in shipped.items() if key not in additions))
+        merge_base = base
+        if metadata["format"] == FORMAT:
+            merge_base = scratch / "base.proftext"
+            write_text(merge_base, (text for key, text in shipped.items() if key not in additions))
         write_text(counter_text, additions.values())
         weight = unsigned(str(metadata["count_weight"]))
         if weight < 1:
             raise ValueError("Profile weight must be positive")
-        subprocess.run([tool, "merge", str(remainder), f"--weighted-input={weight},{counter_text}",
+        subprocess.run([tool, "merge", str(merge_base), f"--weighted-input={weight},{counter_text}",
                         "-o", str(result)], check=True)
-        if semantic_hash(read_records(tool, result)) != metadata["reference_semantic_sha256"]:
-            raise ValueError("Recomposed profile differs from the tested name, CFG and count records")
+        verify_profile(tool, result, metadata)
         result.replace(output)
     print(f"{digest(output)}  {output}")
 
@@ -180,8 +201,7 @@ def ensure(tool, base, delta, directory):
     semantic = metadata["reference_semantic_sha256"]
     profile = directory / f"u59-int21-renderer-v1-{semantic}.profdata"
     if profile.is_file():
-        if semantic_hash(read_records(tool, profile)) != semantic:
-            raise ValueError(f"Existing profile failed verification: {profile.name}")
+        verify_profile(tool, profile, metadata)
     else:
         recompose(tool, base, delta, profile)
     # Batch reads only an ASCII basename, so paths need no code-page conversion.
@@ -199,6 +219,7 @@ def main():
     pack = sub.add_parser("pack")
     for name in ("base", "fresh", "reference", "metadata", "output"):
         pack.add_argument(name, type=Path)
+    pack.add_argument("--append-only", action="store_true")
     rebuild = sub.add_parser("recompose")
     for name in ("base", "delta", "output"):
         rebuild.add_argument(name, type=Path)
@@ -211,7 +232,8 @@ def main():
     if not any(line.strip() == f"LLVM version {VERSION}" for line in version.splitlines()):
         parser.error(f"Use llvm-profdata {VERSION}")
     if args.operation == "pack":
-        write_delta(tool, args.base, args.fresh, args.reference, args.output, args.metadata)
+        write_delta(tool, args.base, args.fresh, args.reference, args.output, args.metadata,
+                    args.append_only)
     elif args.operation == "recompose":
         recompose(tool, args.base, args.delta, args.output)
     else:
