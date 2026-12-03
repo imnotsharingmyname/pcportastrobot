@@ -75,7 +75,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Dashing Dillo — Mounted landing on the rotating disk with depressed spikes | --- | 60.00 (59.9) |
 | Fragile Frenzy — Normal entry to the pad facing the narrow floating slabs | --- | 58.50 (55.6) |
 | Wako Tako — Normal entry to the water beside the red enemies’ beach | --- | 59.71 (58.9) |
-| Bot Of War | --- | --- |
+| Bot Of War — Normal entry to the snowy courtyard facing the first stone ledges | --- | 59.26 (57.4) |
 
 ### Serpent Starway
 
@@ -93,8 +93,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Swinging Sentries — Normal entry to the pad facing the swinging mace platforms | --- | 59.38 (57.7) |
 | Magnetic Mayhem — Normal entry to the pad facing the spiked red disk | --- | 59.63 (59.0) |
 | Ropeway Rally — Normal entry to the pad facing the red stepping disks | --- | 58.17 (55.5) |
-| Lady Venomara | --- | --- |
-| Dude Raiding | --- | --- |
+| Lady Venomara — Normal entry to the chamber facing the stone steps | --- | 57.58 (52.5) |
+| Dude Raiding — Normal entry to the jungle path beside the wrecked airplane | --- | 59.01 (56.4) |
 
 ### Camo Cosmos
 
@@ -111,8 +111,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Boing! Bonanza — Normal entry to the pad facing the spring platform | --- | 59.57 (59.1) |
 | Vertical Velocity — Normal entry to the pad facing the vertical boost wall | --- | 59.30 (57.4) |
 | Splashing Sprint — Normal entry to the pad facing the lava and rotating bars | --- | 59.67 (58.7) |
-| Mecha Leon | --- | --- |
-| Going Loco | --- | --- |
+| Mecha Leon — Normal entry to the first tree-stump clearing | --- | 59.34 (57.6) |
+| Going Loco — Normal entry to the meadow facing the yellow arch | --- | 59.48 (58.1) |
 
 ### Feather Cluster
 
@@ -131,8 +131,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Shocking Behavior — Normal entry to the pad facing the electric chains | --- | 59.81 (59.2) |
 | To The Beat! — Normal entry to the pad facing the rhythm spikes | --- | 59.31 (57.5) |
 | Birdy Barrage — Normal entry to the pad facing the glowing floor tiles | --- | 59.07 (57.4) |
-| Falcon Mcfly | --- | --- |
-| Machine Learning | --- | --- |
+| Falcon Mcfly — Normal entry to the ridge facing the raised platform | --- | 59.07 (56.7) |
+| Machine Learning — Normal entry to the red grass below the rock steps | --- | 59.41 (57.8) |
 
 ### Lost Galaxy
 
