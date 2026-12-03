@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Thu, 3 Dec 2026 10:48:07 -0800
+Subject: [PATCH] perf(memory): opt in to caching guest backing aliases
+
+Use the global mapping generation to reuse thread-local backing records for deferred upload alias queries. Preserve the locked lookup for misses and regional epochs and keep the cache disabled by default.
+---
+ CMakeLists.txt                         |  4 ++++
+ src/kernel/memoryAddressSpace.inc      | 24 +++++++++++++++++++++-
+ tests/VirtualMemoryAllocationTests.cpp | 28 ++++++++++++++++++++++++++
+ 3 files changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d4b5b06..75ad75c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1396,6 +1396,10 @@ if(BUILD_TESTING)
+ 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --guest-stack-exit-only)
+ 	add_test(NAME virtual_memory_allocation
+ 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
++	add_test(NAME virtual_memory_backing_alias_cache
++		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --backing-transfers-only)
++	set_tests_properties(virtual_memory_backing_alias_cache PROPERTIES
++		ENVIRONMENT "KYTY_BACKING_ALIAS_CACHE=1;KYTY_MAP_REGION_EPOCH=0")
+ 	if(WIN32)
+ 		add_test(NAME virtual_memory_allocation_lazy_backing
+ 			COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
+diff --git a/src/kernel/memoryAddressSpace.inc b/src/kernel/memoryAddressSpace.inc
+index 24f538d..171ef85 100644
+--- a/src/kernel/memoryAddressSpace.inc
++++ b/src/kernel/memoryAddressSpace.inc
+@@ -483,13 +483,35 @@ public:
+ 		if (!IsAvailable() || size == 0 || UINT64_MAX - vaddr < size) {
+ 			return nullptr;
+ 		}
++		// KYTY_BACKING_ALIAS_CACHE=1: the global tag covers every mutation before it
++		// changes m_maps. Regional tags are used for reads validated after copying;
++		// an escaping alias keeps the original locked lookup in regional mode.
++		static const bool use_cache = [] {
++			const auto* value = std::getenv("KYTY_BACKING_ALIAS_CACHE");
++			return value != nullptr && std::strcmp(value, "1") == 0 && !MapRegionEpochEnabled();
++		}();
++		if (use_cache) {
++			uint64_t generation = 0;
++			const auto* entry = FindCachedMapping(vaddr, size, generation);
++			if (entry != nullptr && s_map_generation.load(std::memory_order_acquire) == generation) {
++				// Linearize at the generation check. The backing view outlives guest
++				// mappings, just as it does after the locked lookup releases m_mutex.
++				return m_backing_base + entry->backing_offset + (vaddr - entry->vaddr);
++			}
++		}
+ 		MapReadLock lock(m_mutex);
+ 		MapEntry entry {};
+ 		if (!FindContainingUnlocked(vaddr, 1, &entry) || size > entry.size - (vaddr - entry.vaddr)) {
+ 			return nullptr;
+ 		}
+ 		const auto offset = entry.backing_offset + (vaddr - entry.vaddr);
+-		return RangeOk(offset, size) ? m_backing_base + offset : nullptr;
++		if (!RangeOk(offset, size)) {
++			return nullptr;
++		}
++		if (use_cache) {
++			RememberMappingUnlocked(entry.vaddr, entry.size, entry.backing_offset, vaddr);
++		}
++		return m_backing_base + offset;
+ 	}
+ 
+ 	// The zero-filling sparse read (gaps between backing mappings read as zeros).
+diff --git a/tests/VirtualMemoryAllocationTests.cpp b/tests/VirtualMemoryAllocationTests.cpp
+index ccbeafb..beab91a 100644
+--- a/tests/VirtualMemoryAllocationTests.cpp
++++ b/tests/VirtualMemoryAllocationTests.cpp
+@@ -1702,6 +1702,27 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
+ 	Check(test, backing_read == backing_write,
+ 	      "backing reads and writes should preserve direct-memory aliasing");
+ 
++	namespace Memory = Libs::LibKernel::Memory;
++	const auto* backed = static_cast<const uint8_t*>(
++	    Memory::GuestBackingAlias(base, SceKernelPageSize * 4));
++	Check(test, backed != nullptr &&
++	                Memory::GuestBackingAlias(base + SceKernelPageSize, 1) ==
++	                    backed + SceKernelPageSize,
++	      "backing alias should cover an interior range of the same mapping");
++	Check(test, Memory::GuestBackingAlias(base, 0) == nullptr &&
++	                Memory::GuestBackingAlias(UINT64_MAX, 2) == nullptr,
++	      "backing alias should reject empty and overflowing ranges");
++	Check(test, Memory::ProtectGuestHostMemory(base + SceKernelPageSize, SceKernelPageSize,
++	                                           Common::VirtualMemory::Mode::NoAccess),
++	      "could not change the guest view access");
++	Check(test, backed != nullptr &&
++	                Memory::GuestBackingAlias(base + SceKernelPageSize, 1) ==
++	                    backed + SceKernelPageSize,
++	      "guest protection should not revoke the physical backing alias");
++	Check(test, Memory::ProtectGuestHostMemory(base + SceKernelPageSize, SceKernelPageSize,
++	                                           Common::VirtualMemory::Mode::ReadWrite),
++	      "could not restore the guest view access");
++
+ 	auto info = Query(test, base);
+ 	ExpectRange(test, info, base, base + SceKernelPageSize * 4, SceKernelProtCpuRw, 0, 1, 0, 1,
+ 	            "prospero_direct", phys);
+@@ -1711,6 +1732,13 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
+ 	        Libs::LibKernel::Memory::KernelMunmap(base + SceKernelPageSize, SceKernelPageSize),
+ 	        "KernelMunmap(direct middle page)");
+ 	ExpectUnmapped(test, base + SceKernelPageSize);
++	Check(test, Memory::GuestBackingAlias(base + SceKernelPageSize, 1) == nullptr &&
++	                Memory::GuestBackingAlias(base + SceKernelPageSize - 4, 8) == nullptr,
++	      "partial unmap must invalidate cached ranges crossing the hole");
++	Check(test, backed != nullptr &&
++	                Memory::GuestBackingAlias(base + 2 * SceKernelPageSize, 1) ==
++	                    backed + 2 * SceKernelPageSize,
++	      "partial unmap must preserve the surviving mapping's physical alias");
+ 
+ 	constexpr uint64_t transaction_sentinel = 0x5452414e53414354ull; // "TRANSACT"
+ 	constexpr uint64_t sparse_write         = 0x4e4f504152544941ull; // "NOPARTIA"
+-- 
+2.56.1
+
