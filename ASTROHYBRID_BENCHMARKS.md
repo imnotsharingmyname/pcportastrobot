@@ -180,6 +180,21 @@ KYTY_TRACKER_LOCKFREE_DIRTY=1 KYTY_TRACKER_DIRTY_WALK=1
 
 All three boots completed the real fly-in and the following on-foot replay. The first enabled boot’s 516 ms startup interval straddled the start acknowledgement. The repeat’s 500 ms interval fell inside the scored window. Both enabled boots improved on the middle control after recovery. The on-foot route averaged 60.0 native FPS on all three boots. A separate verification replay compared 15,466,496 draw handoffs and 262,144 region-range decisions with their original paths and recorded zero mismatches.
 
+### Sky Garden startup and guest backing aliases
+
+Sky Garden's first large upload burst repeatedly asked for a host pointer into guest physical memory. A separate instrumented boot recorded 1,707 requests during a 516 ms frame. Waiting for the guest mapping lock took 149 ms across the requests. The mapping lookups themselves took 0.032 ms. Reusing a thread-local mapping while its generation and address range remained valid reduced that frame to 433 ms.
+
+We repeated the comparison with an uninstrumented release build using the tuned 0101 profile, early NGX, the seven-directory archive and the 0042/0043 guest libraries. Each boot used the same DLL, restored save and five-file cache seed. Only `KYTY_BACKING_ALIAS_CACHE` changed. The full fly-in column includes the entire startup frame through the game's landing marker, even when the frame crossed the first acknowledgement.
+
+| Boot order | Alias cache | Startup frame (ms) | Full fly-in FPS | Slowest full-route 10 s FPS | Recovery to landing FPS | Final 10 s FPS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| First pair, first boot | Off | 516.65 | 53.94 | 52.9 | 55.89 | 57.1 |
+| First pair, second boot | On | 420.60 | 54.72 | 53.8 | 56.32 | 57.9 |
+| Reverse pair, first boot | On | 416.42 | 54.99 | 54.2 | 56.59 | 57.8 |
+| Reverse pair, second boot | Off | 521.39 | 54.52 | 53.6 | 56.55 | 57.5 |
+
+The cache shortened the startup frame by 96 and 105 ms. Recovery-to-landing throughput changed by 0.43 and 0.05 FPS. Elapsed time from the first native flip to the landing acknowledgement increased by 2.12 s and 0.03 s in the enabled boots. Each run passed the external compilation check, reached the same pink path and averaged 60.00 native FPS on foot. The fly-in remains below the 58 FPS mean and 57 FPS rolling ten-second targets.
+
 ### Vulkan driver-cache saves
 
 The driver can serialize an identical cache after creating new pipeline handles. The save path compares the full file size, device signature and stored hash, then checks every serialized byte in 64 KiB chunks. It flushes the sealed known-pipeline list after a successful comparison and retains the existing write and recovery path for other snapshots.
