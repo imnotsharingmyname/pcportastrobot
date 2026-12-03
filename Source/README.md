@@ -52,6 +52,19 @@ Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clan
 4. `python -I tools/hybrid/build_kyty_gpu.py <build> <out>` links `<out>\kyty_gpu.dll` from the
    emulator's objects and the bridge.
 
+### Optional DLSS startup initialization
+
+On a Windows renderer built with the NGX SDK, set `ASTROHYBRID_DLSS_WARM_START=1` before starting the
+DLSS launcher. The option defaults to off. It applies with DLSS Super Resolution enabled and both
+frame generation modes disabled. Kyty initializes NGX on the command processor before the first
+guest submission. The first actual upscale draw still creates its feature from the real color,
+depth, motion and output sizes, and subsequent resolution changes use the existing feature slots.
+
+An early NGX out-of-GPU-memory result gets one retry at the first valid upscale draw. Other setup
+failures leave the game's own upscale pass active. Closing a run before it attempts to create a
+feature releases the unused capability map and shuts down NGX for that Vulkan device. After a
+feature-create attempt, the normal render and retirement paths own the feature lifecycle.
+
 ## AnyPS5 system libraries and relinker
 
 Base: https://github.com/boykopovar/AnyPS5, commit `319621ba2e578bd053b0baba2877fe70520e0737` (on `main`).

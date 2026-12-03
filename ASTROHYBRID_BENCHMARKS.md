@@ -188,6 +188,7 @@ The following fresh boots all used Kyty 0100, AnyPS5 0042 libc and libkernel, th
 | Final Encore, low dais to raised gift shelf | 57.87 | 55.9 | 13.8 | 17.06 ms | 633.44 ms |
 | Creamy Canyon, landing trench to sprinkle platform | 59.21 | 58.4 | 26.4 | 17.18 ms | 183.36 ms |
 | Turtles in Trash, turtle shell to the football by the beach rock | 60.00 | 59.9 | 58.3 | 17.04 ms | 17.26 ms |
+| Sky Garden underwater, coral and kelp to the sandy fish lane | 59.69 | 59.4 | 38.3 | 17.28 ms | 49.55 ms |
 
 One interval accounted for most of the Final Encore shortfall. It ended 9.85 seconds into the run. The 9.22 seconds before it averaged 60.0 FPS, and the 9.23 seconds after it averaged 59.6 FPS. Both DLSS features already existed at the start. The cause remains open. The table includes the entire interval in the score.
 

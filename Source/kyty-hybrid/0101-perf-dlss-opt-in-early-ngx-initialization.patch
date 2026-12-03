@@ -1,0 +1,434 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Thu, 3 Dec 2026 05:48:38 -0800
+Subject: [PATCH] perf(dlss): opt in to early NGX initialization
+
+Move NGX device and capability setup ahead of the first guest submission on the command processor when explicitly enabled. Keep feature creation on the real upscale draw so render dimensions, commands and feature retirement keep their existing ownership.
+
+Retry an explicit warm-start GPU-memory shortage once at the first valid draw. Treat other failures as sticky. On an unused early exit, release the capability map and shut down only the matching device before relinquishing command-processor ownership.
+
+Exercise retry and shutdown policy with a portable fixture that does not link the NGX SDK.
+---
+ CMakeLists.txt                               |   5 +
+ src/graphics/guest_gpu/graphicsRun.cpp       |   3 +
+ src/graphics/host_gpu/renderer/dlss.cpp      | 146 ++++++++++++++-----
+ src/graphics/host_gpu/renderer/dlss.h        |   8 +
+ src/graphics/host_gpu/renderer/dlssStartup.h |  51 +++++++
+ tests/DlssStartupTests.cpp                   |  78 ++++++++++
+ 6 files changed, 256 insertions(+), 35 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/dlssStartup.h
+ create mode 100644 tests/DlssStartupTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..d4b5b06 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -694,6 +694,9 @@ add_executable(bit_array_tests EXCLUDE_FROM_ALL
+ )
+ target_include_directories(bit_array_tests PRIVATE ${inc_headers})
+ 
++add_executable(dlss_startup_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DlssStartupTests.cpp")
++target_include_directories(dlss_startup_tests PRIVATE ${inc_headers})
++
+ add_executable(hang_watchdog_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HangWatchdogTests.cpp")
+ target_link_libraries(hang_watchdog_tests common)
+ target_include_directories(hang_watchdog_tests PRIVATE ${inc_headers})
+@@ -1234,6 +1237,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
+ 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
+ 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
++	add_test(NAME dlss_startup COMMAND $<TARGET_FILE:dlss_startup_tests>)
+ 	add_test(NAME hang_watchdog COMMAND $<TARGET_FILE:hang_watchdog_tests>)
+ 	add_test(NAME hang_watchdog_fire COMMAND $<TARGET_FILE:hang_watchdog_tests> --fire)
+ 	add_test(NAME hang_watchdog_fatal_shutdown COMMAND $<TARGET_FILE:hang_watchdog_tests> --fatal-shutdown)
+@@ -2449,6 +2453,7 @@ if(BUILD_TESTING)
+ 		"Tests: failed: ;Tests: [^\n]* failed at ;Tests: [^\n]* failed: ;FAILED: ;test failed: ;SaveDataMemoryTests:[0-9]+: ")
+ 
+ 	add_custom_target(kyty_tests DEPENDS
++		dlss_startup_tests
+ 		hang_watchdog_tests
+ 		ime_dialog_tests
+ 		shader_cfg_tests
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 3b0cb99..e832a89 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -26,6 +26,7 @@
+ #include "graphics/host_gpu/pageManager.h"
+ #include "graphics/host_gpu/readFaultDiag.h"
+ #include "graphics/host_gpu/renderer/cpCommit.h"
++#include "graphics/host_gpu/renderer/dlss.h"
+ #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
+@@ -1575,6 +1576,7 @@ void GuestGpu::ThreadRun(void* data) {
+ 	(void)CpCommit::Parts();
+ 	// KYTY_RENDER_LOCK_ASYMMETRIC (RenderMutex): this thread is the renderer lock's owner.
+ 	gpu->m_renderer.GetMutex().BecomeOwner();
++	Dlss::WarmStart(gpu->m_renderer.GetGraphics());
+ 
+ 	const bool wakeups       = CpWakeupsEnabled();
+ 	uint64_t   spin_deadline = 0; // 0: not spinning on blocked queues
+@@ -1683,6 +1685,7 @@ void GuestGpu::ThreadRun(void* data) {
+ 			// Deferred label writes still queued on the completion runner write the backing
+ 			// directly once commands are refused; finish them while this GuestGpu exists.
+ 			gpu->m_renderer.GetCommandScheduler().DrainPriorityOperations();
++			Dlss::ShutdownUnusedWarmStart(gpu->m_renderer.GetGraphics());
+ 			gpu->m_renderer.GetMutex().ResignOwner();
+ 			g_gpu_state  = nullptr;
+ 			g_gpu_thread = false;
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index a798a5c..5d302fd 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/dlss.h"
++#include "graphics/host_gpu/renderer/dlssStartup.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/xess.h"
+@@ -219,9 +220,10 @@ struct State {
+ 	int      quality = 0; // 0 quality, 1 balanced, 2 performance, 3 dlaa
+ 	std::array<DepthPair, 16> depth_pairs {};
+ 	uint32_t depth_next = 0;
+-	bool     init_tried = false;
+ 	bool     ready      = false;
+ #if KYTY_NGX
++	VkDevice ngx_device = nullptr;
++	Dlss::StartupState startup;
+ 	NVSDK_NGX_Parameter* params = nullptr;
+ 	// One DLSS feature per output size (TryDlssUpscale).
+ 	struct Slot {
+@@ -267,6 +269,69 @@ State& Get() {
+ 	return state;
+ }
+ 
++#if KYTY_NGX
++bool WarmStartEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("ASTROHYBRID_DLSS_WARM_START");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	return enabled;
++}
++
++void EnsureNgxStarted(State& s, GraphicContext& graphics, bool warm_start) {
++	const auto device = static_cast<VkDevice>(graphics.device);
++	if ((s.ngx_device != nullptr && s.ngx_device != device) || !s.startup.Begin(warm_start)) {
++		return;
++	}
++	if (s.ngx_device == nullptr) {
++		const char*  path_value = std::getenv("ASTROHYBRID_DLSS_PATH");
++		std::wstring path       = path_value != nullptr
++		                              ? std::wstring(path_value, path_value + std::strlen(path_value))
++		                              : std::wstring(L"E:\\AstroHybrid-Work\\sdk\\streamline-v2.14.16\\bin\\x64");
++		const wchar_t*              paths[] = {path.c_str()};
++		NVSDK_NGX_FeatureCommonInfo info {};
++		info.PathListInfo.Path   = paths;
++		info.PathListInfo.Length = 1;
++		const auto result = NVSDK_NGX_VULKAN_Init_with_ProjectID(
++		    "8e5a33f4-7e0f-4c5b-9a5c-1c2e7d4b3a10", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
++		    L"E:\\AstroHybrid-Work\\ngx-data", static_cast<VkInstance>(graphics.instance),
++		    static_cast<VkPhysicalDevice>(graphics.physical_device),
++		    device, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
++		    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, &info);
++		if (NVSDK_NGX_FAILED(result)) {
++			// Retry only an explicit resource shortage, and only at the original first-use point.
++			s.startup.Failed(warm_start, result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory);
++			std::printf("DLSS: NGX initialisation failed (0x%08x)\n", static_cast<unsigned>(result));
++			std::fflush(stdout);
++			return;
++		}
++		s.ngx_device = device;
++		s.startup.DeviceInitialized(warm_start);
++	}
++
++	// An early capability failure can retry without initializing the SDK a second time.
++	NVSDK_NGX_Parameter* params = nullptr;
++	const auto result = NVSDK_NGX_VULKAN_GetCapabilityParameters(&params);
++	if (NVSDK_NGX_FAILED(result) || params == nullptr) {
++		s.startup.Failed(warm_start, result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory);
++		std::printf("DLSS: NGX capability query failed (0x%08x)\n", static_cast<unsigned>(result));
++		std::fflush(stdout);
++		return;
++	}
++	s.params = params;
++	int available = 0;
++	int needs_driver = 0;
++	NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_Available, &available);
++	NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver,
++	                         &needs_driver);
++	s.ready = available != 0;
++	std::printf("DLSS: NGX initialised, Super Resolution %s%s\n",
++	            available != 0 ? "available" : "NOT available",
++	            needs_driver != 0 ? " (driver update needed)" : "");
++	std::fflush(stdout);
++}
++#endif
++
+ int64_t NowNs() {
+ 	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	           std::chrono::steady_clock::now().time_since_epoch())
+@@ -531,6 +596,46 @@ void RenderExecutor::NoteDlssTargets(std::span<const RenderColorInfo> colors, Im
+ 	}
+ }
+ 
++void Dlss::WarmStart(GraphicContext& graphics) {
++#if KYTY_NGX
++	if (WarmStartEnabled() && Requested() && !FrameGen::Requested()) {
++		EnsureNgxStarted(Get(), graphics, true);
++	}
++#else
++	(void)graphics;
++#endif
++}
++
++void Dlss::ShutdownUnusedWarmStart(GraphicContext& graphics) {
++#if KYTY_NGX
++	if (!WarmStartEnabled() || !Requested() || FrameGen::Requested()) {
++		return;
++	}
++	auto& s = Get();
++	const auto device = static_cast<VkDevice>(graphics.device);
++	const bool has_features = std::any_of(
++	    s.slots.begin(), s.slots.end(), [](const State::Slot& slot) { return slot.feature != nullptr; });
++	if (!s.startup.TakeUnusedDevice(device != nullptr && s.ngx_device == device, has_features)) {
++		return;
++	}
++	if (s.params != nullptr) {
++		NVSDK_NGX_VULKAN_DestroyParameters(s.params);
++		s.params = nullptr;
++	}
++	s.ready = false;
++	const auto result = NVSDK_NGX_VULKAN_Shutdown1(device);
++	if (NVSDK_NGX_FAILED(result)) {
++		std::printf("DLSS: NGX shutdown failed (0x%08x)\n", static_cast<unsigned>(result));
++		std::fflush(stdout);
++		return;
++	}
++	s.ngx_device = nullptr;
++	s.startup.DeviceShutdown();
++#else
++	(void)graphics;
++#endif
++}
++
+ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pixel, ImageId output) {
+ 	if (!Dlss::Requested() || pixel.runtime == nullptr || !*pixel.runtime) {
+ 		return false;
+@@ -582,40 +687,8 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		return Fail(s, Fallback::Sizes);
+ 	}
+ 	auto& graphics = m_context.GetGraphics();
+-	if (!s.init_tried) {
+-		s.init_tried = true;
+-		const char*  path_value = std::getenv("ASTROHYBRID_DLSS_PATH");
+-		std::wstring path       = path_value != nullptr
+-		                              ? std::wstring(path_value, path_value + std::strlen(path_value))
+-		                              : std::wstring(L"E:\\AstroHybrid-Work\\sdk\\streamline-v2.14.16\\bin\\x64");
+-		const wchar_t*              paths[] = {path.c_str()};
+-		NVSDK_NGX_FeatureCommonInfo info {};
+-		info.PathListInfo.Path   = paths;
+-		info.PathListInfo.Length = 1;
+-		const auto result = NVSDK_NGX_VULKAN_Init_with_ProjectID(
+-		    "8e5a33f4-7e0f-4c5b-9a5c-1c2e7d4b3a10", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
+-		    L"E:\\AstroHybrid-Work\\ngx-data", static_cast<VkInstance>(graphics.instance),
+-		    static_cast<VkPhysicalDevice>(graphics.physical_device),
+-		    static_cast<VkDevice>(graphics.device), VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
+-		    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, &info);
+-		if (NVSDK_NGX_FAILED(result) ||
+-		    NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetCapabilityParameters(&s.params))) {
+-			std::printf("DLSS: NGX initialisation failed (0x%08x)\n", static_cast<unsigned>(result));
+-			std::fflush(stdout);
+-		} else {
+-			int available = 0;
+-			int needs_driver = 0;
+-			NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_Available, &available);
+-			NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver,
+-			                         &needs_driver);
+-			s.ready = available != 0;
+-			std::printf("DLSS: NGX initialised, Super Resolution %s%s\n",
+-			            available != 0 ? "available" : "NOT available",
+-			            needs_driver != 0 ? " (driver update needed)" : "");
+-			std::fflush(stdout);
+-		}
+-	}
+-	if (s.params == nullptr) {
++	EnsureNgxStarted(s, graphics, false);
++	if (s.params == nullptr || s.ngx_device != static_cast<VkDevice>(graphics.device)) {
+ 		return Fail(s, Fallback::InitFailed);
+ 	}
+ 	if (!s.ready) {
+@@ -684,6 +757,9 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		                              NVSDK_NGX_DLSS_Feature_Flags_MVJittered |
+ 		                              NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
+ 		                              (s.depth_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0);
++		// From this point the normal feature lifetime owns the SDK. A failed create may have
++		// recorded commands too, so the empty-startup shutdown path cannot reclaim it.
++		s.startup.FeatureAttempted();
+ 		NVSDK_NGX_Handle* created = nullptr;
+ 		const auto result = NGX_VULKAN_CREATE_DLSS_EXT(static_cast<VkCommandBuffer>(cmd), 1, 1,
+ 		                                               &created, s.params, &create);
+diff --git a/src/graphics/host_gpu/renderer/dlss.h b/src/graphics/host_gpu/renderer/dlss.h
+index b8606f6..85ae73f 100644
+--- a/src/graphics/host_gpu/renderer/dlss.h
++++ b/src/graphics/host_gpu/renderer/dlss.h
+@@ -31,9 +31,17 @@
+ // default quality); ASTROHYBRID_DLSS_JITTER_SIGN=1|-1 (default 1); ASTROHYBRID_DLSS_DEPTH_INVERTED=1|0
+ // (default 0: the game's projection maps the near plane to depth 0); ASTROHYBRID_DLSS_PATH: the folder holding nvngx_dlss.dll.
+ // One "DLSS 10s:" console line every 10 s with evaluations and fallbacks by reason.
++namespace Libs::Graphics {
++struct GraphicContext;
++}
++
+ namespace Libs::Graphics::Dlss {
+ 
+ [[nodiscard]] bool Requested();
++// ASTROHYBRID_DLSS_WARM_START=1 initializes SR capabilities on the CP before the first draw.
++// The real upscale pass still creates each feature with its actual dimensions.
++void WarmStart(GraphicContext& graphics);
++void ShutdownUnusedWarmStart(GraphicContext& graphics);
+ // Device creation: the extensions NGX needs (empty when not requested or not built in).
+ void RequiredExtensions(std::vector<const char*>& instance, std::vector<const char*>& device);
+ // ASTROHYBRID_DLSS_PROBE=1: whether a device with VK_NVX_binary_import can be created now.
+diff --git a/src/graphics/host_gpu/renderer/dlssStartup.h b/src/graphics/host_gpu/renderer/dlssStartup.h
+new file mode 100644
+index 0000000..b5ead04
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dlssStartup.h
+@@ -0,0 +1,51 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_STARTUP_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_STARTUP_H_
++
++namespace Libs::Graphics::Dlss {
++
++// Device and feature handles stay in the renderer. The CP owns this startup state.
++class StartupState {
++public:
++	bool Begin(bool early) {
++		if (m_attempted && (early || !m_retry_on_draw)) {
++			return false;
++		}
++		m_attempted = true;
++		m_retry_on_draw = false;
++		return true;
++	}
++
++	void Failed(bool early, bool out_of_gpu_memory) {
++		m_retry_on_draw = early && out_of_gpu_memory;
++	}
++
++	void DeviceInitialized(bool early) {
++		m_unused_warm_init = early;
++	}
++
++	void FeatureAttempted() {
++		m_unused_warm_init = false;
++	}
++
++	bool TakeUnusedDevice(bool matches_device, bool has_features) {
++		if (!m_unused_warm_init || !matches_device || has_features) {
++			return false;
++		}
++		m_unused_warm_init = false;
++		m_retry_on_draw = false;
++		return true;
++	}
++
++	void DeviceShutdown() {
++		m_attempted = false;
++	}
++
++private:
++	bool m_attempted = false;
++	bool m_retry_on_draw = false;
++	bool m_unused_warm_init = false;
++};
++
++} // namespace Libs::Graphics::Dlss
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_STARTUP_H_
+diff --git a/tests/DlssStartupTests.cpp b/tests/DlssStartupTests.cpp
+new file mode 100644
+index 0000000..269c4de
+--- /dev/null
++++ b/tests/DlssStartupTests.cpp
+@@ -0,0 +1,78 @@
++#include "graphics/host_gpu/renderer/dlssStartup.h"
++
++#include <cstdio>
++
++namespace {
++
++using Libs::Graphics::Dlss::StartupState;
++int failures = 0;
++
++void Check(bool condition, const char* message) {
++	if (!condition) {
++		std::fprintf(stderr, "DlssStartupTests: %s\n", message);
++		++failures;
++	}
++}
++
++void CheckRetry() {
++	StartupState lazy;
++	Check(lazy.Begin(false), "lazy path starts");
++	lazy.Failed(false, true);
++	Check(!lazy.Begin(false), "a draw failure remains sticky");
++
++	StartupState early;
++	Check(early.Begin(true), "early path starts");
++	early.Failed(true, true);
++	Check(!early.Begin(true), "early resource failure does not repeat before a draw");
++	Check(early.Begin(false), "resource failure can retry at the first draw");
++	early.Failed(false, true);
++	Check(!early.Begin(false), "failed draw retry remains sticky");
++
++	StartupState sticky;
++	Check(sticky.Begin(true), "early path starts before an unsupported result");
++	sticky.Failed(true, false);
++	Check(!sticky.Begin(false), "non-resource failure remains sticky");
++
++	StartupState capabilities;
++	Check(capabilities.Begin(true), "early path starts for capability lookup");
++	capabilities.DeviceInitialized(true);
++	capabilities.Failed(true, true);
++	Check(capabilities.Begin(false), "transient capability failure can retry at a draw");
++	Check(capabilities.TakeUnusedDevice(true, false), "successful early device retains ownership until feature creation");
++}
++
++void CheckShutdown() {
++	StartupState empty;
++	Check(!empty.TakeUnusedDevice(true, false), "empty state has nothing to shut down");
++	Check(empty.Begin(true), "warm setup starts");
++	empty.DeviceInitialized(true);
++	Check(!empty.TakeUnusedDevice(false, false), "a different device cannot be shut down");
++	Check(!empty.TakeUnusedDevice(true, true), "live feature prevents shutdown");
++	Check(empty.TakeUnusedDevice(true, false), "unused early device can be shut down");
++	Check(!empty.TakeUnusedDevice(true, false), "shutdown consumes ownership once");
++	Check(!empty.Begin(false), "shutdown failure leaves the previous attempt sticky");
++	empty.DeviceShutdown();
++	Check(empty.Begin(true), "successful shutdown permits startup on a new device");
++
++	StartupState evaluated;
++	Check(evaluated.Begin(true), "warm setup starts before an actual draw");
++	evaluated.DeviceInitialized(true);
++	evaluated.FeatureAttempted();
++	Check(!evaluated.TakeUnusedDevice(true, false), "even a failed or retired feature keeps normal ownership");
++
++	StartupState lazy;
++	Check(lazy.Begin(false), "lazy device initializes");
++	lazy.DeviceInitialized(false);
++	Check(!lazy.TakeUnusedDevice(true, false), "lazy setup retains its normal lifetime");
++}
++
++} // namespace
++
++int main() {
++	CheckRetry();
++	CheckShutdown();
++	if (failures == 0) {
++		std::puts("DLSS startup policy tests passed");
++	}
++	return failures == 0 ? 0 : 1;
++}
