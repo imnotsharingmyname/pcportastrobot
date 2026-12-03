@@ -480,18 +480,31 @@ namespace AstroHybrid.App.Services
             bool useSuperUltrawide = settings.IsSuperUltrawideSize;
             var candidates = useUltrawide && useSuperUltrawide
                 ? (settings.Lighting == 0
-                    ? new[] { "AstroBot-NonRT-SuperUltrawide-SoftAssert.exe", "AstroBot-NonRT-SuperUltrawide.exe", "AstroBot-SuperUltrawide.exe", "AstroBot-NonRT-SoftAssert.exe", "AstroBot-NonRT.exe", "AstroBot.exe" }
-                    : new[] { "AstroBot-SuperUltrawide.exe", "AstroBot.exe" })
+                    ? new[] { "AstroBot-NonRT-SuperUltrawide-SoftAssert.exe", "AstroBot-NonRT-SuperUltrawide.exe", "AstroBot-SuperUltrawide.exe" }
+                    : new[] { "AstroBot-SuperUltrawide.exe" })
                 : useUltrawide
                 ? (settings.Lighting == 0
-                    ? new[] { "AstroBot-NonRT-Ultrawide-SoftAssert.exe", "AstroBot-NonRT-Ultrawide.exe", "AstroBot-Ultrawide.exe", "AstroBot-NonRT-SoftAssert.exe", "AstroBot-NonRT.exe", "AstroBot.exe" }
-                    : new[] { "AstroBot-Ultrawide.exe", "AstroBot.exe" })
+                    ? new[] { "AstroBot-NonRT-Ultrawide-SoftAssert.exe", "AstroBot-NonRT-Ultrawide.exe", "AstroBot-Ultrawide.exe" }
+                    : new[] { "AstroBot-Ultrawide.exe" })
                 : (settings.Lighting == 0
                     ? new[] { "AstroBot-NonRT-SoftAssert.exe", "AstroBot-NonRT.exe", "AstroBot.exe" }
                     : new[] { "AstroBot.exe" });
 
             if (!File.Exists(Path.Combine(runHybrid, candidates[0])))
                 new GameSetup(_rootDirectory).EnsureVariantExecutables();
+
+            if (useUltrawide || (settings.Lighting >= 0 && settings.Lighting <= 1))
+            {
+                var chosen = candidates.FirstOrDefault(candidate => File.Exists(Path.Combine(runHybrid, candidate)));
+                if (useUltrawide && chosen == null)
+                {
+                    var aspect = useSuperUltrawide ? "32:9" : "21:9";
+                    throw new FileNotFoundException(
+                        $"The {aspect} game executable is missing. Run Setup again or select a 16:9 resolution.",
+                        Path.Combine(runHybrid, candidates[0]));
+                }
+                env["ASTROHYBRID_EXE"] = chosen ?? "AstroBot.exe";
+            }
 
             // Bigger worker command buffers (#159): an install set up by 1.1.0 - 1.2.5 has 8 MiB, which
             // ran out in booster_construction. Raised to 16 MiB once per executable; a failure here only
@@ -512,20 +525,6 @@ namespace AstroHybrid.App.Services
                 AppendDebugLog($"command buffer upgrade skipped: {ex.Message}");
             }
 
-            if (settings.Lighting >= 0 && settings.Lighting <= 1)
-            {
-                string chosen = "AstroBot.exe";
-                foreach (var candidate in candidates)
-                {
-                    if (File.Exists(Path.Combine(runHybrid, candidate)))
-                    {
-                        chosen = candidate;
-                        break;
-                    }
-                }
-                env["ASTROHYBRID_EXE"] = chosen;
-            }
-
             if (settings.Fixed4K || settings.Fixed1080p)
             {
                 var source = env.TryGetValue("ASTROHYBRID_EXE", out string chosen) ? chosen : "AstroBot.exe";
@@ -534,7 +533,6 @@ namespace AstroHybrid.App.Services
                     ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
                     : RenderResolutionPatcher.CreateFixed1080pVariant(path);
             }
-
             // FPS limit
             var fpsValues = new[] { "30", "35", "45", "50", "55", "60", "unlimited" };
             if (settings.Fps >= 0 && settings.Fps < fpsValues.Length)
