@@ -19,10 +19,9 @@ The game executable (`AstroBot*.exe`) is not in the download: the setup converts
 ## Kyty GPU runtime (`kyty_gpu.dll`)
 
 Base: https://github.com/Jetsku/KytyPS5, tag `u59-windows-20261024-int21`.
-`Source/kyty-hybrid` holds every commit between that tag and the source of the shipped DLL, including
-the bridge (`src/hybrid/kytyGpuBridge.cpp`, `kytyGpuApi.h`, `kyty_gpu.def`, `kytyGpuNids.inc`) and the
-DLL link script (`tools/hybrid/build_kyty_gpu.py`). The older `Source/hybrid/patches` folder is a subset
-of this series, kept for history.
+Historical shipped DLLs came from earlier trees in the numbered series. The current Windows rebuild
+applies `Source/kyty-hybrid` through 0101, including the renderer bridge and DLL link script
+(`tools/hybrid/build_kyty_gpu.py`). The older `Source/hybrid/patches` folder is a historical subset.
 
 ```
 git clone https://github.com/Jetsku/KytyPS5.git kyty
@@ -30,13 +29,14 @@ cd kyty
 git checkout u59-windows-20261024-int21
 git submodule update --init --recursive
 git am --keep-cr <this repo>/Source/kyty-hybrid/*.patch
-git rev-parse HEAD^{tree}     # 766ea2d05fe7a907e7e649ee9db83ed83e4d4b6e
+git rev-parse HEAD^{tree}     # 37a1f6699add7ffc98e191ffb32dd0d3c2523870 through 0101
 ```
 
 Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clang-cl, Ninja, Vulkan SDK):
 
-1. Configure as `Tools/hybrid/build-kyty-pgo.cmd` does (Release, clang-cl, IPO on, PGO profile
-   `tools/pgo/u59-int21-1.profdata` from the int21 tag, launcher off).
+1. Configure with `Tools/hybrid/build-kyty-pgo.cmd` (Release, clang-cl, IPO on, launcher off).
+   The default is the original int21 profile. See [renderer PGO options](kyty-pgo/README.md) to
+   recompose the tuned profile from the supplied counters or configure without PGO.
 2. For DLSS and frame generation, also pass `-DKYTY_NGX_SDK_DIR=<streamline>/external/ngx-sdk` and
    `-DKYTY_STREAMLINE_DIR=<streamline>`, where `<streamline>` is NVIDIA's Streamline SDK 2.14.16
    (https://github.com/NVIDIA-RTX/Streamline). Without them the DLL builds with DLSS and frame

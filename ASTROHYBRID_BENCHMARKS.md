@@ -142,6 +142,21 @@ We repeated the opening with the release build of Kyty 0101, its original compil
 
 On Sky Garden, indexing the same seven directories brought the named level start forward by 8.6 seconds in one boot order and 10.4 seconds in the other. In the reverse pair, the game reached the landing acknowledgement 24.1 seconds after launch with the archive and 34.5 seconds with the loose layout. Both replays reached the same path with matching scenery. The final ten seconds of the fly-in measured 54.3 FPS with the archive and 54.8 FPS loose. Both boots averaged 59.9–60.0 FPS on foot. The previous pair’s final fly-in windows measured 50.4 and 55.1 FPS respectively. The loading gain repeated, while the archive showed no consistent improvement in sustained fly-in throughput.
 
+### Optional renderer compiler profile
+
+We trained thirteen command-processor and renderer source files during Sky Garden and Trapped in Time gameplay, then rebuilt the Windows renderer with the resulting profile-guided optimization (PGO) data. The stock and tuned builds used the same release compiler and source paths. Each fresh boot used its own copy of the same five warm cache files, the same save and the 0042 guest libraries. Sky Garden was a training scene. [Rebuilding with the optional profile](Source/kyty-pgo/README.md)
+
+| Loose-layout Sky Garden fly-in | Mean native FPS | Slowest 10 s FPS | First 10 s after startup pause | Last 10 s to landing | CP ms per flip |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First pair, stock profile | 46.72 | 45.2 | 50.9 | 50.7 | 21.41 |
+| First pair, tuned profile | 52.59 | 50.4 | 56.4 | 57.6 | 18.98 |
+| Reverse pair, tuned profile ran first | 55.57 | 55.8 | 55.8 | 56.7 | 17.95 |
+| Reverse pair, stock profile ran second | 53.34 | 53.0 | 53.0 | 54.5 | 18.66 |
+
+The native start marker sometimes landed on different sides of the startup pause. The final ten seconds improved in both orders, and both arms drew about 5,760–5,780 draws per flip near landing. The first tuned boot stopped before the landing marker with NVIDIA Xid 109 for the game process. The first pair uses its completed retry.
+
+Using the locally regenerated profile on Kyty 0101 with early NGX initialization, the seven-directory archive and the public 0043 pad, the **opening ship averaged 59.86 native FPS** over its first minute with a **59.4 FPS** ten-second floor, 16.92 ms p99 and a 46.4 FPS 1% low. The saucer encounter was visible at the end. On those same settings, the **Sky Garden fly-in averaged 50.53 FPS** with a **49.1 FPS** ten-second floor and a 532.95 ms startup interval. The last ten seconds to landing averaged 53.5 FPS. The on-foot path averaged **59.39 FPS** with a **58.9 FPS** floor. All three windows passed the external shader-worker check.
+
 ### Vulkan driver-cache saves
 
 The driver can serialize an identical cache after creating new pipeline handles. The save path compares the full file size, device signature and stored hash, then checks every serialized byte in 64 KiB chunks. It flushes the sealed known-pipeline list after a successful comparison and retains the existing write and recovery path for other snapshots.
