@@ -288,6 +288,31 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(end[0], release[0])
         self.assertIn("still mounted on the rotating disk", self.output.getvalue())
 
+    def test_az_tech_queues_exact_normal_entry_route_between_marks(self):
+        with patch("builtins.input") as prompt:
+            self.run_route(replay.AZ_TECH_ROUTE, manual=False)
+        prompt.assert_not_called()
+        start, timeline, end, release = self.writes
+        self.assertEqual((start[1], timeline[1], end[1], release[1]),
+                         (self.live, self.pad, self.live, self.pad))
+        self.assertEqual(timeline[0], start[0])
+        self.assertEqual(timeline[2], b"APS5_PAD_TIMELINE 1 10000000000 2\n"
+                                      b"17500 130 16384 152 128 128 128\n"
+                                      b"19400 100 0 128 128 128 128\n")
+        self.assertEqual(end[0] - timeline[0], 19_500_000_000)
+        self.assertEqual(release[0], end[0])
+        self.assertEqual(release[2], replay.command(10_000_000_001))
+        self.assertIn(f"Traversal window {start[0]}:{end[0]}", self.output.getvalue())
+
+    def test_az_tech_aborts_and_releases_on_level_change(self):
+        self.at(100, lambda: self.append_log(replay.LEVEL_START + b"hub"))
+        with self.assertRaisesRegex(RuntimeError, "level"):
+            self.run_route(replay.AZ_TECH_ROUTE, manual=False)
+        start, timeline, release = self.writes
+        self.assertEqual((start[1], timeline[1], release[1]), (self.live, self.pad, self.pad))
+        self.assertEqual(release[2], replay.command(10_000_000_001))
+        self.assertNotIn("Traversal window", self.output.getvalue())
+
     def test_prequeue_flag_is_restricted_to_dillo(self):
         argv = ["replay", replay.TOWER_CHECKPOINT_ROUTE, str(self.run_dir),
                 "--manual", "--log", str(self.log), "--measure", "--prequeue"]

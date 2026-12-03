@@ -11,6 +11,7 @@ import time
 TOWER_ROUTE = "trapped-in-time-first-board-01"
 TOWER_CHECKPOINT_ROUTE = "trapped-in-time-final-checkpoint-01"
 DILLO_ROUTE = "dashing-dillo-wedge-01"
+AZ_TECH_ROUTE = "az-tech-trail-first-jump-01"
 DILLO_PREQUEUE_TAIL_MS = 350
 
 
@@ -85,6 +86,10 @@ ROUTES = {
         (12900, 400, 0, 128, 56),
         (17500, 500, 0, 128, 128),
     ),
+    AZ_TECH_ROUTE: (
+        (17500, 130, 16384, 152, 128),
+        (19400, 100, 0, 128, 128),
+    ),
     DILLO_ROUTE: (
         (450, 200, 0, 128, 128),
         (2280, 125, 0, 94, 128),
@@ -138,6 +143,7 @@ LEVELS = {
     "turtles-in-trash-01": ("hoover_beach", 28),
     "encore-shelf-01": ("cymbal_party_land", 2),
     DILLO_ROUTE: ("symbol_challenge_triangle3", 0),
+    AZ_TECH_ROUTE: ("spring_punch_sky_aztec", 0),
     "mighty-chewy-roof-01": ("enemy_gorilla", 0),
     TOWER_ROUTE: ("rocket_hourglass", 0),
     TOWER_CHECKPOINT_ROUTE: ("rocket_hourglass", 0),
@@ -343,18 +349,23 @@ def play(path, sequence, current, events, on_start, before_pulse=None):
         publish(path, current, command(sequence + 1))
 
 
-def play_timeline(path, sequence, current, events, watch, tail_ms=PAD_POLL_MARGIN_MS):
+def play_timeline(path, sequence, current, events, watch, tail_ms=PAD_POLL_MARGIN_MS, *, before_release=None):
     replacement = timeline_command(sequence, events)
     offset, hold, *_ = events[-1]
     submitted = False
     try:
+        started = time.monotonic_ns() if before_release is not None else None
         publish(path, current, replacement)
         submitted = True
-        deadline = time.monotonic_ns() + (offset + hold + tail_ms) * 1_000_000
+        if started is None:
+            started = time.monotonic_ns()
+        deadline = started + (offset + hold + tail_ms) * 1_000_000
         while time.monotonic_ns() < deadline:
             watch()
             wait_until(min(deadline, time.monotonic_ns() + 100_000_000))
         watch()
+        if before_release is not None:
+            before_release()
     finally:
         if not submitted and path.is_file() and not path.is_symlink():
             # Replacement may have completed immediately before an interrupt.
@@ -386,12 +397,13 @@ def replay(args, run_dir):
     with open_log(log_path) as stream:
         log = RunLog(stream)
         checkpoint = args.route == TOWER_CHECKPOINT_ROUTE
-        prequeue = checkpoint or args.prequeue
+        az_tech = args.route == AZ_TECH_ROUTE
+        prequeue = checkpoint or az_tech or args.prequeue
         dillo_prequeue = args.route == DILLO_ROUTE and args.prequeue
         tower = checkpoint or args.route == TOWER_ROUTE
         guard = check_tower_handoff if tower else check_level
         level, delay = LEVELS[args.route]
-        start_seq = None
+        start_seq = end_seq = None
         live = b""
 
         def on_start():
@@ -411,24 +423,36 @@ def replay(args, run_dir):
             requirement = " with queued analog input (requires AnyPS5 patch 0043)" if prequeue else ""
             print(f"Replaying {args.route}{requirement}", flush=True)
 
+        def mark_end():
+            nonlocal end_seq
+            end_seq, _ = mark(log, live_path, live, guard)
+
         if prequeue:
             on_start()
-            tail_ms = DILLO_PREQUEUE_TAIL_MS if dillo_prequeue else PAD_POLL_MARGIN_MS
-            play_timeline(pad_path, sequence, current, events, lambda: watch_route(log, guard), tail_ms)
+            if az_tech:
+                play_timeline(pad_path, sequence, current, events, lambda: watch_route(log, guard),
+                              0, before_release=mark_end if args.measure else None)
+            else:
+                tail_ms = DILLO_PREQUEUE_TAIL_MS if dillo_prequeue else PAD_POLL_MARGIN_MS
+                play_timeline(pad_path, sequence, current, events, lambda: watch_route(log, guard), tail_ms)
         else:
             play(pad_path, sequence, current, events, on_start,
                  (lambda: watch_route(log, guard)) if tower else None)
         if args.measure:
-            tail_ms = 0 if dillo_prequeue else REGIONAL_TAIL_MS.get(args.route, 1000)
-            wait_until(time.monotonic_ns() + tail_ms * 1_000_000)
-            if tower:
-                watch_route(log, guard)
-            end_seq, _ = mark(log, live_path, live, guard)
+            if not az_tech:
+                tail_ms = 0 if dillo_prequeue else REGIONAL_TAIL_MS.get(args.route, 1000)
+                wait_until(time.monotonic_ns() + tail_ms * 1_000_000)
+                if tower:
+                    watch_route(log, guard)
+                mark_end()
             if checkpoint:
                 print("Check that Astro is on the patterned floor and the final checkpoint marker is lit blue.",
                       flush=True)
             elif dillo_prequeue:
                 print("Check that Astro is still mounted on the rotating disk with flattened spikes.",
+                      flush=True)
+            elif az_tech:
+                print("Check that Astro is grounded on the leafy pad at the carved yellow doorway.",
                       flush=True)
             print(f"Traversal window {start_seq}:{end_seq}", flush=True)
 
@@ -436,7 +460,8 @@ def replay(args, run_dir):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog=f"{TOWER_CHECKPOINT_ROUTE} and {DILLO_ROUTE} --prequeue require libScePad from AnyPS5 patch 0043 or later.",
+        epilog=(f"{AZ_TECH_ROUTE}, {TOWER_CHECKPOINT_ROUTE}, and {DILLO_ROUTE} --prequeue "
+                "require libScePad from AnyPS5 patch 0043 or later."),
     )
     parser.add_argument("route", choices=ROUTES)
     parser.add_argument("run_dir", type=Path, help="existing directory for this run's command files")
@@ -449,7 +474,10 @@ def main():
     args = parser.parse_args()
     if args.prequeue and args.route != DILLO_ROUTE:
         parser.error(f"--prequeue is available only for {DILLO_ROUTE}")
-    if args.route in REGIONAL_TAIL_MS:
+    if args.route == AZ_TECH_ROUTE:
+        if not args.log or args.manual:
+            parser.error(f"{AZ_TECH_ROUTE} requires automatic entry with --log")
+    elif args.route in REGIONAL_TAIL_MS:
         if not (args.manual and args.log and args.measure):
             parser.error("regional routes require --manual, --log and --measure")
     elif bool(args.log) == args.manual:

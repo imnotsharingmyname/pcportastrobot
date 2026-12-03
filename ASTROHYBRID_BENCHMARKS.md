@@ -233,6 +233,14 @@ Two 0102 boots used the same normal entry, restored cache and queued input. The 
 
 The start acknowledgements arrived only 16–18 ms before the ends of those frames. Both runs cleared the target in the acknowledged window, while both missed the 57 FPS ten-second floor when the whole interruption was included. The logs put first DLSS feature creation near that boundary. Its duration on this route remains unmeasured.
 
+To replay this route with the public follower, use the 0043 or later AnyPS5 pad library and the same dedicated command and frame-log files described below. Start the follower before launching the normal Az-Tech Trail entry (`spring_punch_sky_aztec`) with a fresh log. The initial fade normally appears black.
+
+```sh
+python Tests/replay_opening_route.py az-tech-trail-first-jump-01 benchmark-run --log Logs/hybrid-run.out.log --measure
+```
+
+The follower queues one guest timeline on the named entry acknowledgement, sends Cross at +17.5 s and requests the end acknowledgement at +19.5 s. The two runs above used the same input bytes in a private harness. A third run using this public command reached the grounded doorway endpoint at **59.322 / 58.6 FPS**. Including the entire 466.665 ms startup frame gives **57.975 / 55.8 FPS**. The final ten seconds averaged 60.0 FPS. To recover both windows, pass the frame CSV, host log and `--startup-phases START_ID:END_ID` to `Tests/native_frame_windows.py` using the IDs printed by the follower.
+
 #### Sky Garden CPU and GPU timing
 
 A separate diagnostic used the five-change renderer described above, the 0102 backing cache and the same frozen inputs and display requests. It recorded the actual swapchain configuration and enabled calibrated timestamps on guest GPU command buffers. The first timing window began about 19 ms before the end of the 433 ms startup frame and ended at landing. The second covers the on-foot route ending on the pink path.
