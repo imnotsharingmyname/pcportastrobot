@@ -195,6 +195,20 @@ We repeated the comparison with an uninstrumented release build using the tuned 
 
 The cache shortened the startup frame by 96 and 105 ms. Recovery-to-landing throughput changed by 0.43 and 0.05 FPS. Elapsed time from the first native flip to the landing acknowledgement increased by 2.12 s and 0.03 s in the enabled boots. Each run passed the external compilation check, reached the same pink path and averaged 60.00 native FPS on foot. The fly-in remains below the 58 FPS mean and 57 FPS rolling ten-second targets.
 
+#### Opening ship and regional checks with Kyty 0102
+
+The opening ship reached the saucer in all three boots using the same tuned 0102 DLL, seven-directory archive, save and restored pipeline cache. The first run used the ordinary benchmark harness. The second and third also used a low-rate host observer. Each scored minute passed the external compilation check.
+
+| Boot order | Alias cache | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | Longest complete frame (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First | On | 57.74 | 48.0 | 16.89 | 1,750.00 |
+| Second | Off | 58.68 | 52.4 | 16.88 | 916.83 |
+| Third | On | 59.91 | 59.5 | 16.88 | 49.84 |
+
+The 1.75 s interruption began 23.27 s into the scored minute. The cache-off boot had interruptions of 917 ms at 21.74 s and 317 ms at 26.96 s. Including the entire startup frame changes the second boot's mean to 58.51 FPS. The first and third means are unchanged. The two misses and the passing repeat leave the cause of the intermittent ship stalls open.
+
+With the cache enabled, Final Encore's opening room through the raised gift shelf averaged 59.42 FPS with 58.8 FPS in its slowest ten seconds and a 200 ms longest frame. Dashing Dillo's green triangle through the mounted landing on the depressed spikes averaged 60.00 FPS with a 59.9 FPS floor and a 30.48 ms longest frame. One Mighty Chewy replay reached the main arena during a dust-covered slam and failed the visual start check. That attempt has no fight score.
+
 ### Vulkan driver-cache saves
 
 The driver can serialize an identical cache after creating new pipeline handles. The save path compares the full file size, device signature and stored hash, then checks every serialized byte in 64 KiB chunks. It flushes the sealed known-pipeline list after a successful comparison and retains the existing write and recovery path for other snapshots.
