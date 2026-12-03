@@ -162,23 +162,23 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| Building Speed | --- | --- |
-| Let It Slide | --- | --- |
-| Spring-Loaded Run | --- | --- |
-| Helium Heights | --- | --- |
-| Rising Heat | --- | --- |
+| Building Speed — Normal entry to the starting line with the booster equipped | --- | 57.10 (49.3) |
+| Let It Slide — Normal entry to the snowy starting line with the ice tool equipped | --- | 58.69 (55.2) |
+| Spring-Loaded Run — Normal entry to the starting line with both spring gloves equipped | --- | 59.12 (56.8) |
+| Helium Heights — Normal entry to the pink start disk below the floating islands | --- | 38.85 (37.7) |
+| Rising Heat — Normal entry to the lava-side starting line with the monkey equipped | --- | 58.93 (57.6) |
 
 ### Holiday update
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| Winter Wonder | --- | --- |
+| Winter Wonder — Normal entry to the plaza covered in sleigh bells | --- | 57.63 (53.2) |
 
 ### Vicious Void
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| Tick-Tock Shock | --- | --- |
+| Tick-Tock Shock — Normal entry to the red platform with the time-stopping tool equipped | --- | 59.31 (58.5) |
 | Thrust or Bust | --- | --- |
 | Cock-A-Doodle-Doom | --- | --- |
 | Hard to Bear | --- | --- |
