@@ -218,9 +218,11 @@ We repeated the regional routes with Kyty 0101, the optional tuned compiler prof
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Final Encore, low dais to raised gift shelf | 58.69 | 57.4 | 19.3 | 16.91 ms | 433.41 ms |
 | Creamy Canyon, landing trench to sprinkle platform | 60.01 | 59.9 | 58.2 | 17.09 ms | 17.26 ms |
+| Turtles in Trash, turtle shell to the football by the beach rock | 59.95 | 59.8 | 54.4 | 16.99 ms | 33.25 ms |
+| Sky Garden, underwater coral to the fish school | 60.05 | 59.9 | 58.4 | 17.06 ms | 17.30 ms |
 | Dashing Dillo, green triangle to depressed spikes | 60.00 | 59.9 | 59.5 | 16.78 ms | 16.87 ms |
 
-Final Encore’s single interval above 33.3 ms ended 7.40 seconds into this attempt. The other two routes had zero intervals over 33.3 ms. Start and end images confirmed the landmarks, and the host census observed zero external shader workers.
+Final Encore’s single interval above 33.3 ms ended 7.40 seconds into this attempt. Every complete interval on the other four routes was under 33.3 ms. Start and end images confirmed the landmarks, and the host census observed zero external shader workers.
 
 ### Rotating platforms and Mighty Chewy
 
@@ -237,6 +239,8 @@ A second cave-exit input sequence steered farther left during descent and landed
 A separate private start placed the equipped character on the upper red shelf below the last rotating boards with the post-cave regions active. During a 14.31-second replay of repeated boosts, the PR build delivered 858 native flips at **60.0 mean FPS** and **59.8 FPS** in the slowest ten seconds. P99 was 17.23 ms, the 1% low was 52.4 FPS, and all 857 complete intervals were under 33.3 ms. The end capture shows an impact beside the shelf enemy. The timed sample covers this upper-board area. Landing on the final board still needs separate evidence. A subsequent scout continued from the cave with a private prequeued controller timeline. Astro landed on the first board, jumped to the higher red shelf, then reached the final checkpoint’s patterned floor. The checkpoint turned blue at 17.3 seconds and stayed blue through the following boost toward the last boards. A fresh boot measured the route from the cave exit to the activated checkpoint with the same private analog controller build. Astro finished on the patterned floor beside the blue marker. The renderer delivered 1,055 native flips in 17.58 seconds at **60.0 mean FPS**. The slowest ten seconds held **59.9 FPS**, p99 was 17.04 ms, the 1% low was 58.2 FPS, and the longest complete interval was 17.35 ms. All capture work fell outside the timed section.
 
 A scout continued from the blue checkpoint. Astro landed on the solid face of the lower of the two remaining moving boards, rode it from 3.15 to 4.15 seconds, and boosted from it toward the upper board at 5.35 seconds. An upper spike hit at 7.15 seconds ended that attempt. A later scout climbed from the cave exit past the blue checkpoint, rode the next moving board and landed on the upper red enemy shelf. Through the grounded shelf capture, the renderer delivered 1,511 native flips in 25.224 seconds, averaging **59.90 FPS** with a **59.8 FPS** ten-second floor, 17.19 ms p99 and a 46.0 FPS 1% low. This exploratory window includes screenshots and the checkpoint handoff. It ends before the enemy collision. The final rotating board still needs a clean timed landing.
+
+In a fresh boot, Astro reached the blue final checkpoint from the cave. We timed the next 12.817 seconds of climbing from that checkpoint using the 0042 guest libraries and private analog controller. Astro landed on the solid face of the second-to-last rotating board and was still standing there in both endpoint images, taken 0.30 seconds apart after the end acknowledgement. The game delivered **769 native flips at 60.00 FPS**, with **59.9 FPS** in the slowest ten seconds, 17.20 ms p99, a 58.0 FPS 1% low and a 17.31 ms longest interval. The host census recorded zero external shader workers. The topmost board lies beyond this endpoint.
 
 A 14.55-second Dashing Dillo replay approached the second spiked disk in reverse, from the safe green triangle beyond the pair of disks. That run delivered 873 native flips at 60.0 FPS. The slowest ten seconds held 59.9 FPS, p99 was 16.8 ms, and all 872 complete intervals were under 33.3 ms. The electrified crossing ahead of the endpoint needs separate coverage.
 
@@ -300,6 +304,16 @@ For fly-in markers 101 and 102 and traversal markers 103 and 104, the following 
 ```sh
 python Tests/native_frame_windows.py frames.csv Logs/hybrid-run.out.log --window 101:102 --window 103:104
 ```
+
+If a startup pause can straddle the first acknowledgement, report the official window together with this sensitivity check. Supply the measured native start and landing acknowledgement IDs from the same run.
+
+```sh
+python Tests/native_frame_windows.py frames.csv Logs/hybrid-run.out.log --startup-phases 101:102
+```
+
+The JSON report looks for the longest recorded interval of at least 100 ms ending at or within 2.5 seconds after the acknowledged start and by the landing marker. Both flips bounding that interval must appear in the native log. The inclusive estimate starts at the earlier of the official start and the last flip before the pause. Recovered scores begin at the later of the official start and the first flip after the pause. If no interval qualifies, the official start also anchors both sensitivity estimates.
+
+All estimates end at the same measured landing or use a complete ten-second slice. Each score counts native flips after its start and through its end, then divides by the exact elapsed time. The first ten seconds after recovery and the last ten seconds through landing are reported only when they fit within the recovered span. Startup phase and acknowledgement timing can vary across boots. Preserve the official scores, report the detected gap and compare matching slices alongside them.
 
 For the movement replay, set `APS5_PAD_INPUT_FILE` to a private file. At the following offsets from the acknowledged traversal start, atomically replace the file with one line containing `sequence buttons hold_ms left_x left_y 128 128`. Increment the sequence for each press. Button 16384 is Cross and 128 is a neutral axis.
 

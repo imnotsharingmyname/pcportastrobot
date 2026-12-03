@@ -2,15 +2,18 @@
 """Measure native frames between acknowledged CP boundaries from the same run."""
 
 import argparse
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import csv
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 import sys
 
 SECOND = 1_000_000
 ROLLING_US = 10 * SECOND
+STARTUP_GAP_US = 100_000
+STARTUP_SEARCH_US = 2_500_000
 APPLIED = re.compile(r"Live: seq (\d+|-) applied\b")
 MARKER = re.compile(
     r"Live: seq (\d+|-) applied at CP flip (\d+) "
@@ -94,11 +97,7 @@ def worst_10s_fps(times, start, end, first, past_last):
     return lowest / 10
 
 
-def measure(times, intervals, start, end):
-    if end <= start:
-        raise ValueError("end marker must follow start marker")
-    if start < times[0] - intervals[0] or end > times[-1]:
-        raise ValueError("frame capture does not cover both markers")
+def window_indices(times, intervals, start, end):
     first = bisect_right(times, start)
     past_last = bisect_right(times, end)
     # Exclude an interval that began before the start marker from percentiles.
@@ -107,6 +106,15 @@ def measure(times, intervals, start, end):
     if first < past_last:
         preceding = times[first - 1] if first else times[0] - intervals[0]
         sample_first += preceding < start
+    return first, past_last, sample_first
+
+
+def measure(times, intervals, start, end):
+    if end <= start:
+        raise ValueError("end marker must follow start marker")
+    if start < times[0] - intervals[0] or end > times[-1]:
+        raise ValueError("frame capture does not cover both markers")
+    first, past_last, sample_first = window_indices(times, intervals, start, end)
     sorted_intervals = sorted(intervals[sample_first:past_last])
     count = len(sorted_intervals)
     if not count:
@@ -143,6 +151,58 @@ def select_windows(markers, selected):
     return windows
 
 
+def phase_score(times, intervals, start, end):
+    flips, count, fps, low, p99, worst = measure(times, intervals, start, end)
+    return {
+        "start_us": start, "end_us": end, "native_flips": flips,
+        "frame_intervals": count, "fps": fps, "1pct_low_fps": low,
+        "p99_ms": p99, "worst_10s_fps": worst,
+    }
+
+
+def startup_phases(times, intervals, start, landing):
+    official = phase_score(times, intervals, start.time, landing.time)
+    limit = min(landing.time, start.time + STARTUP_SEARCH_US)
+    # Use measured bounding flips. The first CSV row has no recorded predecessor.
+    first = max(1, bisect_left(times, start.time))
+    past_last = bisect_right(times, limit)
+    eligible = (i for i in range(first, past_last) if intervals[i] >= STARTUP_GAP_US)
+    gap_index = max(eligible, key=intervals.__getitem__, default=None)
+    gap = None
+    if gap_index is not None:
+        gap = {"start_us": times[gap_index - 1], "end_us": times[gap_index],
+               "interval_us": intervals[gap_index]}
+    inclusive_start = min(start.time, gap["start_us"]) if gap else start.time
+    resumed_start = max(start.time, gap["end_us"]) if gap else start.time
+
+    def resumed_window(begin, end):
+        if end <= begin:
+            return None
+        _, past_last, sample_first = window_indices(times, intervals, begin, end)
+        if sample_first == past_last:
+            return None
+        return phase_score(times, intervals, begin, end)
+
+    return {
+        "start_seq": start.seq,
+        "landing_seq": landing.seq,
+        "startup_gap_min_us": STARTUP_GAP_US,
+        "startup_gap_search_us": STARTUP_SEARCH_US,
+        "startup_gap": gap,
+        "official": official,
+        "inclusive_through_landing": phase_score(times, intervals, inclusive_start, landing.time),
+        "resumed_through_landing": resumed_window(resumed_start, landing.time),
+        "resumed_first_10s": (
+            resumed_window(resumed_start, resumed_start + ROLLING_US)
+            if resumed_start + ROLLING_US <= landing.time else None
+        ),
+        "last_10s_through_landing": (
+            resumed_window(landing.time - ROLLING_US, landing.time)
+            if landing.time - ROLLING_US >= resumed_start else None
+        ),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -155,14 +215,23 @@ def main():
     )
     parser.add_argument("frames", type=Path, help="KYTY_FRAME_TIMES_LOG CSV, with or without header")
     parser.add_argument("log", type=Path, help="same run's host log with KYTY_LIVE_FILE acknowledgements")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--window", action="append", type=window_spec, metavar="START_SEQ:END_SEQ",
         help="report just this sequence pair, repeat for each measured segment",
+    )
+    modes.add_argument(
+        "--startup-phases", type=window_spec, metavar="START_SEQ:LANDING_SEQ",
+        help="emit JSON startup-pause sensitivity for this measured start and landing pair",
     )
     args = parser.parse_args()
     try:
         times, intervals = read_frames(args.frames)
         markers = read_markers(args.log)
+        if args.startup_phases:
+            (start, landing), = select_windows(markers, [args.startup_phases])
+            print(json.dumps(startup_phases(times, intervals, start, landing), indent=2))
+            return 0
         windows = select_windows(markers, args.window)
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(2, f"{error}\n")
