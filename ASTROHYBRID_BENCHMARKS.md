@@ -197,17 +197,18 @@ The cache shortened the startup frame by 96 and 105 ms. Recovery-to-landing thro
 
 #### Opening ship and regional checks with Kyty 0102
 
-The opening ship reached the saucer in all three boots using the same tuned 0102 DLL, seven-directory archive, save and restored pipeline cache. The first run used the ordinary benchmark harness. The second and third also used a low-rate host observer. Each scored minute passed the external compilation check.
+The opening ship reached the saucer in four boots using the same tuned 0102 DLL, seven-directory archive, save and restored pipeline cache. The first run used the ordinary benchmark harness. The second and third also used a low-rate host observer. The fourth added per-device storage counters. Each scored minute passed the external compilation check.
 
 | Boot order | Alias cache | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | Longest complete frame (ms) |
 | --- | --- | ---: | ---: | ---: | ---: |
 | First | On | 57.74 | 48.0 | 16.89 | 1,750.00 |
 | Second | Off | 58.68 | 52.4 | 16.88 | 916.83 |
 | Third | On | 59.91 | 59.5 | 16.88 | 49.84 |
+| Fourth | On | 59.92 | 59.7 | 16.86 | 50.03 |
 
-The 1.75 s interruption began 23.27 s into the scored minute. By shutdown the renderer reported 2,594 skipped draws and 2,668 ms of cumulative pipeline-worker time on that boot. Both subsequent boots reported zero skipped draws and 56–60 ms of cumulative pipeline-worker time. The cache-off boot still had interruptions of 917 ms at 21.74 s and 317 ms at 26.96 s. Including the entire startup frame changes the second boot's mean to 58.51 FPS. The first and third means are unchanged. The cause of the intermittent stalls remains open.
+The 1.75 s interruption began 23.27 s into the scored minute. By shutdown the renderer reported 2,594 skipped draws and 2,668 ms of cumulative pipeline-worker time on that boot. The second and third boots reported zero skipped draws and 56–60 ms of cumulative pipeline-worker time. The cache-off boot still had interruptions of 917 ms at 21.74 s and 317 ms at 26.96 s. Including the whole startup frame gives 58.51 FPS on the second boot and 59.77 FPS on the fourth, with ten-second floors of 52.4 and 58.8 respectively. The first and third means are unchanged. The cause of the intermittent stalls remains open.
 
-The following six routes used the same tuned 0102 renderer with the backing cache enabled. Each passed the external compilation check and reached its documented gameplay endpoint.
+The following seven routes used the same tuned 0102 renderer with the backing cache enabled. Each passed the external compilation check and reached its documented gameplay endpoint.
 
 | Measured route | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | Longest complete frame (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -217,8 +218,11 @@ The following six routes used the same tuned 0102 renderer with the backing cach
 | Turtles in Trash, first offshore shell to the right-hand rock and football | 59.95 | 59.8 | 17.03 | 33.24 |
 | Sky Garden underwater, from the coral to the sandy lane beside the fish school | 60.02 | 59.9 | 17.12 | 17.85 |
 | Mighty Chewy, first main-arena wave, ending with Astro airborne beside a live minion | 60.00 | 59.9 | 16.78 | 16.87 |
+| Trapped in Time, blue checkpoint through a grounded landing on the topmost rotating board | 60.00 | 59.9 | 17.18 | 17.42 |
 
-The first Chewy attempt reached the arena during a dust-covered slam and failed the visual start check. The repeat began with the purple floor visible and Chewy's fist raised. An attempt on Trapped in Time reached the blue checkpoint, then finished on a transition screen. We excluded that attempt from the top-board results.
+The first Chewy attempt reached the arena during a dust-covered slam and failed the visual start check. The repeat began with the purple floor visible and Chewy's fist raised. The first Trapped in Time attempt reached the blue checkpoint but ended on a transition screen and was excluded. The scored repeat started the same input sequence when the descending board matched the angle of the earlier successful replay. Both the end capture and a second capture 0.30 s later showed Astro grounded on the left of the spike strip.
+
+Az-Tech Trail was also scouted from normal entry. The ship flew in over the level and Astro landed on the leafy pad in front of the carved yellow doorway. Three jump inputs produced visible takeoffs and landings. This establishes a controllable start for a future timed route.
 
 ### Vulkan driver-cache saves
 
