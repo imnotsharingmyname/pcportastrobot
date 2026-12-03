@@ -1,6 +1,6 @@
 # Native FPS by level
 
-December 3, 2026. **All eleven measured routes have a qualifying result under their accepted targets.** Eight gameplay sections reached at least 58 native FPS on average and 57 FPS in every complete ten-second window. For the Sky Garden fly-in, Az-Tech Trail opening and opening ship, the accepted threshold is 55 native FPS on average over the full route, including the opening frame.
+December 3, 2026. **All eleven routes in the initial suite have a qualifying result under their accepted targets.** Eight gameplay sections reached at least 58 native FPS on average and 57 FPS in every complete ten-second window. For the Sky Garden fly-in, Az-Tech Trail opening and opening ship, the accepted threshold is 55 native FPS on average over the full route, including the opening frame. The catalogue tables below also carry results from the ongoing single-level runs on tuned 0102.
 
 | Route with a 55 FPS average target | Native mean on the same retrained five-PR integration | Slowest 10 seconds |
 | --- | ---: | ---: |
@@ -8,7 +8,7 @@ December 3, 2026. **All eleven measured routes have a qualifying result under th
 | Az-Tech Trail, entry through the first jump and landing | 58.07 | 55.9 |
 | Opening ship, first minute through the saucer | 59.60 | 58.7 |
 
-Sky Garden’s standalone 0102 reference runs averaged 54.72 and 54.99 FPS. Its qualifying configuration uses the five separately credited renderer changes and the supplemental compiler profile. Across four standalone opening-ship boots, the longest frames ranged from 50 ms to 1.75 s. The scored routes cover eight distinct game destinations plus the prologue. Construction Derby’s scout confirmed a controllable landing and two jumps. Its FPS cells remain `---` until there is a scored route. [Build instructions for the tested integration](../Source/kyty-pgo/README.md#supplemental-profile-for-the-five-pr-renderer)
+Sky Garden’s standalone 0102 reference runs averaged 54.72 and 54.99 FPS. Its qualifying configuration uses the five separately credited renderer changes and the supplemental compiler profile. Across four standalone opening-ship boots, the longest frames ranged from 50 ms to 1.75 s. [Build instructions for the tested integration](../Source/kyty-pgo/README.md#supplemental-profile-for-the-five-pr-renderer)
 
 **Read each cell as mean native FPS (slowest complete 10 seconds).** A range gives the observed spread across runs. Original gives the two-run mean and the lower rolling floor for the pre-PR control built on v1.2.33. Current PR gives the published reference-route results for tuned 0102 with the guest backing cache enabled. All use an i9-14900K, RTX 5080, Proton, a 60 FPS cap, DLSS Quality, and frame generation off. The launcher requested 4K fullscreen. The current configuration also uses early NGX initialization and the seven-directory asset archive. The later column identifies separate opt-in configurations. A cell containing `---` means there is no scored result for that route and configuration.
 
@@ -34,7 +34,7 @@ The retrained integration includes five separately credited renderer PRs. In its
 
 ## All catalogued levels and sections
 
-The installed catalogue has 80 base-game destinations or sections and 16 add-on courses. The opening ship is listed above and in the additional-scenes group below. Mini levels, void gateways, and distinct finale scene files each have their own row. Sky Garden’s three measurements have separate rows so its underwater score cannot obscure its fly-in. The shared finale file also hosts the Credits Clash save entry.
+The installed catalogue has 80 base-game destinations or sections and 16 add-on courses. The opening ship is listed above and in the additional-scenes group below. Mini levels, void gateways, and distinct finale scene files each have their own row. Sky Garden’s three measurements have separate rows so its underwater score cannot obscure its fly-in. The shared finale file also hosts the Credits Clash save entry. Each new row identifies the measured segment on the current PR renderer.
 
 ### Crash Site and unlocks
 
@@ -52,7 +52,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Sky Garden — Underwater coral to fish school | --- | 60.02 (59.9) |
 | Creamy Canyon — Snowy trench to sprinkle-platform checkpoint | --- | 60.00 (59.9) |
 | Az-Tech Trail — Normal entry through first jump and landing | --- | 57.95–58.02 (55.8–56.0) |
-| Construction Derby | --- | --- |
+| Construction Derby — Normal entry through two opening-pad jumps | --- | 58.19 (54.2) |
 | Crumble Rumble 1 | --- | --- |
 | Retro Rampage 1 | --- | --- |
 | Rolling Star Sola | --- | --- |
