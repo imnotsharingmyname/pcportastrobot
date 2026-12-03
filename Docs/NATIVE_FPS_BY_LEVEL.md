@@ -83,7 +83,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | --- | ---: | ---: |
 | Slo-Mo Casino — Normal entry to the gold platform outside the casino | --- | 59.50 (58.3) |
 | Bathhouse Battle — Normal entry to the steaming pond beside the rubber duck | --- | 54.72 (51.5) |
-| Free Big Brother! | --- | --- |
+| Free Big Brother! — Normal entry to the rain-soaked path facing the chained robot | --- | 58.59 (55.0) |
 | Trapped in Time — Blue checkpoint to topmost rotating board | --- | 60.00 (59.9) |
 | Crumble Rumble 3 | --- | --- |
 | Retro Rampage 3 | --- | --- |
@@ -100,8 +100,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| Hieroglitch Pyramid | --- | --- |
-| Balloon Breeze | --- | --- |
+| Hieroglitch Pyramid — Normal entry to the sandy approach below the first terraces | --- | 59.02 (56.5) |
+| Balloon Breeze — Normal entry to the garden path beneath the giant flowerpots | --- | 58.69 (56.3) |
 | Bubbling Under | --- | --- |
 | Spooky Time | --- | --- |
 | Crumble Rumble 4 | --- | --- |
