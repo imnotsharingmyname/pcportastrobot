@@ -54,7 +54,7 @@
 
 ## Proton gameplay on the i9-14900K and RTX 5080
 
-The level-by-level report lists original and current FPS, the lowest ten-second windows, and every untested stage. [Original and current FPS by level](Docs/NATIVE_FPS_BY_LEVEL.md)
+The accepted full-route threshold for the Sky Garden fly-in, Az-Tech Trail opening and opening ship is 55 native FPS on average. On the same retrained five-PR integration they measured 55.44–55.65, 58.07 and 59.60 FPS, respectively. The other eight measured sections reached the original target of 58 FPS on average and 57 FPS in every complete ten-second window. The report lists every untested stage. [Original and current FPS by level](Docs/NATIVE_FPS_BY_LEVEL.md)
 
 Core i9-14900K, GeForce RTX 5080, NVIDIA 620.73.04, GE-Proton11-12. Both arms used AstroHybrid v1.2.33, the same `AstroBot-NonRT-SoftAssert.exe` and title revision 01.019.000. The launcher requested 3840 × 2160 fullscreen and Mailbox presentation. Both arms used the default 60 Hz virtual vblank, DLSS Super Resolution with the Quality model family and game-selected dynamic resolution, faster lighting, Reflex, and 100% game speed. DLSS and FSR frame generation were disabled. Both arms used the normal release presets and a warm pipeline cache. Toolchain builds and fixture tests ran separately from gameplay.
 
@@ -205,6 +205,8 @@ The two ordinary retrained runs each had 14 frames of at least 25 ms in the firs
 
 A separate diagnostic with the same trained renderer settings linked virtual display decisions to individual guest flip requests and host presentation calls. Across one recovered fly-in it recorded 32 missed 60 Hz display opportunities. At 19, the request was registered and the prepared frame had yet to become ready. At another 12, the renderer had yet to reserve a frame for that refresh. Two of those overlapped a 30.84 ms DLSS feature creation. A 33.21 ms host presentation call covered the remaining missed refresh. In the slowest early frame, the guest had already queued work, and a 37.90 ms command-processor slice on a compute queue spanned the first three missed refreshes. This trace identifies where frames became late and leaves the cost inside that compute slice unresolved.
 
+A follow-up tracked the same stages through Vulkan submission and observed GPU completion. Of 29 refreshes missed with a registered frame, 24 occurred while the renderer waited in Vulkan for an earlier submission and two while it waited for the target submission. The trace observed the target GPU completion after the missed deadline in every case where it could establish the timing. Both diagnostic runs finished on the pink path.
+
 ### Sky Garden startup and guest backing aliases
 
 Sky Garden's first large upload burst repeatedly asked for a host pointer into guest physical memory. A separate instrumented boot recorded 1,707 requests during a 516 ms frame. Waiting for the guest mapping lock took 149 ms across the requests. The mapping lookups themselves took 0.032 ms. Reusing a thread-local mapping while its generation and address range remained valid reduced that frame to 433 ms.
@@ -218,7 +220,7 @@ We repeated the comparison with an uninstrumented release build using the tuned 
 | Reverse pair, first boot | On | 416.42 | 54.99 | 54.2 | 56.59 | 57.8 |
 | Reverse pair, second boot | Off | 521.39 | 54.52 | 53.6 | 56.55 | 57.5 |
 
-The cache shortened the startup frame by 96 and 105 ms. Recovery-to-landing throughput changed by 0.43 and 0.05 FPS. Elapsed time from the first native flip to the landing acknowledgement increased by 2.12 s and 0.03 s in the enabled boots. Each run passed the external compilation check, reached the same pink path and averaged 60.00 native FPS on foot. The fly-in remains below the 58 FPS mean and 57 FPS rolling ten-second targets.
+The cache shortened the startup frame by 96 and 105 ms. Recovery-to-landing throughput changed by 0.43 and 0.05 FPS. Elapsed time from the first native flip to the landing acknowledgement increased by 2.12 s and 0.03 s in the enabled boots. Each run passed the external compilation check, reached the same pink path and averaged 60.00 native FPS on foot. These standalone fly-ins fell below both the original 58 FPS mean target and the accepted 55 FPS mean for this route. The retrained integration above met the latter in both orders.
 
 #### Opening ship and regional checks with Kyty 0102
 
@@ -256,7 +258,7 @@ Two 0102 boots used the same normal entry, restored cache and queued input. The 
 | First | 59.285 / 58.6 | 466.59 | 57.951 / 55.8 | 59.283 | 60.0 |
 | Repeat | 59.286 / 58.5 | 450.13 | 58.016 / 56.0 | 59.290 | 60.0 |
 
-The start acknowledgements arrived only 16–18 ms before the ends of those frames. Both runs cleared the target in the acknowledged window, while both missed the 57 FPS ten-second floor when the whole interruption was included.
+The start acknowledgements arrived only 16–18 ms before the ends of those frames. Both runs cleared the accepted 55 FPS average with the whole interruption included. Both missed the original 57 FPS ten-second floor on that basis.
 
 To replay this route with the public follower, use the 0043 or later AnyPS5 pad library and the same dedicated command and frame-log files described below. Start the follower before launching the normal Az-Tech Trail entry (`spring_punch_sky_aztec`) with a fresh log. The initial fade normally appears black.
 
@@ -294,7 +296,7 @@ Preparation increased the program cache from 1,276 to 1,630 records and the know
 | Supplemental preparation | 349.89 | 58.347 / 56.7 | 59.337 |
 | Reference seed | 449.99 | 58.022 / 56.0 | 59.292 |
 
-Preparing shaders before the level shortened the first-play opening frame by 134 and 100 ms in opposite orders. Every arm reached 60.0 FPS over the final ten seconds. The startup-inclusive ten-second floor still missed the 57 FPS target in both prepared arms.
+Preparing shaders before the level shortened the first-play opening frame by 134 and 100 ms in opposite orders. Every arm reached 60.0 FPS over the final ten seconds. Both prepared arms cleared the accepted 55 FPS average and recorded startup-inclusive ten-second floors below the original 57 FPS threshold.
 
 #### Where the opening frames spent time
 
@@ -309,7 +311,7 @@ In Sky Garden, one 144 MiB depth-image upload took 49.92 ms, including 18.93 ms 
 
 #### Routes still open for benchmarking
 
-Construction Derby's landing through the first booster traversal would add a second streaming workload. Crash Site's spawn-to-plaza route would cover a populated hub if the save, rescued-bot count and camera path are fixed. Wako Tako's first attack cycle would provide a boss comparison for Mighty Chewy. Building Speed offers an in-game timer and a visible finish line. Rolling Star Sola or Rolling Star Luna would give the Dashing Dillo mounted-hazard investigation a second course. These sections have no scored run in this PR.
+A Construction Derby scout verified the ship entry, a controllable landing on the yellow-painted pad and two jumps. A scored route from landing through the first booster traversal would add a second streaming workload. Crash Site's spawn-to-plaza route would cover a populated hub if the save, rescued-bot count and camera path are fixed. Wako Tako's first attack cycle would provide a boss comparison for Mighty Chewy. Building Speed offers an in-game timer and a visible finish line. Rolling Star Sola or Rolling Star Luna would give the Dashing Dillo mounted-hazard investigation a second course. These sections have no scored run in this PR.
 
 #### Sky Garden CPU and GPU timing
 

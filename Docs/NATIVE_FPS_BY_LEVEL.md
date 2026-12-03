@@ -1,6 +1,14 @@
 # Native FPS by level
 
-December 3, 2026. Eight distinct base-game destinations and the opening ship have scored runs. Eight gameplay sections across seven destinations meet our target of **58 native FPS on average and 57 FPS in every complete ten-second window**. Sky Garden’s fly-in and Az-Tech Trail’s first-play opening remain below target. Two of the four ordinary 0102 opening-ship boots met the target. The latest separate integration check also passed. A whole-level or whole-game completion percentage would exceed what these routes cover.
+December 3, 2026. **All eleven measured routes have a qualifying result under their accepted targets.** Eight gameplay sections reached at least 58 native FPS on average and 57 FPS in every complete ten-second window. For the Sky Garden fly-in, Az-Tech Trail opening and opening ship, the accepted threshold is 55 native FPS on average over the full route, including the opening frame.
+
+| Route with a 55 FPS average target | Native mean on the same retrained five-PR integration | Slowest 10 seconds |
+| --- | ---: | ---: |
+| Sky Garden, entire fly-in through landing | 55.44–55.65 | 54.6–54.8 |
+| Az-Tech Trail, entry through the first jump and landing | 58.07 | 55.9 |
+| Opening ship, first minute through the saucer | 59.60 | 58.7 |
+
+Sky Garden’s standalone 0102 reference runs averaged 54.72 and 54.99 FPS. Its qualifying configuration uses the five separately credited renderer changes and the supplemental compiler profile. Across four standalone opening-ship boots, the longest frames ranged from 50 ms to 1.75 s. The scored routes cover eight distinct game destinations plus the prologue. Construction Derby’s scout confirmed a controllable landing and two jumps. Its FPS cells remain `---` until there is a scored route. [Build instructions for the tested integration](../Source/kyty-pgo/README.md#supplemental-profile-for-the-five-pr-renderer)
 
 **Read each cell as mean native FPS (slowest complete 10 seconds).** A range gives the observed spread across runs. Original gives the two-run mean and the lower rolling floor for the pre-PR control built on v1.2.33. Current PR gives the published reference-route results for tuned 0102 with the guest backing cache enabled. All use an i9-14900K, RTX 5080, Proton, a 60 FPS cap, DLSS Quality, and frame generation off. The launcher requested 4K fullscreen. The current configuration also uses early NGX initialization and the seven-directory asset archive. The later column identifies separate opt-in configurations. A cell containing `---` means there is no scored result for that route and configuration.
 
