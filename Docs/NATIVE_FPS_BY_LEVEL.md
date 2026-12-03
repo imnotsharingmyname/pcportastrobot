@@ -179,15 +179,15 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
 | Tick-Tock Shock — Normal entry to the red platform with the time-stopping tool equipped | --- | 59.31 (58.5) |
-| Thrust or Bust | --- | --- |
-| Cock-A-Doodle-Doom | --- | --- |
-| Hard to Bear | --- | --- |
-| Armored Hardcore | --- | --- |
-| Twin-Frog Trouble | --- | --- |
-| Suck It Up | --- | --- |
-| Handhold Havoc | --- | --- |
-| High Inflation | --- | --- |
-| Megamix Mastery | --- | --- |
+| Thrust or Bust — Normal entry to the grass path facing the hive wall | --- | 58.09 (53.9) |
+| Cock-A-Doodle-Doom — Normal entry to the path before the spiked gate with the chicken equipped | --- | 58.31 (53.9) |
+| Hard to Bear — Normal entry to the electrified corridor with the cymbal power-up | --- | 59.88 (59.4) |
+| Armored Hardcore — Normal entry to the sandstone pier with the armor equipped | --- | 59.12 (56.8) |
+| Twin-Frog Trouble — Normal entry to the ledge above the pink liquid with spring gloves equipped | --- | 58.99 (56.4) |
+| Suck It Up — Normal entry to the mossy ledge facing the pipe wall | --- | 57.25 (54.4) |
+| Handhold Havoc — Normal entry to the yellow path facing the stone egg | --- | 58.69 (55.2) |
+| High Inflation — Normal entry to the blue pad beneath the moving blocks | --- | 59.05 (56.5) |
+| Megamix Mastery — Normal entry to the dark pad facing the first stepping disks | --- | 59.10 (56.7) |
 
 ## Additional scenes in the installed catalogue
 
