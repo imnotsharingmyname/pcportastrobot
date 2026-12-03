@@ -102,8 +102,8 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 | --- | ---: | ---: |
 | Hieroglitch Pyramid — Normal entry to the sandy approach below the first terraces | --- | 59.02 (56.5) |
 | Balloon Breeze — Normal entry to the garden path beneath the giant flowerpots | --- | 58.69 (56.3) |
-| Bubbling Under | --- | --- |
-| Spooky Time | --- | --- |
+| Bubbling Under — Normal entry to the penguin beach by the wooden ramp | --- | 59.18 (57.0) |
+| Spooky Time — Normal entry to the rainy opening pad facing the cemetery gate | --- | 58.70 (55.2) |
 | Crumble Rumble 4 | --- | --- |
 | Retro Rampage 4 | --- | --- |
 | Lost Square Void | --- | --- |
@@ -118,7 +118,7 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| Djinny Of The Lamp | --- | --- |
+| Djinny Of The Lamp — Normal entry to the sandy plaza below the palace | --- | 56.40 (54.1) |
 | Luna Sola | --- | --- |
 | Frozen Meal | --- | --- |
 | Orbital Blitz | --- | --- |
