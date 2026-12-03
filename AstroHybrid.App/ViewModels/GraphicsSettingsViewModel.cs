@@ -40,7 +40,9 @@ namespace AstroHybrid.App.ViewModels
         // while keeping underlying AppSettings.Size storage indices unchanged for saved configs.
         private static readonly int[] ResolutionDisplayOrder = { 10, 0, 1, 2, 3, 9, 4, 5, 8, 6, 7 };
 
-        public string[] ResolutionLabels => ResolutionDisplayOrder.Select(i => AppSettings.ResolutionPresets[i].Label).ToArray();
+        public string[] ResolutionLabels => ResolutionDisplayOrder.Select(i =>
+            AppSettings.ResolutionPresets[i].Label +
+            (HardwareDetector.ResolutionExceedsDisplay(_mainViewModel.HardwareInfo, i) ? " — exceeds display" : "")).ToArray();
 
         public int ResolutionIndex
         {

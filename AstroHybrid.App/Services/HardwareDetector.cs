@@ -396,6 +396,44 @@ namespace AstroHybrid.App.Services
             return buffer.ToString();
         }
 
+        internal static int RecommendResolution(HardwareInfo pc)
+        {
+            if (pc.ScreenWidth <= 0 || pc.ScreenHeight <= 0)
+                return AppSettings.DefaultResolutionIndex;
+
+            double displayAspect = (double)pc.ScreenWidth / pc.ScreenHeight;
+            int maxAspect = displayAspect >= 3.2 ? 32 : displayAspect >= 2.1 ? 21 : 16;
+            int best = 0; // The smallest preset remains available on a display smaller than 1280x720.
+            var presets = AppSettings.ResolutionPresets;
+            for (int index = 0; index < presets.Length; index++)
+            {
+                var preset = presets[index];
+                if (preset.AspectRatio > maxAspect || ResolutionExceedsDisplay(pc, index))
+                    continue;
+                var current = presets[best];
+                if (preset.AspectRatio > current.AspectRatio ||
+                    (preset.AspectRatio == current.AspectRatio && preset.Width * preset.Height > current.Width * current.Height))
+                    best = index;
+            }
+
+            // 8 GB cards at 4K or 5K have hit ErrorOutOfDeviceMemory (#155, #161, #170).
+            int vramMb = pc.SelectedGpu?.VramMb ?? 0;
+            if (vramMb > 0 && vramMb < 11 * 1024)
+            {
+                if (best == 9) best = 3;
+                if (best == 8) best = 5;
+            }
+
+            return best;
+        }
+
+        internal static bool ResolutionExceedsDisplay(HardwareInfo? pc, int size)
+        {
+            var preset = AppSettings.ResolutionPresets[size];
+            return pc != null && pc.ScreenWidth > 0 && pc.ScreenHeight > 0 &&
+                (preset.Width > pc.ScreenWidth || preset.Height > pc.ScreenHeight);
+        }
+
         internal static int RecommendUpscaler(HardwareInfo pc, int size, bool xessInstalled)
         {
             if (pc.RtxSeries >= 20)
