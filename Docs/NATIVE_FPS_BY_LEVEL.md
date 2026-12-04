@@ -1,6 +1,8 @@
 # Native FPS by level
 
-December 3, 2026. **All eleven routes in the initial suite have a qualifying result under their accepted targets.** Eight gameplay sections reached at least 58 native FPS on average and 57 FPS in every complete ten-second window. For the Sky Garden fly-in, Az-Tech Trail opening and opening ship, the accepted threshold is 55 native FPS on average over the full route, including the opening frame. The catalogue tables below also carry results from the ongoing single-level runs on tuned 0102.
+December 3, 2026. The report has a current-PR FPS measurement for all 96 catalogued base-game and add-on level entries, plus the opening ship. Each of the 88 added entries used a separate, sequential run on tuned 0102. The table names the section measured in each run.
+
+**All eleven routes in the initial suite have a qualifying result under their accepted targets.** Eight gameplay sections reached at least 58 native FPS on average and 57 FPS in every complete ten-second window. For the Sky Garden fly-in, Az-Tech Trail opening and opening ship, the accepted threshold is 55 native FPS on average over the full route, including the opening frame.
 
 | Route with a 55 FPS average target | Native mean on the same retrained five-PR integration | Slowest 10 seconds |
 | --- | ---: | ---: |
@@ -34,7 +36,7 @@ The retrained integration includes five separately credited renderer PRs. In its
 
 ## All catalogued levels and sections
 
-The installed catalogue has 80 base-game destinations or sections and 16 add-on courses. The opening ship is listed above and in the additional-scenes group below. Mini levels, void gateways, and distinct finale scene files each have their own row. Sky Garden’s three measurements have separate rows so its underwater score cannot obscure its fly-in. The shared finale file also hosts the Credits Clash save entry. Each new row identifies the measured segment on the current PR renderer.
+The installed catalogue has 80 base-game destinations or sections and 16 add-on courses. The opening ship is listed above and in the additional-scenes group below. Mini levels and void gateways each have their own row. Sky Garden has three rows for its fly-in, on-foot route and underwater section. The game runs three distinct finale phases through the same `final_stage` runtime marker. We verified its `final_shooting`, `boss_final` and `credit` stock save entries by their sublevel transitions and endpoint captures.
 
 ### Crash Site and unlocks
 
@@ -154,9 +156,9 @@ The installed catalogue has 80 base-game destinations or sections and 16 add-on 
 
 | Level or scene | Original FPS | Current PR FPS |
 | --- | ---: | ---: |
-| PlaySquadron Go! | --- | --- |
-| Final Stage / shared finale file | --- | --- |
-| Space Bully Nebulax | --- | --- |
+| PlaySquadron Go! — Shooting tutorial from ship entry to the four practice targets | --- | 59.67 (59.1) |
+| Final Stage / shared finale file — Credits Clash replay entry to the path between the cheering bots | --- | 59.71 (59.0) |
+| Space Bully Nebulax — Boss replay entry across the white deck to the saucer | --- | 59.92 (59.5) |
 
 ### Stellar Speedway
 
