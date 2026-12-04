@@ -1,5 +1,5 @@
-// The game code the detour cheats rely on and the decisions their handlers make. Everything here is
-// PPSA21567 01.019.000 (PE image base 0x3f0000); a check that fails withdraws only its own cheat.
+// The game code the detour cheats rely on, the profile of each supported build and the decisions the
+// handlers make. RVAs are from the image base 0x3f0000; a check that fails withdraws only its own cheat.
 #pragma once
 
 #include "hybrid/cheats/astro_cheats.h"
@@ -72,12 +72,19 @@ inline constexpr int32_t kSecondJumpHover = 1;
 // plus coin radius) at [rbp-0x40] when it compares them with the hero position in xmm0.
 inline constexpr uintptr_t kCoinPositionFrame = 0x60;
 inline constexpr uintptr_t kCoinReachFrame = 0x40;
-inline constexpr uintptr_t kCoinGetPositionSlot = 0x108;
-inline constexpr uintptr_t kCoinSetPositionSlot = 0x110;
-inline constexpr uintptr_t kCoinCheckPlayerGotSlot = 0x298;
-inline constexpr uint32_t kCoinGetPositionRva = 0x0033ccd0u;
-inline constexpr uint32_t kCoinSetPositionRva = 0x0033ccf0u;
-inline constexpr uint32_t kCoinCheckPlayerGotRva = 0x05d0e080u;
+
+// PriCoin's methods and their vtable slots: a coin is recognised by all three.
+struct CoinLayout {
+    uint32_t get_position_rva;
+    uint32_t set_position_rva;
+    uint32_t check_player_got_rva;
+    uint32_t get_position_slot;
+    uint32_t set_position_slot;
+    uint32_t check_player_got_slot;
+};
+
+inline constexpr CoinLayout kCoin21567{0x0033ccd0u, 0x0033ccf0u, 0x05d0e080u, 0x108, 0x110, 0x298};
+inline constexpr CoinLayout kCoin21564{0x0033c770u, 0x0033c790u, 0x05d35e30u, 0x100, 0x108, 0x288};
 
 // The velocity the hero's collision step was given sits at [rbp-0x140] until its resolver calls return.
 inline constexpr uintptr_t kHeroCollisionRequested = 0x140;
@@ -156,9 +163,66 @@ inline constexpr HookCheck kHookChecks[] = {
     {HookFeature::NoClip, {"Hero collision resolve", 0x060f8c94u, kHeroCollisionResolve, 0}},
     {HookFeature::CoinMagnet, {"Coin position store", 0x05d0e0d5u, kCoinPositionStore, 0}},
     {HookFeature::CoinMagnet, {"Coin reach test", 0x05d0e1ecu, kCoinReachTest, 0}},
-    {HookFeature::CoinMagnet, {"Coin SetPosition", kCoinSetPositionRva, kCoinSetPosition, 0}},
-    {HookFeature::CoinMagnet, {"Coin GetPosition", kCoinGetPositionRva, kCoinGetPosition, 0}},
+    {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21567.set_position_rva, kCoinSetPosition, 0}},
+    {HookFeature::CoinMagnet, {"Coin GetPosition", kCoin21567.get_position_rva, kCoinGetPosition, 0}},
 };
+
+inline constexpr uint32_t kDoubleJumpRva21564 = 0x0ebe0580u;
+inline constexpr uint8_t kVelocityYGetter21564[] = {0x48, 0x8b, 0x05, 0x36, 0x9f, 0x87, 0x0a, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
+inline constexpr uint8_t kHeroVelocityRead21564[] = {
+    0xc5, 0xf8, 0x10, 0x8b, 0x80, 0x0c, 0x00, 0x00, 0xc5, 0xfa, 0x10, 0x93, 0x84, 0x0c, 0x00, 0x00, 0x48, 0x89, 0xdf, 0xc5,
+    0xfa, 0x11, 0x85, 0x2c, 0xff, 0xff, 0xff, 0xc5, 0xf8, 0x11, 0x8d, 0x30, 0xff, 0xff, 0xff, 0xc5, 0xfa, 0x11, 0x95, 0x00,
+    0xff, 0xff, 0xff};
+inline constexpr uint8_t kHeroVelocityPointer21564[] = {
+    0x48, 0x8d, 0x83, 0x80, 0x0c, 0x00, 0x00, 0x48, 0x89, 0x85, 0x10, 0xff, 0xff, 0xff};
+inline constexpr uint8_t kHeroCollisionSetup21564[] = {
+    0xc4, 0xc1, 0x78, 0x10, 0x06, 0x49, 0x89, 0xdc, 0x48, 0x8b, 0x9d, 0xb8, 0xfe, 0xff, 0xff, 0x4c, 0x89, 0xf1, 0x4d, 0x89,
+    0xf7, 0x4c, 0x8b, 0xb5, 0xb0, 0xfe, 0xff, 0xff, 0x48, 0x8d, 0xb5, 0xd0, 0xfe, 0xff, 0xff, 0x4c, 0x89, 0xef, 0x48, 0x89,
+    0xda, 0x4d, 0x89, 0xf0, 0xc5, 0xf8, 0x29, 0x85, 0xc0, 0xfe, 0xff, 0xff, 0xe8, 0x54, 0x3f, 0xec, 0xfc, 0x4c, 0x89, 0xef,
+    0x48, 0x8d, 0xb5, 0xd0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0xda, 0x4c, 0x89, 0xf9, 0x4d, 0x89, 0xf0, 0xe8, 0x3c, 0x3f, 0xec,
+    0xfc};
+inline constexpr uint8_t kHeroCollisionResolve21564[] = {
+    0x4c, 0x89, 0xef, 0x48, 0x8d, 0xb5, 0xd0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0xda, 0x4c, 0x89, 0xf9, 0x4d, 0x89, 0xf0, 0xe8,
+    0x24, 0x3f, 0xec, 0xfc, 0xc4, 0xc1, 0x78, 0x10, 0x07, 0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff, 0xc4, 0xc1, 0x78,
+    0x11, 0x84, 0x24, 0x50, 0x17, 0x00, 0x00, 0xc5, 0xf8, 0x57, 0xc0, 0xc4, 0xc1, 0x78, 0x11, 0x84, 0x24, 0x30, 0x17, 0x00,
+    0x00, 0x45, 0x0f, 0xb6, 0xb4, 0x24, 0xa4, 0x16, 0x00, 0x00};
+inline constexpr uint8_t kCoinPositionStore21564[] = {
+    0x48, 0x8b, 0x03, 0x48, 0x89, 0xdf, 0xff, 0x90, 0x00, 0x01, 0x00, 0x00, 0x48, 0x89, 0xd9, 0xc5, 0xf8, 0x29, 0x45, 0xa0};
+inline constexpr uint8_t kCoinReachTest21564[] = {
+    0xc5, 0xfa, 0x58, 0x45, 0xc0, 0x49, 0x8b, 0x7f, 0x08, 0x48, 0x8b, 0x07, 0xc5, 0xfa, 0x59, 0xc0, 0xc5, 0xfa, 0x11, 0x45,
+    0xc0, 0xff, 0x90, 0x98, 0x02, 0x00, 0x00, 0xc5, 0xf8, 0x5c, 0x45, 0xa0, 0xc5, 0xfa, 0x10, 0x55, 0xc0, 0x45, 0x31, 0xf6,
+    0xc5, 0xf8, 0x59, 0xc0, 0xc5, 0xfa, 0x16, 0xc8, 0xc5, 0xfa, 0x58, 0xc9, 0xc5, 0xf9, 0xc6, 0xc0, 0x01, 0xc5, 0xfa, 0x58,
+    0xc1, 0xc5, 0xf8, 0x2e, 0xd0, 0x0f, 0x86, 0x3c, 0xff, 0xff, 0xff};
+inline constexpr uint8_t kCoinSetPosition21564[] = {
+    0xc6, 0x87, 0x32, 0x03, 0x00, 0x00, 0x00, 0xc5, 0xf8, 0x10, 0x06, 0x80, 0xbf, 0x2f, 0x03, 0x00, 0x00, 0x00, 0x75, 0x23,
+    0xc5, 0xf8, 0xc2, 0x8f, 0x70, 0x01, 0x00, 0x00, 0x00, 0xc5, 0xfa, 0x16, 0xd1, 0xc5, 0xf1, 0xc6, 0xd9, 0x03, 0xc5, 0xe8,
+    0x54, 0xd3, 0xc5, 0xe8, 0x54, 0xc9, 0xc5, 0xf9, 0x7e, 0xc8, 0xa8, 0x01, 0x74, 0x01, 0xc3, 0xc5, 0xf8, 0x11, 0x87, 0x70,
+    0x01, 0x00, 0x00, 0xc6, 0x87, 0x2f, 0x03, 0x00, 0x00, 0x01, 0x31, 0xf6, 0x31, 0xd2, 0xe9, 0xf1, 0x4c, 0xff, 0xff};
+inline constexpr uint8_t kCoinGetPosition21564[] = {
+    0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x07, 0xff, 0x90, 0xf0, 0x00, 0x00, 0x00, 0xc5, 0xf8, 0x10, 0x40, 0x30, 0x5d, 0xc3};
+
+inline constexpr HookCheck kHookChecks21564[] = {
+    {HookFeature::AirJumps, {"Air-jump press gate", 0x06171c43u, kAirJumpGate, 0}},
+    {HookFeature::AirJumps, {"Second jump dispatcher hero", 0x06171bbeu, kDispatcherHero, 0}},
+    {HookFeature::AirJumps, {"Second jump type call", 0x06171ca1u, kSecondJumpTypeCall, 0}},
+    {HookFeature::AirJumps, {"Hover held flag", 0x061d75fau, kHoverHeldCheck, 0}},
+    {HookFeature::AirJumpHeight, {"DoubleJump global store", 0x02146e50u, kStoreR14, kDoubleJumpRva21564}},
+    {HookFeature::AirJumpHeight, {"DoubleJump.VelocityY float node", 0x02146df7u, kFloatNodeKind, 0}},
+    {HookFeature::AirJumpHeight, {"DoubleJump.VelocityY member", 0x02146e23u, kStoreMemberR15At50, 0}},
+    {HookFeature::AirJumpHeight, {"DoubleJump.VelocityY getter", 0x04366643u, kVelocityYGetter21564, 0}},
+    {HookFeature::NoClip, {"Hero velocity read", 0x06126a5du, kHeroVelocityRead21564, 0}},
+    {HookFeature::NoClip, {"Hero collision call", 0x061272bbu, kHeroCollisionCall, 0}},
+    {HookFeature::NoClip, {"Hero velocity pointer", 0x061273dfu, kHeroVelocityPointer21564, 0}},
+    {HookFeature::NoClip, {"Hero velocity write-back", 0x0612795bu, kHeroVelocityWriteBack, 0}},
+    {HookFeature::NoClip, {"Hero collision arguments", 0x06127d2bu, kHeroCollisionArguments, 0}},
+    {HookFeature::NoClip, {"Hero collision setup", 0x061284b3u, kHeroCollisionSetup21564, 0}},
+    {HookFeature::NoClip, {"Hero collision resolve", 0x06128504u, kHeroCollisionResolve21564, 0}},
+    {HookFeature::CoinMagnet, {"Coin position store", 0x05d35e85u, kCoinPositionStore21564, 0}},
+    {HookFeature::CoinMagnet, {"Coin reach test", 0x05d35f9cu, kCoinReachTest21564, 0}},
+    {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21564.set_position_rva, kCoinSetPosition21564, 0}},
+    {HookFeature::CoinMagnet, {"Coin GetPosition", kCoin21564.get_position_rva, kCoinGetPosition21564, 0}},
+};
+static_assert(std::size(kHookChecks21564) == std::size(kHookChecks));
 
 enum class HookId : uint8_t { AirJumpGate, AirJumpType, NoClipCollision, CoinMagnet };
 inline constexpr size_t kHookCount = 4;
@@ -178,12 +242,46 @@ inline constexpr HookSite kHookSites[] = {
 };
 static_assert(std::size(kHookSites) == kHookCount);
 
-constexpr const HookSite& Site(HookId id) {
-    return kHookSites[static_cast<size_t>(id)];
+inline constexpr HookSite kHookSites21564[] = {
+    {"air-jump gate", HookFeature::AirJumps, {0x06171c43u, 8, -1, 0, {0x41, 0x80, 0xbf, 0x3d, 0x07, 0x00, 0x00, 0x00}}},
+    {"air-jump type", HookFeature::AirJumps, {0x06171ca1u, 5, -1, 1, {0xe8, 0x7a, 0x03, 0x00, 0x00}}},
+    {"no-clip collision", HookFeature::NoClip, {0x06128521u, 8, -1, 0, {0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff}}},
+    {"coin magnet", HookFeature::CoinMagnet, {0x05d35fb7u, 5, -1, 0, {0xc5, 0xf8, 0x5c, 0x45, 0xa0}}},
+};
+static_assert(std::size(kHookSites21564) == kHookCount);
+
+// Everything the runtime needs to know about one build; the cheat logic is shared.
+struct BuildProfile {
+    std::string_view title;
+    std::string_view version_prefix;
+    std::span<const ImageBytes> image_checks;
+    BuildGlobals globals;
+    uint32_t double_jump;
+    std::span<const HookCheck> hook_checks;
+    std::span<const HookSite> sites;
+    CoinLayout coin;
+};
+
+inline constexpr BuildProfile kProfiles[] = {
+    {"PPSA21567", "01.019", kImageChecks, kGlobals21567, kDoubleJumpRva, kHookChecks, kHookSites, kCoin21567},
+    {"PPSA21564", "01.007", kImageChecks21564, kGlobals21564, kDoubleJumpRva21564, kHookChecks21564, kHookSites21564,
+     kCoin21564},
+};
+
+constexpr const BuildProfile* ProfileFor(std::string_view title, std::string_view version) {
+    for (const BuildProfile& profile : kProfiles) {
+        if (title != profile.title || version.size() < profile.version_prefix.size()) continue;
+        if (version.substr(0, profile.version_prefix.size()) == profile.version_prefix) return &profile;
+    }
+    return nullptr;
 }
 
-constexpr bool SiteInsideCheck(const HookSite& hook) {
-    for (const HookCheck& check : kHookChecks) {
+constexpr const HookSite& Site(const BuildProfile& profile, HookId id) {
+    return profile.sites[static_cast<size_t>(id)];
+}
+
+constexpr bool SiteInsideCheck(const BuildProfile& profile, const HookSite& hook) {
+    for (const HookCheck& check : profile.hook_checks) {
         if (check.feature != hook.feature || hook.site.rva < check.bytes.rva ||
             hook.site.rva + hook.site.length > check.bytes.rva + check.bytes.bytes.size()) {
             continue;
@@ -197,15 +295,37 @@ constexpr bool SiteInsideCheck(const HookSite& hook) {
     return false;
 }
 
-constexpr bool SitesInsideChecks() {
-    for (const HookSite& hook : kHookSites) {
-        if (!SiteInsideCheck(hook) || (hook.site.rva % detour::kAtomicBlock) + hook.site.length > detour::kAtomicBlock) {
+// Every site is inside a verified window of its own feature and one aligned block, the sites keep their
+// order and feature, each table matches the other build's row for row, and every supported build has
+// exactly one profile with every cheat.
+constexpr bool ProfileConsistent(const BuildProfile& profile) {
+    if (profile.sites.size() != kHookCount || profile.image_checks.size() != std::size(kImageChecks) ||
+        profile.hook_checks.size() != std::size(kHookChecks)) {
+        return false;
+    }
+    for (size_t i = 0; i < kHookCount; ++i) {
+        const HookSite& hook = profile.sites[i];
+        if (hook.feature != kHookSites[i].feature || !SiteInsideCheck(profile, hook) ||
+            (hook.site.rva % detour::kAtomicBlock) + hook.site.length > detour::kAtomicBlock) {
             return false;
         }
     }
+    for (size_t i = 0; i < profile.hook_checks.size(); ++i) {
+        if (profile.hook_checks[i].feature != kHookChecks[i].feature) return false;
+    }
     return true;
 }
-static_assert(SitesInsideChecks());
+
+constexpr bool ProfilesMatchBuilds() {
+    for (const BuildProfile& profile : kProfiles) {
+        if (!ProfileConsistent(profile) || SupportedForBuild(profile.title, profile.version_prefix) != kAllCheats) return false;
+    }
+    for (const BuildSupport& build : kBuilds) {
+        if (ProfileFor(build.title, build.version_prefix) == nullptr) return false;
+    }
+    return std::size(kProfiles) == std::size(kBuilds);
+}
+static_assert(ProfilesMatchBuilds());
 
 // Air jumps: a mid-air press is a double jump; holding on after it hands over to the native hover, once
 // per press. The dispatcher passes the gate on every air-state check, so this sees each frame.

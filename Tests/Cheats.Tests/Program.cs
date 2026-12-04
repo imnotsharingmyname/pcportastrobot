@@ -94,15 +94,21 @@ foreach (var id in new[] { CheatId.InfiniteAirJumps, CheatId.NoClip, CheatId.Coi
 uint all = (1u << CheatCatalog.All.Length) - 1u;
 Same(all, CheatCatalog.SupportedMask("PPSA21567", "01.019.000"), "01.019 supports every cheat");
 Check(CheatCatalog.IsSupported(CheatId.NoClip, "PPSA21567", "01.019.000"), "No Clip is offered on 01.019");
-Check(!CheatCatalog.IsSupported(CheatId.NoClip, "PPSA21564", "01.007.000"), "No Clip unavailable on 01.007");
+Check(CheatCatalog.IsSupported(CheatId.NoClip, "PPSA21564", "01.007.000"), "No Clip is offered on 01.007");
 Check(CheatCatalog.IsSupported(CheatId.InfiniteAirJumps, "PPSA21567", "01.019.000") &&
       CheatCatalog.IsSupported(CheatId.CoinMagnet, "PPSA21567", "01.019.000"), "air jumps and coin magnet on 01.019");
-Check(!CheatCatalog.IsSupported(CheatId.CoinMagnet, "PPSA21564", "01.007.000"), "coin magnet unavailable on 01.007");
-Same(0u, CheatCatalog.SupportedMask("PPSA21564", "01.007.000"), "01.007 unavailable");
+Check(CheatCatalog.IsSupported(CheatId.CoinMagnet, "PPSA21564", "01.007.000"), "coin magnet is offered on 01.007");
+Same(all, CheatCatalog.SupportedMask("PPSA21564", "01.007.000"), "01.007 supports every cheat");
+Same(all, CheatCatalog.SupportedMask("ppsa21564", "01.007.000"), "the title ID is matched without case");
 Same(0u, CheatCatalog.SupportedMask("UNKNOWN", "01.019.000"), "unknown title unavailable");
 Same(0u, CheatCatalog.SupportedMask("PPSA21567", "01.007.000"), "wrong version unavailable");
+Same(0u, CheatCatalog.SupportedMask("PPSA21564", "01.019.000"), "a version without its own profile is unavailable");
+Same(0u, CheatCatalog.SupportedMask("PPSA21567", "01.018.000"), "01.018 has no profile");
+Same(0u, CheatCatalog.SupportedMask(null, null), "no build named, nothing claimed");
 Check(CheatCatalog.IsSupported(CheatId.JumpHeight, "PPSA21567", "01.019.000"), "jump supported on 01.019");
-Check(!CheatCatalog.IsSupported(CheatId.JumpHeight, "PPSA21564", "01.007.000"), "jump unavailable on 01.007");
+Check(CheatCatalog.IsSupported(CheatId.JumpHeight, "PPSA21564", "01.007.000"), "jump supported on 01.007");
+Check(CheatCatalog.UnavailableReason("PPSA21567").Contains("PPSA21564 01.007.000"), "a known title on another version names both builds");
+Same("Not available in this build.", CheatCatalog.UnavailableReason("UNKNOWN"), "an unknown title gets the plain reason");
 
 var jsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 var oldFile = JsonSerializer.Deserialize<AstroHybrid.App.Models.AppSettings>("{}", jsonOptions)!;

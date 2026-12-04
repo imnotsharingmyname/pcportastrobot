@@ -231,17 +231,31 @@ namespace AstroHybrid.App.Models
             return index >= 0 && index < choices.Length ? choices[index].Value : OffValue(id);
         }
 
-        // PPSA21567 01.019.000 has verified parameter blocks and the coin counter.
-        // PPSA21564 01.007.000 has not been verified and stays unavailable.
+        // The builds the native runtime has a verified profile for (astro_cheats.h kBuilds); the runtime
+        // still checks the executable itself at launch.
+        private static readonly (string TitleId, string VersionPrefix)[] Builds =
+        {
+            ("PPSA21567", "01.019"),
+            ("PPSA21564", "01.007"),
+        };
+
         public static uint SupportedMask(string? titleId, string? version)
         {
-            if (string.Equals(titleId, "PPSA21567", StringComparison.OrdinalIgnoreCase) &&
-                (version ?? "").StartsWith("01.019", StringComparison.Ordinal))
+            foreach (var (title, prefix) in Builds)
             {
-                return (1u << All.Length) - 1u;
+                if (string.Equals(titleId, title, StringComparison.OrdinalIgnoreCase) &&
+                    (version ?? "").StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    return (1u << All.Length) - 1u;
+                }
             }
             return 0;
         }
+
+        public static string UnavailableReason(string? titleId) =>
+            Builds.Any(b => string.Equals(titleId, b.TitleId, StringComparison.OrdinalIgnoreCase))
+                ? "Not verified for this game version. Cheats support PPSA21567 01.019.000 and PPSA21564 01.007.000."
+                : "Not available in this build.";
 
         public static bool IsSupported(CheatId id, string? titleId, string? version) =>
             (SupportedMask(titleId, version) & (1u << (int)id)) != 0;

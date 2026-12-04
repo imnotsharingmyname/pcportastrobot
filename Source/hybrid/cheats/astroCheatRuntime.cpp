@@ -19,9 +19,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #elif defined(__linux__)
+#include <cerrno>
 #include <dlfcn.h>
 #include <link.h>
+#include <sys/auxv.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #else
 #define ASTRO_CHEATS_UNSUPPORTED_PLATFORM
@@ -41,6 +44,17 @@ constexpr char kPlatform[] = "linux";
 #else
 constexpr char kPlatform[] = "other";
 #endif
+
+constexpr size_t kMaxImageSections = 96;
+
+// The executable's sections (PE) or PT_LOAD segments (ELF), as RVAs from the image base.
+struct ImageLayout {
+    uint32_t size_of_image = 0;
+    size_t count = 0;
+    std::array<cheats::ImageSection, kMaxImageSections> sections{};
+};
+
+std::atomic<uintptr_t> g_image_override{0};
 
 #if defined(_WIN32)
 
@@ -97,20 +111,10 @@ bool MemoryWrite(void*, uintptr_t address, const void* source, size_t size) {
     return true;
 }
 
-std::atomic<uintptr_t> g_image_override{0};
-
 uintptr_t ModuleBase() {
     const uintptr_t forced = g_image_override.load(std::memory_order_relaxed);
     return forced != 0 ? forced : reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
 }
-
-constexpr size_t kMaxImageSections = 96;
-
-struct ImageLayout {
-    uint32_t size_of_image = 0;
-    size_t count = 0;
-    std::array<cheats::ImageSection, kMaxImageSections> sections{};
-};
 
 // nullptr when read; "unreadable" is retried, any other answer is final for this image.
 const char* ReadImageLayout(uintptr_t base, ImageLayout* layout) {
@@ -172,6 +176,7 @@ struct MapRange {
 
 std::mutex g_maps_mutex;
 std::vector<MapRange> g_maps;
+std::atomic<bool> g_vm_read{true};
 
 void RefreshMaps() {
     std::vector<MapRange> maps;
@@ -209,26 +214,44 @@ bool RangeHas(uintptr_t address, size_t size, bool writable) {
     return false;
 }
 
-bool MemoryReadable(void*, uintptr_t address, size_t size) {
-    if (!RangeHas(address, size, false)) {
-        RefreshMaps();
-        return RangeHas(address, size, false);
+bool CachedRange(uintptr_t address, size_t size, bool writable) {
+    if (RangeHas(address, size, writable)) return true;
+    RefreshMaps();
+    return RangeHas(address, size, writable);
+}
+
+// The map cache only says where memory was; process_vm_readv says it is there now, failing with EFAULT
+// instead of faulting on a page that is gone.
+bool ProbeRead(uintptr_t address, void* destination, size_t size) {
+    if (size == 0) return false;
+    if (g_vm_read.load(std::memory_order_relaxed)) {
+        iovec local{destination, size};
+        iovec remote{reinterpret_cast<void*>(address), size};
+        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size)) return true;
+        if (errno != ENOSYS && errno != EPERM) return false;
+        g_vm_read.store(false, std::memory_order_relaxed);
     }
+    if (!CachedRange(address, size, false)) return false;
+    std::memcpy(destination, reinterpret_cast<const void*>(address), size);
     return true;
+}
+
+bool MemoryReadable(void*, uintptr_t address, size_t size) {
+    std::array<uint8_t, 256> scratch;
+    for (size_t done = 0; done < size;) {
+        const size_t chunk = std::min(size - done, scratch.size());
+        if (!ProbeRead(address + done, scratch.data(), chunk)) return false;
+        done += chunk;
+    }
+    return size != 0;
 }
 
 bool MemoryWritable(void*, uintptr_t address, size_t size) {
-    if (!RangeHas(address, size, true)) {
-        RefreshMaps();
-        return RangeHas(address, size, true);
-    }
-    return true;
+    return CachedRange(address, size, true) && MemoryReadable(nullptr, address, size);
 }
 
 bool MemoryRead(void*, uintptr_t address, void* destination, size_t size) {
-    if (!MemoryReadable(nullptr, address, size)) return false;
-    std::memcpy(destination, reinterpret_cast<const void*>(address), size);
-    return true;
+    return ProbeRead(address, destination, size);
 }
 
 bool MemoryWrite(void*, uintptr_t address, const void* source, size_t size) {
@@ -237,30 +260,125 @@ bool MemoryWrite(void*, uintptr_t address, const void* source, size_t size) {
     return true;
 }
 
-#endif
+// Protection changes are rare; dropping the cache once per refresh bounds how stale it can get.
+void ForgetMaps() {
+    std::lock_guard lock(g_maps_mutex);
+    g_maps.clear();
+}
 
-#if !defined(_WIN32)
+// The relinked executable is ET_EXEC without relocations: its guest code segment, the first executable
+// PT_LOAD, is mapped 0x10000 above the image base the RVAs count from, exactly as in the PE.
+constexpr uintptr_t kGuestCodeRva = 0x10000;
 
-struct ImageLayout {
-    uint32_t size_of_image = 0;
+struct ProgramHeaders {
+    const ElfW(Phdr)* table = nullptr;
     size_t count = 0;
-    std::array<cheats::ImageSection, 1> sections{};
+    uintptr_t bias = 0;
 };
 
-// The ELF addresses of the parameter globals are not verified, so no base is ever offered.
+// The main program's headers from the auxiliary vector; in tests, an ELF header at the forced base.
+const char* LoadProgramHeaders(uintptr_t forced, ProgramHeaders* out) {
+    if (forced != 0) {
+        ElfW(Ehdr) header{};
+        if (!MemoryRead(nullptr, forced, &header, sizeof(header))) return "unreadable";
+        if (std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 || header.e_ident[EI_CLASS] != ELFCLASS64 ||
+            header.e_machine != EM_X86_64 || header.e_phentsize != sizeof(ElfW(Phdr))) {
+            return "not an x86-64 ELF image";
+        }
+        out->table = reinterpret_cast<const ElfW(Phdr)*>(forced + header.e_phoff);
+        out->count = header.e_phnum;
+        out->bias = 0;
+    } else {
+        out->table = reinterpret_cast<const ElfW(Phdr)*>(getauxval(AT_PHDR));
+        out->count = getauxval(AT_PHNUM);
+        if (out->table == nullptr || out->count == 0) return "no program headers";
+        bool found = false;
+        for (size_t i = 0; i < out->count && !found; ++i) {
+            if (out->table[i].p_type != PT_PHDR) continue;
+            out->bias = reinterpret_cast<uintptr_t>(out->table) - out->table[i].p_vaddr;
+            found = true;
+        }
+        if (!found) return "no PT_PHDR";
+    }
+    if (out->count == 0 || out->count > kMaxImageSections) return "unexpected segment count";
+    if (!MemoryReadable(nullptr, reinterpret_cast<uintptr_t>(out->table), out->count * sizeof(ElfW(Phdr)))) return "unreadable";
+    return nullptr;
+}
+
+uintptr_t MainImageBase() {
+    ProgramHeaders headers;
+    if (LoadProgramHeaders(0, &headers) != nullptr) return 0;
+    uintptr_t code = 0;
+    for (size_t i = 0; i < headers.count; ++i) {
+        const ElfW(Phdr)& segment = headers.table[i];
+        if (segment.p_type != PT_LOAD || (segment.p_flags & PF_X) == 0) continue;
+        const uintptr_t start = segment.p_vaddr + headers.bias;
+        if (code == 0 || start < code) code = start;
+    }
+    if (code < 2 * kGuestCodeRva || (code & (kGuestCodeRva - 1)) != 0) return 0;
+    return code - kGuestCodeRva;
+}
+
+uintptr_t ModuleBase() {
+    const uintptr_t forced = g_image_override.load(std::memory_order_relaxed);
+    if (forced != 0) return forced;
+    static std::atomic<uintptr_t> main_base{0};
+    uintptr_t base = main_base.load(std::memory_order_relaxed);
+    if (base == 0) {
+        base = MainImageBase();
+        main_base.store(base, std::memory_order_relaxed);
+    }
+    return base;
+}
+
+const char* ReadImageLayout(uintptr_t base, ImageLayout* layout) {
+    const uintptr_t forced = g_image_override.load(std::memory_order_relaxed);
+    ProgramHeaders headers;
+    if (const char* problem = LoadProgramHeaders(forced == base ? forced : 0, &headers)) return problem;
+    uint64_t end = 0;
+    layout->count = 0;
+    for (size_t i = 0; i < headers.count; ++i) {
+        const ElfW(Phdr)& segment = headers.table[i];
+        if (segment.p_type != PT_LOAD || segment.p_memsz == 0) continue;
+        const uint64_t start = segment.p_vaddr + headers.bias;
+        if (start < base || start + segment.p_memsz - base > UINT32_MAX) return "a segment lies outside the image";
+        const uint32_t flags = ((segment.p_flags & PF_X) != 0 ? cheats::kSectionExecute : 0u) |
+                               ((segment.p_flags & PF_R) != 0 ? cheats::kSectionRead : 0u) |
+                               ((segment.p_flags & PF_W) != 0 ? cheats::kSectionWrite : 0u);
+        layout->sections[layout->count++] = {static_cast<uint32_t>(start - base), static_cast<uint32_t>(segment.p_memsz), flags};
+        end = std::max<uint64_t>(end, start + segment.p_memsz - base);
+    }
+    if (layout->count == 0) return "no loadable segment";
+    layout->size_of_image = static_cast<uint32_t>(end);
+    return nullptr;
+}
+
+void ExecutableName(char* out, size_t size) {
+    char path[512] = {};
+    const ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    const char* name = path;
+    for (ssize_t i = 0; i < length; ++i) {
+        if (path[i] == '/') name = path + i + 1;
+    }
+    const char* text = length <= 0 ? "unknown" : name;
+    size_t used = 0;
+    for (; size != 0 && used + 1 < size && text[used] != '\0'; ++used) out[used] = text[used];
+    if (size != 0) out[used] = '\0';
+}
+
+uint32_t CurrentThreadId() { return static_cast<uint32_t>(gettid()); }
+
+bool ThreadAlive(uint32_t id) {
+    char path[48] = {};
+    std::snprintf(path, sizeof(path), "/proc/self/task/%u", id);
+    return access(path, F_OK) == 0;
+}
+
+#else
+
 uintptr_t ModuleBase() { return 0; }
 const char* ReadImageLayout(uintptr_t, ImageLayout*) { return "unsupported platform"; }
 void ExecutableName(char* out, size_t size) { std::snprintf(out, size, "%s", "unknown"); }
-
-#endif
-
-#if defined(__linux__)
-
-uint32_t CurrentThreadId() { return static_cast<uint32_t>(gettid()); }
-bool ThreadAlive(uint32_t) { return true; }
-
-#elif !defined(_WIN32)
-
 bool MemoryReadable(void*, uintptr_t, size_t) { return false; }
 bool MemoryWritable(void*, uintptr_t, size_t) { return false; }
 bool MemoryRead(void*, uintptr_t, void*, size_t) { return false; }
@@ -434,6 +552,8 @@ struct RuntimeData {
     bool initialized = false;
     uint64_t tick = 0;
     uintptr_t image_base = 0;
+    const cheats::BuildProfile* image_request = nullptr;
+    const cheats::BuildProfile* profile = nullptr;
     ImageState image = ImageState::Unknown;
     const char* image_problem = nullptr;
     uintptr_t manager_root = 0;
@@ -559,6 +679,7 @@ const char* Env(Cheat cheat) {
 struct HookShared {
     std::atomic<uintptr_t> image{0};
     std::atomic<uintptr_t> image_end{0};
+    std::atomic<const cheats::CoinLayout*> coin{nullptr};
     std::atomic<bool> air_on{false};
     std::atomic<bool> no_clip_on{false};
     std::atomic<bool> magnet_on{false};
@@ -659,12 +780,14 @@ ASTRO_SYSV int CoinMagnetHandler(detour::Context* context, detour::Vector* vecto
     if (!on && g_hooks.magnet_pending.load(std::memory_order_relaxed) == 0) return 0;
     const uintptr_t image = g_hooks.image.load(std::memory_order_relaxed);
     const uintptr_t image_end = g_hooks.image_end.load(std::memory_order_relaxed);
+    const cheats::CoinLayout* layout = g_hooks.coin.load(std::memory_order_relaxed);
+    if (layout == nullptr) return 0;
     const uintptr_t coin = context->rbx;
     const uintptr_t vtable = Load<uintptr_t>(coin);
-    if (vtable < image || vtable + cheats::kCoinCheckPlayerGotSlot + 8 > image_end ||
-        Load<uintptr_t>(vtable + cheats::kCoinGetPositionSlot) != image + cheats::kCoinGetPositionRva ||
-        Load<uintptr_t>(vtable + cheats::kCoinSetPositionSlot) != image + cheats::kCoinSetPositionRva ||
-        Load<uintptr_t>(vtable + cheats::kCoinCheckPlayerGotSlot) != image + cheats::kCoinCheckPlayerGotRva) {
+    if (vtable < image || vtable + layout->check_player_got_slot + 8 > image_end ||
+        Load<uintptr_t>(vtable + layout->get_position_slot) != image + layout->get_position_rva ||
+        Load<uintptr_t>(vtable + layout->set_position_slot) != image + layout->set_position_rva ||
+        Load<uintptr_t>(vtable + layout->check_player_got_slot) != image + layout->check_player_got_rva) {
         return 0;
     }
     auto* frame_position = reinterpret_cast<cheats::Vec4*>(context->rbp - cheats::kCoinPositionFrame);
@@ -682,7 +805,7 @@ ASTRO_SYSV int CoinMagnetHandler(detour::Context* context, detour::Vector* vecto
     if (result == cheats::MagnetResult::None) return 0;
     alignas(16) const cheats::Vec4 placed = target;
     using SetPosition = void(ASTRO_SYSV*)(uintptr_t self, const cheats::Vec4* position);
-    reinterpret_cast<SetPosition>(image + cheats::kCoinSetPositionRva)(coin, &placed);
+    reinterpret_cast<SetPosition>(image + layout->set_position_rva)(coin, &placed);
     *frame_position = placed;
     return 0;
 }
@@ -694,25 +817,61 @@ struct ImageVerdict {
     ImageState state;  // Unknown: memory could not be read yet, try again later
     const char* reason;
     const char* item;
+    const cheats::BuildProfile* profile = nullptr;
+    const char* category = nullptr;  // "invalid memory layout" for code or globals in the wrong place
 };
 
-// The exact code that publishes the globals must be present; anything else is another build.
-ImageVerdict VerifyImage(uintptr_t base, ImageLayout& layout) {
-    if (const char* problem = ReadImageLayout(base, &layout)) {
-        const bool retry = std::string_view(problem) == "unreadable";
-        return {retry ? ImageState::Unknown : ImageState::Rejected, "PE headers", problem};
+#if defined(_WIN32)
+constexpr char kImageHeaders[] = "image verification failed: PE headers";
+#else
+constexpr char kImageHeaders[] = "image verification failed: ELF program headers";
+#endif
+
+void DescribeVerdict(const ImageVerdict& verdict, char* out, size_t size) {
+    if (verdict.category != nullptr) {
+        std::snprintf(out, size, "%s: %s (%s)", verdict.category, verdict.reason, verdict.item);
+    } else {
+        std::snprintf(out, size, "%s (%s)", verdict.reason, verdict.item);
     }
+}
+
+// The exact code that publishes the globals must be present; anything else is another build.
+ImageVerdict VerifyProfile(uintptr_t base, const ImageLayout& layout, const cheats::BuildProfile& profile) {
     const cheats::ImageProblem placement = cheats::ImageLayoutProblem(
-        std::span<const cheats::ImageSection>(layout.sections.data(), layout.count), layout.size_of_image);
-    if (placement.reason != nullptr) return {ImageState::Rejected, placement.reason, placement.item};
-    for (const cheats::ImageBytes& check : cheats::kImageChecks) {
+        std::span<const cheats::ImageSection>(layout.sections.data(), layout.count), layout.size_of_image, profile.image_checks);
+    if (placement.reason != nullptr) {
+        if (std::string_view(placement.reason) == "no section table") return {ImageState::Rejected, kImageHeaders, placement.reason};
+        return {ImageState::Rejected, placement.reason, placement.item, &profile, "invalid memory layout"};
+    }
+    for (const cheats::ImageBytes& check : profile.image_checks) {
         const size_t length = cheats::CheckLength(check);
         std::array<uint8_t, 96> code{};
-        if (length > code.size()) return {ImageState::Rejected, "signature too long", check.name};
-        if (!MemoryRead(nullptr, base + check.rva, code.data(), length)) return {ImageState::Unknown, "signature unreadable", check.name};
-        if (!cheats::ImageBytesMatch(check, code.data(), length)) return {ImageState::Rejected, "signature mismatch", check.name};
+        if (length > code.size()) return {ImageState::Rejected, "signature too long", check.name, &profile};
+        if (!MemoryRead(nullptr, base + check.rva, code.data(), length)) {
+            return {ImageState::Unknown, "signature unreadable", check.name, &profile};
+        }
+        if (!cheats::ImageBytesMatch(check, code.data(), length)) return {ImageState::Rejected, "signature mismatch", check.name, &profile};
     }
-    return {ImageState::Verified, nullptr, ""};
+    return {ImageState::Verified, nullptr, "", &profile};
+}
+
+// The build the launcher named is the only one tried; without a name, the image picks its own profile.
+ImageVerdict VerifyImage(uintptr_t base, ImageLayout& layout, const cheats::BuildProfile* request) {
+    if (const char* problem = ReadImageLayout(base, &layout)) {
+        const bool retry = std::string_view(problem) == "unreadable";
+        return {retry ? ImageState::Unknown : ImageState::Rejected, kImageHeaders, problem};
+    }
+    if (request != nullptr) return VerifyProfile(base, layout, *request);
+    ImageVerdict first{ImageState::Rejected, "signature mismatch", "no profile"};
+    const ImageVerdict* unreadable = nullptr;
+    std::array<ImageVerdict, std::size(cheats::kProfiles)> verdicts{};
+    for (size_t i = 0; i < verdicts.size(); ++i) {
+        verdicts[i] = VerifyProfile(base, layout, cheats::kProfiles[i]);
+        if (verdicts[i].state == ImageState::Verified) return verdicts[i];
+        if (verdicts[i].state == ImageState::Unknown && unreadable == nullptr) unreadable = &verdicts[i];
+        if (i == 0) first = verdicts[i];
+    }
+    return unreadable != nullptr ? *unreadable : first;
 }
 
 void SetAvailability(cheats::Availability availability, const char* detail) {
@@ -770,14 +929,23 @@ detour::HostArena CurrentHostArena() {
             arena.next_used = reinterpret_cast<ArenaQuery>(reinterpret_cast<void*>(GetProcAddress(libc, "GuestArenaNextUsed_nid_no_patch")));
         }
     }
+#elif defined(__linux__)
+    // libc.prx exports it with C linkage; it is loaded with the executable that needs it.
+    if (arena.next_used == nullptr) {
+        arena.next_used = reinterpret_cast<ArenaQuery>(dlsym(RTLD_DEFAULT, "GuestArenaNextUsed_nid_no_patch"));
+    }
 #endif
     return arena;
 }
 
-detour::NearWindow StubWindow(uintptr_t base) {
+const cheats::BuildProfile& Profile(const RuntimeData& data) {
+    return data.profile != nullptr ? *data.profile : cheats::kProfiles[0];
+}
+
+detour::NearWindow StubWindow(const cheats::BuildProfile& profile, uintptr_t base) {
     uintptr_t first = UINTPTR_MAX;
     uintptr_t last = 0;
-    for (const cheats::HookSite& hook : cheats::kHookSites) {
+    for (const cheats::HookSite& hook : profile.sites) {
         first = std::min<uintptr_t>(first, base + hook.site.rva);
         last = std::max<uintptr_t>(last, base + hook.site.rva + hook.site.length);
     }
@@ -785,7 +953,7 @@ detour::NearWindow StubWindow(uintptr_t base) {
 }
 
 void WithdrawSites(RuntimeData& data, uint32_t* features, cheats::HookProblem problem, const char* why) {
-    for (const cheats::HookSite& hook : cheats::kHookSites) {
+    for (const cheats::HookSite& hook : Profile(data).sites) {
         const uint32_t bit = cheats::FeatureBit(hook.feature);
         if ((*features & bit) == 0) continue;
         *features &= ~bit;
@@ -800,7 +968,7 @@ bool AllocateStubsLocked(RuntimeData& data, uintptr_t base, uintptr_t image_end,
     ++data.stub_attempts;
     const detour::HostArena arena = CurrentHostArena();
     detour::AllocationReport report;
-    const detour::NearWindow window = StubWindow(base);
+    const detour::NearWindow window = StubWindow(Profile(data), base);
     data.stubs = detour::AllocateNear(window, image_end, kStubBlockBytes, &arena, &report);
     std::fprintf(stderr,
                  "Cheats: stub block attempt %u: window 0x%llx-0x%llx, %zu bytes, free regions %u, arena %s (donate %d, "
@@ -828,8 +996,9 @@ void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
     data.hook_failed.fill(false);
     data.hook_problem.fill(cheats::HookProblem::None);
     data.detours = {};
+    const cheats::BuildProfile& profile = Profile(data);
     uint32_t features = (uint32_t{1} << cheats::kHookFeatureCount) - 1u;
-    for (const cheats::HookCheck& check : cheats::kHookChecks) {
+    for (const cheats::HookCheck& check : profile.hook_checks) {
         if (HookCheckMatches(base, layout, check.bytes)) continue;
         if ((features & cheats::FeatureBit(check.feature)) != 0) {
             std::fprintf(stderr, "Cheats: %s withdrawn: signature mismatch (%s)\n", cheats::FeatureName(check.feature),
@@ -839,11 +1008,11 @@ void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
         features &= ~cheats::FeatureBit(check.feature);
     }
     bool any_site = false;
-    for (const cheats::HookSite& hook : cheats::kHookSites) any_site |= (features & cheats::FeatureBit(hook.feature)) != 0;
+    for (const cheats::HookSite& hook : profile.sites) any_site |= (features & cheats::FeatureBit(hook.feature)) != 0;
     if (any_site) AllocateStubsLocked(data, base, base + layout.size_of_image, &features);
     uint8_t* image = reinterpret_cast<uint8_t*>(base);
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
-        const cheats::HookSite& hook = cheats::kHookSites[i];
+        const cheats::HookSite& hook = profile.sites[i];
         if ((features & cheats::FeatureBit(hook.feature)) == 0) continue;
         uint8_t* stub = data.stubs + i * detour::kStubSize;
         const size_t size = detour::BuildStub(stub, detour::kStubSize, image, hook.site, kHookHandlers[i]);
@@ -863,15 +1032,16 @@ void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
     unsigned long seal_error = 0;
     if (data.stubs != nullptr && any_site && !detour::SealStubs(data.stubs, detour::kGranularity, &seal_error)) {
         char why[64] = {};
-        std::snprintf(why, sizeof(why), "VirtualProtect error %lu", seal_error);
+        std::snprintf(why, sizeof(why), "protection error %lu", seal_error);
         WithdrawSites(data, &features, cheats::HookProblem::Protection, why);
     }
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
-        data.hook_ready[i] = (features & cheats::FeatureBit(cheats::kHookSites[i].feature)) != 0;
+        data.hook_ready[i] = (features & cheats::FeatureBit(profile.sites[i].feature)) != 0;
     }
     data.hook_features = features;
     g_hooks.image.store(base, std::memory_order_relaxed);
     g_hooks.image_end.store(base + layout.size_of_image, std::memory_order_relaxed);
+    g_hooks.coin.store(&profile.coin, std::memory_order_relaxed);
     char names[128] = {};
     size_t used = 0;
     for (uint32_t f = 0; f < cheats::kHookFeatureCount; ++f) {
@@ -880,32 +1050,52 @@ void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
                                                   cheats::FeatureName(static_cast<cheats::HookFeature>(f))));
     }
     std::fprintf(stderr, "Cheats: detour code verified for %s (%zu signatures)\n", used != 0 ? names : "nothing",
-                 std::size(cheats::kHookChecks));
+                 profile.hook_checks.size());
 }
 
 bool HookReady(const RuntimeData& data, cheats::HookFeature feature) {
     if ((data.hook_features & cheats::FeatureBit(feature)) == 0) return false;
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
-        if (cheats::kHookSites[i].feature == feature && (!data.hook_ready[i] || data.hook_failed[i])) return false;
+        if (Profile(data).sites[i].feature == feature && (!data.hook_ready[i] || data.hook_failed[i])) return false;
     }
     return true;
 }
 
 // Installs or removes one detour; a site holding bytes nobody here wrote is left alone for good.
-void SetHook(RuntimeData& data, cheats::HookId id, bool on) {
+// True when the site ends in the asked state.
+bool SetHook(RuntimeData& data, cheats::HookId id, bool on) {
     const size_t i = static_cast<size_t>(id);
-    if (!data.hook_ready[i] || data.hook_failed[i]) return;
+    if (!data.hook_ready[i] || data.hook_failed[i]) return !on;
     const int state = detour::State(data.detours[i]);
-    if (state == (on ? 1 : 0)) return;
+    if (state == (on ? 1 : 0)) return true;
     unsigned long error = 0;
     const detour::WriteResult result = state < 0 ? detour::WriteResult::Mismatch : detour::Write(data.detours[i], on, &error);
-    if (result != detour::WriteResult::Done) {
-        data.hook_failed[i] = true;
-        data.hook_problem[static_cast<size_t>(cheats::kHookSites[i].feature)] = cheats::HookProblem::Installation;
-        std::fprintf(stderr, "Cheats: the %s detour could not be %s (%s, error %lu); its cheat is withdrawn\n",
-                     cheats::kHookSites[i].name, on ? "installed" : "removed",
-                     result == detour::WriteResult::Protect ? "page protection" : "unexpected bytes", error);
+    if (result == detour::WriteResult::Done) return true;
+    const cheats::HookSite& hook = Profile(data).sites[i];
+    data.hook_failed[i] = true;
+    data.hook_problem[static_cast<size_t>(hook.feature)] = cheats::HookProblem::Installation;
+    std::fprintf(stderr, "Cheats: the %s detour could not be %s (%s, error %lu); its cheat is withdrawn\n", hook.name,
+                 on ? "installed" : "removed", result == detour::WriteResult::Protect ? "page protection" : "unexpected bytes",
+                 error);
+    return false;
+}
+
+// Every site of a feature goes in, or none stays in: a site that fails takes the ones already written
+// back out and withdraws the cheat in the same tick, so no site ever runs without its partners. The
+// caller turns the handlers on only after this succeeds.
+bool FeatureHooksOn(RuntimeData& data, cheats::HookFeature feature, Cheat cheat) {
+    const cheats::BuildProfile& profile = Profile(data);
+    bool installed = true;
+    for (size_t i = 0; i < cheats::kHookCount && installed; ++i) {
+        if (profile.sites[i].feature == feature) installed = SetHook(data, static_cast<cheats::HookId>(i), true);
     }
+    if (installed) return true;
+    for (size_t i = 0; i < cheats::kHookCount; ++i) {
+        if (profile.sites[i].feature == feature) SetHook(data, static_cast<cheats::HookId>(i), false);
+    }
+    data.supported.fetch_and(~cheats::Bit(cheat), std::memory_order_relaxed);
+    data.hook_problem[static_cast<size_t>(feature)] = cheats::HookProblem::Installation;
+    return false;
 }
 
 // Every flag off first, so a thread already inside a stub passes straight through, then every site back.
@@ -939,12 +1129,8 @@ void RetryStubsLocked(RuntimeData& data, uintptr_t base) {
     VerifyHooksLocked(base, layout);
 }
 
-bool ImageVerified(uintptr_t base) {
-    RuntimeData& data = Data();
-    if (base == data.image_base && data.image != ImageState::Unknown) {
-        return data.image == ImageState::Verified;
-    }
-    // Another image: the previous one's detours come out before they are forgotten.
+// Another image: the previous one's detours come out before they are forgotten.
+void ForgetImageLocked(RuntimeData& data, uintptr_t base, const cheats::BuildProfile* request) {
     HooksOffLocked(data);
     data.hook_features = 0;
     data.hook_ready.fill(false);
@@ -954,22 +1140,37 @@ bool ImageVerified(uintptr_t base) {
     data.stub_retry_tick = 0;
     data.hook_problem.fill(cheats::HookProblem::None);
     data.image_base = base;
+    data.image_request = request;
+    data.profile = nullptr;
+    data.image = ImageState::Unknown;
+    g_hooks.coin.store(nullptr, std::memory_order_relaxed);
+}
+
+bool ImageVerified(uintptr_t base, const cheats::BuildProfile* request) {
+    RuntimeData& data = Data();
+    if (base == data.image_base && request == data.image_request && data.image != ImageState::Unknown) {
+        return data.image == ImageState::Verified;
+    }
+    ForgetImageLocked(data, base, request);
     ImageLayout layout;
-    const ImageVerdict verdict = VerifyImage(base, layout);
+    const ImageVerdict verdict = VerifyImage(base, layout, request);
     data.image = verdict.state;
     char name[64] = {};
     ExecutableName(name, sizeof(name));
     if (verdict.state == ImageState::Verified) {
-        std::fprintf(stderr, "Cheats: executable %s verified: SizeOfImage 0x%x, %zu sections, %zu signatures\n", name,
-                     layout.size_of_image, layout.count, std::size(cheats::kImageChecks));
+        data.profile = verdict.profile;
+        std::fprintf(stderr, "Cheats: executable %s verified as %.*s %.*s: image size 0x%x, %zu sections, %zu signatures\n", name,
+                     static_cast<int>(data.profile->title.size()), data.profile->title.data(),
+                     static_cast<int>(data.profile->version_prefix.size()), data.profile->version_prefix.data(),
+                     layout.size_of_image, layout.count, data.profile->image_checks.size());
         data.image_problem = nullptr;
         VerifyHooksLocked(base, layout);
         return true;
     }
     char detail[sizeof(data.detail)] = {};
-    std::snprintf(detail, sizeof(detail), "%s (%s)", verdict.reason, verdict.item);
+    DescribeVerdict(verdict, detail, sizeof(detail));
     if (data.image_problem != verdict.item) {
-        std::fprintf(stderr, "Cheats: executable %s %s: %s, SizeOfImage 0x%x, %zu sections\n", name,
+        std::fprintf(stderr, "Cheats: executable %s %s: %s, image size 0x%x, %zu sections\n", name,
                      verdict.state == ImageState::Unknown ? "not readable yet" : "rejected", detail,
                      layout.size_of_image, layout.count);
         data.image_problem = verdict.item;
@@ -988,7 +1189,7 @@ bool CoinLoad(uintptr_t address, int32_t* value) {
 
 void RefreshCoinCounter(uintptr_t base, uint32_t* mask) {
     RuntimeData& data = Data();
-    const uintptr_t manager = Global(base, cheats::kGameManagerRva);
+    const uintptr_t manager = Global(base, Profile(data).globals.game_manager);
     data.manager_root = manager;
     uintptr_t counter = 0;
     if (manager == 0) return;
@@ -1021,13 +1222,17 @@ void RefreshCoinCounter(uintptr_t base, uint32_t* mask) {
 
 }
 
-bool EnvBuildUnsupported() {
+// The build the launcher named: false when it named one without a profile. `profile` stays nullptr
+// when it named none, so the image is matched against every profile.
+bool EnvBuild(const cheats::BuildProfile** profile) {
+    *profile = nullptr;
     const char* title = std::getenv("ASTROHYBRID_GAME_TITLE_ID");
     const char* version = std::getenv("ASTROHYBRID_GAME_VERSION");
     if (title == nullptr || version == nullptr || title[0] == '\0' || version[0] == '\0') {
-        return false;
+        return true;
     }
-    return cheats::SupportedForBuild(title, version) == 0;
+    *profile = cheats::SupportedForBuild(title, version) != 0 ? cheats::ProfileFor(title, version) : nullptr;
+    return *profile != nullptr;
 }
 
 void ClearRoots(RuntimeData& data) {
@@ -1064,14 +1269,24 @@ void DescribeTree(const RuntimeData& data, char* out, size_t size) {
 
 void RefreshLocked() {
     RuntimeData& data = Data();
+#if defined(ASTRO_CHEATS_UNSUPPORTED_PLATFORM)
+    ClearRoots(data);
+    SetAvailability(cheats::Availability::UnsupportedPlatform, "");
+    return;
+#else
+#if defined(__linux__)
+    ForgetMaps();
+#endif
     const uintptr_t base = ModuleBase();
-    // Only the Windows PE produced by the relinker is verified; the Linux ELF layout is not.
     if (base == 0) {
+        if (data.image_base != 0) ForgetImageLocked(data, 0, nullptr);
         ClearRoots(data);
-        SetAvailability(cheats::Availability::UnsupportedPlatform, "");
+        SetAvailability(cheats::Availability::ExecutableRejected,
+                        "invalid memory layout: the executable has no guest code segment above an image base");
         return;
     }
-    if (EnvBuildUnsupported()) {
+    const cheats::BuildProfile* request = nullptr;
+    if (!EnvBuild(&request)) {
         ClearRoots(data);
         char build[64] = {};
         std::snprintf(build, sizeof(build), "%s %s", std::getenv("ASTROHYBRID_GAME_TITLE_ID"),
@@ -1079,17 +1294,18 @@ void RefreshLocked() {
         SetAvailability(cheats::Availability::UnsupportedBuild, build);
         return;
     }
-    if (!ImageVerified(base)) {
+    if (!ImageVerified(base, request)) {
         ClearRoots(data);
         return;
     }
+    const cheats::BuildGlobals& globals = Profile(data).globals;
     RetryStubsLocked(data, base);
     uint32_t mask = 0;
-    ProbeRoot(data.hero, Global(base, cheats::kHeroRva), true);
-    ProbeRoot(data.move, Global(base, cheats::kHeroMoveRva), true);
-    ProbeRoot(data.speed, Global(base, cheats::kHeroSpeedRva), true);
-    ProbeRoot(data.jump, Global(base, cheats::kHeroJumpRva), true);
-    ProbeRoot(data.hover, Global(base, cheats::kHoverRva), true);
+    ProbeRoot(data.hero, Global(base, globals.hero), true);
+    ProbeRoot(data.move, Global(base, globals.move), true);
+    ProbeRoot(data.speed, Global(base, globals.speed), true);
+    ProbeRoot(data.jump, Global(base, globals.jump), true);
+    ProbeRoot(data.hover, Global(base, globals.hover), true);
     const uintptr_t hero = data.hero.Ok() ? data.hero.address : 0;
     const uintptr_t move = data.move.Ok() ? data.move.address : FindDirectChild(hero, cheats::kMoveHash);
     const uintptr_t speed = data.speed.Ok() ? data.speed.address : FindDirectChild(move, cheats::kSpeedHash);
@@ -1113,7 +1329,7 @@ void RefreshLocked() {
     if (data.hover_duration.captured) mask |= cheats::Bit(Cheat::InfiniteGlide);
     if (data.invincible.captured) mask |= cheats::Bit(Cheat::InfiniteHealth);
 
-    ProbeRoot(data.second_jump, Global(base, cheats::kSecondJumpRva), true);
+    ProbeRoot(data.second_jump, Global(base, globals.second_jump), true);
     const uintptr_t second_jump = data.second_jump.Ok() ? data.second_jump.address : 0;
     data.second_jump_once.Refresh(FindDirectChild(second_jump, cheats::kOnlyOnceHash));
     if (data.second_jump_once.captured && HookReady(data, cheats::HookFeature::AirJumps)) {
@@ -1121,7 +1337,7 @@ void RefreshLocked() {
     }
     // DoubleJump is read only when its own code is verified; without it air jumps keep the native height.
     const bool air_height = HookReady(data, cheats::HookFeature::AirJumpHeight);
-    ProbeRoot(data.double_jump, air_height ? Global(base, cheats::kDoubleJumpRva) : 0, true);
+    ProbeRoot(data.double_jump, air_height ? Global(base, Profile(data).double_jump) : 0, true);
     data.double_jump_velocity.Refresh(data.double_jump.Ok() ? FindDirectChild(data.double_jump.address, cheats::kVelocityYHash) : 0);
 
     if (hero != 0 && HookReady(data, cheats::HookFeature::NoClip)) mask |= cheats::Bit(Cheat::NoClip);
@@ -1134,23 +1350,22 @@ void RefreshLocked() {
     char tree[sizeof(data.detail)] = {};
     if (mask != cheats::kAllCheats) DescribeTree(data, tree, sizeof(tree));
     SetAvailability(cheats::AvailabilityFor(mask), tree);
+#endif
 }
 
 // True while every block the slots were resolved from is the one the game still holds.
 bool RootsCurrent() {
-    const uintptr_t base = ModuleBase();
-    if (base == 0) return true;
     const RuntimeData& data = Data();
-    if (data.image != ImageState::Verified) return true;
-    return Global(base, cheats::kHeroRva) == data.hero.address &&
-           Global(base, cheats::kHeroMoveRva) == data.move.address &&
-           Global(base, cheats::kHeroSpeedRva) == data.speed.address &&
-           Global(base, cheats::kHeroJumpRva) == data.jump.address &&
-           Global(base, cheats::kHoverRva) == data.hover.address &&
-           Global(base, cheats::kSecondJumpRva) == data.second_jump.address &&
+    const uintptr_t base = ModuleBase();
+    if (base != data.image_base) return false;
+    if (base == 0 || data.image != ImageState::Verified || data.profile == nullptr) return true;
+    const cheats::BuildGlobals& globals = data.profile->globals;
+    return Global(base, globals.hero) == data.hero.address && Global(base, globals.move) == data.move.address &&
+           Global(base, globals.speed) == data.speed.address && Global(base, globals.jump) == data.jump.address &&
+           Global(base, globals.hover) == data.hover.address && Global(base, globals.second_jump) == data.second_jump.address &&
            (!HookReady(data, cheats::HookFeature::AirJumpHeight) ||
-            Global(base, cheats::kDoubleJumpRva) == data.double_jump.address) &&
-           Global(base, cheats::kGameManagerRva) == data.manager_root;
+            Global(base, data.profile->double_jump) == data.double_jump.address) &&
+           Global(base, globals.game_manager) == data.manager_root;
 }
 
 int EffectiveLocked(Cheat cheat) {
@@ -1210,12 +1425,11 @@ void ApplyLocked() {
 
     // The game's own second-jump dispatcher: OnlyOnce off re-arms it in the air, and the detours pick the
     // native double jump for each new press and the native hover while the button stays held.
-    const bool air = EffectiveLocked(Cheat::InfiniteAirJumps) != 0 && data.second_jump_once.captured;
+    const bool air = EffectiveLocked(Cheat::InfiniteAirJumps) != 0 && data.second_jump_once.captured &&
+                     FeatureHooksOn(data, cheats::HookFeature::AirJumps, Cheat::InfiniteAirJumps);
     if (air) {
         data.second_jump_once.ApplyInt(0);
         g_hooks.air_on.store(true, std::memory_order_relaxed);
-        SetHook(data, cheats::HookId::AirJumpGate, true);
-        SetHook(data, cheats::HookId::AirJumpType, true);
     } else {
         if (g_hooks.air_on.exchange(false, std::memory_order_relaxed)) {
             std::lock_guard lock(g_hooks.air_lock);
@@ -1230,16 +1444,18 @@ void ApplyLocked() {
     // Jump Height reaches the air jumps through the double jump's own launch speed; other powers keep theirs.
     ApplyScaled(data.double_jump_velocity, air && jump != 0, speed_y_scale);
 
-    // The detour is in the game's code only while No Clip is on; the flag goes first so a thread already
-    // inside the stub passes straight through.
-    const bool no_clip = EffectiveLocked(Cheat::NoClip) != 0;
-    g_hooks.no_clip_on.store(no_clip, std::memory_order_relaxed);
-    SetHook(data, cheats::HookId::NoClipCollision, no_clip);
+    // The detour is in the game's code only while No Clip is on. The flag goes on after the site is in
+    // and off before it comes out, so a thread already inside the stub passes straight through.
+    if (EffectiveLocked(Cheat::NoClip) != 0 && FeatureHooksOn(data, cheats::HookFeature::NoClip, Cheat::NoClip)) {
+        g_hooks.no_clip_on.store(true, std::memory_order_relaxed);
+    } else {
+        g_hooks.no_clip_on.store(false, std::memory_order_relaxed);
+        SetHook(data, cheats::HookId::NoClipCollision, false);
+    }
 
     // Coins moved while the magnet was on go back the next time the game checks them; the detour stays
     // until every one of them is back or forgotten.
     const bool magnet = EffectiveLocked(Cheat::CoinMagnet) != 0;
-    g_hooks.magnet_on.store(magnet, std::memory_order_relaxed);
     uint32_t pending = 0;
     {
         std::lock_guard lock(g_hooks.magnet_lock);
@@ -1247,7 +1463,17 @@ void ApplyLocked() {
         pending = static_cast<uint32_t>(g_hooks.magnet.Count());
         g_hooks.magnet_pending.store(pending, std::memory_order_relaxed);
     }
-    SetHook(data, cheats::HookId::CoinMagnet, magnet || pending != 0);
+    if ((magnet || pending != 0) && FeatureHooksOn(data, cheats::HookFeature::CoinMagnet, Cheat::CoinMagnet)) {
+        g_hooks.magnet_on.store(magnet, std::memory_order_relaxed);
+    } else {
+        g_hooks.magnet_on.store(false, std::memory_order_relaxed);
+        SetHook(data, cheats::HookId::CoinMagnet, false);
+        if (pending != 0) {
+            std::lock_guard lock(g_hooks.magnet_lock);
+            g_hooks.magnet.Clear();
+            g_hooks.magnet_pending.store(0, std::memory_order_relaxed);
+        }
+    }
 }
 
 // A pickup raises the pending count; the extra coins join it, and the game banks the whole amount
@@ -1370,11 +1596,7 @@ void Initialize() {
 }
 
 void UseImageForTesting(uintptr_t base) {
-#if defined(_WIN32)
     g_image_override.store(base, std::memory_order_relaxed);
-#else
-    (void) base;
-#endif
 }
 
 void UseHostArena(HostDonate donate, void* user) {
@@ -1501,7 +1723,7 @@ void StatusLine(char* out, size_t size) {
         std::snprintf(out, size, "Executable verification failed: %s. Cheats stay Off.", detail);
         break;
     case cheats::Availability::UnsupportedPlatform:
-        std::snprintf(out, size, "Unsupported platform: cheats are verified only for the Windows executable.");
+        std::snprintf(out, size, "Unsupported platform: cheats run only in the Windows and Linux executables.");
         break;
     case cheats::Availability::NotStarted:
         std::snprintf(out, size, "Runtime initialization failed: the game has not ticked the cheat runtime yet.");

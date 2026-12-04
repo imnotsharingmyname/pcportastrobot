@@ -16,8 +16,12 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
+#include <cstdio>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <vector>
 #endif
 
 // The game's code is SysV even on Windows; the stub calls its handler the same way.
@@ -200,6 +204,91 @@ inline std::mutex& WriteLock() {
     return lock;
 }
 
+inline unsigned long LastError() {
+#if defined(_WIN32)
+    return GetLastError();
+#else
+    return static_cast<unsigned long>(errno);
+#endif
+}
+
+#if !defined(_WIN32)
+
+// One line of /proc/self/maps.
+struct Mapping {
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+    int prot = 0;
+    bool private_anonymous = false;
+};
+
+struct Maps {
+    std::vector<Mapping> list;
+
+    bool Load() {
+        list.clear();
+        FILE* file = std::fopen("/proc/self/maps", "r");
+        if (file == nullptr) return false;
+        char line[512];
+        bool line_start = true;
+        while (std::fgets(line, sizeof(line), file) != nullptr) {
+            const bool whole = std::strchr(line, '\n') != nullptr;
+            if (line_start) {
+                unsigned long long begin = 0, end = 0, offset = 0, inode = 0;
+                char perms[8] = {};
+                char device[16] = {};
+                int path_at = 0;
+                if (std::sscanf(line, "%llx-%llx %7s %llx %15s %llu %n", &begin, &end, perms, &offset, device, &inode,
+                                &path_at) >= 6 && end > begin) {
+                    Mapping mapping;
+                    mapping.begin = static_cast<uintptr_t>(begin);
+                    mapping.end = static_cast<uintptr_t>(end);
+                    mapping.prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
+                                   (perms[2] == 'x' ? PROT_EXEC : 0);
+                    const char* path = path_at > 0 ? line + path_at : "";
+                    mapping.private_anonymous = perms[3] == 'p' && inode == 0 &&
+                                                (path[0] == '\0' || path[0] == '\n' || std::strncmp(path, "[anon:", 6) == 0);
+                    list.push_back(mapping);
+                }
+            }
+            line_start = whole;
+        }
+        std::fclose(file);
+        return true;
+    }
+
+    const Mapping* Find(uintptr_t address) const {
+        for (const Mapping& mapping : list) {
+            if (address >= mapping.begin && address < mapping.end) return &mapping;
+        }
+        return nullptr;
+    }
+
+    // Every byte is an inaccessible private anonymous reservation (AnyPS5's arena on Linux).
+    bool Reserved(uintptr_t start, size_t bytes) const {
+        for (uintptr_t cursor = start; cursor < start + bytes;) {
+            const Mapping* mapping = Find(cursor);
+            if (mapping == nullptr || mapping->prot != 0 || !mapping->private_anonymous) return false;
+            cursor = mapping->end;
+        }
+        return true;
+    }
+};
+
+// Cross-modifying code: every other thread of the process serializes before it fetches code again.
+inline void SyncCores() {
+#if defined(SYS_membarrier)
+    constexpr int kPrivateExpeditedSyncCore = 1 << 5;
+    constexpr int kRegisterPrivateExpeditedSyncCore = 1 << 6;
+    static const bool registered = syscall(SYS_membarrier, kRegisterPrivateExpeditedSyncCore, 0, 0) == 0;
+    if (registered) syscall(SYS_membarrier, kPrivateExpeditedSyncCore, 0, 0);
+#endif
+}
+
+#endif
+
+// Opens the page of `block` for the write and puts its own protection back afterwards; other threads
+// may be running code on that page meanwhile, so it stays executable.
 inline bool Writable(void* block, bool enable, unsigned long* saved) {
 #if defined(_WIN32)
     DWORD old = 0;
@@ -209,8 +298,17 @@ inline bool Writable(void* block, bool enable, unsigned long* saved) {
 #else
     const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
     void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(block) & ~(page - 1));
-    (void) saved;
-    return mprotect(start, page, enable ? PROT_READ | PROT_WRITE | PROT_EXEC : PROT_READ | PROT_EXEC) == 0;
+    if (enable) {
+        Maps maps;
+        const Mapping* mapping = maps.Load() ? maps.Find(reinterpret_cast<uintptr_t>(block)) : nullptr;
+        if (mapping == nullptr) {
+            errno = ENOMEM;
+            return false;
+        }
+        *saved = static_cast<unsigned long>(mapping->prot);
+        return mprotect(start, page, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+    }
+    return mprotect(start, page, static_cast<int>(*saved)) == 0;
 #endif
 }
 
@@ -251,9 +349,7 @@ inline WriteResult Write(const Detour& detour, bool install, unsigned long* erro
     std::lock_guard lock(internal::WriteLock());
     unsigned long saved = 0;
     if (!internal::Writable(block, true, &saved)) {
-#if defined(_WIN32)
-        if (error != nullptr) *error = GetLastError();
-#endif
+        if (error != nullptr) *error = internal::LastError();
         return WriteResult::Protect;
     }
     WriteResult result = WriteResult::Mismatch;
@@ -265,15 +361,13 @@ inline WriteResult Write(const Detour& detour, bool install, unsigned long* erro
         std::memcpy(desired + offset, to, detour.length);
         if (internal::Swap16(block, expected, desired)) result = WriteResult::Done;
     }
-    if (!internal::Writable(block, false, &saved) && error != nullptr) {
-#if defined(_WIN32)
-        *error = GetLastError();
-#endif
-    }
+    if (!internal::Writable(block, false, &saved) && error != nullptr) *error = internal::LastError();
 #if defined(_WIN32)
     FlushInstructionCache(GetCurrentProcess(), block, kAtomicBlock);
     // Cross-modifying code: every other core serializes before it can fetch the changed block again.
     FlushProcessWriteBuffers();
+#else
+    internal::SyncCores();
 #endif
     return result;
 }
@@ -297,7 +391,7 @@ inline NearWindow ReachWindow(uintptr_t first_site, uintptr_t last_site_end, siz
 }
 
 // The host's guest address arena (AnyPS5 GuestArena). Under AnyPS5 it reserves every free range below
-// the PS5 application limit as placeholders, so no MEM_FREE range is left near the image; a range it
+// the PS5 application limit as placeholders (PROT_NONE mappings on Linux), so no free range is left near the image; a range it
 // has not handed out can be claimed through its own donation, which keeps the guest off it for good.
 struct HostArena {
     bool (*next_used)(uintptr_t address, uintptr_t* start, uintptr_t* end) = nullptr;
@@ -411,6 +505,91 @@ inline uint8_t* ArenaRange(const HostArena& arena, uintptr_t from, uintptr_t to,
 }
 
 } // namespace internal
+#else
+namespace internal {
+
+inline uintptr_t AlignUp(uintptr_t value) {
+    return (value + kGranularity - 1) & ~(kGranularity - 1);
+}
+
+// MAP_FIXED_NOREPLACE never takes an address something else holds; a kernel without it treats the
+// address as a hint, so any other answer is given back.
+inline uint8_t* FreeRange(uintptr_t from, uintptr_t to, size_t bytes, AllocationReport* report) {
+#ifndef MAP_FIXED_NOREPLACE
+    constexpr int MAP_FIXED_NOREPLACE = 0x100000;
+#endif
+    Maps maps;
+    if (!maps.Load()) {
+        report->error = LastError();
+        return nullptr;
+    }
+    uintptr_t gap = kLowestAddress;
+    for (size_t i = 0; i <= maps.list.size(); ++i) {
+        const uintptr_t gap_end = i < maps.list.size() ? maps.list[i].begin : to;
+        const uintptr_t start = AlignUp(gap > from ? gap : from);
+        const uintptr_t end = gap_end < to ? gap_end : to;
+        if (start < end && end - start >= kGranularity) ++report->free_regions;
+        if (start < end && end - start >= bytes) {
+            void* at = mmap(reinterpret_cast<void*>(start), bytes, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (at == reinterpret_cast<void*>(start)) return static_cast<uint8_t*>(at);
+            report->error = at == MAP_FAILED ? LastError() : 0;
+            if (at != MAP_FAILED) munmap(at, bytes);
+        }
+        if (i < maps.list.size() && maps.list[i].end > gap) gap = maps.list[i].end;
+        if (gap >= to) break;
+    }
+    return nullptr;
+}
+
+// On Linux the arena holds its ranges as PROT_NONE reservations and maps guest memory over them with
+// MAP_FIXED; a donation only records the range, so the reservation is turned into memory in place.
+inline uint8_t* ArenaRange(const HostArena& arena, uintptr_t from, uintptr_t to, size_t bytes, AllocationReport* report) {
+    Maps maps;
+    if (!maps.Load()) {
+        report->error = LastError();
+        return nullptr;
+    }
+    int refusals = 0;
+    for (uintptr_t cursor = AlignUp(from); cursor < to && bytes <= to - cursor;) {
+        ++report->arena_candidates;
+        uintptr_t used_start = 0, used_end = 0;
+        if (arena.next_used(cursor, &used_start, &used_end) && used_start < cursor + bytes) {
+            cursor = AlignUp(used_end > cursor ? used_end : cursor + 1);
+            continue;
+        }
+        if (!maps.Reserved(cursor, bytes)) {
+            cursor += kGranularity;
+            continue;
+        }
+        uint64_t base = cursor;
+        if (arena.donate(arena.user, bytes, &base) != 0 || base != cursor) {
+            report->failure = "the host arena refused the donation";
+            if (++refusals == 4) return nullptr;
+            cursor += kGranularity;
+            continue;
+        }
+        if (!arena.next_used(cursor, &used_start, &used_end) || used_start != cursor || used_end != cursor + bytes ||
+            (arena.next_used(cursor + bytes - 1, &used_start, &used_end) && used_start != cursor)) {
+            report->failure = "the arena range changed during the donation";
+            return nullptr;
+        }
+        if (!maps.Load() || !maps.Reserved(cursor, bytes)) {
+            report->failure = "the donated range is no longer a reservation";
+            return nullptr;
+        }
+        void* at = mmap(reinterpret_cast<void*>(cursor), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (at != reinterpret_cast<void*>(cursor)) {
+            report->error = LastError();
+            report->failure = "the donated reservation could not be mapped";
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(at);
+    }
+    return nullptr;
+}
+
+} // namespace internal
 #endif
 
 // A writable block for stubs inside `window`, nearest to `prefer` first: a free range, or else one the
@@ -446,10 +625,32 @@ inline uint8_t* AllocateNear(NearWindow window, uintptr_t prefer, size_t size, c
     }
     return block;
 #else
-    (void) prefer;
-    (void) arena;
-    report->failure = "detours are verified only for the Windows executable";
-    return nullptr;
+    if (window.high <= window.low || report->bytes == 0) {
+        report->failure = "no rel32 window";
+        return nullptr;
+    }
+    if (prefer < window.low || prefer > window.high) prefer = window.low;
+    const size_t bytes = report->bytes;
+    uint8_t* block = nullptr;
+    if (arena != nullptr && arena->next_used != nullptr) {
+        // The guest maps over any range its arena does not hold as used, so only a donated range is safe.
+        if (report->arena) {
+            block = internal::ArenaRange(*arena, prefer, window.high, bytes, report);
+            if (block == nullptr) block = internal::ArenaRange(*arena, window.low, prefer, bytes, report);
+            if (block != nullptr) report->source = "host arena donation";
+        } else {
+            report->failure = "the host arena accepts no donation";
+        }
+    } else {
+        block = internal::FreeRange(prefer, window.high, bytes, report);
+        if (block == nullptr) block = internal::FreeRange(window.low, prefer, bytes, report);
+        if (block != nullptr) report->source = "free range";
+    }
+    if (block != nullptr) {
+        report->address = reinterpret_cast<uintptr_t>(block);
+        report->failure = nullptr;
+    }
+    return block;
 #endif
 }
 
@@ -464,10 +665,12 @@ inline bool SealStubs(uint8_t* stubs, size_t size, unsigned long* error = nullpt
     FlushInstructionCache(GetCurrentProcess(), stubs, size);
     return true;
 #else
-    (void) stubs;
-    (void) size;
-    (void) error;
-    return false;
+    if (mprotect(stubs, size, PROT_READ | PROT_EXEC) != 0) {
+        if (error != nullptr) *error = internal::LastError();
+        return false;
+    }
+    internal::SyncCores();
+    return true;
 #endif
 }
 

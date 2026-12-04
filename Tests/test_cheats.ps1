@@ -1,12 +1,38 @@
 $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$TempDir = Join-Path $RepoRoot 'work\temp'
-$TestExe = Join-Path $TempDir 'cheats_tests.exe'
+$TestExe = $null
 $GameExe = Join-Path $RepoRoot 'work\dev\Build\RunHybrid\AstroBot.exe'
 $CppTest = Join-Path $PSScriptRoot 'cheats_tests.cpp'
 $CSharpProject = Join-Path $PSScriptRoot 'Cheats.Tests\Cheats.Tests.csproj'
 
-New-Item -ItemType Directory -Force $TempDir | Out-Null
+# Everything this script builds, installs or locks lives in one fresh directory under the system temp
+# directory, never in the repository; only that directory is ever removed.
+$TempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
+$TempDir = Join-Path $TempRoot ('astro-cheat-tests-' + [guid]::NewGuid().ToString('N'))
+function Assert-TestPath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'empty test path' }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $repo = [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
+    if ($full -ne $TempDir -and -not $full.StartsWith($TempDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "refusing a test path outside $TempDir`: $full"
+    }
+    if ($full -eq $repo -or $full.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase) -or
+        $repo.StartsWith($full + '\', [StringComparison]::OrdinalIgnoreCase) -or $full -eq $TempRoot -or
+        (Split-Path -Leaf $TempDir) -notmatch '^astro-cheat-tests-[0-9a-f]{32}$') {
+        throw "refusing an unsafe test path: $full"
+    }
+    return $full
+}
+function Remove-TestDir {
+    if ($TempDir -and (Test-Path -LiteralPath $TempDir)) { Remove-Item -LiteralPath (Assert-TestPath $TempDir) -Recurse -Force }
+}
+# A trap covers the whole script, including errors raised before Remove-TestDir is defined.
+trap {
+    if (Get-Command Remove-TestDir -CommandType Function -ErrorAction SilentlyContinue) { Remove-TestDir }
+    break
+}
+New-Item -ItemType Directory (Assert-TestPath $TempDir) | Out-Null
+$TestExe = Join-Path $TempDir 'cheats_tests.exe'
 
 $gpp = $null
 foreach ($candidate in @((Join-Path $RepoRoot 'Tools\winlibs\mingw64\bin\g++.exe'),
@@ -24,54 +50,56 @@ if (-not $gpp) {
     throw 'g++ was not found; the native cheat tests need a C++20 compiler.'
 }
 
+$cxxFlags = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-I', (Join-Path $RepoRoot 'Source'), '-I', $PSScriptRoot)
+$runtimeCpp = Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp'
+$builds = @('PPSA21567', 'PPSA21564')
+
+function Invoke-HeadlessTest([string]$Exe, [string]$Build, [string]$Name) {
+    $log = Join-Path $TempDir "$Name-$Build.log"
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    try {
+        & $Exe $Build 2>$log | ForEach-Object { Write-Host $_ }
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($code -ne 0) {
+        Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
+        throw "$Name failed for $Build"
+    }
+}
+
 Write-Host '==> Runtime initialization tests'
 $runtimeTest = Join-Path $TempDir 'runtime_tests.exe'
-$runtimeCpp = Join-Path $PSScriptRoot 'runtime_tests.cpp'
-& $gpp -std=c++20 -O2 -Wall -Wextra -static -I (Join-Path $RepoRoot 'Source') -I $PSScriptRoot $runtimeCpp `
-    (Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp') -o $runtimeTest
+& $gpp @cxxFlags (Join-Path $PSScriptRoot 'runtime_tests.cpp') $runtimeCpp -o $runtimeTest
 if ($LASTEXITCODE -ne 0) { throw 'runtime test compilation failed' }
-$runtimeLog = Join-Path $TempDir 'runtime_tests.log'
-$previousErrorAction = $ErrorActionPreference
-$ErrorActionPreference = 'SilentlyContinue'
-try {
-    & $runtimeTest 2>$runtimeLog | ForEach-Object { Write-Host $_ }
-    $runtimeExit = $LASTEXITCODE
-}
-finally {
-    $ErrorActionPreference = $previousErrorAction
-}
-if ($runtimeExit -ne 0) {
-    Get-Content -LiteralPath $runtimeLog -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
-    throw 'runtime tests failed'
-}
+foreach ($build in $builds) { Invoke-HeadlessTest $runtimeTest $build 'runtime tests' }
 
 Write-Host '==> Detour stubs under the host arena'
 $hostTest = Join-Path $TempDir 'detour_host_tests.exe'
-& $gpp -std=c++20 -O2 -Wall -Wextra -static -I (Join-Path $RepoRoot 'Source') -I $PSScriptRoot `
-    (Join-Path $PSScriptRoot 'detour_host_tests.cpp') (Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp') -o $hostTest
+& $gpp @cxxFlags (Join-Path $PSScriptRoot 'detour_host_tests.cpp') $runtimeCpp -o $hostTest
 if ($LASTEXITCODE -ne 0) { throw 'detour host test compilation failed' }
-$hostLog = Join-Path $TempDir 'detour_host_tests.log'
-$ErrorActionPreference = 'SilentlyContinue'
-try {
-    & $hostTest 2>$hostLog | ForEach-Object { Write-Host $_ }
-    $hostExit = $LASTEXITCODE
-}
-finally {
-    $ErrorActionPreference = $previousErrorAction
-}
-if ($hostExit -ne 0) {
-    Get-Content -LiteralPath $hostLog -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
-    throw 'detour host tests failed'
-}
+foreach ($build in $builds) { Invoke-HeadlessTest $hostTest $build 'detour host tests' }
 
 Write-Host '==> Native cheat tests'
-& $gpp -std=c++20 -O2 -Wall -Wextra -static -I (Join-Path $RepoRoot 'Source') -I $PSScriptRoot $CppTest -o $TestExe
+& $gpp @cxxFlags $CppTest -o $TestExe
 if ($LASTEXITCODE -ne 0) { throw 'native cheat test compilation failed' }
 
+# The executables to check: the installed ones, and any relinked fixtures (PE or ELF) named by
+# ASTROHYBRID_CHEAT_FIXTURES, a directory outside the repository.
 $nativeArgs = @()
 if (Test-Path -LiteralPath $GameExe) {
     $nativeArgs = @(Get-ChildItem -LiteralPath (Split-Path -Parent $GameExe) -Filter 'AstroBot*.exe' -File |
         Sort-Object Name | ForEach-Object { $_.FullName })
+}
+if ($env:ASTROHYBRID_CHEAT_FIXTURES) {
+    if (-not (Test-Path -LiteralPath $env:ASTROHYBRID_CHEAT_FIXTURES -PathType Container)) {
+        throw "ASTROHYBRID_CHEAT_FIXTURES is not a directory: $env:ASTROHYBRID_CHEAT_FIXTURES"
+    }
+    $nativeArgs += @(Get-ChildItem -LiteralPath $env:ASTROHYBRID_CHEAT_FIXTURES -Recurse -File |
+        Where-Object { $_.Name -eq 'AstroBot' -or $_.Name -like 'AstroBot*.exe' } | Sort-Object FullName | ForEach-Object { $_.FullName })
 }
 $nativeOutput = & $TestExe @nativeArgs 2>&1
 $nativeOutput | Where-Object { $_ -notmatch '^PARITY\|' } | ForEach-Object { Write-Host $_ }
@@ -129,6 +157,10 @@ else {
             Write-Warning 'work\kyty\src is not prepared yet; series check skipped'
             return
         }
+        # The isolated index and objects go to the sandbox; work\kyty\src is only read.
+        $WorkDir = $TempDir
+        $TmpDir = Assert-TestPath (Join-Path $TempDir 'kyty-series')
+        $TmpObjects = Join-Path $TmpDir 'objects'
         Reset-TmpGit
         $expected = Get-SeriesTree (Get-PatchList)
         $actual = Get-WorkingTree
@@ -168,10 +200,9 @@ else {
         param($Builder, $LockDir)
         . $Builder
         $ErrorActionPreference = 'Continue'
-        $lockDir = [IO.Path]::GetFullPath($LockDir)
-        $tempRoot = [IO.Path]::GetFullPath($WorkDir + '\temp') + '\'
-        if (-not $lockDir.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) { throw "lock test outside work\temp: $lockDir" }
-        if (Test-Path -LiteralPath $lockDir) { Remove-Item -LiteralPath $lockDir -Recurse -Force }
+        $lockDir = Assert-TestPath $LockDir
+        # The builder refuses paths outside its work directory; here that directory is the sandbox.
+        $WorkDir = $TempDir
         $lockPath = Join-Path $lockDir 'build.lock'
         $first = Enter-KytyBuildLock $lockPath 1
         try {
@@ -182,7 +213,7 @@ else {
         finally { $first.Dispose() }
         $second = Enter-KytyBuildLock $lockPath 1
         $second.Dispose()
-        Remove-Item -LiteralPath $lockDir -Recurse -Force
+        Remove-Item -LiteralPath (Assert-TestPath $lockDir) -Recurse -Force
         Write-Host '  [ok] one build per tree; the lock is released on dispose and never stale'
     } $kytyBuilder (Join-Path $TempDir 'build-lock-test')
     Write-Host '  [ok] -Run only opens the launcher; the runtime update runs unless -LauncherOnly; ninja is pinned'
@@ -221,10 +252,10 @@ else {
             Write-Host '  [ok] a DLL without the runtime is rejected (no identity, foreign PDB)'
         }
 
-        $sandbox = Join-Path $WorkDir 'temp\kyty-install-test'
+        $sandbox = Assert-TestPath (Join-Path $TempDir 'kyty-install-test')
+        $WorkDir = $TempDir
         Assert-UnderWork $sandbox
-        if (Test-Path -LiteralPath $sandbox) { Remove-Item -LiteralPath $sandbox -Recurse -Force }
-        New-Item -ItemType Directory -Force $sandbox | Out-Null
+        New-Item -ItemType Directory $sandbox | Out-Null
         try {
             $junk = Join-Path $sandbox 'not-a-dll.bin'
             [IO.File]::WriteAllBytes($junk, [byte[]](1..64))
@@ -268,7 +299,7 @@ else {
             Write-Host '  [ok] install: SHA-256 checked before and after, in-use and mismatched DLLs leave the previous DLL and no marker'
         }
         finally {
-            if (Test-Path -LiteralPath $sandbox) { Remove-Item -LiteralPath $sandbox -Recurse -Force }
+            if (Test-Path -LiteralPath $sandbox) { Remove-Item -LiteralPath (Assert-TestPath $sandbox) -Recurse -Force }
         }
     } $kytyBuilder $RepoRoot
 
@@ -315,13 +346,15 @@ else {
 }
 
 Write-Host '==> Static build evidence'
-if (Test-Path -LiteralPath $GameExe) {
+if ($nativeArgs.Count -gt 0) {
     $validated = @($nativeOutput -match '^STATIC ').Count
     if ($validated -ne $nativeArgs.Count) { throw "the native test validated $validated of $($nativeArgs.Count) game images" }
-    Write-Host "  [ok] PPSA21567 01.019.000 layout, signatures, globals and StoreCoins bytes match in $validated executable(s)"
+    $nativeOutput -match '^MATRIX\|' | ForEach-Object { Write-Host "  $_" }
+    Write-Host "  [ok] layout, signatures, globals, detour windows and vtables match their build's profile in $validated executable(s)"
 } else {
-    Write-Warning "game image not found: $GameExe (static checks skipped)"
+    Write-Warning "no game image found: $GameExe, and ASTROHYBRID_CHEAT_FIXTURES is not set (static checks skipped)"
 }
 
+Remove-TestDir
 Write-Host 'All cheat tests passed'
 exit 0

@@ -111,10 +111,7 @@ public partial class CheatsView : UserControl, IPageRefresh
         }
     }
 
-    private string UnavailableReason =>
-        string.Equals(_build.TitleId, "PPSA21564", StringComparison.OrdinalIgnoreCase)
-            ? "Not verified for this game version. Update to PPSA21567 01.019.000."
-            : "Not available in this build.";
+    private string UnavailableReason => CheatCatalog.UnavailableReason(_build.TitleId);
 
     private bool Available(CheatId id)
     {

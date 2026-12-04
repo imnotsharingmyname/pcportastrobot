@@ -1,12 +1,18 @@
 // The detour stubs under the address-space conditions of the AstroHybrid process: the relinked
 // executable at its fixed base with its real SizeOfImage, and AnyPS5's guest arena holding every free
-// range below 0xFC00000000 as placeholders. The allocator, the stubs and the runtime are production code.
+// range below 0xFC00000000 (placeholders on Windows, PROT_NONE mappings on Linux). The allocator, the
+// stubs and the runtime are production code. Argument: the build whose sites are used.
 #define NOMINMAX
 #include "hybrid/cheats/astroCheatRuntime.h"
 #include "hybrid/cheats/astro_hooks.h"
 #include "fake_image.h"
 
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <cerrno>
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -28,11 +34,15 @@ namespace cheats = astro::cheats;
 namespace detour = astro::cheats::detour;
 namespace runtime = astro::cheats::runtime;
 
+using fake_image::Access;
+
+#if defined(_WIN32)
 #ifndef MEM_RESERVE_PLACEHOLDER
 #define MEM_RESERVE_PLACEHOLDER 0x00040000
 #endif
 #ifndef MEM_PRESERVE_PLACEHOLDER
 #define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#endif
 #endif
 
 namespace {
@@ -47,15 +57,18 @@ void Check(bool condition, const char* name) {
 }
 
 constexpr uintptr_t kImageBase = 0x3f0000;
+const cheats::BuildProfile* g_profile = &cheats::kProfiles[0];
 
-// AnyPS5 GuestArena on Windows (Tools/AnyPS5/core/libs/prx/libc/src/GuestArena.cpp): the constructor
-// turns every free range of [0x10000, 0xFC00000000) into placeholders, and DonateAt and NextUsed work on
-// its bookkeeping. Ported with the same Windows calls; guest mapping is left out.
+// AnyPS5 GuestArena (Tools/AnyPS5/core/libs/prx/libc/src/GuestArena.cpp): the constructor turns every
+// free range of [0x10000, 0xFC00000000) into placeholders on Windows and PROT_NONE MAP_NORESERVE mappings
+// on Linux, where the host's own mappings count as used; DonateAt and NextUsed work on its bookkeeping
+// (on Linux DonateAt only records the range). Ported with the same system calls; guest mapping is left out.
 class HostArena {
 public:
     static constexpr uintptr_t kStart = 0x10000;
     static constexpr uintptr_t kEnd = 0xFC00000000ull;
 
+#if defined(_WIN32)
     bool Reserve() {
         using Allocate2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
         const auto allocate = reinterpret_cast<Allocate2>(
@@ -75,16 +88,6 @@ public:
             if (last < region_end) used_.emplace(last, region_end);
             cursor = region_end;
         }
-        return true;
-    }
-
-    bool NextUsed(uintptr_t address, uintptr_t* start, uintptr_t* end) {
-        std::lock_guard lock(lock_);
-        auto it = used_.upper_bound(address);
-        if (it != used_.begin() && std::prev(it)->second > address) --it;
-        if (it == used_.end()) return false;
-        *start = it->first;
-        *end = it->second;
         return true;
     }
 
@@ -114,6 +117,45 @@ public:
         donated.push_back(address);
         return address;
     }
+#else
+    bool Reserve() {
+        cheats::detour::internal::Maps maps;
+        if (!maps.Load()) return false;
+        for (const cheats::detour::internal::Mapping& mapping : maps.list) {
+            if (mapping.end <= kStart || mapping.begin >= kEnd) continue;
+            used_.emplace(std::max(mapping.begin, kStart), std::min(mapping.end, kEnd));
+        }
+        std::vector<std::pair<uintptr_t, uintptr_t>> occupied;
+        uintptr_t cursor = kStart;
+        for (const auto& [used_start, used_end] : used_) {
+            if (used_start > cursor && !ReserveGap(cursor, std::min(used_start, kEnd), occupied)) return false;
+            cursor = std::max(cursor, used_end);
+            if (cursor >= kEnd) break;
+        }
+        if (cursor < kEnd && !ReserveGap(cursor, kEnd, occupied)) return false;
+        for (const auto& [from, to] : occupied) used_.emplace(from, to);
+        return true;
+    }
+
+    uintptr_t DonateAt(uintptr_t address, size_t bytes) {
+        std::lock_guard lock(lock_);
+        ++donation_requests;
+        if (refuse.load()) return 0;
+        if (used_.find(address) == used_.end()) used_.emplace(address, address + bytes);
+        donated.push_back(address);
+        return address;
+    }
+#endif
+
+    bool NextUsed(uintptr_t address, uintptr_t* start, uintptr_t* end) {
+        std::lock_guard lock(lock_);
+        auto it = used_.upper_bound(address);
+        if (it != used_.begin() && std::prev(it)->second > address) --it;
+        if (it == used_.end()) return false;
+        *start = it->first;
+        *end = it->second;
+        return true;
+    }
 
     // A guest allocation: the arena records it and leaves the placeholder until the guest commits it.
     void Claim(uintptr_t start, size_t bytes) {
@@ -128,6 +170,28 @@ public:
 private:
     static constexpr uintptr_t kGranularity = 0x10000;
     static uintptr_t AlignUp(uintptr_t value) { return (value + kGranularity - 1) & ~(kGranularity - 1); }
+
+#if !defined(_WIN32)
+    static bool ReserveGap(uintptr_t from, uintptr_t to, std::vector<std::pair<uintptr_t, uintptr_t>>& occupied) {
+#ifndef MAP_FIXED_NOREPLACE
+        constexpr int MAP_FIXED_NOREPLACE = 0x100000;
+#endif
+        constexpr uintptr_t kChunk = uintptr_t{1} << 30;
+        for (uintptr_t cursor = from; cursor < to; cursor += kChunk) {
+            const uintptr_t end = std::min(cursor + kChunk, to);
+            void* placed = mmap(reinterpret_cast<void*>(cursor), end - cursor, PROT_NONE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+            if (placed == reinterpret_cast<void*>(cursor)) continue;
+            if (placed != MAP_FAILED) {
+                munmap(placed, end - cursor);
+                return false;
+            }
+            if (errno != EEXIST) return false;
+            occupied.emplace_back(cursor, end);
+        }
+        return true;
+    }
+#endif
 
     std::mutex lock_;
     std::map<uintptr_t, uintptr_t> used_;
@@ -175,26 +239,35 @@ std::string StatusText() {
     return text;
 }
 
-DWORD Protection(uintptr_t address) {
-    MEMORY_BASIC_INFORMATION info{};
-    VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof(info));
-    return info.Protect;
+Access Protection(uintptr_t address) {
+    return fake_image::AccessOf(address);
 }
 
 uint32_t FreeRegionsIn(detour::NearWindow window) {
     uint32_t free = 0;
+#if defined(_WIN32)
     for (uintptr_t cursor = window.low; cursor < window.high;) {
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) == 0) break;
         if (info.State == MEM_FREE && info.RegionSize >= 0x10000) ++free;
         cursor = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
     }
+#else
+    cheats::detour::internal::Maps maps;
+    if (!maps.Load()) return 0;
+    uintptr_t gap = window.low;
+    for (size_t i = 0; i <= maps.list.size() && gap < window.high; ++i) {
+        const uintptr_t gap_end = std::min(i < maps.list.size() ? maps.list[i].begin : window.high, window.high);
+        if (gap_end > gap && gap_end - gap >= 0x10000) ++free;
+        if (i < maps.list.size()) gap = std::max(gap, maps.list[i].end);
+    }
+#endif
     return free;
 }
 
 detour::NearWindow SiteWindow(uintptr_t base) {
     uintptr_t first = UINTPTR_MAX, last = 0;
-    for (const cheats::HookSite& hook : cheats::kHookSites) {
+    for (const cheats::HookSite& hook : g_profile->sites) {
         first = std::min<uintptr_t>(first, base + hook.site.rva);
         last = std::max<uintptr_t>(last, base + hook.site.rva + hook.site.length);
     }
@@ -211,13 +284,24 @@ static_assert(offsetof(Registers, flags) == 0x78 && offsetof(Registers, xmm) == 
 
 } // namespace
 
-// Loads every register from `in`, calls `site`, stores every register into `out` (Windows x64 caller).
+// Loads every register from `in`, calls `site`, stores every register into `out`. The body takes its
+// arguments in rcx, rdx, r8 (Windows x64); the SysV entry moves them there first. It saves the callee-saved
+// registers of both conventions.
 extern "C" void astro_test_call_site(const Registers* in, Registers* out, const void* site);
 asm(R"(
     .att_syntax prefix
     .text
     .globl astro_test_call_site
 astro_test_call_site:
+)"
+#if !defined(_WIN32)
+R"(
+    movq %rdx, %r8
+    movq %rsi, %rdx
+    movq %rdi, %rcx
+)"
+#endif
+R"(
     pushq %rbx
     pushq %rbp
     pushq %rsi
@@ -396,9 +480,10 @@ void TestEngine(fake_image::FakeImage& image, detour::NearWindow window) {
     const uint8_t add_site[] = {0x48, 0x05, 0x11, 0x11, 0x11, 0x11, 0xc3};
     std::memcpy(image.base + kNopSiteRva, nop_site, sizeof(nop_site));
     std::memcpy(image.base + kAddSiteRva, add_site, sizeof(add_site));
-    DWORD old = 0;
-    VirtualProtect(image.base + kNopSiteRva, 0x1000, PAGE_EXECUTE_READ, &old);
+    fake_image::Protect(image.Base() + kNopSiteRva, 0x1000, Access::ReadExecute);
+#if defined(_WIN32)
     FlushInstructionCache(GetCurrentProcess(), image.base + kNopSiteRva, 0x40);
+#endif
 
     const detour::Site nop{kNopSiteRva, 5, -1, 0, {0x0f, 0x1f, 0x44, 0x00, 0x00}};
     const detour::Site add{kAddSiteRva, 6, -1, 0, {0x48, 0x05, 0x11, 0x11, 0x11, 0x11}};
@@ -413,7 +498,7 @@ void TestEngine(fake_image::FakeImage& image, detour::NearWindow window) {
               detour::Prepare(&counting, image.base, nop, count_stub),
           "the sites reach the donated block");
     unsigned long error = 0;
-    Check(detour::SealStubs(stubs, 0x10000, &error) && Protection(reinterpret_cast<uintptr_t>(stubs)) == PAGE_EXECUTE_READ,
+    Check(detour::SealStubs(stubs, 0x10000, &error) && Protection(reinterpret_cast<uintptr_t>(stubs)) == Access::ReadExecute,
           "the block is sealed read-execute, never read-write-execute");
 
     const Registers in = Sample();
@@ -421,7 +506,7 @@ void TestEngine(fake_image::FakeImage& image, detour::NearWindow window) {
     astro_test_call_site(&in, &plain, image.base + kAddSiteRva);
 
     Check(detour::Write(nop_detour, true, &error) == detour::WriteResult::Done, "install the nop detour");
-    Check(Protection(image.Base() + kNopSiteRva) == PAGE_EXECUTE_READ, "the code page keeps its read-execute protection");
+    Check(Protection(image.Base() + kNopSiteRva) == Access::ReadExecute, "the code page keeps its read-execute protection");
     g_handler_skip = 0;
     g_handler_calls = 0;
     astro_test_call_site(&in, &out, image.base + kNopSiteRva);
@@ -467,7 +552,7 @@ void TestEngine(fake_image::FakeImage& image, detour::NearWindow window) {
     for (std::thread& worker : workers) worker.join();
     Check(swaps == 4000, "4000 installs and removals while four threads run the site");
     Check(g_handler_calls > 0 && runs > 0, "the threads ran through both the stub and the original instruction");
-    Check(detour::State(counting) == 0 && Protection(image.Base() + kNopSiteRva) == PAGE_EXECUTE_READ,
+    Check(detour::State(counting) == 0 && Protection(image.Base() + kNopSiteRva) == Access::ReadExecute,
           "the site ends original and read-execute");
     std::printf("ENGINE|stub block 0x%llx|site 0x%llx|distance %lld|runs %llu|handler %d\n",
                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(stubs)),
@@ -481,7 +566,7 @@ void TestGameSites(fake_image::FakeImage& image, uint8_t* stubs) {
     std::array<detour::Detour, cheats::kHookCount> detours{};
     bool prepared = true;
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
-        prepared &= detour::Prepare(&detours[i], image.base, cheats::kHookSites[i].site, stubs + i * detour::kStubSize);
+        prepared &= detour::Prepare(&detours[i], image.base, g_profile->sites[i].site, stubs + i * detour::kStubSize);
     }
     Check(prepared, "all game sites reach the runtime's block");
     unsigned long error = 0;
@@ -490,26 +575,37 @@ void TestGameSites(fake_image::FakeImage& image, uint8_t* stubs) {
     for (size_t i = 0; i < cheats::kHookCount; ++i) done += image.Hook(static_cast<cheats::HookId>(i)) == 1;
     for (const detour::Detour& d : detours) done += detour::Write(d, false, &error) == detour::WriteResult::Done;
     Check(done == static_cast<int>(3 * cheats::kHookCount) && image.NoHook(), "Air Jumps, No Clip and Coin Magnet sites install together and come back");
-    for (const cheats::HookSite& hook : cheats::kHookSites) {
-        Check(Protection(image.Base() + hook.site.rva) == PAGE_EXECUTE_READ, "each game code page keeps read-execute");
+    for (const cheats::HookSite& hook : g_profile->sites) {
+        Check(Protection(image.Base() + hook.site.rva) == Access::ReadExecute, "each game code page keeps read-execute");
     }
 }
 
 } // namespace
 
-int main() {
-    _putenv_s("ASTROHYBRID_GAME_TITLE_ID", "PPSA21567");
-    _putenv_s("ASTROHYBRID_GAME_VERSION", "01.019.000");
+int main(int argc, char** argv) {
+    if (argc > 1) g_profile = fake_image::ProfileNamed(argv[1]);
+    if (g_profile == nullptr) {
+        std::printf("FAIL: no profile for %s\n", argv[1]);
+        return 1;
+    }
+    std::printf("Detour host tests for %.*s on %s\n", static_cast<int>(g_profile->title.size()), g_profile->title.data(),
+#if defined(_WIN32)
+                "Windows"
+#else
+                "Linux"
+#endif
+    );
+    fake_image::SetEnv("ASTROHYBRID_GAME_TITLE_ID", std::string(g_profile->title).c_str());
+    fake_image::SetEnv("ASTROHYBRID_GAME_VERSION", fake_image::VersionOf(*g_profile));
 
-    fake_image::FakeImage image(fake_image::kIntelImageSize, kImageBase);
+    fake_image::FakeImage image(*g_profile, fake_image::kIntelImageSize, kImageBase);
     if (image.Base() != kImageBase) {
         std::printf("FAIL: the executable range 0x%llx + 0x%x is taken in this process\n",
                     static_cast<unsigned long long>(kImageBase), fake_image::kIntelImageSize);
         return 1;
     }
-    for (const cheats::HookSite& hook : cheats::kHookSites) {
-        DWORD old = 0;
-        VirtualProtect(image.base + hook.site.rva, 1, PAGE_EXECUTE_READ, &old);
+    for (const cheats::HookSite& hook : g_profile->sites) {
+        fake_image::Protect(image.Base() + hook.site.rva, 1, Access::ReadExecute);
     }
     const uintptr_t image_end = image.Base() + fake_image::kIntelImageSize;
     const detour::NearWindow window = SiteWindow(image.Base());
@@ -550,18 +646,26 @@ int main() {
     if (!g_arena.donated.empty()) {
         const uintptr_t block = g_arena.donated.front();
         uintptr_t start = 0, end = 0;
-        MEMORY_BASIC_INFORMATION info{};
-        VirtualQuery(reinterpret_cast<LPCVOID>(block), &info, sizeof(info));
         Check(block >= first_block + 0x20000 && block >= window.low && block <= window.high,
               "the block skips the guest's ranges and stays within rel32 of every site");
         Check(NextUsed(block, &start, &end) && start == block && end == block + 0x10000, "the arena keeps the block for good");
+#if defined(_WIN32)
+        MEMORY_BASIC_INFORMATION info{};
+        VirtualQuery(reinterpret_cast<LPCVOID>(block), &info, sizeof(info));
         Check(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && info.Protect == PAGE_EXECUTE_READ,
               "the block is committed and sealed read-execute");
+#else
+        cheats::detour::internal::Maps maps;
+        const cheats::detour::internal::Mapping* mapping = maps.Load() ? maps.Find(block) : nullptr;
+        Check(mapping != nullptr && mapping->begin <= block && mapping->end >= block + 0x10000 && mapping->private_anonymous &&
+                  mapping->prot == (PROT_READ | PROT_EXEC),
+              "the reservation became private memory, sealed read-execute");
+#endif
         std::printf("HOST|image 0x%llx-0x%llx|window 0x%llx-0x%llx|free in reach %u -> %u|stub block 0x%llx|farthest site %lld\n",
                     static_cast<unsigned long long>(image.Base()), static_cast<unsigned long long>(image_end),
                     static_cast<unsigned long long>(window.low), static_cast<unsigned long long>(window.high), free_before,
                     free_after, static_cast<unsigned long long>(block),
-                    static_cast<long long>(block - (image.Base() + cheats::Site(cheats::HookId::CoinMagnet).site.rva)));
+                    static_cast<long long>(block - (image.Base() + image.SiteOf(cheats::HookId::CoinMagnet).rva)));
         TestGameSites(image, reinterpret_cast<uint8_t*>(block));
     }
     TestEngine(image, window);
