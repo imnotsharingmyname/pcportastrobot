@@ -166,7 +166,7 @@ void TestCoins() {
 }
 
 void TestBuilds() {
-    Same((uint32_t{1} << kCheatCount) - 1u, SupportedForBuild("PPSA21567", "01.019.000"), "01.019 supported");
+    Same(kAllCheats, SupportedForBuild("PPSA21567", "01.019.000"), "01.019 supports every cheat");
     Same(0u, SupportedForBuild("PPSA21564", "01.007.000"), "01.007 unavailable");
     Same(0u, SupportedForBuild("UNKNOWN", "01.019.000"), "unknown title");
     Same(0u, SupportedForBuild("PPSA21567", "01.007.000"), "wrong version");
@@ -409,7 +409,7 @@ void TestApplyAndRestore() {
           "Continuous on at the edge of memory");
 }
 
-// Availability is decided from what the tree resolves to; the five cheats each need their own
+// Availability is decided from what the tree resolves to; each cheat needs its own
 // nodes, and a half-built tree enables only what it can prove.
 uint32_t Resolve(const ParamMemory& memory, uintptr_t speed, uintptr_t jump, uintptr_t hover, uintptr_t hero) {
     uint32_t mask = 0;
@@ -534,10 +534,123 @@ void TestImageLayout() {
     Check(ImageLayoutProblem(code_shrunk, 0x1068b000u).reason != nullptr, "a check past its section is rejected");
 }
 
+void TestHookTables() {
+    uint32_t features = 0;
+    for (const HookCheck& check : kHookChecks) {
+        features |= FeatureBit(check.feature);
+        Check(check.bytes.bytes.size() + (check.bytes.global_rva != 0 ? 4 : 0) <= 96, "hook check fits the runtime read buffer");
+    }
+    Same(FeatureBit(HookFeature::AirJumps) | FeatureBit(HookFeature::AirJumpHeight) | FeatureBit(HookFeature::NoClip) |
+             FeatureBit(HookFeature::CoinMagnet),
+         features, "every detour feature has its own checks");
+    for (const HookSite& hook : kHookSites) {
+        Check(hook.site.length >= 5 && hook.site.rva % detour::kAtomicBlock + hook.site.length <= detour::kAtomicBlock,
+              "each site is one jump inside one aligned block");
+        Check(hook.site.relative_branch == 0 || hook.site.original[0] == 0xe8, "a moved branch is a call rel32");
+    }
+}
+
+// The engine on a private executable page: refusals write nothing and an installed site restores exactly.
+void TestDetourEngine() {
+    auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (page == nullptr) {
+        Check(false, "engine test page");
+        return;
+    }
+    uint8_t* stub = page + 0x1000;
+    const detour::Handler handler = [](detour::Context*, detour::Vector*) ASTRO_SYSV -> int { return 0; };
+    const detour::Site site{0x40, 5, -1, 1, {0xe8, 0x10, 0x00, 0x00, 0x00}};
+    std::memcpy(page + site.rva, site.original.data(), site.length);
+
+    Check(detour::BuildStub(stub, 32, page, site, handler) == 0, "a stub that does not fit is refused");
+    const size_t size = detour::BuildStub(stub, detour::kStubSize, page, site, handler);
+    Check(size > 0 && size <= detour::kStubSize, "a stub fits its slot");
+    detour::Detour hook;
+    detour::Site crossing = site;
+    crossing.rva = 0x4c;
+    Check(!detour::Prepare(&hook, page, crossing, stub), "a site crossing an aligned block is refused");
+    Check(!detour::Prepare(&hook, page - 0x100000000ll, site, stub), "a stub out of rel32 reach is refused");
+    Check(detour::BuildStub(stub, detour::kStubSize, page - 0x100000000ll, site, handler) == 0,
+          "a relocation out of rel32 reach is refused");
+
+    Check(detour::Prepare(&hook, page, site, stub), "prepare");
+    Same(0, detour::State(hook), "original before install");
+    Check(detour::Write(hook, false) == detour::WriteResult::Mismatch, "removing what was never installed writes nothing");
+    Check(detour::Write(hook, true) == detour::WriteResult::Done && detour::State(hook) == 1, "install");
+    Check(page[site.rva] == 0xe9, "the site jumps to its stub");
+    Check(detour::Write(hook, true) == detour::WriteResult::Mismatch, "installing twice writes nothing");
+    Check(detour::Write(hook, false) == detour::WriteResult::Done && detour::State(hook) == 0, "restore");
+    Check(std::memcmp(page + site.rva, site.original.data(), site.length) == 0, "the original bytes are back");
+
+    page[site.rva + 1] ^= 0xff;
+    Same(-1, detour::State(hook), "foreign bytes are neither state");
+    Check(detour::Write(hook, true) == detour::WriteResult::Mismatch && page[site.rva] == 0xe8,
+          "foreign bytes are never overwritten");
+    VirtualFree(page, 0, MEM_RELEASE);
+}
+
+void TestAirJumpTracker() {
+    AirJumpTracker air;
+    Check(air.Decide(1, true, true, 0, 250) == AirJumpAction::DoubleJump, "a press is a double jump");
+    Check(air.Decide(1, false, true, 100, 250) == AirJumpAction::None, "holding does not jump again");
+    Check(air.Decide(1, false, true, 250, 250) == AirJumpAction::Hover, "holding on hands over to the hover");
+    Check(air.Decide(1, false, true, 900, 250) == AirJumpAction::None, "the hover starts once per press");
+    Check(air.Decide(1, false, false, 950, 250) == AirJumpAction::None, "release");
+    Check(air.Decide(1, false, true, 2000, 250) == AirJumpAction::None, "held without a new press does nothing");
+    Check(air.Decide(1, true, true, 2100, 250) == AirJumpAction::DoubleJump, "each new press jumps");
+    Check(air.Decide(1, false, false, 2150, 250) == AirJumpAction::None &&
+              air.Decide(1, false, true, 2500, 250) == AirJumpAction::None,
+          "a tap never hovers");
+    air.Decide(1, true, true, 3000, 250);
+    Check(air.Decide(2, false, true, 3300, 250) == AirJumpAction::None, "another hero starts from nothing");
+}
+
+void TestMagnetTable() {
+    MagnetTable table;
+    const MagnetTuning tuning;
+    const Vec4 hero{0, 0, 0, 1};
+    const float reach_sq = 1.0f;
+    Vec4 out{};
+    Check(table.Step(1, 9, {20, 0, 0, 1}, hero, reach_sq, true, 0, tuning, &out) == MagnetResult::None && table.Count() == 0,
+          "a coin out of range is not tracked");
+    Vec4 at{8, 0, 0, 1};
+    Check(table.Step(1, 9, at, hero, reach_sq, true, 0, tuning, &out) == MagnetResult::Moved && out.x < at.x && out.w == 1,
+          "a coin in range moves toward the hero");
+    int checks = 0;
+    while (out.x * out.x >= reach_sq && checks < 50) {
+        at = out;
+        table.Step(1, 9, at, hero, reach_sq, true, static_cast<uint64_t>(++checks), tuning, &out);
+    }
+    Check(out.x * out.x < reach_sq && out.x >= 0.5f, "it ends inside the reach without reaching the centre");
+    Check(checks < 12, "and gets there in a few checks");
+    Check(table.Step(1, 9, out, hero, reach_sq, true, 20, tuning, &out) == MagnetResult::None, "inside reach it stays put");
+    Check(table.Step(1, 9, out, hero, reach_sq, false, 21, tuning, &out) == MagnetResult::Restored && out.x == 8.0f,
+          "Off puts an unclaimed coin back where the game had it");
+    Same(size_t{0}, table.Count(), "and forgets it");
+
+    table.Step(2, 9, {5, 0, 0, 1}, hero, reach_sq, true, 30, tuning, &out);
+    Check(table.Step(2, 9, {6, 6, 0, 1}, hero, reach_sq, false, 31, tuning, &out) == MagnetResult::None &&
+              table.Count() == 0,
+          "a coin the game moved itself is left where it is");
+    table.Step(3, 9, {5, 0, 0, 1}, hero, reach_sq, true, 40, tuning, &out);
+    Check(table.Step(3, 7, out, hero, reach_sq, false, 41, tuning, &out) == MagnetResult::None,
+          "a reused address with another vtable is a new object");
+    table.Step(4, 9, {5, 0, 0, 1}, hero, reach_sq, true, 50, tuning, &out);
+    table.Purge(100, 200);
+    Same(size_t{1}, table.Count(), "a recent coin is kept");
+    table.Purge(251, 200);
+    Same(size_t{0}, table.Count(), "a coin the game stopped checking is forgotten");
+    Check(table.Step(5, 9, {5, 0, 0, 1}, hero, -1.0f, true, 60, tuning, &out) == MagnetResult::None &&
+              table.Step(5, 9, {NAN, 0, 0, 1}, hero, reach_sq, true, 60, tuning, &out) == MagnetResult::None,
+          "a bad reach or position is ignored");
+}
+
 void TestAvailabilityReasons() {
     Check(AvailabilityFor(0) == Availability::TreeNotReady, "no resolved cheat is a tree not ready");
     Check(AvailabilityFor(Bit(Cheat::CoinMultiplier)) == Availability::Partial, "the title screen is partial");
-    Check(AvailabilityFor((uint32_t{1} << kCheatCount) - 1u) == Availability::Ready, "all five is ready");
+    Check(AvailabilityFor(kAllCheats) == Availability::Ready, "every cheat ready");
+    Check(AvailabilityFor(kAllCheats & ~Bit(Cheat::CoinMagnet)) == Availability::Partial,
+          "a withdrawn detour cheat leaves the others available");
     const std::string_view names[] = {
         AvailabilityName(Availability::UnsupportedPlatform), AvailabilityName(Availability::UnsupportedBuild),
         AvailabilityName(Availability::ExecutableRejected), AvailabilityName(Availability::TreeNotReady),
@@ -549,7 +662,7 @@ void TestAvailabilityReasons() {
 }
 
 void TestMenuList() {
-    Same(kCheatCount, menu::kRowCount, "F10 menu has only the five cheats (no Reset All Cheats row)");
+    Same(kCheatCount, menu::kRowCount, "F10 menu has one row per cheat (no Reset All Cheats row)");
     const uint32_t all = (uint32_t{1} << kCheatCount) - 1u;
     menu::MenuList list;
     list.Open(all);
@@ -1048,9 +1161,77 @@ void TestStaticImage(const std::string& path) {
     CheckSignature(pe, 0x5d61c58, {0x81, 0xfa, 0x9f, 0x86, 0x01, 0x00}, "CoinCounter total clamp");
     CheckSignature(pe, 0x5d61be0, {0x8b, 0x4f, 0x04, 0x85, 0xc9}, "CoinCounter flush reads temp at +4");
 
+    // SecondJump{Type (+0x50, enum), OnlyOnce (+0x60, bool), Hover, DoubleJump}; enumerators count from 0.
+    Same(0x01d48430u, CallTarget(pe, 0x01d2346du), "SecondJump global holds the SecondJump constructor's object");
+    Same(std::string("SecondJump"), LeaString(pe, 0x01d4844bu), "SecondJump constructor names its group");
+    Same(std::string("Type"), LeaString(pe, 0x01d48475u), "SecondJump+0x50 is Type");
+    Check(LeaString(pe, 0x01d484f0u).starts_with("HeroSecondJumpType::kNone, HeroSecondJumpType::kHover, "
+                                                 "HeroSecondJumpType::kDoubleJump, HeroSecondJumpType::kFlipJump"),
+          "kDoubleJump is enumerator 2");
+    Same(std::string("OnlyOnce"), LeaString(pe, 0x01d486dfu), "SecondJump+0x60 is OnlyOnce");
+    Same(pe.image_base + kSecondJumpRva, RipTarget(pe, 0x044d6ed5u, 7, 3), "OnlyOnce getter reads the SecondJump global");
+    Same(pe.image_base + kSecondJumpRva, RipTarget(pe, 0x06145205u, 7, 3), "Type getter reads the SecondJump global");
+    Same(0x044d6ec0u, CallTarget(pe, 0x06144e22u), "the second-jump dispatcher asks OnlyOnce");
+    Same(0x061451f0u, CallTarget(pe, 0x06144e71u), "the second-jump dispatcher reads Type");
+    Same(0x06145630u, CallTarget(pe, 0x06144ec9u), "type 2 runs the double-jump action");
+
+    // The detour cheats: each window is checked like the runtime checks it, per feature.
+    int hooks_matched = 0;
+    bool no_amdstub_jump = true;
+    const Section* amdstub = nullptr;
+    for (const Section& section : pe.sections) {
+        if (section.name == ".amdstub") amdstub = &section;
+    }
+    for (const HookCheck& hook : kHookChecks) {
+        const ImageBytes& check = hook.bytes;
+        const size_t length = CheckLength(check);
+        const ImageSection* code = SectionHolding(layout, check.rva, length, pe.size_of_image);
+        const int64_t offset = pe.Offset(check.rva);
+        const bool match = code != nullptr && (code->characteristics & kSectionExecute) != 0 && offset >= 0 &&
+                           static_cast<size_t>(offset) + length <= pe.data.size() &&
+                           ImageBytesMatch(check, pe.data.data() + offset, length);
+        Check(match, check.name);
+        hooks_matched += match ? 1 : 0;
+        for (size_t i = 0; match && amdstub != nullptr && i + 5 <= length; ++i) {
+            if (pe.data[static_cast<size_t>(offset) + i] != 0xe9) continue;
+            const uint32_t target = static_cast<uint32_t>(RipTarget(pe, check.rva + static_cast<uint32_t>(i), 5, 1) - pe.image_base);
+            if (target >= amdstub->virtual_address && target < amdstub->virtual_address + amdstub->virtual_size) no_amdstub_jump = false;
+        }
+    }
+    Check(no_amdstub_jump, "no detour window jumps into .amdstub");
+    std::printf("HOOKS|%s|signatures=%d/%zu|sites=%zu\n", path.c_str(), hooks_matched, std::size(kHookChecks),
+                std::size(kHookSites));
+
+    // DoubleJump{VelocityY (+0x50)}: the double-jump action reads its launch speed from this node only.
+    Same(std::string("DoubleJump"), LeaString(pe, 0x01d48913u), "DoubleJump constructor names its group");
+    Same(std::string("VelocityY"), LeaString(pe, 0x01d48958u), "DoubleJump+0x50 is VelocityY");
+    Same(pe.image_base + kDoubleJumpRva, RipTarget(pe, 0x0436c9a3u, 7, 3), "VelocityY getter reads the DoubleJump global");
+    Same(0x0436c7a0u, CallTarget(pe, 0x0616aa74u), "the double-jump action asks VelocityY");
+
+    // Hero.Move.Collision{CastCount, ...} is the parameter set of the hero's collision step, which the hero update
+    // calls with the velocity of the frame and which hands it to the resolver three times.
+    Same(0x01d35670u, CallTarget(pe, 0x060f834fu), "Hero Move.Collision global holds its constructor's object");
+    Same(std::string("Collision"), LeaString(pe, 0x01d35688u), "Move.Collision constructor names its group");
+    Same(std::string("CastCount"), LeaString(pe, 0x01d356d4u), "Move.Collision+0x50 is CastCount");
+    Same(0x060f8490u, CallTarget(pe, 0x060f7a75u), "the hero update calls the collision step");
+    for (const uint32_t call : {0x060f8c77u, 0x060f8c8fu, 0x060f8ca7u}) {
+        Same(0x03044d30u, CallTarget(pe, call), "the collision step runs the resolver");
+    }
+
+    // PriCoin and the classes derived from it share GetPosition, SetPosition and CheckPlayerGot.
+    for (const uint32_t vtable : {0x08c4af28u, 0x08c4b1e0u, 0x08c4b498u, 0x08c4b750u}) {
+        const int64_t base = pe.Offset(vtable);
+        const bool readable = base >= 0 && static_cast<size_t>(base) + kCoinCheckPlayerGotSlot + 8 <= pe.data.size();
+        Check(readable && U64(pe.data, static_cast<size_t>(base) + kCoinGetPositionSlot) == pe.image_base + kCoinGetPositionRva &&
+                  U64(pe.data, static_cast<size_t>(base) + kCoinSetPositionSlot) == pe.image_base + kCoinSetPositionRva &&
+                  U64(pe.data, static_cast<size_t>(base) + kCoinCheckPlayerGotSlot) == pe.image_base + kCoinCheckPlayerGotRva,
+              "a PriCoin vtable holds the checked position and pickup functions");
+    }
+
     for (const char* name : {"Hero", "Move", "Speed", "BaseSpeed", "MaxSpeed", "Jump", "HeightMin", "HeightMax",
                              "MaxSpeedY", "Hover", "Debug", "Invincible", "Continuous", "MaxDuration",
-                             "CoinCounter::StoreCoins"}) {
+                             "CoinCounter::StoreCoins", "SecondJump", "OnlyOnce", "DoubleJump", "VelocityY",
+                             "CastCount"}) {
         Check(pe.FindString(name), name);
     }
     std::printf("STATIC %s\n", path.c_str());
@@ -1085,6 +1266,10 @@ int main(int argc, char** argv) {
     TestAtomicParam();
     TestImageBytes();
     TestImageLayout();
+    TestHookTables();
+    TestDetourEngine();
+    TestAirJumpTracker();
+    TestMagnetTable();
     TestAvailabilityReasons();
     TestMenuList();
     TestControllerPrompts();

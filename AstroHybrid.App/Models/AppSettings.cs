@@ -176,6 +176,15 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("cheatCoinMultiplier")]
         public int CheatCoinMultiplier { get; set; } = 0;
 
+        [JsonPropertyName("cheatInfiniteAirJumps")]
+        public int CheatInfiniteAirJumps { get; set; } = 0;
+
+        [JsonPropertyName("cheatNoClip")]
+        public int CheatNoClip { get; set; } = 0;
+
+        [JsonPropertyName("cheatCoinMagnet")]
+        public int CheatCoinMagnet { get; set; } = 0;
+
         public int GetCheat(CheatId id) => id switch
         {
             CheatId.JumpHeight => CheatJumpHeight,
@@ -183,6 +192,9 @@ namespace AstroHybrid.App.Models
             CheatId.InfiniteHealth => CheatInfiniteHealth,
             CheatId.MovementSpeed => CheatMovementSpeed,
             CheatId.CoinMultiplier => CheatCoinMultiplier,
+            CheatId.InfiniteAirJumps => CheatInfiniteAirJumps,
+            CheatId.NoClip => CheatNoClip,
+            CheatId.CoinMagnet => CheatCoinMagnet,
             _ => throw new ArgumentOutOfRangeException(nameof(id))
         };
 
@@ -195,6 +207,9 @@ namespace AstroHybrid.App.Models
                 case CheatId.InfiniteHealth: CheatInfiniteHealth = value; break;
                 case CheatId.MovementSpeed: CheatMovementSpeed = value; break;
                 case CheatId.CoinMultiplier: CheatCoinMultiplier = value; break;
+                case CheatId.InfiniteAirJumps: CheatInfiniteAirJumps = value; break;
+                case CheatId.NoClip: CheatNoClip = value; break;
+                case CheatId.CoinMagnet: CheatCoinMagnet = value; break;
                 default: throw new ArgumentOutOfRangeException(nameof(id));
             }
         }
@@ -381,6 +396,9 @@ namespace AstroHybrid.App.Models
             CheatInfiniteHealth = CheatCatalog.Sanitize(CheatId.InfiniteHealth, CheatInfiniteHealth);
             CheatMovementSpeed = CheatCatalog.Sanitize(CheatId.MovementSpeed, CheatMovementSpeed);
             CheatCoinMultiplier = CheatCatalog.Sanitize(CheatId.CoinMultiplier, CheatCoinMultiplier);
+            CheatInfiniteAirJumps = CheatCatalog.Sanitize(CheatId.InfiniteAirJumps, CheatInfiniteAirJumps);
+            CheatNoClip = CheatCatalog.Sanitize(CheatId.NoClip, CheatNoClip);
+            CheatCoinMagnet = CheatCatalog.Sanitize(CheatId.CoinMagnet, CheatCoinMagnet);
             if (Controller < 0 || Controller > 4) Controller = 0;
             if (ControllerPrompts < 0 || ControllerPrompts > 1) ControllerPrompts = 0;
             DualSenseSpeakerVolume = Math.Max(0, Math.Min(100, DualSenseSpeakerVolume));

@@ -16,7 +16,10 @@ namespace AstroHybrid.App.Models
         InfiniteGlide,
         InfiniteHealth,
         MovementSpeed,
-        CoinMultiplier
+        CoinMultiplier,
+        InfiniteAirJumps,
+        NoClip,
+        CoinMagnet
     }
 
     public sealed class CheatChoice
@@ -121,7 +124,34 @@ namespace AstroHybrid.App.Models
                     new CheatChoice(50, "50", "50x"),
                     new CheatChoice(100, "100", "100x")
                 },
-                "ASTROHYBRID_CHEAT_COIN_MULTIPLIER")
+                "ASTROHYBRID_CHEAT_COIN_MULTIPLIER"),
+            new CheatDefinition(CheatId.InfiniteAirJumps, "cheatInfiniteAirJumps", "Infinite Air Jumps",
+                "Jump again in mid-air with every new press. Keep holding the button to hover or glide as usual.",
+                CheatKind.Toggle,
+                new[]
+                {
+                    new CheatChoice(0, "0", "Off"),
+                    new CheatChoice(1, "1", "On")
+                },
+                "ASTROHYBRID_CHEAT_INFINITE_AIR_JUMPS"),
+            new CheatDefinition(CheatId.NoClip, "cheatNoClip", "No Clip",
+                "Walk through walls, closed doors and side obstacles. Floors, slopes, gravity and jumps stay normal; Off restores the game's collision.",
+                CheatKind.Toggle,
+                new[]
+                {
+                    new CheatChoice(0, "0", "Off"),
+                    new CheatChoice(1, "1", "On")
+                },
+                "ASTROHYBRID_CHEAT_NO_CLIP"),
+            new CheatDefinition(CheatId.CoinMagnet, "cheatCoinMagnet", "Coin Magnet",
+                "Nearby coins fly to Astro and are collected by the game's own pickup. Each coin still counts once.",
+                CheatKind.Toggle,
+                new[]
+                {
+                    new CheatChoice(0, "0", "Off"),
+                    new CheatChoice(1, "1", "On")
+                },
+                "ASTROHYBRID_CHEAT_COIN_MAGNET")
         };
 
         public static readonly CheatId[] DisplayOrder =
@@ -130,7 +160,10 @@ namespace AstroHybrid.App.Models
             CheatId.InfiniteGlide,
             CheatId.JumpHeight,
             CheatId.MovementSpeed,
-            CheatId.CoinMultiplier
+            CheatId.CoinMultiplier,
+            CheatId.InfiniteAirJumps,
+            CheatId.NoClip,
+            CheatId.CoinMagnet
         };
 
         public static IEnumerable<CheatDefinition> Ordered => DisplayOrder.Select(Get);

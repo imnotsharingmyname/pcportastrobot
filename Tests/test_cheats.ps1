@@ -45,6 +45,25 @@ if ($runtimeExit -ne 0) {
     throw 'runtime tests failed'
 }
 
+Write-Host '==> Detour stubs under the host arena'
+$hostTest = Join-Path $TempDir 'detour_host_tests.exe'
+& $gpp -std=c++20 -O2 -Wall -Wextra -static -I (Join-Path $RepoRoot 'Source') -I $PSScriptRoot `
+    (Join-Path $PSScriptRoot 'detour_host_tests.cpp') (Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp') -o $hostTest
+if ($LASTEXITCODE -ne 0) { throw 'detour host test compilation failed' }
+$hostLog = Join-Path $TempDir 'detour_host_tests.log'
+$ErrorActionPreference = 'SilentlyContinue'
+try {
+    & $hostTest 2>$hostLog | ForEach-Object { Write-Host $_ }
+    $hostExit = $LASTEXITCODE
+}
+finally {
+    $ErrorActionPreference = $previousErrorAction
+}
+if ($hostExit -ne 0) {
+    Get-Content -LiteralPath $hostLog -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
+    throw 'detour host tests failed'
+}
+
 Write-Host '==> Native cheat tests'
 & $gpp -std=c++20 -O2 -Wall -Wextra -static -I (Join-Path $RepoRoot 'Source') -I $PSScriptRoot $CppTest -o $TestExe
 if ($LASTEXITCODE -ne 0) { throw 'native cheat test compilation failed' }
@@ -88,9 +107,9 @@ if ($LASTEXITCODE -ne 0) { throw 'launcher cheat tests failed' }
 Write-Host '==> Launcher/native registry parity'
 $nativeParity = @($nativeOutput | Where-Object { $_ -match '^PARITY\|' })
 $launcherParity = @($launcherOutput | Where-Object { $_ -match '^PARITY\|' })
-if ($nativeParity.Count -ne 5) { throw "expected 5 native PARITY rows, got $($nativeParity.Count)" }
-if ($launcherParity.Count -ne 5) { throw "expected 5 launcher PARITY rows, got $($launcherParity.Count)" }
-for ($i = 0; $i -lt 5; $i++) {
+if ($nativeParity.Count -ne 8) { throw "expected 8 native PARITY rows, got $($nativeParity.Count)" }
+if ($launcherParity.Count -ne 8) { throw "expected 8 launcher PARITY rows, got $($launcherParity.Count)" }
+for ($i = 0; $i -lt 8; $i++) {
     if ($nativeParity[$i] -ne $launcherParity[$i]) {
         throw "registry mismatch at row $i`n  native:   $($nativeParity[$i])`n  launcher: $($launcherParity[$i])"
     }
@@ -138,7 +157,7 @@ else {
     if (Test-Path -LiteralPath $localBuild) {
         $buildText = Get-Content -LiteralPath $localBuild -Raw
         if ($buildText -match 'not \$LauncherOnly -and \(\$Run') { throw 'build.ps1 still gates the Kyty runtime update on -Run' }
-        if ($buildText -notmatch '\(Test-Path -LiteralPath \$cheatPatch\) -and -not \$LauncherOnly\)') {
+        if ($buildText -notmatch '\$kytyPatches\.Count -gt 0 -and -not \$LauncherOnly\)') {
             throw 'build.ps1 must update the Kyty runtime unless -LauncherOnly is given'
         }
     }
@@ -185,16 +204,16 @@ else {
             Write-Host '  [skip] work\kyty\out is not linked yet'
             return
         }
-        $check = Get-DllIntegrity $linked $pdb $plan.PdbUtil
+        $check = Get-DllIntegrity $linked $pdb $plan.PdbUtil $plan.Requirements
         if (-not $check.Ok) { throw ('linked kyty_gpu.dll rejected: ' + ($check.Reasons -join '; ')) }
-        foreach ($name in $RequiredModules.Keys) {
+        foreach ($name in $plan.Requirements.Modules.Keys) {
             if (-not $check.Modules.Contains($name)) { throw "linked objects miss $name" }
         }
         Write-Host "  [ok] linked DLL: $($check.Size) bytes, SHA-256 $($check.Sha256), objects $($check.Modules.Keys -join ', ')"
 
         $baseline = Join-Path $Repo 'work\vendor\1.2.33\Build\RunHybrid\kyty_gpu.dll'
         if (Test-Path -LiteralPath $baseline) {
-            $old = Get-DllIntegrity $baseline $pdb $plan.PdbUtil
+            $old = Get-DllIntegrity $baseline $pdb $plan.PdbUtil $plan.Requirements
             if ($old.Ok) { throw 'a DLL without the cheat runtime passed verification' }
             if (-not ($old.Reasons -match 'AstroHybridCheatRuntime') -or -not ($old.Reasons -match 'does not belong')) {
                 throw "the official DLL was rejected for the wrong reasons: $($old.Reasons -join '; ')"
@@ -209,7 +228,7 @@ else {
         try {
             $junk = Join-Path $sandbox 'not-a-dll.bin'
             [IO.File]::WriteAllBytes($junk, [byte[]](1..64))
-            if ((Get-DllIntegrity $junk $pdb $plan.PdbUtil).Ok) { throw 'a non-PE file passed verification' }
+            if ((Get-DllIntegrity $junk $pdb $plan.PdbUtil $plan.Requirements).Ok) { throw 'a non-PE file passed verification' }
 
             $RunHybrid = $sandbox
             $RuntimeMarker = Join-Path $sandbox '.astrobot-kyty.json'
@@ -241,7 +260,7 @@ else {
             if ((Get-FileSha $installed) -ne $check.Sha256 -or $marker.dllSha256 -ne $check.Sha256) {
                 throw 'installed DLL and marker do not carry the verified SHA-256'
             }
-            if ($marker.runtimeId -ne $RuntimeId -or $marker.verification -ne $VerificationLevel) { throw 'marker lacks the verified identity' }
+            if ($marker.runtimeId -ne $plan.Requirements.RuntimeId -or $marker.verification -ne $VerificationLevel) { throw 'marker lacks the verified identity' }
             if (-not (Test-RuntimeCurrent $plan)) { throw 'a verified install is not reported current' }
             $stream = [IO.File]::Open($installed, [IO.FileMode]::Append)
             try { $stream.WriteByte(0) } finally { $stream.Dispose() }
