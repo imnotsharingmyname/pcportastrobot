@@ -111,10 +111,7 @@ public partial class CheatsView : UserControl, IPageRefresh
         }
     }
 
-    private string UnavailableReason =>
-        string.Equals(_build.TitleId, "PPSA21564", StringComparison.OrdinalIgnoreCase)
-            ? "Not verified for this game version. Update to PPSA21567 01.019.000."
-            : "Not available in this build.";
+    private string UnavailableReason => CheatCatalog.UnavailableReason(_build.TitleId);
 
     private bool Available(CheatId id)
     {
@@ -129,6 +126,9 @@ public partial class CheatsView : UserControl, IPageRefresh
         CheatId.InfiniteHealth => _settings!.CheatInfiniteHealth,
         CheatId.MovementSpeed => _settings!.CheatMovementSpeed,
         CheatId.CoinMultiplier => _settings!.CheatCoinMultiplier,
+        CheatId.InfiniteAirJumps => _settings!.CheatInfiniteAirJumps,
+        CheatId.NoClip => _settings!.CheatNoClip,
+        CheatId.CoinMagnet => _settings!.CheatCoinMagnet,
         _ => 0
     };
 
@@ -142,6 +142,9 @@ public partial class CheatsView : UserControl, IPageRefresh
             case CheatId.InfiniteHealth: _settings!.CheatInfiniteHealth = value; break;
             case CheatId.MovementSpeed: _settings!.CheatMovementSpeed = value; break;
             case CheatId.CoinMultiplier: _settings!.CheatCoinMultiplier = value; break;
+            case CheatId.InfiniteAirJumps: _settings!.CheatInfiniteAirJumps = value; break;
+            case CheatId.NoClip: _settings!.CheatNoClip = value; break;
+            case CheatId.CoinMagnet: _settings!.CheatCoinMagnet = value; break;
         }
     }
 

@@ -566,16 +566,11 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_GAME_TITLE_ID"] = settings.GameTitleId!;
             if (!string.IsNullOrWhiteSpace(settings.GameVersion))
                 env["ASTROHYBRID_GAME_VERSION"] = settings.GameVersion!;
-            env[CheatCatalog.Get(CheatId.JumpHeight).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.JumpHeight, CheatCatalog.Sanitize(CheatId.JumpHeight, settings.CheatJumpHeight));
-            env[CheatCatalog.Get(CheatId.InfiniteGlide).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.InfiniteGlide, CheatCatalog.Sanitize(CheatId.InfiniteGlide, settings.CheatInfiniteGlide));
-            env[CheatCatalog.Get(CheatId.InfiniteHealth).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.InfiniteHealth, CheatCatalog.Sanitize(CheatId.InfiniteHealth, settings.CheatInfiniteHealth));
-            env[CheatCatalog.Get(CheatId.MovementSpeed).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.MovementSpeed, CheatCatalog.Sanitize(CheatId.MovementSpeed, settings.CheatMovementSpeed));
-            env[CheatCatalog.Get(CheatId.CoinMultiplier).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.CoinMultiplier, CheatCatalog.Sanitize(CheatId.CoinMultiplier, settings.CheatCoinMultiplier));
+            foreach (var info in CheatCatalog.All)
+            {
+                env[info.EnvironmentVariable] =
+                    CheatCatalog.SavedText(info.Id, CheatCatalog.Sanitize(info.Id, settings.GetCheat(info.Id)));
+            }
 
             // NVIDIA options, as AstroBotLauncher.cs: DLSS and frame generation need the CUDA address
             // window and the NVIDIA runtime files next to the game.

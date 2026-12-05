@@ -90,10 +90,7 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string UnavailableReason =>
-            string.Equals(_mainViewModel.Settings.GameTitleId, "PPSA21564", StringComparison.OrdinalIgnoreCase)
-                ? "Not verified for this game version. Update to PPSA21567 01.019.000."
-                : "Not available in this build.";
+        public string UnavailableReason => CheatCatalog.UnavailableReason(_mainViewModel.Settings.GameTitleId);
 
         public bool IsAvailable(CheatId id)
         {

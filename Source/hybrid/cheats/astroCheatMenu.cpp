@@ -516,9 +516,13 @@ void Draw(float performance_bottom) {
         const bool ps_symbols = font != nullptr && font->IsGlyphInFont(0x00D7) && font->IsGlyphInFont(0x25CB);
         ImGui::TextColored(dim, "Up/Down select   Left/Right change");
         ImGui::TextColored(dim, "%s", PromptLine(ps_symbols));
-        if (supported != (uint32_t{1} << kCheatCount) - 1u) {
-            char status[192] = {};
-            runtime::StatusLine(status, sizeof(status));
+        if (supported != kAllCheats) {
+            char status[320] = {};
+            if (hovered_row >= 0 && !RowUsable(static_cast<size_t>(hovered_row), supported)) {
+                runtime::CheatStatusLine(CheatAtRow(static_cast<size_t>(hovered_row)), status, sizeof(status));
+            } else {
+                runtime::StatusLine(status, sizeof(status));
+            }
             if (status[0] != '\0') ImGui::TextWrapped("%s", status);
         }
     }

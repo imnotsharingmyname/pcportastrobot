@@ -2,6 +2,7 @@
 #include "hybrid/cheats/astro_cheats.h"
 #include "hybrid/cheats/astro_param_tree.h"
 #include "fake_game.h"
+#include "fake_image.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +12,9 @@
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
+#include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <vector>
@@ -166,11 +169,39 @@ void TestCoins() {
 }
 
 void TestBuilds() {
-    Same((uint32_t{1} << kCheatCount) - 1u, SupportedForBuild("PPSA21567", "01.019.000"), "01.019 supported");
-    Same(0u, SupportedForBuild("PPSA21564", "01.007.000"), "01.007 unavailable");
+    Same(kAllCheats, SupportedForBuild("PPSA21567", "01.019.000"), "01.019 supports every cheat");
+    Same(kAllCheats, SupportedForBuild("PPSA21564", "01.007.000"), "01.007 supports every cheat");
     Same(0u, SupportedForBuild("UNKNOWN", "01.019.000"), "unknown title");
     Same(0u, SupportedForBuild("PPSA21567", "01.007.000"), "wrong version");
+    Same(0u, SupportedForBuild("PPSA21564", "01.019.000"), "the other build's version");
     Same(0u, SupportedForBuild("PPSA21567", "01.01"), "short version");
+    Same(0u, SupportedForBuild("PPSA21564", "01.00"), "short version of 01.007");
+    Check(ProfileFor("PPSA21567", "01.019.000") == &kProfiles[0] && ProfileFor("PPSA21564", "01.007.000") == &kProfiles[1],
+          "each supported build has its own profile");
+    Check(ProfileFor("PPSA21567", "01.007.000") == nullptr && ProfileFor("PPSA21564", "01.019.000") == nullptr &&
+              ProfileFor("UNKNOWN", "01.019.000") == nullptr && ProfileFor("PPSA21564", "") == nullptr,
+          "any other build has none");
+    for (const BuildProfile& profile : kProfiles) {
+        Same(kAllCheats, SupportedForBuild(profile.title, std::string(profile.version_prefix) + ".000"),
+             "a profile's build offers every cheat to the launcher");
+    }
+    // The builds share the code: only addresses, vtable slots and struct offsets differ, never a check's name or size.
+    for (size_t i = 0; i < std::size(kImageChecks); ++i) {
+        Check(std::string_view(kImageChecks[i].name) == kImageChecks21564[i].name &&
+                  kImageChecks[i].bytes.size() == kImageChecks21564[i].bytes.size() &&
+                  (kImageChecks[i].global_rva == 0) == (kImageChecks21564[i].global_rva == 0),
+              "the 01.007 image checks match the 01.019 ones row for row");
+    }
+    for (size_t i = 0; i < std::size(kHookChecks); ++i) {
+        Check(std::string_view(kHookChecks[i].bytes.name) == kHookChecks21564[i].bytes.name &&
+                  kHookChecks[i].bytes.bytes.size() == kHookChecks21564[i].bytes.bytes.size(),
+              "the 01.007 detour checks match the 01.019 ones row for row");
+    }
+    for (size_t i = 0; i < kHookCount; ++i) {
+        Check(std::memcmp(kHookSites[i].site.original.data(), kHookSites21564[i].site.original.data(), kHookSites[i].site.length) == 0 &&
+                  kHookSites[i].site.length == kHookSites21564[i].site.length,
+              "each 01.007 site is the same instruction as in 01.019");
+    }
 }
 
 void TestHashes() {
@@ -237,8 +268,6 @@ using fake_game::MakeGroup;
 using fake_game::NodeSpec;
 using fake_game::Put;
 using fake_game::TreeAddresses;
-
-constexpr uintptr_t kBoolSlot = fake_game::kBoolNodeSize;
 
 struct GameTree : TreeAddresses {
     FakeMemory fake{0x4000};
@@ -409,7 +438,7 @@ void TestApplyAndRestore() {
           "Continuous on at the edge of memory");
 }
 
-// Availability is decided from what the tree resolves to; the five cheats each need their own
+// Availability is decided from what the tree resolves to; each cheat needs its own
 // nodes, and a half-built tree enables only what it can prove.
 uint32_t Resolve(const ParamMemory& memory, uintptr_t speed, uintptr_t jump, uintptr_t hover, uintptr_t hero) {
     uint32_t mask = 0;
@@ -479,9 +508,11 @@ void TestImageBytes() {
     Check(!ImageBytesMatch(store, code, sizeof(code)), "other opcode rejected");
     Check(!ImageBytesMatch(store, code, 6), "short read rejected");
     Check(!ImageBytesMatch(store, nullptr, 7), "null code rejected");
-    for (const ImageBytes& check : kImageChecks) {
-        Check(check.global_rva == 0 || check.bytes.size() == 3, "global checks are 7-byte RIP forms");
-        Check(check.bytes.size() <= 96, "check fits the runtime read buffer");
+    for (const BuildProfile& profile : kProfiles) {
+        for (const ImageBytes& check : profile.image_checks) {
+            Check(check.global_rva == 0 || check.bytes.size() == 3, "global checks are 7-byte RIP forms");
+            Check(check.bytes.size() <= 96, "check fits the runtime read buffer");
+        }
     }
 }
 
@@ -534,10 +565,146 @@ void TestImageLayout() {
     Check(ImageLayoutProblem(code_shrunk, 0x1068b000u).reason != nullptr, "a check past its section is rejected");
 }
 
+void TestHookTables() {
+    for (const BuildProfile& profile : kProfiles) {
+        uint32_t features = 0;
+        for (const HookCheck& check : profile.hook_checks) {
+            features |= FeatureBit(check.feature);
+            Check(check.bytes.bytes.size() + (check.bytes.global_rva != 0 ? 4 : 0) <= 96, "hook check fits the runtime read buffer");
+        }
+        Same(FeatureBit(HookFeature::AirJumps) | FeatureBit(HookFeature::AirJumpHeight) | FeatureBit(HookFeature::NoClip) |
+                 FeatureBit(HookFeature::CoinMagnet),
+             features, "every detour feature has its own checks");
+        for (const HookSite& hook : profile.sites) {
+            Check(hook.site.length >= 5 && hook.site.rva % detour::kAtomicBlock + hook.site.length <= detour::kAtomicBlock,
+                  "each site is one jump inside one aligned block");
+            Check(hook.site.relative_branch == 0 || hook.site.original[0] == 0xe8, "a moved branch is a call rel32");
+        }
+        // The air-jump type call keeps calling the build's own SecondJump.Type() from its stub.
+        const detour::Site& type = Site(profile, HookId::AirJumpType).site;
+        int32_t displacement = 0;
+        std::memcpy(&displacement, type.original.data() + 1, 4);
+        const uint32_t target = static_cast<uint32_t>(type.rva + type.length + displacement);
+        bool getter_follows = false;
+        for (const ImageBytes& check : profile.image_checks) {
+            getter_follows |= std::string_view(check.name) == "SecondJump.Type getter" && check.rva > target && check.rva - target < 0x40;
+        }
+        Check(getter_follows, "the type call reaches the SecondJump.Type getter of the same build");
+    }
+}
+
+// The engine on a private executable page: refusals write nothing and an installed site restores exactly.
+void TestDetourEngine() {
+    auto* page = fake_image::Reserve(0, 0x2000);
+    if (page == nullptr || !fake_image::Protect(reinterpret_cast<uintptr_t>(page), 0x2000, fake_image::Access::ReadWriteExecute)) {
+        Check(false, "engine test page");
+        return;
+    }
+    uint8_t* stub = page + 0x1000;
+    const detour::Handler handler = [](detour::Context*, detour::Vector*) ASTRO_SYSV -> int { return 0; };
+    const detour::Site site{0x40, 5, -1, 1, {0xe8, 0x10, 0x00, 0x00, 0x00}};
+    std::memcpy(page + site.rva, site.original.data(), site.length);
+
+    Check(detour::BuildStub(stub, 32, page, site, handler) == 0, "a stub that does not fit is refused");
+    const size_t size = detour::BuildStub(stub, detour::kStubSize, page, site, handler);
+    Check(size > 0 && size <= detour::kStubSize, "a stub fits its slot");
+    detour::Detour hook;
+    detour::Site crossing = site;
+    crossing.rva = 0x4c;
+    Check(!detour::Prepare(&hook, page, crossing, stub), "a site crossing an aligned block is refused");
+    Check(!detour::Prepare(&hook, page - 0x100000000ll, site, stub), "a stub out of rel32 reach is refused");
+    Check(detour::BuildStub(stub, detour::kStubSize, page - 0x100000000ll, site, handler) == 0,
+          "a relocation out of rel32 reach is refused");
+
+    Check(detour::Prepare(&hook, page, site, stub), "prepare");
+    Same(0, detour::State(hook), "original before install");
+    Check(detour::Write(hook, false) == detour::WriteResult::Mismatch, "removing what was never installed writes nothing");
+    Check(detour::Write(hook, true) == detour::WriteResult::Done && detour::State(hook) == 1, "install");
+    Check(page[site.rva] == 0xe9, "the site jumps to its stub");
+    Check(detour::Write(hook, true) == detour::WriteResult::Mismatch, "installing twice writes nothing");
+    Check(detour::Write(hook, false) == detour::WriteResult::Done && detour::State(hook) == 0, "restore");
+    Check(std::memcmp(page + site.rva, site.original.data(), site.length) == 0, "the original bytes are back");
+
+    page[site.rva + 1] ^= 0xff;
+    Same(-1, detour::State(hook), "foreign bytes are neither state");
+    Check(detour::Write(hook, true) == detour::WriteResult::Mismatch && page[site.rva] == 0xe8,
+          "foreign bytes are never overwritten");
+    page[site.rva + 1] ^= 0xff;
+    // A write opens the page and puts its own protection back afterwards: here read-write-execute.
+    Check(detour::Write(hook, true) == detour::WriteResult::Done &&
+              fake_image::AccessOf(reinterpret_cast<uintptr_t>(page)) == fake_image::Access::ReadWriteExecute,
+          "a write keeps the page's own protection");
+    Check(detour::Write(hook, false) == detour::WriteResult::Done, "and restores the site");
+    fake_image::Protect(reinterpret_cast<uintptr_t>(page), 0x1000, fake_image::Access::ReadExecute);
+    Check(detour::Write(hook, true) == detour::WriteResult::Done &&
+              fake_image::AccessOf(reinterpret_cast<uintptr_t>(page)) == fake_image::Access::ReadExecute,
+          "a read-execute code page is read-execute again after the write, never left writable");
+    Check(detour::Write(hook, false) == detour::WriteResult::Done, "the read-execute site is restored");
+    fake_image::Release(page, 0x2000);
+}
+
+void TestAirJumpTracker() {
+    AirJumpTracker air;
+    Check(air.Decide(1, true, true, 0, 250) == AirJumpAction::DoubleJump, "a press is a double jump");
+    Check(air.Decide(1, false, true, 100, 250) == AirJumpAction::None, "holding does not jump again");
+    Check(air.Decide(1, false, true, 250, 250) == AirJumpAction::Hover, "holding on hands over to the hover");
+    Check(air.Decide(1, false, true, 900, 250) == AirJumpAction::None, "the hover starts once per press");
+    Check(air.Decide(1, false, false, 950, 250) == AirJumpAction::None, "release");
+    Check(air.Decide(1, false, true, 2000, 250) == AirJumpAction::None, "held without a new press does nothing");
+    Check(air.Decide(1, true, true, 2100, 250) == AirJumpAction::DoubleJump, "each new press jumps");
+    Check(air.Decide(1, false, false, 2150, 250) == AirJumpAction::None &&
+              air.Decide(1, false, true, 2500, 250) == AirJumpAction::None,
+          "a tap never hovers");
+    air.Decide(1, true, true, 3000, 250);
+    Check(air.Decide(2, false, true, 3300, 250) == AirJumpAction::None, "another hero starts from nothing");
+}
+
+void TestMagnetTable() {
+    MagnetTable table;
+    const MagnetTuning tuning;
+    const Vec4 hero{0, 0, 0, 1};
+    const float reach_sq = 1.0f;
+    Vec4 out{};
+    Check(table.Step(1, 9, {20, 0, 0, 1}, hero, reach_sq, true, 0, tuning, &out) == MagnetResult::None && table.Count() == 0,
+          "a coin out of range is not tracked");
+    Vec4 at{8, 0, 0, 1};
+    Check(table.Step(1, 9, at, hero, reach_sq, true, 0, tuning, &out) == MagnetResult::Moved && out.x < at.x && out.w == 1,
+          "a coin in range moves toward the hero");
+    int checks = 0;
+    while (out.x * out.x >= reach_sq && checks < 50) {
+        at = out;
+        table.Step(1, 9, at, hero, reach_sq, true, static_cast<uint64_t>(++checks), tuning, &out);
+    }
+    Check(out.x * out.x < reach_sq && out.x >= 0.5f, "it ends inside the reach without reaching the centre");
+    Check(checks < 12, "and gets there in a few checks");
+    Check(table.Step(1, 9, out, hero, reach_sq, true, 20, tuning, &out) == MagnetResult::None, "inside reach it stays put");
+    Check(table.Step(1, 9, out, hero, reach_sq, false, 21, tuning, &out) == MagnetResult::Restored && out.x == 8.0f,
+          "Off puts an unclaimed coin back where the game had it");
+    Same(size_t{0}, table.Count(), "and forgets it");
+
+    table.Step(2, 9, {5, 0, 0, 1}, hero, reach_sq, true, 30, tuning, &out);
+    Check(table.Step(2, 9, {6, 6, 0, 1}, hero, reach_sq, false, 31, tuning, &out) == MagnetResult::None &&
+              table.Count() == 0,
+          "a coin the game moved itself is left where it is");
+    table.Step(3, 9, {5, 0, 0, 1}, hero, reach_sq, true, 40, tuning, &out);
+    Check(table.Step(3, 7, out, hero, reach_sq, false, 41, tuning, &out) == MagnetResult::None,
+          "a reused address with another vtable is a new object");
+    table.Step(4, 9, {5, 0, 0, 1}, hero, reach_sq, true, 50, tuning, &out);
+    table.Purge(100, 200);
+    Same(size_t{1}, table.Count(), "a recent coin is kept");
+    table.Purge(251, 200);
+    Same(size_t{0}, table.Count(), "a coin the game stopped checking is forgotten");
+    Check(table.Step(5, 9, {5, 0, 0, 1}, hero, -1.0f, true, 60, tuning, &out) == MagnetResult::None &&
+              table.Step(5, 9, {NAN, 0, 0, 1}, hero, reach_sq, true, 60, tuning, &out) == MagnetResult::None,
+          "a bad reach or position is ignored");
+}
+
 void TestAvailabilityReasons() {
     Check(AvailabilityFor(0) == Availability::TreeNotReady, "no resolved cheat is a tree not ready");
     Check(AvailabilityFor(Bit(Cheat::CoinMultiplier)) == Availability::Partial, "the title screen is partial");
-    Check(AvailabilityFor((uint32_t{1} << kCheatCount) - 1u) == Availability::Ready, "all five is ready");
+    Check(AvailabilityFor(kAllCheats) == Availability::Ready, "every cheat ready");
+    Check(AvailabilityFor(kAllCheats & ~Bit(Cheat::CoinMagnet)) == Availability::Partial,
+          "a withdrawn detour cheat leaves the others available");
     const std::string_view names[] = {
         AvailabilityName(Availability::UnsupportedPlatform), AvailabilityName(Availability::UnsupportedBuild),
         AvailabilityName(Availability::ExecutableRejected), AvailabilityName(Availability::TreeNotReady),
@@ -549,7 +716,7 @@ void TestAvailabilityReasons() {
 }
 
 void TestMenuList() {
-    Same(kCheatCount, menu::kRowCount, "F10 menu has only the five cheats (no Reset All Cheats row)");
+    Same(kCheatCount, menu::kRowCount, "F10 menu has one row per cheat (no Reset All Cheats row)");
     const uint32_t all = (uint32_t{1} << kCheatCount) - 1u;
     menu::MenuList list;
     list.Open(all);
@@ -875,15 +1042,24 @@ struct Section {
     uint32_t characteristics = 0;
 };
 
-struct PeFile {
+// A relinked executable as the loader maps it: a PE's sections or an ELF's PT_LOAD segments, both
+// addressed from the same image base (0x3f0000; the guest code starts 0x10000 above it).
+struct ImageFile {
     std::vector<unsigned char> data;
+    bool elf = false;
     uint64_t image_base = 0;
     uint32_t size_of_image = 0;
     std::vector<Section> sections;
+    std::vector<uint64_t> symbolic;  // RVAs ld.so fills from symbols; their file bytes are not what runs
 
     bool Load(const std::string& path) {
         if (!ReadFile(path, &data) || data.size() < 0x200) return false;
-        if (data[0] != 'M' || data[1] != 'Z') return false;
+        if (data[0] == 'M' && data[1] == 'Z') return LoadPe();
+        if (std::memcmp(data.data(), "\x7f" "ELF", 4) == 0) return LoadElf();
+        return false;
+    }
+
+    bool LoadPe() {
         const size_t pe = U32(data, 0x3c);
         if (pe + 24 > data.size() || std::memcmp(data.data() + pe, "PE\0\0", 4) != 0) return false;
         const size_t coff = pe + 4;
@@ -910,6 +1086,88 @@ struct PeFile {
         return true;
     }
 
+    // ET_EXEC x86-64 without relocations; the base is derived the way the runtime derives it.
+    bool LoadElf() {
+        if (data[4] != 2 || data[5] != 1 || U16(data, 0x10) != 2 || U16(data, 0x12) != 62) return false;
+        const uint64_t phoff = U64(data, 0x20);
+        const uint16_t phentsize = U16(data, 0x36);
+        const uint16_t phnum = U16(data, 0x38);
+        if (phentsize != 56 || phoff + uint64_t{phnum} * 56 > data.size()) return false;
+        elf = true;
+        uint64_t code = 0;
+        struct Segment {
+            uint32_t flags;
+            uint64_t offset, vaddr, filesz, memsz;
+        };
+        std::vector<Segment> loads;
+        for (uint16_t i = 0; i < phnum; ++i) {
+            const size_t entry = static_cast<size_t>(phoff) + i * 56u;
+            if (U32(data, entry) != 1 || U64(data, entry + 40) == 0) continue;
+            const Segment segment{U32(data, entry + 4), U64(data, entry + 8), U64(data, entry + 16), U64(data, entry + 32),
+                                  U64(data, entry + 40)};
+            loads.push_back(segment);
+            if ((segment.flags & 1u) != 0 && (code == 0 || segment.vaddr < code)) code = segment.vaddr;
+        }
+        if (code < 0x20000 || (code & 0xffff) != 0) return false;
+        image_base = code - 0x10000;
+        uint64_t end = 0;
+        sections.clear();
+        for (const Segment& segment : loads) {
+            if (segment.vaddr < image_base) return false;
+            Section section;
+            section.name = "PT_LOAD";
+            section.virtual_address = static_cast<uint32_t>(segment.vaddr - image_base);
+            section.virtual_size = static_cast<uint32_t>(segment.memsz);
+            section.raw_size = static_cast<uint32_t>(segment.filesz);
+            section.raw_pointer = static_cast<uint32_t>(segment.offset);
+            section.characteristics = ((segment.flags & 1u) != 0 ? kSectionExecute : 0u) |
+                                      ((segment.flags & 4u) != 0 ? kSectionRead : 0u) |
+                                      ((segment.flags & 2u) != 0 ? kSectionWrite : 0u);
+            sections.push_back(section);
+            end = std::max(end, segment.vaddr + segment.memsz - image_base);
+        }
+        size_of_image = static_cast<uint32_t>(end);
+        return ApplyRelativeRelocations(phoff, phnum);
+    }
+
+    // The vtables are zero in the ELF file: ld.so fills them from R_X86_64_RELATIVE entries before the
+    // game runs, so the runtime sees what this writes.
+    bool ApplyRelativeRelocations(uint64_t phoff, uint16_t phnum) {
+        uint64_t dynamic = 0, dynamic_size = 0;
+        for (uint16_t i = 0; i < phnum; ++i) {
+            const size_t entry = static_cast<size_t>(phoff) + i * 56u;
+            if (U32(data, entry) != 2) continue;
+            dynamic = U64(data, entry + 8);
+            dynamic_size = U64(data, entry + 32);
+        }
+        if (dynamic == 0) return true;
+        if (dynamic + dynamic_size > data.size()) return false;
+        uint64_t rela = 0, rela_size = 0, rela_entry = 24;
+        for (uint64_t at = dynamic; at + 16 <= dynamic + dynamic_size; at += 16) {
+            const uint64_t tag = U64(data, static_cast<size_t>(at));
+            const uint64_t value = U64(data, static_cast<size_t>(at) + 8);
+            if (tag == 0) break;
+            if (tag == 7) rela = value;
+            if (tag == 8) rela_size = value;
+            if (tag == 9) rela_entry = value;
+        }
+        if (rela == 0 || rela_size == 0) return true;
+        const int64_t table = rela >= image_base ? Offset(static_cast<uint32_t>(rela - image_base)) : -1;
+        if (table < 0 || rela_entry != 24 || static_cast<uint64_t>(table) + rela_size > data.size()) return false;
+        for (uint64_t at = static_cast<uint64_t>(table); at < static_cast<uint64_t>(table) + rela_size; at += 24) {
+            const uint64_t where = U64(data, static_cast<size_t>(at));
+            if (where < image_base) continue;
+            if ((U64(data, static_cast<size_t>(at) + 8) & 0xffffffffu) != 8) {
+                symbolic.push_back(where - image_base);
+                continue;
+            }
+            const int64_t target = Offset(static_cast<uint32_t>(where - image_base));
+            if (target < 0 || static_cast<size_t>(target) + 8 > data.size()) continue;
+            std::memcpy(data.data() + target, data.data() + at + 16, 8);
+        }
+        return true;
+    }
+
     int64_t Offset(uint32_t rva) const {
         for (const Section& section : sections) {
             const uint32_t size = std::max(section.virtual_size, section.raw_size);
@@ -925,134 +1183,384 @@ struct PeFile {
     bool FindString(const std::string& needle) const {
         return std::search(data.begin(), data.end(), needle.begin(), needle.end()) != data.end();
     }
+
+    std::vector<ImageSection> Layout() const {
+        std::vector<ImageSection> layout;
+        for (const Section& section : sections) layout.push_back({section.virtual_address, section.virtual_size, section.characteristics});
+        return layout;
+    }
+
+    bool Relocated(uint32_t rva, size_t length) const {
+        for (const uint64_t at : symbolic) {
+            if (at + 8 > rva && at < uint64_t{rva} + length) return true;
+        }
+        return false;
+    }
+
+    bool Matches(const ImageBytes& check) const {
+        const int64_t offset = Offset(check.rva);
+        const size_t length = CheckLength(check);
+        return offset >= 0 && !Relocated(check.rva, length) && static_cast<size_t>(offset) + length <= data.size() &&
+               ImageBytesMatch(check, data.data() + offset, length);
+    }
 };
 
-uint32_t ToRva(const PeFile& pe, uint32_t va) {
-    return static_cast<uint32_t>(va - pe.image_base);
-}
-
-void CheckSignature(const PeFile& pe, uint32_t va, std::initializer_list<unsigned char> bytes, const char* name) {
+void CheckSignature(const ImageFile& image, uint32_t rva, std::initializer_list<unsigned char> bytes, const char* name) {
     const std::vector<unsigned char> expected(bytes);
-    const int64_t offset = pe.Offset(ToRva(pe, va));
-    Check(offset >= 0 && static_cast<size_t>(offset) + expected.size() <= pe.data.size() &&
-              std::memcmp(pe.data.data() + offset, expected.data(), expected.size()) == 0,
+    const int64_t offset = image.Offset(rva);
+    Check(offset >= 0 && static_cast<size_t>(offset) + expected.size() <= image.data.size() &&
+              std::memcmp(image.data.data() + offset, expected.data(), expected.size()) == 0,
           name);
 }
 
-// A little-endian disp32 at `offset` of an instruction at `rva`, as the absolute VA it addresses.
-uint64_t RipTarget(const PeFile& pe, uint32_t rva, size_t instruction_length, size_t disp_offset) {
-    const int64_t offset = pe.Offset(rva);
+// A little-endian disp32 at `offset` of an instruction at `rva`, as the RVA it addresses.
+uint32_t RipTarget(const ImageFile& image, uint32_t rva, size_t instruction_length, size_t disp_offset) {
+    const int64_t offset = image.Offset(rva);
     if (offset < 0) return 0;
     int32_t displacement = 0;
-    std::memcpy(&displacement, pe.data.data() + offset + disp_offset, sizeof(displacement));
-    return pe.image_base + rva + instruction_length + static_cast<int64_t>(displacement);
+    std::memcpy(&displacement, image.data.data() + offset + disp_offset, sizeof(displacement));
+    return static_cast<uint32_t>(rva + instruction_length + static_cast<int64_t>(displacement));
 }
 
-uint32_t CallTarget(const PeFile& pe, uint32_t rva) {
-    const int64_t offset = pe.Offset(rva);
-    if (offset < 0 || pe.data[static_cast<size_t>(offset)] != 0xe8) return 0;
-    return static_cast<uint32_t>(RipTarget(pe, rva, 5, 1) - pe.image_base);
+uint32_t CallTarget(const ImageFile& image, uint32_t rva) {
+    const int64_t offset = image.Offset(rva);
+    if (offset < 0 || image.data[static_cast<size_t>(offset)] != 0xe8) return 0;
+    return RipTarget(image, rva, 5, 1);
 }
 
 // The string a `lea rsi, [rip+disp32]` at `rva` points to.
-std::string LeaString(const PeFile& pe, uint32_t rva) {
-    const int64_t offset = pe.Offset(rva);
-    if (offset < 0 || std::memcmp(pe.data.data() + offset, "\x48\x8d\x35", 3) != 0) return {};
-    const int64_t text = pe.Offset(static_cast<uint32_t>(RipTarget(pe, rva, 7, 3) - pe.image_base));
+std::string LeaString(const ImageFile& image, uint32_t rva) {
+    const int64_t offset = image.Offset(rva);
+    if (offset < 0 || std::memcmp(image.data.data() + offset, "\x48\x8d\x35", 3) != 0) return {};
+    const int64_t text = image.Offset(RipTarget(image, rva, 7, 3));
     if (text < 0) return {};
-    const char* begin = reinterpret_cast<const char*>(pe.data.data() + text);
-    return std::string(begin, strnlen(begin, pe.data.size() - static_cast<size_t>(text)));
+    const char* begin = reinterpret_cast<const char*>(image.data.data() + text);
+    return std::string(begin, strnlen(begin, image.data.size() - static_cast<size_t>(text)));
 }
 
-// Everything the runtime assumes about the game, read back from the real executable: the same
-// table it checks in memory, the lazily built roots, and the layout facts the constructors encode.
+struct Call {
+    uint32_t site;
+    uint32_t target;
+};
+
+struct Lea {
+    uint32_t site;
+    const char* text;
+    const char* meaning;
+};
+
+// What each build's code says about the objects the runtime touches, found by reading the constructors,
+// the getters and their callers. Only addresses and struct offsets differ between the builds.
+struct BuildFacts {
+    std::string_view title;
+    Call hero_ctor, move_ctor, speed_ctor, jump_ctor, second_jump_ctor, collision_ctor;
+    std::array<Lea, 17> names;
+    Call jump_min_read, jump_max_read, max_speed_read, max_speed_y_read;
+    uint32_t jump_sqrt;
+    uint32_t max_speed_store;
+    uint8_t max_speed_store_offset;  // the low byte of the controller offset 0xdXX
+    uint32_t coin_clamp, coin_total_clamp, coin_flush;
+    Call dispatcher_only_once, dispatcher_type, dispatcher_double_jump;
+    Call double_jump_velocity;
+    Call collision_step;
+    std::array<uint32_t, 3> resolver_calls;
+    uint32_t resolver;
+    std::array<uint32_t, 4> coin_vtables;
+    std::array<uint32_t, 2> lazy_blocks;  // globals of blocks only an unused path builds; 0 when none is known
+};
+
+constexpr BuildFacts kFacts[] = {
+    {"PPSA21567",
+     {0x01d14e1au, 0x01d21480u}, {0x01d233aau, 0x01d34850u}, {0x01d35224u, 0x01d36b10u}, {0x01d233ebu, 0x01d43c70u},
+     {0x01d2346du, 0x01d48430u}, {0x060f834fu, 0x01d35670u},
+     {{{0x01d21498u, "Hero", "Hero constructor names its group"},
+       {0x01d34868u, "Move", "Move constructor names its group"},
+       {0x01d36b28u, "Speed", "Speed constructor names its group"},
+       {0x01d36b74u, "BaseSpeed", "Speed+0x50 is BaseSpeed"},
+       {0x01d36bfeu, "MaxSpeed", "Speed+0x60 is MaxSpeed"},
+       {0x01d43c88u, "Jump", "Jump constructor names its group"},
+       {0x01d43d53u, "HeightMin", "Jump+0x60 is HeightMin"},
+       {0x01d43dd9u, "HeightMax", "Jump+0x70 is HeightMax"},
+       {0x01d43e54u, "MaxSpeedY", "Jump+0x80 is MaxSpeedY"},
+       {0x01d4844bu, "SecondJump", "SecondJump constructor names its group"},
+       {0x01d48475u, "Type", "SecondJump+0x50 is Type"},
+       {0x01d484f0u, "HeroSecondJumpType::kNone, HeroSecondJumpType::kHover, HeroSecondJumpType::kDoubleJump, HeroSecondJumpType::kFlipJump",
+        "kDoubleJump is enumerator 2"},
+       {0x01d486dfu, "OnlyOnce", "SecondJump+0x60 is OnlyOnce"},
+       {0x01d48913u, "DoubleJump", "DoubleJump constructor names its group"},
+       {0x01d48958u, "VelocityY", "DoubleJump+0x50 is VelocityY"},
+       {0x01d35688u, "Collision", "Move.Collision constructor names its group"},
+       {0x01d356d4u, "CastCount", "Move.Collision+0x50 is CastCount"}}},
+     {0x04493d7eu, 0x044963e0u}, {0x04493da8u, 0x044964d0u}, {0x060e8b48u, 0x060f39b0u}, {0x061a4c0cu, 0x06189670u},
+     0x04493d94u, 0x060e8b4du, 0x28,
+     0x05971c4cu, 0x05971c58u, 0x05971be0u,
+     {0x06144e22u, 0x044d6ec0u}, {0x06144e71u, 0x061451f0u}, {0x06144ec9u, 0x06145630u},
+     {0x0616aa74u, 0x0436c7a0u},
+     {0x060f7a75u, 0x060f8490u},
+     {0x060f8c77u, 0x060f8c8fu, 0x060f8ca7u}, 0x03044d30u,
+     {0x08c4af28u, 0x08c4b1e0u, 0x08c4b498u, 0x08c4b750u},
+     {0x0f35fce0u, 0x0f360250u}},
+    {"PPSA21564",
+     {0x0211443du, 0x02121210u}, {0x0212313au, 0x021331f0u}, {0x02133bc4u, 0x021354b0u}, {0x0212317bu, 0x02142610u},
+     {0x021231fdu, 0x021468c0u}, {0x06127bbfu, 0x02134010u},
+     {{{0x02121228u, "Hero", "Hero constructor names its group"},
+       {0x02133208u, "Move", "Move constructor names its group"},
+       {0x021354c8u, "Speed", "Speed constructor names its group"},
+       {0x02135514u, "BaseSpeed", "Speed+0x50 is BaseSpeed"},
+       {0x0213559eu, "MaxSpeed", "Speed+0x60 is MaxSpeed"},
+       {0x02142628u, "Jump", "Jump constructor names its group"},
+       {0x021426f3u, "HeightMin", "Jump+0x60 is HeightMin"},
+       {0x02142779u, "HeightMax", "Jump+0x70 is HeightMax"},
+       {0x021427f4u, "MaxSpeedY", "Jump+0x80 is MaxSpeedY"},
+       {0x021468dbu, "SecondJump", "SecondJump constructor names its group"},
+       {0x02146905u, "Type", "SecondJump+0x50 is Type"},
+       {0x02146980u, "HeroSecondJumpType::kNone, HeroSecondJumpType::kHover, HeroSecondJumpType::kDoubleJump, HeroSecondJumpType::kFlipJump",
+        "kDoubleJump is enumerator 2"},
+       {0x02146b6fu, "OnlyOnce", "SecondJump+0x60 is OnlyOnce"},
+       {0x02146da3u, "DoubleJump", "DoubleJump constructor names its group"},
+       {0x02146de8u, "VelocityY", "DoubleJump+0x50 is VelocityY"},
+       {0x02134028u, "Collision", "Move.Collision constructor names its group"},
+       {0x02134074u, "CastCount", "Move.Collision+0x50 is CastCount"}}},
+     {0x04480eceu, 0x04483520u}, {0x04480ef8u, 0x04483610u}, {0x06118648u, 0x06123220u}, {0x061d17fcu, 0x061b61f0u},
+     0x04480ee4u, 0x0611864du, 0x18,
+     0x05988eecu, 0x05988ef8u, 0x05988e80u,
+     {0x06171c52u, 0x044c3e70u}, {0x06171ca1u, 0x06172020u}, {0x06171cf9u, 0x06172460u},
+     {0x06197484u, 0x04366440u},
+     {0x061272e5u, 0x06127d00u},
+     {0x061284e7u, 0x061284ffu, 0x06128517u}, 0x02fec440u,
+     {0x08c31c60u, 0x08c31f08u, 0x08c321b0u, 0x08c32458u},
+     {0u, 0u}},
+};
+
+const BuildFacts* FactsFor(const BuildProfile& profile) {
+    for (const BuildFacts& facts : kFacts) {
+        if (facts.title == profile.title) return &facts;
+    }
+    return nullptr;
+}
+
+const ImageBytes* CheckNamed(std::span<const ImageBytes> checks, std::string_view name) {
+    for (const ImageBytes& check : checks) {
+        if (name == check.name) return &check;
+    }
+    return nullptr;
+}
+
+const ImageBytes* HookCheckNamed(const BuildProfile& profile, std::string_view name) {
+    for (const HookCheck& check : profile.hook_checks) {
+        if (name == check.bytes.name) return &check.bytes;
+    }
+    return nullptr;
+}
+
+// The profile whose every image check this file holds; the runtime picks it the same way.
+const BuildProfile* MatchingProfile(const ImageFile& image) {
+    for (const BuildProfile& profile : kProfiles) {
+        bool all = true;
+        for (const ImageBytes& check : profile.image_checks) all = all && image.Matches(check);
+        if (all) return &profile;
+    }
+    return nullptr;
+}
+
+// Everything the runtime assumes about the game, read back from the real executable: the same tables
+// it checks in memory, the lazily built roots, and the layout facts the constructors encode.
 void TestStaticImage(const std::string& path) {
-    PeFile pe;
-    if (!pe.Load(path)) {
-        std::printf("SKIP static image: %s not found or not a PE\n", path.c_str());
+    ImageFile image;
+    if (!image.Load(path)) {
+        std::printf("SKIP static image: %s not found or not a relinked executable\n", path.c_str());
         return;
     }
-    Same(0x3f0000ull, pe.image_base, "PE image base");
-    std::vector<ImageSection> layout;
+    Same(uint64_t{0x3f0000}, image.image_base, "image base");
+    const std::vector<ImageSection> layout = image.Layout();
     bool has_amdstub = false;
-    for (const Section& section : pe.sections) {
-        layout.push_back({section.virtual_address, section.virtual_size, section.characteristics});
-        has_amdstub = has_amdstub || section.name == ".amdstub";
+    for (const Section& section : image.sections) has_amdstub = has_amdstub || section.name == ".amdstub";
+    const BuildProfile* profile = MatchingProfile(image);
+    Check(profile != nullptr, "the executable is one supported build, every image check included");
+    if (profile == nullptr) {
+        for (const BuildProfile& candidate : kProfiles) {
+            for (const ImageBytes& check : candidate.image_checks) {
+                if (!image.Matches(check)) std::fprintf(stderr, "  %.*s: %s does not match\n", static_cast<int>(candidate.title.size()),
+                                                         candidate.title.data(), check.name);
+            }
+        }
+        std::printf("MATRIX|unknown|%s|%s|FAIL\n", image.elf ? "ELF" : "PE", path.c_str());
+        return;
     }
-    const ImageProblem placement = ImageLayoutProblem(layout, pe.size_of_image);
+    for (const BuildProfile& other : kProfiles) {
+        if (&other == profile) continue;
+        int other_matches = 0;
+        for (const ImageBytes& check : other.image_checks) other_matches += image.Matches(check) ? 1 : 0;
+        Check(other_matches < static_cast<int>(other.image_checks.size()), "no executable passes another build's checks");
+    }
+    const BuildFacts* facts = FactsFor(*profile);
+    Check(facts != nullptr, "every profile has its static facts");
+    if (facts == nullptr) return;
+    const BuildGlobals& globals = profile->globals;
+    const ImageProblem placement = ImageLayoutProblem(layout, image.size_of_image, profile->image_checks);
     Check(placement.reason == nullptr, "the code and globals sit in sections with the protection they need");
     int matched = 0;
-
-    for (const ImageBytes& check : kImageChecks) {
-        const int64_t offset = pe.Offset(check.rva);
-        const size_t length = std::max<size_t>(check.bytes.size(), check.global_rva != 0 ? 7 : 0);
-        const bool match = offset >= 0 && static_cast<size_t>(offset) + length <= pe.data.size() &&
-                           ImageBytesMatch(check, pe.data.data() + offset, length);
+    for (const ImageBytes& check : profile->image_checks) {
+        const bool match = image.Matches(check);
         Check(match, check.name);
         matched += match ? 1 : 0;
     }
-    std::printf("IMAGE|%s|SizeOfImage=0x%x|sections=%zu|amdstub=%s|layout=%s|signatures=%d/%zu\n", path.c_str(),
-                pe.size_of_image, pe.sections.size(), has_amdstub ? "yes" : "no",
-                placement.reason == nullptr ? "ok" : placement.item, matched, std::size(kImageChecks));
+    std::printf("IMAGE|%s|build=%.*s|format=%s|SizeOfImage=0x%x|sections=%zu|amdstub=%s|layout=%s|signatures=%d/%zu\n", path.c_str(),
+                static_cast<int>(profile->title.size()), profile->title.data(), image.elf ? "ELF" : "PE", image.size_of_image,
+                image.sections.size(), has_amdstub ? "yes" : "no", placement.reason == nullptr ? "ok" : placement.item, matched,
+                profile->image_checks.size());
 
     // Each root is a global pointer that the game's Hero constructors and lazy accessors fill.
-    Same(pe.image_base + kHeroRva, RipTarget(pe, 0x01d14e26u, 7, 3), "Hero global");
-    Same(pe.image_base + kHeroMoveRva, RipTarget(pe, 0x01d233b6u, 7, 3), "Hero Move global");
-    Same(pe.image_base + kHeroSpeedRva, RipTarget(pe, 0x01d35230u, 7, 3), "Hero Speed global");
-    Same(pe.image_base + kHeroJumpRva, RipTarget(pe, 0x01d233f7u, 7, 3), "Hero Jump global");
-    Same(pe.image_base + kHoverRva, RipTarget(pe, 0x04629fe1u, 7, 3), "Hover global");
-    Same(pe.image_base + kGameManagerRva, RipTarget(pe, 0x05d15facu, 7, 3), "GameManager global");
+    const std::pair<const char*, uint32_t> roots[] = {
+        {"Hero global store", globals.hero}, {"Hero Move global store", globals.move}, {"Hero Speed global store", globals.speed},
+        {"Hero Jump global store", globals.jump}, {"Hover global store", globals.hover},
+        {"GameManager global load", globals.game_manager}, {"SecondJump global store", globals.second_jump}};
+    for (const auto& [name, global] : roots) {
+        const ImageBytes* check = CheckNamed(profile->image_checks, name);
+        Check(check != nullptr && RipTarget(image, check->rva, 7, 3) == global, name);
+    }
 
     // The float getters read the global, a member pointer, then the node: the same member offsets
     // the constructors store (Speed +0x50 / +0x60, Jump +0x60 / +0x70 / +0x80, Hover +0x70 / +0x50).
-    Same(pe.image_base + kHeroSpeedRva, RipTarget(pe, 0x0438aa15u, 7, 3), "BaseSpeed getter reads the Hero Speed global");
-    Same(pe.image_base + kHeroSpeedRva, RipTarget(pe, 0x060f39c5u, 7, 3), "MaxSpeed getter reads the Hero Speed global");
-    Same(pe.image_base + kHeroJumpRva, RipTarget(pe, 0x044963f5u, 7, 3), "HeightMin getter reads the Hero Jump global");
-    Same(pe.image_base + kHeroJumpRva, RipTarget(pe, 0x044964e5u, 7, 3), "HeightMax getter reads the Hero Jump global");
-    Same(pe.image_base + kHeroJumpRva, RipTarget(pe, 0x06189685u, 7, 3), "MaxSpeedY getter reads the Hero Jump global");
-    Same(pe.image_base + kHoverRva, RipTarget(pe, 0x061ab1c5u, 7, 3), "MaxDuration getter reads the Hover global");
-    Same(pe.image_base + kHoverRva, RipTarget(pe, 0x061ab2b5u, 7, 3), "Continuous getter reads the Hover global");
+    const std::pair<const char*, uint32_t> getters[] = {
+        {"Speed.BaseSpeed getter", globals.speed}, {"Speed.MaxSpeed getter", globals.speed},
+        {"Jump.HeightMin getter", globals.jump},   {"Jump.HeightMax getter", globals.jump},
+        {"Jump.MaxSpeedY getter", globals.jump},   {"Hover.MaxDuration getter", globals.hover},
+        {"Hover.Continuous getter", globals.hover}, {"SecondJump.OnlyOnce getter", globals.second_jump},
+        {"SecondJump.Type getter", globals.second_jump}};
+    for (const auto& [name, global] : getters) {
+        const ImageBytes* check = CheckNamed(profile->image_checks, name);
+        Check(check != nullptr && RipTarget(image, check->rva, 7, 3) == global, name);
+    }
 
     // Each Hero global is published right after its constructor returns, and each constructor names its
-    // node. The old Player.Move block (RVA 0x0f35fce0) is built only by a function normal play never runs.
-    Same(0x01d21480u, CallTarget(pe, 0x01d14e1au), "Hero global holds the Hero constructor's object");
-    Same(0x01d34850u, CallTarget(pe, 0x01d233aau), "Hero Move global holds the Move constructor's object");
-    Same(0x01d36b10u, CallTarget(pe, 0x01d35224u), "Hero Speed global holds the Speed constructor's object");
-    Same(0x01d43c70u, CallTarget(pe, 0x01d233ebu), "Hero Jump global holds the Jump constructor's object");
-    Same(std::string("Hero"), LeaString(pe, 0x01d21498u), "Hero constructor names its group");
-    Same(std::string("Move"), LeaString(pe, 0x01d34868u), "Move constructor names its group");
-    Same(std::string("Speed"), LeaString(pe, 0x01d36b28u), "Speed constructor names its group");
-    Same(std::string("BaseSpeed"), LeaString(pe, 0x01d36b74u), "Speed+0x50 is BaseSpeed");
-    Same(std::string("MaxSpeed"), LeaString(pe, 0x01d36bfeu), "Speed+0x60 is MaxSpeed");
-    Same(std::string("Jump"), LeaString(pe, 0x01d43c88u), "Jump constructor names its group");
-    Same(std::string("HeightMin"), LeaString(pe, 0x01d43d53u), "Jump+0x60 is HeightMin");
-    Same(std::string("HeightMax"), LeaString(pe, 0x01d43dd9u), "Jump+0x70 is HeightMax");
-    Same(std::string("MaxSpeedY"), LeaString(pe, 0x01d43e54u), "Jump+0x80 is MaxSpeedY");
-    for (const ImageBytes& check : kImageChecks) {
-        Check(check.global_rva != 0x0f35fce0u && check.global_rva != 0x0f360250u,
-              "the runtime never reads the lazily built Player.Move block");
+    // node and members.
+    Same(facts->hero_ctor.target, CallTarget(image, facts->hero_ctor.site), "Hero global holds the Hero constructor's object");
+    Same(facts->move_ctor.target, CallTarget(image, facts->move_ctor.site), "Hero Move global holds the Move constructor's object");
+    Same(facts->speed_ctor.target, CallTarget(image, facts->speed_ctor.site), "Hero Speed global holds the Speed constructor's object");
+    Same(facts->jump_ctor.target, CallTarget(image, facts->jump_ctor.site), "Hero Jump global holds the Jump constructor's object");
+    Same(facts->second_jump_ctor.target, CallTarget(image, facts->second_jump_ctor.site),
+         "SecondJump global holds the SecondJump constructor's object");
+    Same(facts->collision_ctor.target, CallTarget(image, facts->collision_ctor.site),
+         "Hero Move.Collision global holds its constructor's object");
+    for (const Lea& lea : facts->names) {
+        const std::string text = LeaString(image, lea.site);
+        Check(std::string_view(lea.text).find("::") != std::string_view::npos ? text.starts_with(lea.text) : text == lea.text, lea.meaning);
+    }
+    for (const uint32_t lazy : facts->lazy_blocks) {
+        if (lazy == 0) continue;
+        for (const ImageBytes& check : profile->image_checks) {
+            Check(check.global_rva != lazy, "the runtime never reads the lazily built Player.Move block");
+        }
     }
 
     // Gameplay consumers: the jump launch turns the heights into a speed with a square root, and the
     // movement update copies MaxSpeed into the hero controller every step.
-    Same(0x044963e0u, CallTarget(pe, 0x04493d7eu), "the jump launch reads HeightMin");
-    CheckSignature(pe, 0x4883d94, {0xc5, 0xfa, 0x51, 0xc0}, "the jump launch takes sqrt of the height term");
-    Same(0x044964d0u, CallTarget(pe, 0x04493da8u), "the jump launch reads HeightMax");
-    Same(0x060f39b0u, CallTarget(pe, 0x060e8b48u), "the movement update reads MaxSpeed");
-    CheckSignature(pe, 0x64d8b4d, {0xc5, 0xfa, 0x11, 0x83, 0x28, 0x0d, 0x00, 0x00},
+    Same(facts->jump_min_read.target, CallTarget(image, facts->jump_min_read.site), "the jump launch reads HeightMin");
+    CheckSignature(image, facts->jump_sqrt, {0xc5, 0xfa, 0x51, 0xc0}, "the jump launch takes sqrt of the height term");
+    Same(facts->jump_max_read.target, CallTarget(image, facts->jump_max_read.site), "the jump launch reads HeightMax");
+    Same(facts->max_speed_read.target, CallTarget(image, facts->max_speed_read.site), "the movement update reads MaxSpeed");
+    CheckSignature(image, facts->max_speed_store, {0xc5, 0xfa, 0x11, 0x83, facts->max_speed_store_offset, 0x0d, 0x00, 0x00},
                    "the movement update stores MaxSpeed into the controller");
-    Same(0x06189670u, CallTarget(pe, 0x061a4c0cu), "the hero air update reads MaxSpeedY");
+    Same(facts->max_speed_y_read.target, CallTarget(image, facts->max_speed_y_read.site), "the hero air update reads MaxSpeedY");
+    const ImageBytes* min_getter = CheckNamed(profile->image_checks, "Jump.HeightMin getter");
+    Check(min_getter != nullptr && min_getter->rva - facts->jump_min_read.target == 0x15, "HeightMin is the checked getter");
 
     // CoinCounter: StoreCoins moves temp into total; the clamps are the game's own 99999.
-    CheckSignature(pe, 0x5d61c4c, {0xb8, 0x9f, 0x86, 0x01, 0x00}, "CoinCounter 99999 clamp");
-    CheckSignature(pe, 0x5d61c58, {0x81, 0xfa, 0x9f, 0x86, 0x01, 0x00}, "CoinCounter total clamp");
-    CheckSignature(pe, 0x5d61be0, {0x8b, 0x4f, 0x04, 0x85, 0xc9}, "CoinCounter flush reads temp at +4");
+    CheckSignature(image, facts->coin_clamp, {0xb8, 0x9f, 0x86, 0x01, 0x00}, "CoinCounter 99999 clamp");
+    CheckSignature(image, facts->coin_total_clamp, {0x81, 0xfa, 0x9f, 0x86, 0x01, 0x00}, "CoinCounter total clamp");
+    CheckSignature(image, facts->coin_flush, {0x8b, 0x4f, 0x04, 0x85, 0xc9}, "CoinCounter flush reads temp at +4");
+
+    // The second-jump dispatcher: OnlyOnce, then Type; type 2 runs the double-jump action.
+    Same(facts->dispatcher_only_once.target, CallTarget(image, facts->dispatcher_only_once.site),
+         "the second-jump dispatcher asks OnlyOnce");
+    Same(facts->dispatcher_type.target, CallTarget(image, facts->dispatcher_type.site), "the second-jump dispatcher reads Type");
+    Same(facts->dispatcher_double_jump.target, CallTarget(image, facts->dispatcher_double_jump.site),
+         "type 2 runs the double-jump action");
+    Same(fake_image::BranchTarget(Site(*profile, HookId::AirJumpType).site), facts->dispatcher_type.target,
+         "the air-jump type site is that Type call");
+    const ImageBytes* only_once = CheckNamed(profile->image_checks, "SecondJump.OnlyOnce getter");
+    Check(only_once != nullptr && only_once->rva - facts->dispatcher_only_once.target == 0x15, "OnlyOnce is the checked getter");
+
+    // The detour cheats: each window is checked like the runtime checks it, per feature.
+    int hooks_matched = 0;
+    bool no_conversion_jump = true;
+    const Section* code_segment = nullptr;
+    const Section* amdstub = nullptr;
+    for (const Section& section : image.sections) {
+        if (section.name == ".amdstub") amdstub = &section;
+        if (section.virtual_address == 0x10000u) code_segment = &section;
+    }
+    Check(code_segment != nullptr, "the guest code starts 0x10000 above the image base");
+    for (const HookCheck& hook : profile->hook_checks) {
+        const ImageBytes& check = hook.bytes;
+        const size_t length = CheckLength(check);
+        const ImageSection* code = SectionHolding(layout, check.rva, length, image.size_of_image);
+        const int64_t offset = image.Offset(check.rva);
+        const bool match = code != nullptr && (code->characteristics & kSectionExecute) != 0 && image.Matches(check);
+        Check(match, check.name);
+        hooks_matched += match ? 1 : 0;
+        for (size_t i = 0; match && i + 5 <= length; ++i) {
+            if (image.data[static_cast<size_t>(offset) + i] != 0xe9) continue;
+            const uint32_t target = RipTarget(image, check.rva + static_cast<uint32_t>(i), 5, 1);
+            const bool into_amdstub = amdstub != nullptr && target >= amdstub->virtual_address &&
+                                      target < amdstub->virtual_address + amdstub->virtual_size;
+            const bool out_of_code = image.elf && code_segment != nullptr &&
+                                     (target < code_segment->virtual_address ||
+                                      target >= code_segment->virtual_address + code_segment->virtual_size);
+            if (into_amdstub || out_of_code) no_conversion_jump = false;
+        }
+    }
+    Check(no_conversion_jump, "no detour window jumps into converted code");
+    for (const HookSite& hook : profile->sites) {
+        const ImageSection* code = SectionHolding(layout, hook.site.rva, hook.site.length, image.size_of_image);
+        const int64_t offset = image.Offset(hook.site.rva);
+        Check(code != nullptr && offset >= 0 &&
+                  std::memcmp(image.data.data() + offset, hook.site.original.data(), hook.site.length) == 0,
+              "each detour site holds its instruction");
+    }
+    std::printf("HOOKS|%s|signatures=%d/%zu|sites=%zu\n", path.c_str(), hooks_matched, profile->hook_checks.size(),
+                profile->sites.size());
+
+    // DoubleJump{VelocityY (+0x50)}: the double-jump action reads its launch speed from this node only.
+    const ImageBytes* velocity_getter = HookCheckNamed(*profile, "DoubleJump.VelocityY getter");
+    Check(velocity_getter != nullptr && RipTarget(image, velocity_getter->rva, 7, 3) == profile->double_jump,
+          "VelocityY getter reads the DoubleJump global");
+    Same(facts->double_jump_velocity.target, CallTarget(image, facts->double_jump_velocity.site), "the double-jump action asks VelocityY");
+    Check(velocity_getter != nullptr && velocity_getter->rva - facts->double_jump_velocity.target == 0x203,
+          "VelocityY is the checked getter");
+
+    // Hero.Move.Collision is the parameter set of the hero's collision step, which the hero update calls
+    // with the velocity of the frame and which hands it to the resolver three times; No Clip sits after the last.
+    Same(facts->collision_step.target, CallTarget(image, facts->collision_step.site), "the hero update calls the collision step");
+    for (const uint32_t call : facts->resolver_calls) {
+        Same(facts->resolver, CallTarget(image, call), "the collision step runs the resolver");
+    }
+    Same(facts->resolver_calls[2] + 10, Site(*profile, HookId::NoClipCollision).site.rva,
+         "the No Clip site follows the last resolver call");
+
+    // PriCoin and the classes derived from it share GetPosition, SetPosition and CheckPlayerGot; the
+    // magnet site is inside CheckPlayerGot.
+    const CoinLayout& coin = profile->coin;
+    for (const uint32_t vtable : facts->coin_vtables) {
+        const int64_t base = image.Offset(vtable);
+        const bool readable = base >= 0 && static_cast<size_t>(base) + coin.check_player_got_slot + 8 <= image.data.size();
+        Check(readable && U64(image.data, static_cast<size_t>(base) + coin.get_position_slot) == image.image_base + coin.get_position_rva &&
+                  U64(image.data, static_cast<size_t>(base) + coin.set_position_slot) == image.image_base + coin.set_position_rva &&
+                  U64(image.data, static_cast<size_t>(base) + coin.check_player_got_slot) == image.image_base + coin.check_player_got_rva,
+              "a PriCoin vtable holds the checked position and pickup functions");
+    }
+    const uint32_t magnet = Site(*profile, HookId::CoinMagnet).site.rva;
+    Check(magnet > coin.check_player_got_rva && magnet - coin.check_player_got_rva < 0x200, "the magnet site is in CheckPlayerGot");
 
     for (const char* name : {"Hero", "Move", "Speed", "BaseSpeed", "MaxSpeed", "Jump", "HeightMin", "HeightMax",
                              "MaxSpeedY", "Hover", "Debug", "Invincible", "Continuous", "MaxDuration",
-                             "CoinCounter::StoreCoins"}) {
-        Check(pe.FindString(name), name);
+                             "CoinCounter::StoreCoins", "SecondJump", "OnlyOnce", "DoubleJump", "VelocityY",
+                             "CastCount"}) {
+        Check(image.FindString(name), name);
     }
+    std::printf("MATRIX|%.*s|%s|%s|%s|PASS_REAL_BINARY\n", static_cast<int>(profile->title.size()), profile->title.data(),
+                image.elf ? "ELF" : "PE", has_amdstub ? "amdstub" : "no-amdstub", path.c_str());
     std::printf("STATIC %s\n", path.c_str());
 }
 
@@ -1085,6 +1593,10 @@ int main(int argc, char** argv) {
     TestAtomicParam();
     TestImageBytes();
     TestImageLayout();
+    TestHookTables();
+    TestDetourEngine();
+    TestAirJumpTracker();
+    TestMagnetTable();
     TestAvailabilityReasons();
     TestMenuList();
     TestControllerPrompts();
