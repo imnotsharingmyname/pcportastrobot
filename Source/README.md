@@ -25,10 +25,9 @@ are not part of that series are not a supported build base.
 ## Kyty GPU runtime (`kyty_gpu.dll`)
 
 Base: https://github.com/Jetsku/KytyPS5, tag `u59-windows-20261024-int21`.
-`Source/kyty-hybrid` holds every commit between that tag and the source of the shipped DLL, including
-the bridge (`src/hybrid/kytyGpuBridge.cpp`, `kytyGpuApi.h`, `kyty_gpu.def`, `kytyGpuNids.inc`) and the
-DLL link script (`tools/hybrid/build_kyty_gpu.py`). The older `Source/hybrid/patches` folder is a subset
-of this series, kept for history.
+Historical shipped DLLs came from earlier trees in the numbered series. The current Windows rebuild
+applies `Source/kyty-hybrid` through 0102, including the renderer bridge and DLL link script
+(`tools/hybrid/build_kyty_gpu.py`). The older `Source/hybrid/patches` folder is a historical subset.
 
 ```
 git clone https://github.com/Jetsku/KytyPS5.git kyty
@@ -36,13 +35,14 @@ cd kyty
 git checkout u59-windows-20261024-int21
 git submodule update --init --recursive
 git am --keep-cr <this repo>/Source/kyty-hybrid/*.patch
-git rev-parse HEAD^{tree}     # 766ea2d05fe7a907e7e649ee9db83ed83e4d4b6e
+git rev-parse HEAD^{tree}     # 8d1d14079a33cbb98df7b01b170638419408fdf6 through 0102
 ```
 
 Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clang-cl, Ninja, Vulkan SDK):
 
-1. Configure as `Tools/hybrid/build-kyty-pgo.cmd` does (Release, clang-cl, IPO on, PGO profile
-   `tools/pgo/u59-int21-1.profdata` from the int21 tag, launcher off).
+1. Configure with `Tools/hybrid/build-kyty-pgo.cmd` (Release, clang-cl, IPO on, launcher off).
+   The default is the original int21 profile. See [renderer PGO options](kyty-pgo/README.md) to
+   recompose the tuned profile from the supplied counters or configure without PGO.
 2. For DLSS and frame generation, also pass `-DKYTY_NGX_SDK_DIR=<streamline>/external/ngx-sdk` and
    `-DKYTY_STREAMLINE_DIR=<streamline>`, where `<streamline>` is NVIDIA's Streamline SDK 2.14.16
    (https://github.com/NVIDIA-RTX/Streamline). Without them the DLL builds with DLSS and frame
@@ -57,6 +57,37 @@ Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clan
 3. `cmake --build <build> --target kyty_emulator`
 4. `python -I tools/hybrid/build_kyty_gpu.py <build> <out>` links `<out>\kyty_gpu.dll` from the
    emulator's objects and the bridge.
+
+### Optional DLSS startup initialization
+
+On a Windows renderer built with the NGX SDK, set `ASTROHYBRID_DLSS_WARM_START=1` before starting the
+DLSS launcher. The option defaults to off. It applies with DLSS Super Resolution enabled and both
+frame generation modes disabled. Kyty initializes NGX on the command processor before the first
+guest submission. The first actual upscale draw still creates its feature from the real color,
+depth, motion and output sizes, and subsequent resolution changes use the existing feature slots.
+
+An early NGX out-of-GPU-memory result gets one retry at the first valid upscale draw. Other setup
+failures leave the game's own upscale pass active. Closing a run before it attempts to create a
+feature releases the unused capability map and shuts down NGX for that Vulkan device. After a
+feature-create attempt, the normal render and retirement paths own the feature lifecycle.
+
+### Optional guest backing alias cache
+
+Set `KYTY_BACKING_ALIAS_CACHE=1` before launching a rebuilt renderer to reuse guest-to-host
+address translations for deferred buffer uploads. The default is off. A cached mapping must
+cover the entire requested range and match the memory store's current generation. Remapping
+invalidates the generation. When regional map epochs are enabled, the renderer uses the
+existing locked lookup for these uploads.
+
+In two Sky Garden comparisons this shortened the initial upload hitch by 96 and 105 ms.
+The benchmark report includes both boot orders and the full fly-in through landing.
+[Sky Garden startup measurements](../ASTROHYBRID_BENCHMARKS.md#sky-garden-startup-and-guest-backing-aliases)
+
+With `BUILD_TESTING=ON`, build `virtual_memory_allocation_tests` and run
+`ctest -R virtual_memory_backing_alias_cache --output-on-failure` from the build directory.
+The Windows executable passed all eight backing-transfer tests under GE-Proton 11-12 with
+the cache enabled, disabled and with regional epochs enabled. The checks include a range
+crossing a partially unmapped page and a surviving mapping whose physical address is stable.
 
 ## AnyPS5 system libraries and relinker
 
