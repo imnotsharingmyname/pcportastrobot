@@ -1,0 +1,31 @@
+From 55de9df14719bb8843f679218c2c4a0e7ebc68fa Mon Sep 17 00:00:00 2001
+From: danzig666 <5346511+danzig666@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:05:36 +0100
+Subject: [PATCH] perf(libc): far-ps5pkg 1.4.0 core, faster Kraken decoding
+
+Moves 3rdparty/ps5pkg from 55f7c7c (v1.2.0 + open_image) to 301b052
+(1.4.0 + a MinGW fix). Decoding the Kraken spans of a PS5 package is
+about 9 % faster with GCC 15.2 (1152 -> 1255 MB/s per thread, MSVC
+995 -> 1254): no zero-filled buffers per block half, stored arrays read
+in place, whole-chunk copies for short literal runs and matches, and an
+unchecked fast path in the Huffman loop.
+
+Every 20th span of the 38 GB Astro Bot package (35,749) decodes
+byte-identically to the previous decoder in a 4-thread GCC build, and
+all 714,965 spans do in an MSVC build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ 3rdparty/ps5pkg | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/3rdparty/ps5pkg b/3rdparty/ps5pkg
+index 55f7c7cde9..301b0528db 160000
+--- a/3rdparty/ps5pkg
++++ b/3rdparty/ps5pkg
+@@ -1 +1 @@
+-Subproject commit 55f7c7cde98e4842b18153f4c8b3ca4a6e9f877f
++Subproject commit 301b0528db6a171f06abd024f499d0d4c35d450a
+-- 
+2.56.1.windows.1
+

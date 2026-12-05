@@ -73,6 +73,8 @@ The original download used patches 0001–0027. Build the current runtime with a
   - **`ps5pkgx.exe`:** the setup tool shipped in `tools\` is built from the same submodule.
   - **Before building:** run `git submodule update --init --recursive` after `git am`, so the submodule is
     fetched.
+- `0044-perf-libc-far-ps5pkg-1.4.0-faster-Kraken-decoding.patch`: moves `3rdparty/ps5pkg` to far-ps5pkg 1.4.0
+  (commit `301b052`). Its Kraken decoder is about 9 % faster with GCC.
 
 ```
 git clone https://github.com/boykopovar/AnyPS5.git anyps5
