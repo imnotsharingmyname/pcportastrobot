@@ -14,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <memory>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -25,6 +26,25 @@ using fake_image::Access;
 using fake_image::FakeImage;
 using fake_image::kAmdImageSize;
 using fake_image::kIntelImageSize;
+
+namespace {
+std::atomic<uint64_t> g_virtual_queries{0};
+std::atomic<uint64_t> g_page_queries{0};
+} // namespace
+
+#if defined(_WIN32)
+// vq_probe.h sends the runtime's memory queries here.
+#undef VirtualQuery
+#undef K32QueryWorkingSetEx
+extern "C" SIZE_T ProbeVirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T size) {
+    g_virtual_queries.fetch_add(1, std::memory_order_relaxed);
+    return VirtualQuery(address, info, size);
+}
+extern "C" BOOL ProbeQueryWorkingSetEx(HANDLE process, PVOID info, DWORD size) {
+    g_page_queries.fetch_add(1, std::memory_order_relaxed);
+    return K32QueryWorkingSetEx(process, info, size);
+}
+#endif
 
 namespace {
 
@@ -65,7 +85,7 @@ struct RealMemory {
     unsigned char* At(uintptr_t address) { return reinterpret_cast<unsigned char*>(address); }
 };
 
-// The runtime resolves the tree again every 60 ticks.
+// More ticks than any re-apply, re-check or rediscovery the runtime does on its own.
 constexpr int kRefreshTicks = 62;
 
 void Pump(int ticks) {
@@ -193,6 +213,8 @@ void TestUnavailability(const fake_game::TreeAddresses& tree) {
         Check(PumpUntil([] { return Is(cheats::Availability::UnsupportedBuild); }), "another game version is unsupported");
         Check(StatusText().find(std::string(P().title) + " 01.001.000") != std::string::npos, "the menu names the unsupported build");
         SetBuild(P());
+        // The build is final for a process; a new image is the only way the gate is evaluated again.
+        runtime::UseImageForTesting(intel.Base());
         Check(PumpUntil([] { return Is(cheats::Availability::TreeNotReady); }),
               "the Intel-converted layout is verified like the AMD one");
         Check(StatusText().starts_with("Unavailable: Invincibility, Infinite Glide") &&
@@ -216,6 +238,7 @@ void TestUnavailability(const fake_game::TreeAddresses& tree) {
         // Without a name from the launcher the executable picks its own profile.
         fake_image::SetEnv("ASTROHYBRID_GAME_TITLE_ID", nullptr);
         fake_image::SetEnv("ASTROHYBRID_GAME_VERSION", nullptr);
+        runtime::UseImageForTesting(named_other.Base());
         Check(PumpUntil([] { return Is(cheats::Availability::TreeNotReady) || Is(cheats::Availability::Partial); }),
               "an executable started without a build name is matched to its own profile");
         Check(runtime::HookFeatures() == 0xfu, "its detour windows are the ones of its own profile");
@@ -563,23 +586,383 @@ void TestPartialInstall(FakeImage& image, const fake_game::TreeAddresses& tree) 
     Pump(2);
 }
 
-} // namespace
+void PublishAllRoots(FakeImage& image, const fake_game::TreeAddresses& tree) {
+    const cheats::BuildGlobals& g = P().globals;
+    image.SetGlobal(g.hero, tree.hero);
+    image.SetGlobal(g.move, tree.move);
+    image.SetGlobal(g.speed, tree.speed);
+    image.SetGlobal(g.jump, tree.jump);
+    image.SetGlobal(g.hover, tree.hover);
+    image.SetGlobal(g.second_jump, tree.second_jump);
+    image.SetGlobal(P().double_jump, tree.double_jump);
+}
 
-int main(int argc, char** argv) {
-    if (argc > 1) {
-        g_profile = fake_image::ProfileNamed(argv[1]);
-        if (g_profile == nullptr) {
-            std::printf("FAIL: no profile for %s\n", argv[1]);
-            return 1;
-        }
+void ClearAllRoots(FakeImage& image) {
+    const cheats::BuildGlobals& g = P().globals;
+    for (const uint32_t rva : {g.hero, g.move, g.speed, g.jump, g.hover, g.second_jump, P().double_jump}) image.SetGlobal(rva, 0);
+}
+
+// Hero gains `count` empty groups before Debug, so walking Hero costs about what it does in the game.
+void AddHeroFiller(RealMemory& heap, const fake_game::TreeAddresses& tree, uintptr_t at, int count) {
+    uintptr_t previous = tree.jump;
+    for (int i = 0; i < count; ++i) {
+        const uintptr_t node = at + static_cast<uintptr_t>(i) * 0x80u;
+        const uintptr_t next = i + 1 < count ? node + 0x80u : tree.debug;
+        fake_game::MakeGroup(heap, {node, 0x10000000u + static_cast<uint32_t>(i), cheats::ParamKind::Group, tree.hero, next}, 0, 0);
+        fake_game::Put<uint64_t>(heap, previous + cheats::kParamNext, node);
+        previous = node;
     }
-    std::printf("Runtime tests for %.*s %s on %s\n", static_cast<int>(P().title.size()), P().title.data(), fake_image::VersionOf(P()),
+}
+
+// A GameManager with its CoinCounter (balance, pending coins).
+struct Manager {
+    alignas(8) uint8_t bytes[0x200] = {};
+    alignas(8) int32_t counter[2] = {46, 0};
+
+    Manager() {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(counter);
+        std::memcpy(bytes + 0x128, &address, sizeof(address));
+    }
+    Manager(const Manager&) = delete;
+    Manager& operator=(const Manager&) = delete;
+    uintptr_t Address() const { return reinterpret_cast<uintptr_t>(bytes); }
+};
+
+struct Snapshot {
+    runtime::WorkCounters work;
+    uint64_t virtual_queries = 0;
+    uint64_t queries = 0;
+};
+
+// On Windows the probe counts VirtualQuery and QueryWorkingSetEx; on Linux the runtime's own counter
+// counts its /proc/self/maps reads.
+Snapshot Take() {
+    const runtime::WorkCounters work = runtime::Counters();
+    const uint64_t virtual_queries = g_virtual_queries.load(std::memory_order_relaxed);
 #if defined(_WIN32)
-                "Windows (PE)"
+    return {work, virtual_queries, virtual_queries + g_page_queries.load(std::memory_order_relaxed)};
 #else
-                "Linux (ELF)"
+    return {work, virtual_queries, work.memory_queries};
 #endif
-    );
+}
+
+// No tick ran, nothing was queried, read, written or restored since `before`.
+bool Untouched(const Snapshot& before) {
+    const Snapshot now = Take();
+    return now.queries == before.queries && now.work.ticks == before.work.ticks &&
+           now.work.discoveries == before.work.discoveries && now.work.memory_queries == before.work.memory_queries &&
+           now.work.guest_reads == before.work.guest_reads && now.work.guest_writes == before.work.guest_writes &&
+           now.work.restores == before.work.restores;
+}
+
+// Frames with F10 open: the overlay reports the menu, then the game submits.
+void MenuFrames(int frames) {
+    for (int i = 0; i < frames; ++i) {
+        runtime::MenuShown();
+        Pump(1);
+    }
+}
+
+void SetCheat(Cheat cheat, int value) {
+    for (int guard = 0; guard < 16 && runtime::MenuValue(cheat) != value; ++guard) runtime::Change(cheat, 0);
+}
+
+void SetOff(Cheat cheat) {
+    SetCheat(cheat, cheats::OffValue(cheat));
+}
+
+uint32_t CurrentThread() {
+#if defined(_WIN32)
+    return GetCurrentThreadId();
+#else
+    return static_cast<uint32_t>(gettid());
+#endif
+}
+
+// Every cheat Off from the launcher: the submits must cost one atomic load until F10 or a cheat needs work.
+int RunIdle() {
+    for (size_t i = 0; i < cheats::kCheatCount; ++i) fake_image::SetEnv(cheats::Info(static_cast<Cheat>(i)).environment, nullptr);
+    SetBuild(P());
+
+    FakeImage image(P(), kIntelImageSize);
+    RealMemory heap(0x10000);
+    const fake_game::TreeAddresses tree = fake_game::BuildGameTree(heap, heap.Base(), heap.Base() + 0x4000);
+    AddHeroFiller(heap, tree, heap.Base() + 0x4000, 256);
+    const uint32_t manager_rva = P().globals.game_manager;
+    Manager title_manager;
+    Manager level_manager;
+    image.SetGlobal(manager_rva, title_manager.Address());
+    // A level's update stores its manager into the global every frame, as the game's levels do.
+    int frame = 0;
+    const auto level_update = [&] {
+        image.SetGlobal(manager_rva, (++frame & 1) != 0 ? level_manager.Address() : title_manager.Address());
+    };
+
+    runtime::Initialize();
+    runtime::UseImageForTesting(image.Base());
+    Check(runtime::PendingWork() != 0, "the first submit has the start-up check to do");
+    Pump(3);
+    Check(runtime::PendingWork() == 0, "with every cheat Off the runtime is idle after the start-up check");
+    Check(Is(cheats::Availability::NotChecked), "with every cheat Off the tree is left unchecked");
+    Check(runtime::Counters().discoveries == 0, "with every cheat Off the parameter tree is never walked");
+    Check(runtime::HookFeatures() == 0 && image.NoHook(), "with every cheat Off no detour code is checked and no stub is placed");
+
+    Snapshot idle = Take();
+    for (int i = 0; i < 20000; ++i) {
+        level_update();
+        runtime::GameThreadTick();
+    }
+    Pump(5);
+    Check(Untouched(idle) && runtime::PendingWork() == 0,
+          "20000 idle submits at the title screen do no tick, query, read or write while the manager moves");
+
+    // F10 at the title screen: only the coin counter exists, and the open menu keeps looking at a bounded rate.
+    MenuFrames(1);
+    Check(runtime::SupportedMask() == cheats::Bit(Cheat::CoinMultiplier) && Is(cheats::Availability::Partial),
+          "F10 at the title screen offers the coin multiplier only");
+    Check(runtime::HookFeatures() == 0xfu && image.NoHook(), "the first look verifies the detour code without installing any");
+    Check(Take().queries > idle.queries, "the probe sees the runtime's memory queries");
+    const uint64_t title_walks = runtime::Counters().discoveries;
+    for (int i = 0; i < 90; ++i) {
+        level_update();
+        MenuFrames(1);
+    }
+    const uint64_t rechecks = runtime::Counters().discoveries - title_walks;
+    Check(rechecks >= 1 && rechecks <= 5, "an open menu looks for missing blocks at most twice a second");
+    Pump(3);
+    Check(runtime::PendingWork() == 0, "closing F10 with every cheat Off returns to idle");
+
+    // A level loads, unloads and loads again with every cheat Off.
+    idle = Take();
+    for (int i = 0; i < 20000; ++i) {
+        if (i == 5000 || i == 16000) PublishAllRoots(image, tree);
+        if (i == 12000) ClearAllRoots(image);
+        level_update();
+        runtime::GameThreadTick();
+        if (i % 2000 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(11));
+    }
+    Check(Untouched(idle) && runtime::PendingWork() == 0, "level changes with every cheat Off do no tick, query, read or write");
+
+    // F10 after the long idle: one walk finds all eight, and an open menu over a complete tree does not walk again.
+    MenuFrames(1);
+    Check(runtime::SupportedMask() == cheats::kAllCheats && Is(cheats::Availability::Ready),
+          "F10 opened after a long idle offers all eight cheats");
+    const Snapshot open = Take();
+    for (int i = 0; i < 90; ++i) {
+        level_update();
+        MenuFrames(1);
+    }
+    Check(runtime::Counters().discoveries == open.work.discoveries, "an open menu revalidates a complete tree without walking it");
+    Check(Take().queries - open.queries < 90, "an open menu costs less than one memory query per frame");
+    Pump(3);
+    Check(runtime::PendingWork() == 0, "closing F10 returns to idle");
+    idle = Take();
+    for (int i = 0; i < 5000; ++i) {
+        level_update();
+        runtime::GameThreadTick();
+    }
+    Pump(5);
+    Check(Untouched(idle), "after F10 closes the submits are idle again");
+
+    // Invincibility chosen in F10: written on the next tick, then kept without walking or rewriting.
+    MenuFrames(1);
+    runtime::Change(Cheat::InfiniteHealth, 0);
+    Check(runtime::PendingWork() != 0, "a change in F10 wakes the runtime");
+    MenuFrames(1);
+    Check(BoolOf(tree.invincible) == 1, "Invincibility chosen in F10 is written on the next tick");
+    Pump(3);
+    const Snapshot active = Take();
+    for (int i = 0; i < 60; ++i) {
+        level_update();
+        Pump(1);
+    }
+    const Snapshot held = Take();
+    Check(held.work.discoveries == active.work.discoveries, "GameManager updates never walk the tree while a cheat is on");
+    Check(held.queries - active.queries <= 120, "an active cheat costs at most two memory queries per tick");
+    Check(held.virtual_queries == active.virtual_queries,
+          "an active cheat on resident pages never asks VirtualQuery, which sizes the whole guest heap region");
+    Check(held.work.guest_writes == active.work.guest_writes, "a value the game still holds is not written again");
+    Check(runtime::PendingWork() != 0, "an active cheat keeps its upkeep");
+    Write<uint8_t>(tree.invincible + cheats::kParamBoolValue, 0);
+    Pump(5);
+    Check(BoolOf(tree.invincible) == 1, "a value the game resets is written again");
+
+#if defined(_WIN32)
+    // The emulator's write watch makes guest pages read-only, and other pages can be inaccessible.
+    {
+        void* page = reinterpret_cast<void*>(tree.invincible & ~uintptr_t{0xfff});
+        DWORD previous = 0;
+        Write<uint8_t>(tree.invincible + cheats::kParamBoolValue, 0);
+        VirtualProtect(page, 0x1000, PAGE_READONLY, &previous);
+        Pump(5);
+        Check(BoolOf(tree.invincible) == 0, "a read-only page is not written");
+        VirtualProtect(page, 0x1000, PAGE_NOACCESS, &previous);
+        Pump(5);
+        VirtualProtect(page, 0x1000, PAGE_READWRITE, &previous);
+        Check(PumpUntil([&] { return BoolOf(tree.invincible) == 1; }), "the value is written again once its page is writable");
+    }
+#endif
+
+    // The coin multiplier follows the manager the game re-points, without walking the tree.
+    for (int step = 0; step < 8 && runtime::MenuValue(Cheat::CoinMultiplier) != 10; ++step) runtime::Change(Cheat::CoinMultiplier, 1);
+    image.SetGlobal(manager_rva, level_manager.Address());
+    Pump(3);
+    const uint64_t coin_walks = runtime::Counters().discoveries;
+    level_manager.counter[1] = 1;
+    Pump(3);
+    Check(level_manager.counter[1] == 10, "a pickup through the current manager is multiplied");
+    image.SetGlobal(manager_rva, title_manager.Address());
+    Pump(3);
+    title_manager.counter[1] = 2;
+    Pump(3);
+    Check(title_manager.counter[1] == 20, "the coin counter follows the manager the game re-points");
+    Check(runtime::Counters().discoveries == coin_walks, "following the manager walks no tree");
+    SetOff(Cheat::CoinMultiplier);
+
+    // The last cheat Off: its value is restored on the next tick, then the runtime is idle.
+    const uint64_t restores = runtime::Counters().restores;
+    SetOff(Cheat::InfiniteHealth);
+    Check(runtime::PendingWork() != 0, "turning the last cheat Off leaves its restore pending");
+    Pump(2);
+    Check(BoolOf(tree.invincible) == 0 && runtime::Counters().restores > restores, "turning the last cheat Off restores the original value");
+    Pump(2);
+    Check(runtime::PendingWork() == 0, "after the restore the runtime is idle");
+    idle = Take();
+    for (int i = 0; i < 5000; ++i) {
+        level_update();
+        runtime::GameThreadTick();
+    }
+    Pump(5);
+    Check(Untouched(idle), "after the restore the submits are idle");
+
+    // A detour cheat: its site is in while it is on, out once it is Off, and then the runtime is idle.
+    MenuFrames(1);
+    SetCheat(Cheat::NoClip, 1);
+    MenuFrames(1);
+    Check(image.Hook(cheats::HookId::NoClipCollision) == 1, "No Clip chosen in F10 installs its detour on the next tick");
+    SetOff(Cheat::NoClip);
+    Check(runtime::PendingWork() != 0, "a detour still in keeps the runtime awake");
+    Pump(2);
+    Check(image.NoHook(), "No Clip Off removes its detour");
+    Pump(2);
+    Check(runtime::PendingWork() == 0, "once the detour is out the runtime is idle");
+    idle = Take();
+    for (int i = 0; i < 5000; ++i) runtime::GameThreadTick();
+    Pump(5);
+    Check(Untouched(idle) && image.NoHook(), "after a detour cheat the submits are idle again");
+
+    // Several cheats, then Reset all.
+    MenuFrames(1);
+    SetCheat(Cheat::JumpHeight, 20);
+    SetCheat(Cheat::MovementSpeed, 20);
+    SetCheat(Cheat::InfiniteGlide, 1);
+    SetCheat(Cheat::InfiniteAirJumps, 1);
+    SetCheat(Cheat::CoinMagnet, 1);
+    MenuFrames(2);
+    Check(Near(FloatOf(tree.jump_min), 3.0f) && Near(FloatOf(tree.speed_base), 16.0f) && Near(FloatOf(tree.duration), 3600.0f) &&
+              BoolOf(tree.second_jump_once) == 0 && image.Hook(cheats::HookId::AirJumpGate) == 1 &&
+              image.Hook(cheats::HookId::CoinMagnet) == 1,
+          "five cheats chosen in F10 apply together");
+    runtime::ResetAll();
+    MenuFrames(1);
+    Check(Near(FloatOf(tree.jump_min), 1.5f) && Near(FloatOf(tree.jump_max_speed_y), 14.0f) && Near(FloatOf(tree.speed_base), 8.0f) &&
+              Near(FloatOf(tree.speed_max), 10.0f) && Near(FloatOf(tree.duration), 1.5f) && BoolOf(tree.continuous) == 0 &&
+              BoolOf(tree.second_jump_once) == 1 && Near(FloatOf(tree.double_jump_velocity), fake_game::kDoubleJumpVelocity) &&
+              image.NoHook(),
+          "Reset all restores every value and removes every detour");
+    Pump(3);
+    Check(runtime::PendingWork() == 0, "after Reset all the runtime is idle");
+
+    // Another level's block is replaced in place, then freed, while a cheat is on.
+    {
+        auto level = std::make_unique<RealMemory>(0x4000);
+        const fake_game::TreeAddresses other = fake_game::BuildGameTree(*level, level->Base(), level->End());
+        PublishAllRoots(image, other);
+        MenuFrames(1);
+        SetCheat(Cheat::InfiniteHealth, 1);
+        MenuFrames(1);
+        Check(BoolOf(other.invincible) == 1, "the cheat follows the new level's block");
+        Write<uint32_t>(other.invincible + cheats::kParamHash, 0x13572468u);
+        Write<uint8_t>(other.invincible + cheats::kParamBoolValue, 0);
+        Pump(6);
+        Check(BoolOf(other.invincible) == 0 && !runtime::Usable(Cheat::InfiniteHealth),
+              "a node replaced in place is dropped, not written");
+        level.reset();
+        Pump(30);
+        Check(!runtime::Usable(Cheat::InfiniteHealth), "a block whose memory was released stays unavailable");
+        ClearAllRoots(image);
+        Pump(3);
+        PublishAllRoots(image, tree);
+        Check(PumpUntil([&] { return BoolOf(tree.invincible) == 1; }), "the chosen cheat applies again when a block comes back");
+        SetOff(Cheat::InfiniteHealth);
+        Pump(3);
+        Check(BoolOf(tree.invincible) == 0 && runtime::PendingWork() == 0, "turning it Off restores it and idles");
+    }
+
+    // Another submitting thread and the menu thread race the game thread; no change is lost.
+    {
+        MenuFrames(1);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> menu_done{false};
+        std::thread other_submits([&] {
+            while (!stop.load()) runtime::GameThreadTick();
+        });
+        std::thread menu([&] {
+            for (int i = 0; i < 40; ++i) {
+                runtime::MenuShown();
+                runtime::Change(Cheat::InfiniteHealth, 0);
+                runtime::Change(Cheat::NoClip, 0);
+                (void) runtime::SupportedMask();
+                (void) StatusText();
+                (void) CheatText(Cheat::NoClip);
+                runtime::Initialize();
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            }
+            menu_done.store(true);
+        });
+        while (!menu_done.load()) Pump(1);
+        menu.join();
+        Pump(4);
+        stop.store(true);
+        other_submits.join();
+        Check(runtime::GameThread() == CurrentThread(), "a second submitting thread never takes over a live game thread");
+        Check(runtime::MenuValue(Cheat::InfiniteHealth) == 0 && BoolOf(tree.invincible) == 0 &&
+                  runtime::MenuValue(Cheat::NoClip) == 0 && image.NoHook(),
+              "after an even number of racing toggles the cheats are Off and restored");
+        Check(runtime::PendingWork() == 0, "and the runtime is idle");
+    }
+
+    // Shutdown with a change still pending: the next tick restores everything and writes nothing new.
+    {
+        MenuFrames(1);
+        SetCheat(Cheat::InfiniteHealth, 1);
+        SetCheat(Cheat::NoClip, 1);
+        MenuFrames(1);
+        Check(BoolOf(tree.invincible) == 1 && image.Hook(cheats::HookId::NoClipCollision) == 1,
+              "Invincibility and No Clip are on before the shutdown");
+        SetCheat(Cheat::InfiniteGlide, 1);
+        runtime::Shutdown();
+        Pump(1);
+        Check(runtime::Stopped() && BoolOf(tree.invincible) == 0 && Near(FloatOf(tree.duration), 1.5f) && BoolOf(tree.continuous) == 0 &&
+                  image.NoHook(),
+              "a shutdown with a change pending restores, removes every detour and applies nothing new");
+        Pump(2);
+        Check(runtime::PendingWork() == 0, "a stopped runtime has no work");
+        idle = Take();
+        for (int i = 0; i < 5000; ++i) runtime::GameThreadTick();
+        Check(Untouched(idle), "a stopped runtime does nothing on later submits");
+    }
+
+    runtime::UseImageForTesting(0);
+    if (g_failures != 0) {
+        std::printf("%d idle runtime test(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("Idle runtime tests passed\n");
+    return 0;
+}
+
+int RunWithLauncherValues() {
     fake_image::SetEnv("ASTROHYBRID_CHEAT_JUMP_HEIGHT", "2");
     fake_image::SetEnv("ASTROHYBRID_CHEAT_INFINITE_GLIDE", "1");
     fake_image::SetEnv("ASTROHYBRID_CHEAT_INFINITE_HEALTH", "1");
@@ -894,4 +1277,28 @@ int main(int argc, char** argv) {
     }
     std::printf("Runtime tests passed\n");
     return 0;
+}
+
+} // namespace
+
+// runtime_tests [PPSA21567|PPSA21564] [idle]. The runtime reads its environment once per process, so
+// each mode runs in its own process.
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        g_profile = fake_image::ProfileNamed(argv[1]);
+        if (g_profile == nullptr) {
+            std::printf("FAIL: no profile for %s\n", argv[1]);
+            return 1;
+        }
+    }
+    const bool idle = argc > 2 && std::string_view(argv[2]) == "idle";
+    std::printf("Runtime tests%s for %.*s %s on %s\n", idle ? " (idle)" : "", static_cast<int>(P().title.size()), P().title.data(),
+                fake_image::VersionOf(P()),
+#if defined(_WIN32)
+                "Windows (PE)"
+#else
+                "Linux (ELF)"
+#endif
+    );
+    return idle ? RunIdle() : RunWithLauncherValues();
 }

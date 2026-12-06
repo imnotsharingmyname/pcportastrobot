@@ -151,13 +151,18 @@ Every variant GameSetup and `patch_game.py` write (RT, NonRT, SoftAssert, 21:9, 
 and 19 signatures in each of them (see Tests).
 
 The game log (`hybrid-run.err.log`) records the runtime and game version, the executable and
-its verification result, the first game tick and every change of availability, for example
+its verification result (`SizeOfImage`, section count, whether the `.amdstub` conversion is
+present, the 43 signatures), the first game tick and every change of availability, for example
 `Cheats: executable verification failed: signature mismatch (Param getter), mask 0x00` or
-`Cheats: parameter tree not ready: Hero not built, ..., mask 0x10`. While a cheat is
-unavailable the F10 menu shows under the list the unavailable cheats grouped by reason
+`Cheats: parameter tree not ready: Hero not built, ..., mask 0x10`. With every cheat Off the
+log says `parameter tree not checked yet: idle until a cheat is on or F10 opens`. While a cheat
+is unavailable the F10 menu shows under the list the unavailable cheats grouped by reason
 (unsupported build or platform, parameter tree not ready, signature verification failed,
 stub allocation, generation or protection failed, detour installation failed, or unavailable
-in the current game state); hovering an unavailable row shows that cheat's own reason.
+in the current game state); hovering an unavailable row shows that cheat's own reason. A log
+whose runtime line names another `AstroHybridCheatRuntime/N` than
+`Source/hybrid/cheats/astro_cheats.h` comes from a `kyty_gpu.dll` built from another patch
+series.
 
 The reasons are distinct: unsupported build, unsupported platform, executable rejected
 (`signature mismatch`, `signature unreadable` or `invalid memory layout`, with the item that
@@ -203,11 +208,30 @@ detour installation failed and unavailable in the current game state.
   the root reset and shutdown remove every detour.
 - Menu changes only update the session. The game's `sceAgcDriverSubmitDcb`/`SubmitAcb`
   NIDs are bound to bridge wrappers that call `GameThreadTick` and then Kyty's original
-  function with the same arguments and return value. The first guest thread that submits
-  serializes every parameter and coin-counter access (the work runs at most every 10 ms);
-  another thread takes over only once the owner thread has exited. Every slot is resolved
-  again right before it is written, and a node that is no longer the one the game reads is
-  never written, not even to restore it.
+  function with the same arguments and return value. `GameThreadTick` reads one atomic
+  word of pending work and returns while no cheat is chosen, no value, detour or moved coin
+  needs to be put back and F10 is closed; it then takes no lock, queries no memory and
+  reads nothing from the game. A change, Reset all, an open F10 menu, a cheat chosen in the launcher or
+  Shutdown set that word. The first guest thread that submits serializes every parameter
+  and coin-counter access (the work runs at most every 10 ms); another thread takes over
+  only once the owner thread has exited.
+- The parameter tree is walked only when it is needed: the first time a cheat or F10
+  needs it, when one of the root globals (function-local statics of the game: the five
+  Hero/Hover roots, and SecondJump and DoubleJump while Infinite Air Jumps is chosen) points
+  elsewhere, while the open menu or a chosen cheat still misses a block (at most every
+  0.5 s for the menu, with a 0.25 s to 2 s backoff for a cheat), and never on a timer once
+  the tree is complete. The `GameManager` global, which every level's update rewrites, is
+  not a root: the coin counter is followed through it on each use. Chosen parameters are
+  re-applied every 30 ms, coins are polled every 10 ms, and only the nodes of the chosen
+  cheats are read. The detour code is checked and the stub block placed on that first walk,
+  not at start-up. On Windows each check asks for the protection of the page it reads
+  (`QueryWorkingSetEx`), and asks `VirtualQuery` only for a page that is not resident:
+  `VirtualQuery` sizes the whole region, which takes milliseconds on the multi-GiB guest heap.
+  Answers are cached for the duration of one tick only. On Linux the `/proc/self/maps` cache
+  is dropped at most every 0.6 s, and only while a tick has work.
+- Every slot is resolved again right before it is written: its node must still have the
+  expected hash and kind, and a node that is no longer the one the game reads is never
+  written, not even to restore it.
 - Before reading any global the runtime compares the game code that publishes those
   globals, the coin-counter access and the parameter getter with the bytes of the build's
   profile. Values are written to the node the game's getter reads, including
@@ -262,6 +286,13 @@ directory outside the repository searched for `AstroBot` (ELF) and `AstroBot*.ex
   names a build, an unsupported version, an invalid memory layout, an unreadable signature
   page, a changed No Clip window, a foreign PriCoin vtable, and a site holding foreign bytes,
   which withdraws Infinite Air Jumps in the same tick with its other site taken back out.
+  With a second argument `idle` it runs with every cheat Off: thousands of submits, level
+  changes and `GameManager` rewrites with no tick, memory query, read or write (on Windows
+  counted through `Tests/vq_probe.h`), F10 after a long idle, activation with no
+  `VirtualQuery` on resident pages, read-only and inaccessible pages (Windows), restore of the
+  last cheat, a detour cheat on and off, Reset all over parameter and detour cheats, nodes
+  replaced or released while a cheat is on, a second submitting thread, and shutdown with
+  work pending.
 - `Tests/detour_host_tests.cpp` places the synthetic executable at its real base and size,
   reserves the address space as AnyPS5's guest arena does on that platform and runs the
   runtime's own stub allocation, a refused donation and its retry, register, flag and vector
@@ -302,6 +333,23 @@ adds `src/hybrid/cheats/` to the renderer and binds the `sceAgcDriverSubmitDcb`/
 wrappers; no other build step is needed. The renderer links `kyty_gpu.dll` only when the
 series applies cleanly, and the runtime refuses to write unless the game image matches the
 verified build (see Builds).
+
+`Tools/release/make_release.ps1` packs `Build\RunHybrid\kyty_gpu.dll` only with the build
+record (`.astrobot-kyty.json`, not packed) that `Tools/hybrid/build-kyty-pgo.cmd build` writes
+beside the DLL it links and `Tools/hybrid/make_run_hybrid.py` stages with it. The record must
+name the DLL's SHA-256, the pinned Kyty commit and the patch fingerprint of `Source/kyty-hybrid`,
+and the DLL must carry `kRuntimeId`. A Kyty build stamp with a patch count (`u59-...-<N>-g<sha>`)
+must count exactly that series.
+
+The record is written only by a build that was verified before it started (the checkout is the
+pinned commit plus the series) and whose source and series did not change until the link, and only
+for a DLL written after that point; nothing writes one for an existing DLL. If the check reports
+another patch fingerprint, the DLL was built from different patches than `Source/kyty-hybrid` now
+holds: apply the series to a clean checkout and run the build again. `-AllowStaleRuntime <SHA-256>`
+packs a DLL that fails these checks, only the one with that SHA-256
+(`Tools/release/kyty_runtime_check.ps1`, `Tools/hybrid/kyty_build_record.ps1`, tested by
+`Tests/test_release_runtime.ps1`). Bump `kRuntimeId` whenever the runtime changes; a branch
+merged later keeps the higher id and bumps it again if it changes the runtime too.
 
 ## Known limitations
 

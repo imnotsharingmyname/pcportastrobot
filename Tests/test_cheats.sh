@@ -53,6 +53,8 @@ for cxx in "${compilers[@]}"; do
     for build in PPSA21567 PPSA21564; do
         echo "  -> runtime tests, $build"
         "$out/runtime_tests" "$build" 2> "$out/runtime_$build.log" || { tail -n 20 "$out/runtime_$build.log"; exit 1; }
+        echo "  -> idle runtime tests, $build"
+        "$out/runtime_tests" "$build" idle 2> "$out/runtime_idle_$build.log" || { tail -n 20 "$out/runtime_idle_$build.log"; exit 1; }
         echo "  -> detour stubs under the host arena, $build"
         "$out/detour_host_tests" "$build" 2> "$out/host_$build.log" || { tail -n 20 "$out/host_$build.log"; exit 1; }
     done

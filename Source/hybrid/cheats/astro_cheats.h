@@ -579,6 +579,7 @@ enum class Availability : uint8_t {
     Partial,
     Ready,
     Stopped,
+    NotChecked,
 };
 
 constexpr const char* AvailabilityName(Availability availability) {
@@ -591,6 +592,7 @@ constexpr const char* AvailabilityName(Availability availability) {
     case Availability::Partial: return "partly available";
     case Availability::Ready: return "available";
     case Availability::Stopped: return "runtime stopped";
+    case Availability::NotChecked: return "parameter tree not checked yet";
     }
     return "unknown";
 }
@@ -600,7 +602,7 @@ constexpr Availability AvailabilityFor(uint32_t mask) {
     return mask == kAllCheats ? Availability::Ready : Availability::Partial;
 }
 
-inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/5";
+inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/7";
 inline constexpr char kMenuTitle[] = "CHEATS";
 inline constexpr char kMenuNote[] = "Not saved to the launcher";
 inline constexpr char kMenuHelp[] = "Changes apply only to this session. F10 closes.";

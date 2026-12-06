@@ -211,9 +211,11 @@ bool NextUsed(uintptr_t address, uintptr_t* start, uintptr_t* end) {
     return g_arena.NextUsed(address, start, end);
 }
 
+// F10 stays open, as while the player reads why the detour cheats are unavailable.
 void Pump(int ticks) {
     for (int i = 0; i < ticks; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(11));
+        runtime::MenuShown();
         runtime::GameThreadTick();
     }
 }

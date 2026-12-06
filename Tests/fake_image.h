@@ -198,7 +198,8 @@ struct FakeImage {
         auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + 0x80);
         nt->Signature = IMAGE_NT_SIGNATURE;
         nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
-        nt->FileHeader.NumberOfSections = 2;
+        const bool intel = size_of_image == kIntelImageSize;
+        nt->FileHeader.NumberOfSections = intel ? 3 : 2;
         nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
         nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
         nt->OptionalHeader.SizeOfImage = size_of_image;
@@ -209,6 +210,12 @@ struct FakeImage {
         sections[1].VirtualAddress = kDataRva;
         sections[1].Misc.VirtualSize = kDataSize;
         sections[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+        if (intel) {
+            std::memcpy(sections[2].Name, ".amdstub", 8);
+            sections[2].VirtualAddress = kAmdImageSize;
+            sections[2].Misc.VirtualSize = kIntelImageSize - kAmdImageSize;
+            sections[2].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+        }
     }
 
     // The data section turns executable: a layout the runtime must refuse.

@@ -54,12 +54,13 @@ $cxxFlags = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-I
 $runtimeCpp = Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp'
 $builds = @('PPSA21567', 'PPSA21564')
 
-function Invoke-HeadlessTest([string]$Exe, [string]$Build, [string]$Name) {
-    $log = Join-Path $TempDir "$Name-$Build.log"
+function Invoke-HeadlessTest([string]$Exe, [string]$Build, [string]$Name, [string[]]$Extra = @()) {
+    $label = (@($Build) + $Extra) -join '-'
+    $log = Join-Path $TempDir "$Name-$label.log"
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'SilentlyContinue'
     try {
-        & $Exe $Build 2>$log | ForEach-Object { Write-Host $_ }
+        & $Exe $Build @Extra 2>$log | ForEach-Object { Write-Host $_ }
         $code = $LASTEXITCODE
     }
     finally {
@@ -67,15 +68,19 @@ function Invoke-HeadlessTest([string]$Exe, [string]$Build, [string]$Name) {
     }
     if ($code -ne 0) {
         Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
-        throw "$Name failed for $Build"
+        throw "$Name failed for $label"
     }
 }
 
 Write-Host '==> Runtime initialization tests'
 $runtimeTest = Join-Path $TempDir 'runtime_tests.exe'
-& $gpp @cxxFlags (Join-Path $PSScriptRoot 'runtime_tests.cpp') $runtimeCpp -o $runtimeTest
+# vq_probe.h counts the runtime's memory queries from outside it, for the idle and active-cost checks.
+& $gpp @cxxFlags -include (Join-Path $PSScriptRoot 'vq_probe.h') (Join-Path $PSScriptRoot 'runtime_tests.cpp') $runtimeCpp -o $runtimeTest
 if ($LASTEXITCODE -ne 0) { throw 'runtime test compilation failed' }
-foreach ($build in $builds) { Invoke-HeadlessTest $runtimeTest $build 'runtime tests' }
+foreach ($build in $builds) {
+    Invoke-HeadlessTest $runtimeTest $build 'runtime tests'
+    Invoke-HeadlessTest $runtimeTest $build 'runtime tests' @('idle')
+}
 
 Write-Host '==> Detour stubs under the host arena'
 $hostTest = Join-Path $TempDir 'detour_host_tests.exe'
@@ -159,12 +164,10 @@ else {
         }
         # The isolated index and objects go to the sandbox; work\kyty\src is only read.
         $WorkDir = $TempDir
-        $TmpDir = Assert-TestPath (Join-Path $TempDir 'kyty-series')
+        $TmpDir = Assert-TestPath (Join-Path $TempDir 'tmp')
         $TmpObjects = Join-Path $TmpDir 'objects'
         Reset-TmpGit
         $expected = Get-SeriesTree (Get-PatchList)
-        $actual = Get-WorkingTree
-        if ($expected -ne $actual) { throw "work\kyty\src ($actual) is not the canonical series ($expected)" }
         foreach ($file in Get-ChildItem -LiteralPath (Join-Path $Repo 'Source\hybrid\cheats') -File) {
             $blob = Invoke-GitIsolated $null @('rev-parse', "${expected}:src/hybrid/cheats/$($file.Name)")
             $local = Invoke-GitIsolated $null @('hash-object', '--path', "src/hybrid/cheats/$($file.Name)", $file.FullName)
@@ -172,7 +175,12 @@ else {
                 throw "Source\hybrid\cheats\$($file.Name) differs from the file the series installs"
             }
         }
-        Write-Host "  [ok] the series reproduces work\kyty\src exactly (tree $expected); Source\hybrid\cheats matches it"
+        Write-Host "  [ok] Source\hybrid\cheats matches the files the series installs (tree $expected)"
+        $actual = Get-WorkingTree
+        if ($expected -ne $actual) {
+            throw "work\kyty\src ($actual) is not the canonical series ($expected); .\work\build.ps1 -Run resyncs and rebuilds it"
+        }
+        Write-Host '  [ok] the series reproduces work\kyty\src exactly'
     } $kytyBuilder $RepoRoot
 
     Write-Host '==> Kyty build safety'
@@ -235,12 +243,12 @@ else {
             Write-Host '  [skip] work\kyty\out is not linked yet'
             return
         }
-        $check = Get-DllIntegrity $linked $pdb $plan.PdbUtil $plan.Requirements
-        if (-not $check.Ok) { throw ('linked kyty_gpu.dll rejected: ' + ($check.Reasons -join '; ')) }
+        $linkedImage = Get-DllIntegrity $linked $pdb $plan.PdbUtil $plan.Requirements
+        if (-not $linkedImage.Ok) { throw ('linked kyty_gpu.dll rejected: ' + ($linkedImage.Reasons -join '; ')) }
         foreach ($name in $plan.Requirements.Modules.Keys) {
-            if (-not $check.Modules.Contains($name)) { throw "linked objects miss $name" }
+            if (-not $linkedImage.Modules.Contains($name)) { throw "linked objects miss $name" }
         }
-        Write-Host "  [ok] linked DLL: $($check.Size) bytes, SHA-256 $($check.Sha256), objects $($check.Modules.Keys -join ', ')"
+        Write-Host "  [ok] linked DLL: $($linkedImage.Size) bytes, SHA-256 $($linkedImage.Sha256), objects $($linkedImage.Modules.Keys -join ', ')"
 
         $baseline = Join-Path $Repo 'work\vendor\1.2.33\Build\RunHybrid\kyty_gpu.dll'
         if (Test-Path -LiteralPath $baseline) {
@@ -266,11 +274,15 @@ else {
             $installed = Join-Path $sandbox 'kyty_gpu.dll'
             $previous = [byte[]](0x4d, 0x5a) + [byte[]](1..200)
             [IO.File]::WriteAllBytes($installed, $previous)
-            $tree = (Read-State).appliedTree
+            $record = [ordered]@{
+                runtimeId = $RuntimeId; patchFingerprint = Get-PatchFingerprint; patchCount = (Get-PatchList).Count
+                sourceCommit = $KytyCommit; sourceTag = $KytyTag; sourceTree = (Read-State).appliedTree
+                dllSha256 = $linkedImage.Sha256; dllSize = $linkedImage.Size
+            }
 
             $wrong = [pscustomobject]@{ Sha256 = ('0' * 64) }
             $failed = $false
-            try { Install-KytyDll $plan $linked $wrong $tree } catch { $failed = $true }
+            try { Install-KytyDll $plan $linked $wrong $record } catch { $failed = $true }
             if (-not $failed) { throw 'install accepted a DLL whose hash differs from the verified one' }
             if (Test-Path -LiteralPath $RuntimeMarker) { throw 'a failed install wrote the marker' }
             if (Test-Path -LiteralPath "$installed.new") { throw 'a failed install left the staged DLL' }
@@ -279,16 +291,16 @@ else {
             $lock = [IO.File]::Open($installed, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
             try {
                 $failed = $false
-                try { Install-KytyDll $plan $linked $check $tree } catch { $failed = $_.Exception.Message -match 'in use' }
+                try { Install-KytyDll $plan $linked $linkedImage $record } catch { $failed = $_.Exception.Message -match 'in use' }
                 if (-not $failed) { throw 'install did not report the DLL in use' }
             }
             finally { $lock.Dispose() }
             if (Test-Path -LiteralPath $RuntimeMarker) { throw 'an install blocked by a running game wrote the marker' }
             if ((Get-FileSha $installed) -ne (Get-StringHashBytes $previous)) { throw 'a blocked install replaced the previous DLL' }
 
-            Install-KytyDll $plan $linked $check $tree
+            Install-KytyDll $plan $linked $linkedImage $record
             $marker = Get-Content -LiteralPath $RuntimeMarker -Raw | ConvertFrom-Json
-            if ((Get-FileSha $installed) -ne $check.Sha256 -or $marker.dllSha256 -ne $check.Sha256) {
+            if ((Get-FileSha $installed) -ne $linkedImage.Sha256 -or $marker.dllSha256 -ne $linkedImage.Sha256) {
                 throw 'installed DLL and marker do not carry the verified SHA-256'
             }
             if ($marker.runtimeId -ne $plan.Requirements.RuntimeId -or $marker.verification -ne $VerificationLevel) { throw 'marker lacks the verified identity' }

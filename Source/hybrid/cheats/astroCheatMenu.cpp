@@ -438,6 +438,7 @@ void DrainInput() {
         g_stick_x = g_stick_y = 0.0f;
         return;
     }
+    runtime::MenuShown();
     const double now = Now();
     const uint32_t supported = runtime::SupportedMask();
     if (g_seen_generation != generation) {

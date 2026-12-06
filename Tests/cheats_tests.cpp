@@ -708,11 +708,12 @@ void TestAvailabilityReasons() {
     const std::string_view names[] = {
         AvailabilityName(Availability::UnsupportedPlatform), AvailabilityName(Availability::UnsupportedBuild),
         AvailabilityName(Availability::ExecutableRejected), AvailabilityName(Availability::TreeNotReady),
-        AvailabilityName(Availability::NotStarted)};
+        AvailabilityName(Availability::NotStarted), AvailabilityName(Availability::NotChecked)};
     Check(names[0] == "unsupported platform" && names[1] == "unsupported game build" &&
               names[2] == "executable verification failed" && names[3] == "parameter tree not ready" &&
-              names[4].starts_with("runtime initialization failed"),
+              names[4].starts_with("runtime initialization failed") && names[5] == "parameter tree not checked yet",
           "each unavailability has its own name");
+    Check(AvailabilityFor(0) != Availability::NotChecked, "a checked tree is never reported as unchecked");
 }
 
 void TestMenuList() {
