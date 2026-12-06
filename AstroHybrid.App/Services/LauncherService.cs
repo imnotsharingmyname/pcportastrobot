@@ -200,9 +200,10 @@ namespace AstroHybrid.App.Services
             psi.EnvironmentVariables["KYTY_PIPELINE_LIST_CROSS"] = "1";
             psi.EnvironmentVariables["KYTY_PIPELINE_LIST_PREPARE"] = "1";
             psi.EnvironmentVariables["ASTROHYBRID_CACHE_TITLE_ID"] = "PPSA21567";
-            // Disable OBS's implicit Vulkan capture layer during headless shader preparation so
-            // graphics-hook64.dll cannot abort the helper before pipelines finish (#456).
+            // Disable OBS's implicit Vulkan capture layer and Steam's Fossilize shader-cache layer
+            // during headless shader preparation so they cannot abort or slow down pipeline builds (#456).
             psi.EnvironmentVariables["DISABLE_VULKAN_OBS_CAPTURE"] = "1";
+            psi.EnvironmentVariables["DISABLE_VK_LAYER_VALVE_steam_fossilize_1"] = "1";
 
             using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             var sawDone = false;
@@ -709,6 +710,10 @@ namespace AstroHybrid.App.Services
             int rumblePercent = settings.EffectiveRumblePercent;
             env["ASTROHYBRID_RUMBLE_SCALE"] = rumblePercent.ToString();
             env["ASTROHYBRID_RUMBLE_SWITCH_FLOOR"] = RumbleSetting.SwitchFloor(rumblePercent, settings.SwitchBoost).ToString();
+
+            // Steam's Fossilize Vulkan layer double-serializes every Kyty pipeline on top of _PipelineCache
+            // when launched through Steam, causing 10x slower startup and heavy shader stutter.
+            env["DISABLE_VK_LAYER_VALVE_steam_fossilize_1"] = "1";
 
             // Window title
             env["ASTROHYBRID_WINDOW_TITLE"] = "Astro Bot";

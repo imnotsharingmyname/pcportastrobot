@@ -344,6 +344,9 @@ public sealed class Backend
         arguments.Add("--env");
         arguments.Add("APS5_HOST_IMPORT_MIB");
         arguments.Add("11264");
+        arguments.Add("--env");
+        arguments.Add("DISABLE_VK_LAYER_VALVE_steam_fossilize_1");
+        arguments.Add("1");
         arguments.AddRange(DisplayArguments(settings));
         WindowSizeOptions.RuntimeSize(settings.WindowSize, settings.Width, settings.Height,
             out var windowWidth, out var windowHeight);
