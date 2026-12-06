@@ -915,13 +915,20 @@ void GameThreadTick() {
         SetAvailability(cheats::Availability::Stopped, "");
         return;
     }
+    const bool any_on = AnyCheatOn();
+    const bool apply_now = data.pending_apply.exchange(false, std::memory_order_relaxed);
+    // When all cheats are Off, skip 100 Hz VirtualQuery() polling after the initial discovery tick
+    // so the cheat runtime does not contend with Kyty's VirtualProtect memory-tracker lock.
+    if (!any_on && !apply_now && data.tick > 1) {
+        if (data.tick % 200 != 0) return;
+    }
     const bool refreshed = data.tick % kRefreshEveryTicks == 1 || !RootsCurrent();
     if (refreshed) RefreshLocked();
-    const uint64_t every = AnyCheatOn() ? kApplyEveryTicks : kIdleApplyEveryTicks;
-    if (data.pending_apply.exchange(false, std::memory_order_relaxed) || refreshed || data.tick % every == 0) {
+    const uint64_t every = any_on ? kApplyEveryTicks : kIdleApplyEveryTicks;
+    if (apply_now || refreshed || data.tick % every == 0) {
         ApplyLocked();
     }
-    CoinTickLocked();
+    if (any_on) CoinTickLocked();
 }
 
 // The host thread that shuts the bridge down does not own the game objects; the restore runs
