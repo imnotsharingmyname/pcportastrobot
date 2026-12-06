@@ -102,10 +102,14 @@ executable section and each global in a writable, non-executable one, then compa
 32 signatures. Every variant (RT, NonRT, SoftAssert, 21:9, 32:9) patches other bytes only.
 
 The game log (`hybrid-run.err.log`) records the runtime and game version, the executable and
-its verification result, the first game tick and every change of availability, for example
+its verification result (`SizeOfImage`, section count, whether the `.amdstub` conversion is
+present, the 32 signatures), the first game tick and every change of availability, for example
 `Cheats: executable verification failed: signature mismatch (Param getter), mask 0x00` or
-`Cheats: parameter tree not ready: Hero not built, ..., mask 0x10`. The F10 menu shows the
-same reason under the list while a cheat is unavailable.
+`Cheats: parameter tree not ready: Hero not built, ..., mask 0x10`. With every cheat Off the
+log says `parameter tree not checked yet: idle until a cheat is on or F10 opens`. The F10 menu
+shows the same reason under the list while a cheat is unavailable. A log whose runtime line
+names another `AstroHybridCheatRuntime/N` than `Source/hybrid/cheats/astro_cheats.h` comes
+from a `kyty_gpu.dll` built from another patch series.
 
 Linux launcher parity is implemented, but the native parameter addresses have only been
 verified in the Windows relinked executable. The Linux runtime reports the cheats as
@@ -129,11 +133,27 @@ unavailable until its ELF layout is verified.
   executable code and installs no executable hooks.
 - Menu changes only update the session. The game's `sceAgcDriverSubmitDcb`/`SubmitAcb`
   NIDs are bound to bridge wrappers that call `GameThreadTick` and then Kyty's original
-  function with the same arguments and return value. The first guest thread that submits
-  serializes every parameter and coin-counter access (the work runs at most every 10 ms);
-  another thread takes over only once the owner thread has exited. Every slot is resolved
-  again right before it is written, and a node that is no longer the one the game reads is
-  never written, not even to restore it.
+  function with the same arguments and return value. `GameThreadTick` reads one atomic
+  word of pending work and returns while no cheat is chosen, nothing written needs a
+  restore and F10 is closed; it then takes no lock, queries no memory and reads nothing
+  from the game. A change, Reset all, an open F10 menu, a cheat chosen in the launcher or
+  Shutdown set that word. The first guest thread that submits serializes every parameter
+  and coin-counter access (the work runs at most every 10 ms); another thread takes over
+  only once the owner thread has exited.
+- The parameter tree is walked only when it is needed: the first time a cheat or F10
+  needs it, when one of the five root globals (function-local statics of the game) points
+  elsewhere, while the open menu or a chosen cheat still misses a block (at most every
+  0.5 s for the menu, with a 0.25 s to 2 s backoff for a cheat), and never on a timer once
+  the tree is complete. The `GameManager` global, which every level's update rewrites, is
+  not a root: the coin counter is followed through it on each use. Chosen parameters are
+  re-applied every 30 ms, coins are polled every 10 ms, and only the nodes of the chosen
+  cheats are read. Each check asks for the protection of the page it reads
+  (`QueryWorkingSetEx`), and asks `VirtualQuery` only for a page that is not resident:
+  `VirtualQuery` sizes the whole region, which takes milliseconds on the multi-GiB guest heap.
+  Answers are cached for the duration of one tick only.
+- Every slot is resolved again right before it is written: its node must still have the
+  expected hash and kind, and a node that is no longer the one the game reads is never
+  written, not even to restore it.
 - Before reading any global the runtime compares the game code that publishes those
   globals, the coin-counter access and the parameter getter with the bytes of
   PPSA21567 01.019.000. Values are written to the node the game's getter reads, including
@@ -168,7 +188,11 @@ gating, build masks, parameter-tree walking, the getter's override resolution, p
 validation, aligned atomic reads/writes, jump/coin arithmetic and the large-transfer
 guard, launcher/native parity, the real runtime against a synthetic game image (resolution
 before and after a level loads, application, restore, an override node, coin pickups,
-unloading, shutdown), the menu's navigation, close gate, held-input tracking and layout, and
+unloading, shutdown), the idle path with every cheat Off (thousands of submits, level changes
+and `GameManager` rewrites with no tick, memory query, read or write, counted through
+`Tests/vq_probe.h`; F10 after a long idle; activation with no `VirtualQuery` on resident
+pages, read-only and inaccessible pages, restore of the last cheat, Reset all, nodes replaced
+or released while a cheat is on, a second submitting thread, shutdown with work pending), the menu's navigation, close gate, held-input tracking and layout, and
 the section layout of both setups, the availability reasons, and the image checks against every
 installed `AstroBot*.exe`, including the
 constructors' member offsets and node kinds and the getters' bytes. With a managed Kyty checkout present it also proves the managed tree
@@ -184,6 +208,15 @@ adds `src/hybrid/cheats/` to the renderer and binds the `sceAgcDriverSubmitDcb`/
 wrappers; no other build step is needed. The renderer links `kyty_gpu.dll` only when the
 series applies cleanly, and the runtime refuses to write unless the game image matches the
 verified build (see Builds).
+
+`Tools/release/make_release.ps1` packs `Build\RunHybrid\kyty_gpu.dll` only with the build
+record the Kyty builder writes beside it (`.astrobot-kyty.json`, not packed): the record must
+name the DLL's SHA-256 and the patch fingerprint of `Source/kyty-hybrid`, and the DLL must
+carry `kRuntimeId`. A Kyty build stamp with a patch count (`u59-...-<N>-g<sha>`) must count
+exactly that series. `-AllowStaleRuntime <SHA-256>` packs a DLL that fails these checks, only
+the one with that SHA-256 (`Tools/release/kyty_runtime_check.ps1`, tested by
+`Tests/test_release_runtime.ps1`). Bump `kRuntimeId` whenever the runtime changes; a branch
+merged later keeps the higher id and bumps it again if it changes the runtime too.
 
 ## Known limitations
 

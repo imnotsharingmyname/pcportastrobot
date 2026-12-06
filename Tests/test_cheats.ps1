@@ -27,22 +27,26 @@ if (-not $gpp) {
 Write-Host '==> Runtime initialization tests'
 $runtimeTest = Join-Path $TempDir 'runtime_tests.exe'
 $runtimeCpp = Join-Path $PSScriptRoot 'runtime_tests.cpp'
-& $gpp -std=c++20 -O2 -Wall -Wextra -static -I (Join-Path $RepoRoot 'Source') -I $PSScriptRoot $runtimeCpp `
-    (Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp') -o $runtimeTest
+# vq_probe.h counts the runtime's memory queries from outside it, for the idle and active-cost checks.
+& $gpp -std=c++20 -O2 -Wall -Wextra -static -include (Join-Path $PSScriptRoot 'vq_probe.h') -I (Join-Path $RepoRoot 'Source') `
+    -I $PSScriptRoot $runtimeCpp (Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp') -o $runtimeTest
 if ($LASTEXITCODE -ne 0) { throw 'runtime test compilation failed' }
-$runtimeLog = Join-Path $TempDir 'runtime_tests.log'
-$previousErrorAction = $ErrorActionPreference
-$ErrorActionPreference = 'SilentlyContinue'
-try {
-    & $runtimeTest 2>$runtimeLog | ForEach-Object { Write-Host $_ }
-    $runtimeExit = $LASTEXITCODE
-}
-finally {
-    $ErrorActionPreference = $previousErrorAction
-}
-if ($runtimeExit -ne 0) {
-    Get-Content -LiteralPath $runtimeLog -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
-    throw 'runtime tests failed'
+foreach ($mode in @('', 'idle')) {
+    $runtimeLog = Join-Path $TempDir "runtime_tests$(if ($mode) { "_$mode" }).log"
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    try {
+        if ($mode) { & $runtimeTest $mode 2>$runtimeLog | ForEach-Object { Write-Host $_ } }
+        else { & $runtimeTest 2>$runtimeLog | ForEach-Object { Write-Host $_ } }
+        $runtimeExit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    if ($runtimeExit -ne 0) {
+        Get-Content -LiteralPath $runtimeLog -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
+        throw "runtime tests failed$(if ($mode) { " ($mode)" })"
+    }
 }
 
 Write-Host '==> Native cheat tests'

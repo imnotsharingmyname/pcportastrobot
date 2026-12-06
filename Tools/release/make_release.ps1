@@ -4,9 +4,12 @@
 # Nothing from the game is included: no executable, no game files, no saves, no pipeline cache. Each
 # player's own dump is converted by the app's setup (Services\GameSetup.cs).
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File Tools\release\make_release.ps1 [-Out E:\...] [-Version 1.0.0]
+# -AllowStaleRuntime <SHA-256> packs a kyty_gpu.dll that was not built from this source tree's patch series,
+# only the one with that SHA-256.
 param(
     [string]$Out = 'E:\AstroHybrid-Work\release',
-    [string]$Version = '1.0.0'
+    [string]$Version = '1.0.0',
+    [string]$AllowStaleRuntime = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
@@ -86,6 +89,17 @@ $runtime = 'kyty_gpu.dll', 'astrohybrid_host.dll', 'u59-preset.cmd', 'u59-preset
            'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll',
            'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll', 'amd_fidelityfx_framegeneration_vk.dll'
 foreach ($f in $runtime) { Copy-Item (Join-Path $src $f) $run }
+. (Join-Path $PSScriptRoot 'kyty_runtime_check.ps1')
+$stagedKyty = Join-Path $run 'kyty_gpu.dll'
+$runtimeProblems = @(Get-KytyRuntimeProblems $stagedKyty $root (Join-Path $src '.astrobot-kyty.json'))
+if ($runtimeProblems.Count -gt 0) {
+    $runtimeProblems | ForEach-Object { Write-Host "  $_" }
+    $stagedSha = (Get-FileHash -LiteralPath $stagedKyty -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($AllowStaleRuntime.ToLowerInvariant() -ne $stagedSha) {
+        throw "Build\RunHybrid\kyty_gpu.dll ($stagedSha) was not built from this source tree: rebuild it from Source\kyty-hybrid"
+    }
+    Write-Warning "packing kyty_gpu.dll $stagedSha, which was not built from this source tree (-AllowStaleRuntime)"
+}
 foreach ($f in 'nvngx_dlss.license.txt', 'streamline.license.txt', 'reflex.license.txt', 'amd_fsr.license.txt') {
     Copy-Item (Join-Path $src $f) $run
     Copy-Item (Join-Path $src $f) (Join-Path $stage 'licenses')

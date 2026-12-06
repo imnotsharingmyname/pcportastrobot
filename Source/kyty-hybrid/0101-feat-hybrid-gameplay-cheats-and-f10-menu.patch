@@ -14,17 +14,17 @@ Vulkan backend; F10 opens it even when the FPS overlay is off.
  .../presentation/window/hostInput.cpp         |   31 +-
  src/graphics/presentation/window/hostInput.h  |    1 +
  src/graphics/presentation/window/window.cpp   |  103 +-
- src/hybrid/cheats/astroCheatMenu.cpp          |  531 +++++++++
+ src/hybrid/cheats/astroCheatMenu.cpp          |  532 +++++++
  src/hybrid/cheats/astroCheatMenu.h            |   23 +
- src/hybrid/cheats/astroCheatRuntime.cpp       | 1024 +++++++++++++++++
- src/hybrid/cheats/astroCheatRuntime.h         |   33 +
- src/hybrid/cheats/astro_cheat_menu_logic.h    |  413 +++++++
- src/hybrid/cheats/astro_cheats.h              |  479 ++++++++
- src/hybrid/cheats/astro_param_tree.h          |  243 ++++
+ src/hybrid/cheats/astroCheatRuntime.cpp       | 1370 +++++++++++++++++
+ src/hybrid/cheats/astroCheatRuntime.h         |   49 +
+ src/hybrid/cheats/astro_cheat_menu_logic.h    |  413 +++++
+ src/hybrid/cheats/astro_cheats.h              |  481 ++++++
+ src/hybrid/cheats/astro_param_tree.h          |  243 +++
  src/hybrid/kytyGpuBridge.cpp                  |   21 +
  src/hybrid/kytyGpuNids.inc                    |    6 +-
  tools/hybrid/build_kyty_gpu.py                |    5 +-
- 15 files changed, 2916 insertions(+), 13 deletions(-)
+ 15 files changed, 3281 insertions(+), 13 deletions(-)
  create mode 100644 src/hybrid/cheats/astroCheatMenu.cpp
  create mode 100644 src/hybrid/cheats/astroCheatMenu.h
  create mode 100644 src/hybrid/cheats/astroCheatRuntime.cpp
@@ -345,10 +345,10 @@ index 7ab531e4..5ec3b09c 100644
  				timer.Pause();
 diff --git a/src/hybrid/cheats/astroCheatMenu.cpp b/src/hybrid/cheats/astroCheatMenu.cpp
 new file mode 100644
-index 00000000..af5806fe
+index 00000000..9ad41743
 --- /dev/null
 +++ b/src/hybrid/cheats/astroCheatMenu.cpp
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,532 @@
 +#include "hybrid/cheats/astroCheatMenu.h"
 +
 +#include "hybrid/cheats/astro_cheat_menu_logic.h"
@@ -789,6 +789,7 @@ index 00000000..af5806fe
 +        g_stick_x = g_stick_y = 0.0f;
 +        return;
 +    }
++    runtime::MenuShown();
 +    const double now = Now();
 +    const uint32_t supported = runtime::SupportedMask();
 +    if (g_seen_generation != generation) {
@@ -911,10 +912,10 @@ index 00000000..954dc90e
 +} // namespace astro::cheats::menu
 diff --git a/src/hybrid/cheats/astroCheatRuntime.cpp b/src/hybrid/cheats/astroCheatRuntime.cpp
 new file mode 100644
-index 00000000..a5adc12d
+index 00000000..3622f825
 --- /dev/null
 +++ b/src/hybrid/cheats/astroCheatRuntime.cpp
-@@ -0,0 +1,1024 @@
+@@ -0,0 +1,1370 @@
 +#include "astroCheatRuntime.h"
 +#include "astro_param_tree.h"
 +
@@ -933,6 +934,7 @@ index 00000000..a5adc12d
 +#if defined(_WIN32)
 +#define WIN32_LEAN_AND_MEAN
 +#include <windows.h>
++#include <psapi.h>
 +#elif defined(__linux__)
 +#include <dlfcn.h>
 +#include <link.h>
@@ -948,6 +950,7 @@ index 00000000..a5adc12d
 +using ParamMemory = cheats::ParamMemory;
 +using ParamHeader = cheats::ParamHeader;
 +using ParamKind = cheats::ParamKind;
++using Clock = std::chrono::steady_clock;
 +
 +#if defined(_WIN32)
 +constexpr char kPlatform[] = "windows";
@@ -957,47 +960,124 @@ index 00000000..a5adc12d
 +constexpr char kPlatform[] = "other";
 +#endif
 +
++struct CounterSet {
++    std::atomic<uint64_t> ticks{0};
++    std::atomic<uint64_t> discoveries{0};
++    std::atomic<uint64_t> memory_queries{0};
++    std::atomic<uint64_t> guest_reads{0};
++    std::atomic<uint64_t> guest_writes{0};
++    std::atomic<uint64_t> restores{0};
++};
++CounterSet g_counters;
++
++void Count(std::atomic<uint64_t>& counter) {
++    counter.fetch_add(1, std::memory_order_relaxed);
++}
++
++int64_t NowMs(Clock::time_point now) {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
++}
++
 +#if defined(_WIN32)
 +
-+bool MemoryReadable(void*, uintptr_t address, size_t size) {
-+    SIZE_T left = size;
++constexpr uintptr_t kPageSize = 0x1000;
++
++struct QueriedRegion {
++    uintptr_t begin = 0;
++    uintptr_t end = 0;
++    bool readable = false;
++    bool writable = false;
++};
++
++// Answers are reused only within one tick of the thread that asked: a tick reads many fields of a few
++// pages, and a page's protection can change between ticks.
++struct QueryCache {
++    std::array<QueriedRegion, 8> regions{};
++    size_t count = 0;
++    size_t next = 0;
++    bool active = false;
++};
++thread_local QueryCache t_query_cache;
++
++class QueryCacheScope {
++public:
++    QueryCacheScope() {
++        t_query_cache.count = 0;
++        t_query_cache.next = 0;
++        t_query_cache.active = true;
++    }
++    ~QueryCacheScope() {
++        t_query_cache.active = false;
++        t_query_cache.count = 0;
++    }
++    QueryCacheScope(const QueryCacheScope&) = delete;
++    QueryCacheScope& operator=(const QueryCacheScope&) = delete;
++};
++
++bool QueryRegion(uintptr_t address, QueriedRegion* region) {
++    QueryCache& cache = t_query_cache;
++    if (cache.active) {
++        for (size_t i = 0; i < cache.count; ++i) {
++            if (address >= cache.regions[i].begin && address < cache.regions[i].end) {
++                *region = cache.regions[i];
++                return true;
++            }
++        }
++    }
++    Count(g_counters.memory_queries);
++    QueriedRegion found;
++    DWORD protection = 0;
++    // VirtualQuery sizes the whole region page by page, milliseconds on the guest heap. A resident page
++    // reports its own protection; any other one (NOACCESS, guard, paged out) asks VirtualQuery.
++    PSAPI_WORKING_SET_EX_INFORMATION page{};
++    page.VirtualAddress = reinterpret_cast<PVOID>(address & ~uintptr_t{kPageSize - 1});
++    if (K32QueryWorkingSetEx(GetCurrentProcess(), &page, sizeof(page)) && page.VirtualAttributes.Valid != 0 &&
++        page.VirtualAttributes.Bad == 0) {
++        found.begin = reinterpret_cast<uintptr_t>(page.VirtualAddress);
++        found.end = found.begin + kPageSize;
++        protection = static_cast<DWORD>(page.VirtualAttributes.Win32Protection);
++    } else {
++        MEMORY_BASIC_INFORMATION info;
++        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof(info)) == 0) return false;
++        found.begin = reinterpret_cast<uintptr_t>(info.BaseAddress);
++        found.end = found.begin + info.RegionSize;
++        protection = info.State == MEM_COMMIT ? info.Protect : PAGE_NOACCESS;
++    }
++    found.readable = protection != 0 && (protection & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
++    const DWORD protect = protection & 0xffu;
++    found.writable = found.readable && (protect == PAGE_READWRITE || protect == PAGE_WRITECOPY ||
++                                        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY);
++    if (cache.active) {
++        cache.regions[cache.next] = found;
++        cache.next = (cache.next + 1) % cache.regions.size();
++        cache.count = (std::min)(cache.count + 1, cache.regions.size());
++    }
++    *region = found;
++    return true;
++}
++
++bool RangeAllowed(uintptr_t address, size_t size, bool write) {
++    size_t left = size;
 +    uintptr_t cursor = address;
 +    while (left != 0) {
-+        MEMORY_BASIC_INFORMATION info;
-+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) == 0) return false;
-+        if (info.State != MEM_COMMIT) return false;
-+        if ((info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
-+        const uintptr_t base = reinterpret_cast<uintptr_t>(info.BaseAddress);
-+        const uintptr_t end = base + info.RegionSize;
-+        if (cursor < base || cursor >= end) return false;
-+        const size_t chunk = static_cast<size_t>(std::min<uintptr_t>(left, end - cursor));
++        QueriedRegion region;
++        if (!QueryRegion(cursor, &region)) return false;
++        if (!(write ? region.writable : region.readable)) return false;
++        if (cursor < region.begin || cursor >= region.end) return false;
++        const size_t chunk = static_cast<size_t>(std::min<uintptr_t>(left, region.end - cursor));
 +        cursor += chunk;
 +        left -= chunk;
 +    }
 +    return true;
 +}
 +
++bool MemoryReadable(void*, uintptr_t address, size_t size) {
++    Count(g_counters.guest_reads);
++    return RangeAllowed(address, size, false);
++}
++
 +bool MemoryWritable(void*, uintptr_t address, size_t size) {
-+    SIZE_T left = size;
-+    uintptr_t cursor = address;
-+    while (left != 0) {
-+        MEMORY_BASIC_INFORMATION info;
-+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) == 0) return false;
-+        if (info.State != MEM_COMMIT) return false;
-+        if ((info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
-+        const DWORD protect = info.Protect & 0xffu;
-+        if (protect != PAGE_READWRITE && protect != PAGE_WRITECOPY &&
-+            protect != PAGE_EXECUTE_READWRITE && protect != PAGE_EXECUTE_WRITECOPY) {
-+            return false;
-+        }
-+        const uintptr_t base = reinterpret_cast<uintptr_t>(info.BaseAddress);
-+        const uintptr_t end = base + info.RegionSize;
-+        if (cursor < base || cursor >= end) return false;
-+        const size_t chunk = static_cast<size_t>(std::min<uintptr_t>(left, end - cursor));
-+        cursor += chunk;
-+        left -= chunk;
-+    }
-+    return true;
++    return RangeAllowed(address, size, true);
 +}
 +
 +bool MemoryRead(void*, uintptr_t address, void* destination, size_t size) {
@@ -1024,6 +1104,7 @@ index 00000000..a5adc12d
 +struct ImageLayout {
 +    uint32_t size_of_image = 0;
 +    size_t count = 0;
++    bool amdstub = false;
 +    std::array<cheats::ImageSection, kMaxImageSections> sections{};
 +};
 +
@@ -1049,6 +1130,7 @@ index 00000000..a5adc12d
 +    for (size_t i = 0; i < count; ++i) {
 +        const uint32_t size = headers[i].Misc.VirtualSize != 0 ? headers[i].Misc.VirtualSize : headers[i].SizeOfRawData;
 +        layout->sections[i] = {headers[i].VirtualAddress, size, headers[i].Characteristics};
++        if (std::memcmp(headers[i].Name, ".amdstub", 8) == 0) layout->amdstub = true;
 +    }
 +    return nullptr;
 +}
@@ -1078,6 +1160,10 @@ index 00000000..a5adc12d
 +
 +#elif defined(__linux__)
 +
++struct QueryCacheScope {
++    QueryCacheScope() {}
++};
++
 +struct MapRange {
 +    uintptr_t begin;
 +    uintptr_t end;
@@ -1089,6 +1175,7 @@ index 00000000..a5adc12d
 +std::vector<MapRange> g_maps;
 +
 +void RefreshMaps() {
++    Count(g_counters.memory_queries);
 +    std::vector<MapRange> maps;
 +    FILE* file = std::fopen("/proc/self/maps", "r");
 +    if (file == nullptr) {
@@ -1125,6 +1212,7 @@ index 00000000..a5adc12d
 +}
 +
 +bool MemoryReadable(void*, uintptr_t address, size_t size) {
++    Count(g_counters.guest_reads);
 +    if (!RangeHas(address, size, false)) {
 +        RefreshMaps();
 +        return RangeHas(address, size, false);
@@ -1159,6 +1247,7 @@ index 00000000..a5adc12d
 +struct ImageLayout {
 +    uint32_t size_of_image = 0;
 +    size_t count = 0;
++    bool amdstub = false;
 +    std::array<cheats::ImageSection, 1> sections{};
 +};
 +
@@ -1176,6 +1265,9 @@ index 00000000..a5adc12d
 +
 +#elif !defined(_WIN32)
 +
++struct QueryCacheScope {
++    QueryCacheScope() {}
++};
 +bool MemoryReadable(void*, uintptr_t, size_t) { return false; }
 +bool MemoryWritable(void*, uintptr_t, size_t) { return false; }
 +bool MemoryRead(void*, uintptr_t, void*, size_t) { return false; }
@@ -1189,12 +1281,36 @@ index 00000000..a5adc12d
 +
 +constexpr uintptr_t kCoinCounterOffset = 0x128;
 +constexpr float kInfiniteHoverSeconds = 3600.0f;
-+// The submit NIDs run several times per frame; the tree walk and the coin poll need far less.
++// The submit NIDs run several times per frame; upkeep needs far less.
 +constexpr auto kTickInterval = std::chrono::milliseconds(10);
++// Coins are polled every tick so pickups stay distinct; the parameters are re-applied less often.
++constexpr auto kApplyInterval = std::chrono::milliseconds(30);
 +constexpr auto kOwnerCheckInterval = std::chrono::milliseconds(250);
-+constexpr uint64_t kApplyEveryTicks = 3;
-+constexpr uint64_t kIdleApplyEveryTicks = 15;
-+constexpr uint64_t kRefreshEveryTicks = 60;
++constexpr auto kMenuRefreshInterval = std::chrono::milliseconds(500);
++constexpr auto kMenuQuiet = std::chrono::milliseconds(1000);
++constexpr auto kRetryFirst = std::chrono::milliseconds(250);
++constexpr auto kRetryLongest = std::chrono::milliseconds(2000);
++
++constexpr uint32_t kParamCheats =
++    cheats::Bit(Cheat::JumpHeight) | cheats::Bit(Cheat::InfiniteGlide) | cheats::Bit(Cheat::InfiniteHealth) |
++    cheats::Bit(Cheat::MovementSpeed);
++constexpr uint32_t kAllCheats = (uint32_t{1} << kCheatCount) - 1u;
++
++// What the next game tick must do. Producers set event bits with fetch_or and the tick takes them with
++// fetch_and, so a request made while a tick runs is kept for the next one. kWorkUpkeep is a level only
++// the tick sets, while a cheat is chosen or a written value still needs its restore.
++enum : uint32_t {
++    kWorkStart = 1u << 0,
++    kWorkApply = 1u << 1,
++    kWorkEvaluate = 1u << 2,
++    kWorkMenu = 1u << 3,
++    kWorkStop = 1u << 4,
++    kWorkUpkeep = 1u << 8,
++};
++constexpr uint32_t kWorkEvents = kWorkStart | kWorkApply | kWorkEvaluate | kWorkMenu | kWorkStop;
++
++// Read by every guest submit; zero means there is nothing to do.
++std::atomic<uint32_t> g_work{kWorkStart};
 +
 +// One tweakable value of the game's parameter tree and what is known about it.
 +struct ParamSlot {
@@ -1231,31 +1347,38 @@ index 00000000..a5adc12d
 +    // node that is gone cannot be proven alive, so nothing is written to it.
 +    void Restore() {
 +        if (!captured || !applied) return;
++        Count(g_counters.restores);
 +        if (StillAt()) {
 +            if (IsFloat()) {
 +                float value = 0.0f;
-+                if (cheats::ReadParamFloat(g_memory, address, &value) && value == written_float) {
-+                    cheats::WriteParamFloat(g_memory, address, original_float);
++                if (cheats::ReadParamFloat(g_memory, address, &value) && value == written_float &&
++                    cheats::WriteParamFloat(g_memory, address, original_float)) {
++                    Count(g_counters.guest_writes);
 +                }
 +            } else {
 +                int32_t value = 0;
-+                if (cheats::ReadParamBool(g_memory, address, &value) && value == written_bool) {
-+                    cheats::WriteParamBool(g_memory, address, original_bool);
++                if (cheats::ReadParamBool(g_memory, address, &value) && value == written_bool &&
++                    cheats::WriteParamBool(g_memory, address, original_bool)) {
++                    Count(g_counters.guest_writes);
 +                }
 +            }
 +        }
 +        applied = false;
 +    }
 +
++    // Re-reads the node's identity before trusting it again, so a node that was replaced in place is
++    // dropped instead of written.
 +    bool Refresh(uintptr_t found_node) {
-+        uint8_t found_kind = 0;
 +        node = found_node;
 +        if (found_node == 0) {
 +            Restore();
 +            Forget();
 +            return false;
 +        }
-+        if (!cheats::ReadParamField(g_memory, found_node + cheats::kParamKind, &found_kind) ||
++        uint32_t found_hash = 0;
++        uint8_t found_kind = 0;
++        if (!cheats::ReadParamField(g_memory, found_node + cheats::kParamHash, &found_hash) || found_hash != hash ||
++            !cheats::ReadParamField(g_memory, found_node + cheats::kParamKind, &found_kind) ||
 +            found_kind != static_cast<uint8_t>(kind)) {
 +            Forget();
 +            return false;
@@ -1296,7 +1419,11 @@ index 00000000..a5adc12d
 +            return;
 +        }
 +        if (applied && current != written_float) original_float = current;
-+        if (current == value || cheats::WriteParamFloat(g_memory, address, value)) {
++        if (current == value) {
++            written_float = value;
++            applied = true;
++        } else if (cheats::WriteParamFloat(g_memory, address, value)) {
++            Count(g_counters.guest_writes);
 +            written_float = value;
 +            applied = true;
 +        }
@@ -1311,7 +1438,11 @@ index 00000000..a5adc12d
 +            return;
 +        }
 +        if (applied && current != written_bool) original_bool = current;
-+        if (current == value || cheats::WriteParamBool(g_memory, address, value)) {
++        if (current == value) {
++            written_bool = value;
++            applied = true;
++        } else if (cheats::WriteParamBool(g_memory, address, value)) {
++            Count(g_counters.guest_writes);
 +            written_bool = value;
 +            applied = true;
 +        }
@@ -1319,6 +1450,9 @@ index 00000000..a5adc12d
 +};
 +
 +enum class ImageState : uint8_t { Unknown, Verified, Rejected };
++
++// Whether guest memory may be read at all: the platform, the game build and the executable decide.
++enum class Gate : uint8_t { NotEvaluated, Open, Retry, Closed };
 +
 +struct RootState {
 +    const char* name = "";
@@ -1339,17 +1473,27 @@ index 00000000..a5adc12d
 +    std::atomic<bool> coin_found{false};
 +    std::atomic<uint32_t> game_thread{0};
 +    std::atomic<int64_t> owner_checked_ms{0};
-+    std::atomic<bool> pending_apply{false};
-+    std::atomic<bool> stopping{false};
++    std::atomic<bool> configured{false};
 +    bool stopped = false;
-+    std::chrono::steady_clock::time_point next_tick{};
-+    bool coin_started = false;
-+    bool initialized = false;
++    Clock::time_point next_tick{};
 +    uint64_t tick = 0;
++
++    Gate gate = Gate::NotEvaluated;
++    Clock::time_point gate_retry_at{};
 +    uintptr_t image_base = 0;
 +    ImageState image = ImageState::Unknown;
 +    const char* image_problem = nullptr;
-+    uintptr_t manager_root = 0;
++    Clock::time_point image_retry_at{};
++
++    bool tree_checked = false;
++    bool tree_stale = false;
++    uintptr_t tree_base = 0;
++    Clock::time_point discover_at{};
++    Clock::duration discover_backoff = kRetryFirst;
++    Clock::time_point apply_at{};
++    Clock::time_point menu_seen{};
++    Clock::time_point menu_refresh_at{};
++
 +    std::atomic<uint8_t> availability{static_cast<uint8_t>(cheats::Availability::NotStarted)};
 +    char detail[160] = {};
 +    uint32_t logged_mask = 0;
@@ -1383,6 +1527,22 @@ index 00000000..a5adc12d
 +std::array<ParamSlot*, 8> AllSlots(RuntimeData& data) {
 +    return {&data.speed_base, &data.speed_max, &data.jump_min, &data.jump_max, &data.jump_max_speed_y,
 +            &data.hover_duration, &data.hover_continuous, &data.invincible};
++}
++
++struct CheatSlots {
++    std::array<ParamSlot*, 3> slots{};
++    size_t count = 0;
++};
++
++CheatSlots SlotsOf(RuntimeData& data, Cheat cheat) {
++    switch (cheat) {
++    case Cheat::JumpHeight: return {{&data.jump_min, &data.jump_max, &data.jump_max_speed_y}, 3};
++    case Cheat::InfiniteGlide: return {{&data.hover_duration, &data.hover_continuous}, 2};
++    case Cheat::InfiniteHealth: return {{&data.invincible}, 1};
++    case Cheat::MovementSpeed: return {{&data.speed_base, &data.speed_max}, 2};
++    case Cheat::CoinMultiplier: break;
++    }
++    return {};
 +}
 +
 +bool ReadU64(uintptr_t address, uintptr_t* value) {
@@ -1490,11 +1650,16 @@ index 00000000..a5adc12d
 +                 detail[0] != '\0' ? ": " : "", detail, mask);
 +}
 +
-+bool ImageVerified(uintptr_t base) {
++const char* ConversionText(const ImageLayout& layout) {
++    return layout.amdstub ? "Intel conversion (.amdstub)" : "no Intel conversion (no .amdstub)";
++}
++
++bool ImageVerified(uintptr_t base, Clock::time_point now) {
 +    RuntimeData& data = Data();
 +    if (base == data.image_base && data.image != ImageState::Unknown) {
 +        return data.image == ImageState::Verified;
 +    }
++    if (base == data.image_base && now < data.image_retry_at) return false;
 +    data.image_base = base;
 +    ImageLayout layout;
 +    const ImageVerdict verdict = VerifyImage(base, layout);
@@ -1502,17 +1667,18 @@ index 00000000..a5adc12d
 +    char name[64] = {};
 +    ExecutableName(name, sizeof(name));
 +    if (verdict.state == ImageState::Verified) {
-+        std::fprintf(stderr, "Cheats: executable %s verified: SizeOfImage 0x%x, %zu sections, %zu signatures\n", name,
-+                     layout.size_of_image, layout.count, std::size(cheats::kImageChecks));
++        std::fprintf(stderr, "Cheats: executable %s verified: SizeOfImage 0x%x, %zu sections, %s, %zu signatures\n", name,
++                     layout.size_of_image, layout.count, ConversionText(layout), std::size(cheats::kImageChecks));
 +        data.image_problem = nullptr;
 +        return true;
 +    }
++    data.image_retry_at = now + kRetryFirst;
 +    char detail[sizeof(data.detail)] = {};
 +    std::snprintf(detail, sizeof(detail), "%s (%s)", verdict.reason, verdict.item);
 +    if (data.image_problem != verdict.item) {
-+        std::fprintf(stderr, "Cheats: executable %s %s: %s, SizeOfImage 0x%x, %zu sections\n", name,
++        std::fprintf(stderr, "Cheats: executable %s %s: %s, SizeOfImage 0x%x, %zu sections, %s\n", name,
 +                     verdict.state == ImageState::Unknown ? "not readable yet" : "rejected", detail,
-+                     layout.size_of_image, layout.count);
++                     layout.size_of_image, layout.count, ConversionText(layout));
 +        data.image_problem = verdict.item;
 +    }
 +    SetAvailability(cheats::Availability::ExecutableRejected, detail);
@@ -1527,17 +1693,20 @@ index 00000000..a5adc12d
 +    return true;
 +}
 +
-+void RefreshCoinCounter(uintptr_t base, uint32_t* mask) {
++void LoseCoinCounter(RuntimeData& data) {
++    data.coin_counter = 0;
++    data.previous_valid = false;
++    data.coin_found.store(false, std::memory_order_relaxed);
++}
++
++// The GameManager global is re-pointed by every level's update, so the counter is followed through it
++// on each use instead of being treated as a root of the parameter tree.
++void ProbeCoinCounter(uintptr_t base) {
 +    RuntimeData& data = Data();
 +    const uintptr_t manager = Global(base, cheats::kGameManagerRva);
-+    data.manager_root = manager;
 +    uintptr_t counter = 0;
-+    if (manager == 0) return;
-+    if (!MemoryReadable(nullptr, manager + kCoinCounterOffset, sizeof(counter)) ||
-+        !ReadU64(manager + kCoinCounterOffset, &counter) || counter == 0) {
-+        data.coin_counter = 0;
-+        data.previous_valid = false;
-+        data.coin_found.store(false, std::memory_order_relaxed);
++    if (manager == 0 || !ReadU64(manager + kCoinCounterOffset, &counter) || counter == 0) {
++        LoseCoinCounter(data);
 +        return;
 +    }
 +    const bool shape = (counter & 3u) == 0 && MemoryWritable(nullptr, counter, 8);
@@ -1545,21 +1714,14 @@ index 00000000..a5adc12d
 +    int32_t temp = 0;
 +    if (!shape || !CoinLoad(counter, &total) || !CoinLoad(counter + 4, &temp) || total < 0 ||
 +        total > cheats::kCoinCap || temp < 0 || temp > cheats::kCoinCap) {
-+        data.coin_counter = 0;
-+        data.previous_valid = false;
-+        data.coin_found.store(false, std::memory_order_relaxed);
++        LoseCoinCounter(data);
 +        return;
-+    }
-+    if (!data.coin_started) {
-+        data.coin_started = true;
 +    }
 +    if (data.coin_counter != counter) {
 +        data.coin_counter = counter;
 +        data.previous_valid = false;
 +    }
 +    data.coin_found.store(true, std::memory_order_relaxed);
-+    *mask |= cheats::Bit(Cheat::CoinMultiplier);
-+
 +}
 +
 +bool EnvBuildUnsupported() {
@@ -1577,33 +1739,63 @@ index 00000000..a5adc12d
 +        slot->Forget();
 +        slot->node = 0;
 +    }
-+    data.coin_counter = 0;
-+    data.previous_valid = false;
-+    data.coin_found.store(false, std::memory_order_relaxed);
++    LoseCoinCounter(data);
 +    data.supported.store(0, std::memory_order_relaxed);
++    data.tree_checked = false;
 +}
 +
-+// Names the roots that are not usable yet, e.g. "Hero not built, coin counter missing".
-+void DescribeTree(const RuntimeData& data, char* out, size_t size) {
++uint32_t ResolvedMask(RuntimeData& data);
++
++// Names what is not usable yet, e.g. "Hero not built, Invincibility value not found".
++void DescribeTree(RuntimeData& data, char* out, size_t size) {
 +    size_t used = 0;
 +    out[0] = '\0';
++    const auto add = [&](const char* first, const char* second) {
++        if (used >= size) return;
++        used += static_cast<size_t>(std::snprintf(out + used, size - used, "%s%s %s", used != 0 ? ", " : "", first, second));
++    };
++    bool roots_ok = true;
 +    for (const RootState* root : {&data.hero, &data.move, &data.speed, &data.jump, &data.hover}) {
-+        if (root->Ok() || used >= size) continue;
-+        used += static_cast<size_t>(std::snprintf(out + used, size - used, "%s%s %s", used != 0 ? ", " : "", root->name, root->problem));
++        if (root->Ok()) continue;
++        roots_ok = false;
++        add(root->name, root->problem);
 +    }
-+    if (!data.coin_found.load(std::memory_order_relaxed) && used < size) {
-+        std::snprintf(out + used, size - used, "%scoin counter missing", used != 0 ? ", " : "");
++    if (!data.coin_found.load(std::memory_order_relaxed)) add("coin counter", "missing");
++    if (!roots_ok) return;
++    const uint32_t mask = ResolvedMask(data);
++    for (size_t i = 0; i < kCheatCount; ++i) {
++        const Cheat cheat = static_cast<Cheat>(i);
++        if ((kParamCheats & Bit(cheat)) != 0 && (mask & Bit(cheat)) == 0) add(Info(cheat).label, "value not found");
 +    }
 +}
 +
-+void RefreshLocked() {
++uint32_t ResolvedMask(RuntimeData& data) {
++    uint32_t mask = 0;
++    if (data.speed_base.captured && data.speed_max.captured) mask |= cheats::Bit(Cheat::MovementSpeed);
++    if (data.jump_min.captured && data.jump_max.captured) mask |= cheats::Bit(Cheat::JumpHeight);
++    if (data.hover_duration.captured) mask |= cheats::Bit(Cheat::InfiniteGlide);
++    if (data.invincible.captured) mask |= cheats::Bit(Cheat::InfiniteHealth);
++    if (data.coin_found.load(std::memory_order_relaxed)) mask |= cheats::Bit(Cheat::CoinMultiplier);
++    return mask;
++}
++
++void PublishLocked(RuntimeData& data, bool force) {
++    const uint32_t mask = ResolvedMask(data);
++    if (!force && mask == data.supported.load(std::memory_order_relaxed)) return;
++    data.supported.store(mask, std::memory_order_relaxed);
++    char tree[sizeof(data.detail)] = {};
++    if (mask != kAllCheats) DescribeTree(data, tree, sizeof(tree));
++    SetAvailability(cheats::AvailabilityFor(mask), tree);
++}
++
++Gate EvaluateGateLocked(Clock::time_point now, bool discovering) {
 +    RuntimeData& data = Data();
 +    const uintptr_t base = ModuleBase();
 +    // Only the Windows PE produced by the relinker is verified; the Linux ELF layout is not.
 +    if (base == 0) {
 +        ClearRoots(data);
 +        SetAvailability(cheats::Availability::UnsupportedPlatform, "");
-+        return;
++        return Gate::Closed;
 +    }
 +    if (EnvBuildUnsupported()) {
 +        ClearRoots(data);
@@ -1611,13 +1803,27 @@ index 00000000..a5adc12d
 +        std::snprintf(build, sizeof(build), "%s %s", std::getenv("ASTROHYBRID_GAME_TITLE_ID"),
 +                      std::getenv("ASTROHYBRID_GAME_VERSION"));
 +        SetAvailability(cheats::Availability::UnsupportedBuild, build);
-+        return;
++        return Gate::Closed;
 +    }
-+    if (!ImageVerified(base)) {
++    if (!ImageVerified(base, now)) {
 +        ClearRoots(data);
-+        return;
++        return data.image == ImageState::Unknown ? Gate::Retry : Gate::Closed;
 +    }
-+    uint32_t mask = 0;
++    if (base != data.tree_base) {
++        ClearRoots(data);
++        data.tree_base = base;
++    }
++    if (!data.tree_checked && !discovering) {
++        data.supported.store(0, std::memory_order_relaxed);
++        SetAvailability(cheats::Availability::NotChecked, "idle until a cheat is on or F10 opens");
++    }
++    return Gate::Open;
++}
++
++// Walks the whole tree, so it runs only when a root moves or a slot is still missing, never on a timer.
++void DiscoverLocked(uintptr_t base) {
++    RuntimeData& data = Data();
++    Count(g_counters.discoveries);
 +    ProbeRoot(data.hero, Global(base, cheats::kHeroRva), true);
 +    ProbeRoot(data.move, Global(base, cheats::kHeroMoveRva), true);
 +    ProbeRoot(data.speed, Global(base, cheats::kHeroSpeedRva), true);
@@ -1641,36 +1847,49 @@ index 00000000..a5adc12d
 +    const uintptr_t invincible = hero != 0 ? FindNested(hero, cheats::kDebugHash, cheats::kInvincibleHash) : 0;
 +    data.invincible.Refresh(invincible);
 +
-+    if (data.speed_base.captured && data.speed_max.captured) mask |= cheats::Bit(Cheat::MovementSpeed);
-+    if (data.jump_min.captured && data.jump_max.captured) mask |= cheats::Bit(Cheat::JumpHeight);
-+    if (data.hover_duration.captured) mask |= cheats::Bit(Cheat::InfiniteGlide);
-+    if (data.invincible.captured) mask |= cheats::Bit(Cheat::InfiniteHealth);
-+    RefreshCoinCounter(base, &mask);
-+
-+    data.supported.store(mask, std::memory_order_relaxed);
-+    char tree[sizeof(data.detail)] = {};
-+    if (mask != (uint32_t{1} << kCheatCount) - 1u) DescribeTree(data, tree, sizeof(tree));
-+    SetAvailability(cheats::AvailabilityFor(mask), tree);
++    ProbeCoinCounter(base);
++    data.tree_checked = true;
++    data.tree_stale = false;
++    PublishLocked(data, true);
 +}
 +
-+// True while every block the slots were resolved from is the one the game still holds.
-+bool RootsCurrent() {
-+    const uintptr_t base = ModuleBase();
-+    if (base == 0) return true;
++// True while every root the slots were resolved from is the one the game still holds. These globals are
++// function-local statics of the game, so they change only when a block is built or torn down.
++bool RootsCurrent(uintptr_t base) {
 +    const RuntimeData& data = Data();
-+    if (data.image != ImageState::Verified) return true;
 +    return Global(base, cheats::kHeroRva) == data.hero.address &&
 +           Global(base, cheats::kHeroMoveRva) == data.move.address &&
 +           Global(base, cheats::kHeroSpeedRva) == data.speed.address &&
 +           Global(base, cheats::kHeroJumpRva) == data.jump.address &&
-+           Global(base, cheats::kHoverRva) == data.hover.address &&
-+           Global(base, cheats::kGameManagerRva) == data.manager_root;
++           Global(base, cheats::kHoverRva) == data.hover.address;
 +}
 +
-+int EffectiveLocked(Cheat cheat) {
++int EffectiveValue(Cheat cheat) {
 +    RuntimeData& data = Data();
 +    return cheats::GatedValue(cheat, data.session.Effective(cheat, data.saved[cheats::Index(cheat)]), false,
 +                              data.supported.load(std::memory_order_relaxed));
++}
++
++// The cheats the player chose, before the availability gate: a cheat waiting for its block counts.
++uint32_t RequestedMask(RuntimeData& data) {
++    uint32_t mask = 0;
++    for (size_t i = 0; i < kCheatCount; ++i) {
++        const Cheat cheat = static_cast<Cheat>(i);
++        if (!IsOff(cheat, data.session.Effective(cheat, data.saved[i]))) mask |= Bit(cheat);
++    }
++    return mask;
++}
++
++// The cheats with a value the game still holds from us, which must be put back.
++uint32_t AppliedMask(RuntimeData& data) {
++    uint32_t mask = 0;
++    for (size_t i = 0; i < kCheatCount; ++i) {
++        const CheatSlots group = SlotsOf(data, static_cast<Cheat>(i));
++        for (size_t s = 0; s < group.count; ++s) {
++            if (group.slots[s]->applied) mask |= Bit(static_cast<Cheat>(i));
++        }
++    }
++    return mask;
 +}
 +
 +void ApplyScaled(ParamSlot& slot, bool on, float scale) {
@@ -1681,45 +1900,57 @@ index 00000000..a5adc12d
 +    }
 +}
 +
-+bool AnyCheatOn() {
++// Every slot is resolved again right before it is written: a node is only touched while the game still
++// reads it through the same effective address. Only the cheats in `wanted` are read at all.
++void ApplyLocked(uint32_t wanted) {
++    RuntimeData& data = Data();
 +    for (size_t i = 0; i < kCheatCount; ++i) {
-+        if (EffectiveLocked(static_cast<Cheat>(i)) != OffValue(static_cast<Cheat>(i))) return true;
++        if ((wanted & Bit(static_cast<Cheat>(i))) == 0) continue;
++        const CheatSlots group = SlotsOf(data, static_cast<Cheat>(i));
++        for (size_t s = 0; s < group.count; ++s) {
++            ParamSlot& slot = *group.slots[s];
++            if (slot.node != 0 && !slot.Refresh(slot.node)) data.tree_stale = true;
++        }
 +    }
-+    return false;
++    PublishLocked(data, false);
++
++    if ((wanted & Bit(Cheat::JumpHeight)) != 0) {
++        const int jump = EffectiveValue(Cheat::JumpHeight);
++        const float height_scale = jump == 0 ? 1.0f : cheats::SpeedMultiplier(jump);
++        const float speed_y_scale = jump == 0 ? 1.0f : cheats::JumpVelocityScale(jump);
++        ApplyScaled(data.jump_min, jump != 0, height_scale);
++        ApplyScaled(data.jump_max, jump != 0, height_scale);
++        ApplyScaled(data.jump_max_speed_y, jump != 0, speed_y_scale);
++    }
++    if ((wanted & Bit(Cheat::MovementSpeed)) != 0) {
++        const int speed = EffectiveValue(Cheat::MovementSpeed);
++        const float speed_scale = speed == 0 ? 1.0f : cheats::SpeedMultiplier(speed);
++        ApplyScaled(data.speed_base, speed != 0, speed_scale);
++        ApplyScaled(data.speed_max, speed != 0, speed_scale);
++    }
++    if ((wanted & Bit(Cheat::InfiniteGlide)) != 0) {
++        if (EffectiveValue(Cheat::InfiniteGlide) != 0) {
++            data.hover_duration.ApplyFloat(kInfiniteHoverSeconds);
++            data.hover_continuous.ApplyBool(1);
++        } else {
++            data.hover_duration.Restore();
++            data.hover_continuous.Restore();
++        }
++    }
++    if ((wanted & Bit(Cheat::InfiniteHealth)) != 0) {
++        if (EffectiveValue(Cheat::InfiniteHealth) != 0) {
++            data.invincible.ApplyBool(1);
++        } else {
++            data.invincible.Restore();
++        }
++    }
 +}
 +
-+void ApplyLocked() {
++// Re-reads the identity of every resolved slot for the menu, without walking the tree.
++void ValidateLocked() {
 +    RuntimeData& data = Data();
-+    // Every slot is resolved again right before it is written: a node is only touched while the
-+    // game still reads it through the same effective address.
 +    for (ParamSlot* slot : AllSlots(data)) {
-+        if (slot->node != 0) slot->Refresh(slot->node);
-+    }
-+
-+    const int jump = EffectiveLocked(Cheat::JumpHeight);
-+    const float height_scale = jump == 0 ? 1.0f : cheats::SpeedMultiplier(jump);
-+    const float speed_y_scale = jump == 0 ? 1.0f : cheats::JumpVelocityScale(jump);
-+    ApplyScaled(data.jump_min, jump != 0, height_scale);
-+    ApplyScaled(data.jump_max, jump != 0, height_scale);
-+    ApplyScaled(data.jump_max_speed_y, jump != 0, speed_y_scale);
-+
-+    const int speed = EffectiveLocked(Cheat::MovementSpeed);
-+    const float speed_scale = speed == 0 ? 1.0f : cheats::SpeedMultiplier(speed);
-+    ApplyScaled(data.speed_base, speed != 0, speed_scale);
-+    ApplyScaled(data.speed_max, speed != 0, speed_scale);
-+
-+    if (EffectiveLocked(Cheat::InfiniteGlide) != 0) {
-+        data.hover_duration.ApplyFloat(kInfiniteHoverSeconds);
-+        data.hover_continuous.ApplyBool(1);
-+    } else {
-+        data.hover_duration.Restore();
-+        data.hover_continuous.Restore();
-+    }
-+
-+    if (EffectiveLocked(Cheat::InfiniteHealth) != 0) {
-+        data.invincible.ApplyBool(1);
-+    } else {
-+        data.invincible.Restore();
++        if (slot->node != 0 && !slot->Refresh(slot->node)) data.tree_stale = true;
 +    }
 +}
 +
@@ -1737,7 +1968,7 @@ index 00000000..a5adc12d
 +    }
 +    if (data.previous_valid && cheats::IsCoinPickup(data.previous_total, data.previous_temp, total, temp)) {
 +        const int delta = temp - data.previous_temp;
-+        const int multiplier = EffectiveLocked(Cheat::CoinMultiplier);
++        const int multiplier = EffectiveValue(Cheat::CoinMultiplier);
 +        const int extra = cheats::ExtraPendingCoins(total, temp, delta, multiplier);
 +        if (extra > 0) {
 +            std::atomic_ref<int32_t> temp_ref(*reinterpret_cast<int32_t*>(data.coin_counter + 4));
@@ -1746,6 +1977,7 @@ index 00000000..a5adc12d
 +                data.previous_valid = false;
 +                return;
 +            }
++            Count(g_counters.guest_writes);
 +            temp += extra;
 +        }
 +    }
@@ -1763,13 +1995,13 @@ index 00000000..a5adc12d
 +
 +void InitializeLocked() {
 +    RuntimeData& data = Data();
-+    if (data.initialized) return;
++    if (data.configured.load(std::memory_order_relaxed)) return;
 +    for (size_t i = 0; i < kCheatCount; ++i) {
 +        const Cheat cheat = static_cast<Cheat>(i);
 +        const char* value = Env(cheat);
 +        data.saved[i] = value == nullptr ? OffValue(cheat) : ValueFromSaved(cheat, value);
 +    }
-+    data.initialized = true;
++    data.configured.store(true, std::memory_order_release);
 +    const char* title = std::getenv("ASTROHYBRID_GAME_TITLE_ID");
 +    const char* version = std::getenv("ASTROHYBRID_GAME_VERSION");
 +    std::fprintf(stderr, "Cheats: runtime %s, game %s %s, platform %s\n", kRuntimeId, title != nullptr ? title : "unknown",
@@ -1778,13 +2010,13 @@ index 00000000..a5adc12d
 +
 +// The thread that serializes every access. It only changes when the owner has exited, which proves
 +// it can no longer be inside a write.
-+bool OwnsThread(RuntimeData& data, uint32_t current, std::chrono::steady_clock::time_point now) {
++bool OwnsThread(RuntimeData& data, uint32_t current, Clock::time_point now) {
 +    uint32_t owner = 0;
 +    if (data.game_thread.compare_exchange_strong(owner, current, std::memory_order_acq_rel)) {
 +        return true;
 +    }
 +    if (owner == current) return true;
-+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
++    const int64_t now_ms = NowMs(now);
 +    if (now_ms - data.owner_checked_ms.load(std::memory_order_relaxed) < kOwnerCheckInterval.count()) return false;
 +    data.owner_checked_ms.store(now_ms, std::memory_order_relaxed);
 +    if (ThreadAlive(owner) || !data.game_thread.compare_exchange_strong(owner, current, std::memory_order_acq_rel)) {
@@ -1794,10 +2026,115 @@ index 00000000..a5adc12d
 +    return true;
 +}
 +
++void SetUpkeep(bool on) {
++    if (on) {
++        g_work.fetch_or(kWorkUpkeep, std::memory_order_release);
++    } else {
++        g_work.fetch_and(~kWorkUpkeep, std::memory_order_release);
++    }
++}
++
++void TickLocked(uint32_t events, Clock::time_point now) {
++    RuntimeData& data = Data();
++    if (data.stopped) {
++        SetUpkeep(false);
++        return;
++    }
++    InitializeLocked();
++    Count(g_counters.ticks);
++    if (++data.tick == 1) std::fprintf(stderr, "Cheats: first game tick on thread %u\n", data.game_thread.load(std::memory_order_relaxed));
++    if ((events & kWorkStop) != 0) {
++        data.stopped = true;
++        RestoreLocked();
++        SetAvailability(cheats::Availability::Stopped, "");
++        SetUpkeep(false);
++        return;
++    }
++
++    bool menu_refresh = false;
++    if ((events & kWorkMenu) != 0) {
++        menu_refresh = now - data.menu_seen > kMenuQuiet || now >= data.menu_refresh_at;
++        data.menu_seen = now;
++        if (menu_refresh) data.menu_refresh_at = now + kMenuRefreshInterval;
++    }
++    const uint32_t requested = RequestedMask(data);
++    const uint32_t applied = AppliedMask(data);
++    const bool consumer = menu_refresh || requested != 0 || applied != 0;
++
++    const bool evaluate = (events & (kWorkStart | kWorkEvaluate)) != 0 || menu_refresh ||
++                          data.gate == Gate::NotEvaluated || (data.gate == Gate::Retry && consumer && now >= data.gate_retry_at);
++    if (evaluate) {
++        data.gate = EvaluateGateLocked(now, consumer);
++        if (data.gate == Gate::Retry) data.gate_retry_at = now + kRetryFirst;
++    }
++    if (data.gate != Gate::Open) {
++        SetUpkeep(data.gate == Gate::Retry && requested != 0);
++        return;
++    }
++    if (!consumer) {
++        SetUpkeep(false);
++        return;
++    }
++
++    const uintptr_t base = data.tree_base;
++    const uint32_t params = (requested & kParamCheats) | applied;
++    const uint32_t missing = (requested & kParamCheats) & ~ResolvedMask(data);
++    const bool apply_due = params != 0 && ((events & kWorkApply) != 0 || evaluate || now >= data.apply_at);
++    const char* reason = nullptr;
++    if (!data.tree_checked) {
++        reason = "first check";
++    } else if ((menu_refresh || apply_due) && !RootsCurrent(base)) {
++        reason = "root changed";
++        data.discover_backoff = kRetryFirst;
++    } else if (menu_refresh && (data.tree_stale || (ResolvedMask(data) & kParamCheats) != kParamCheats)) {
++        reason = "menu";
++    } else if ((data.tree_stale || missing != 0) && apply_due && now >= data.discover_at) {
++        reason = "retry";
++        data.discover_at = now + data.discover_backoff;
++        data.discover_backoff = std::min<Clock::duration>(data.discover_backoff * 2, kRetryLongest);
++    }
++    if (reason != nullptr) {
++        DiscoverLocked(base);
++        if (((requested & kParamCheats) & ~ResolvedMask(data)) == 0) data.discover_backoff = kRetryFirst;
++    } else if (menu_refresh) {
++        ValidateLocked();
++    }
++
++    if (params != 0 && (apply_due || reason != nullptr)) {
++        data.apply_at = now + kApplyInterval;
++        ApplyLocked(params);
++    }
++    if (menu_refresh || (requested & Bit(Cheat::CoinMultiplier)) != 0) {
++        if (reason == nullptr) ProbeCoinCounter(base);
++        PublishLocked(data, menu_refresh && reason == nullptr);
++        if (EffectiveValue(Cheat::CoinMultiplier) != OffValue(Cheat::CoinMultiplier)) {
++            CoinTickLocked();
++        } else {
++            data.previous_valid = false;
++        }
++    }
++    SetUpkeep(requested != 0 || AppliedMask(data) != 0);
++}
++
++void TickSlow() {
++    RuntimeData& data = Data();
++    const auto now = Clock::now();
++    if (!OwnsThread(data, CurrentThreadId(), now)) return;
++    if ((g_work.load(std::memory_order_acquire) & kWorkEvents) == 0 && now < data.next_tick) return;
++    data.next_tick = now + kTickInterval;
++
++    std::lock_guard lock(data.mutex);
++    QueryCacheScope cache;
++    const uint32_t events = g_work.fetch_and(~kWorkEvents, std::memory_order_acq_rel) & kWorkEvents;
++    TickLocked(events, now);
++}
++
 +} // namespace
 +
 +void Initialize() {
 +    RuntimeData& data = Data();
++    // The presenter calls this every frame; the game thread may hold the mutex during a tick.
++    if (data.configured.load(std::memory_order_acquire)) return;
 +    std::lock_guard lock(data.mutex);
 +    InitializeLocked();
 +}
@@ -1808,65 +2145,50 @@ index 00000000..a5adc12d
 +#else
 +    (void) base;
 +#endif
++    RuntimeData& data = Data();
++    std::lock_guard lock(data.mutex);
++    g_work.fetch_or(kWorkEvaluate, std::memory_order_release);
 +}
 +
-+// Runs on one guest thread that submits GPU work. Every write is a validated, aligned scalar store
-+// (or a CAS for coins) to a node resolved moments before, so other game threads never see a torn
-+// value and nothing is written to an object that is not provably live.
++// Runs on the guest threads that submit GPU work, several times per frame. With no work pending it is
++// one atomic load; otherwise one submitting thread serializes every access. Every write is a validated,
++// aligned scalar store (or a CAS for coins) to a node resolved moments before, so other game threads
++// never see a torn value and nothing is written to an object that is not provably live.
 +void GameThreadTick() {
-+    RuntimeData& data = Data();
-+    const auto now = std::chrono::steady_clock::now();
-+    if (!OwnsThread(data, CurrentThreadId(), now)) return;
-+
-+    const bool pending = data.pending_apply.load(std::memory_order_relaxed) || data.stopping.load(std::memory_order_relaxed);
-+    if (!pending && now < data.next_tick) return;
-+    data.next_tick = now + kTickInterval;
-+
-+    std::lock_guard lock(data.mutex);
-+    if (data.stopped) return;
-+    InitializeLocked();
-+    if (++data.tick == 1) std::fprintf(stderr, "Cheats: first game tick on thread %u\n", data.game_thread.load(std::memory_order_relaxed));
-+    if (data.stopping.load(std::memory_order_relaxed)) {
-+        data.stopped = true;
-+        RestoreLocked();
-+        SetAvailability(cheats::Availability::Stopped, "");
-+        return;
-+    }
-+    const bool refreshed = data.tick % kRefreshEveryTicks == 1 || !RootsCurrent();
-+    if (refreshed) RefreshLocked();
-+    const uint64_t every = AnyCheatOn() ? kApplyEveryTicks : kIdleApplyEveryTicks;
-+    if (data.pending_apply.exchange(false, std::memory_order_relaxed) || refreshed || data.tick % every == 0) {
-+        ApplyLocked();
-+    }
-+    CoinTickLocked();
++    if (g_work.load(std::memory_order_acquire) == 0) return;
++    TickSlow();
 +}
 +
 +// The host thread that shuts the bridge down does not own the game objects; the restore runs
 +// on the next game tick, if there is one.
 +void Shutdown() {
-+    Data().stopping.store(true, std::memory_order_relaxed);
++    g_work.fetch_or(kWorkStop, std::memory_order_release);
++}
++
++void MenuShown() {
++    if ((g_work.load(std::memory_order_relaxed) & kWorkMenu) == 0) g_work.fetch_or(kWorkMenu, std::memory_order_release);
 +}
 +
 +bool Usable(Cheat cheat) {
 +    return (Data().supported.load(std::memory_order_relaxed) & Bit(cheat)) != 0;
 +}
 +
++// The open menu asks for every row each frame. The session and the mask are atomics and the saved
++// values are fixed before `configured` is published, so the presenter never waits for a game tick.
 +int MenuValue(Cheat cheat) {
-+    RuntimeData& data = Data();
-+    std::lock_guard lock(data.mutex);
-+    return EffectiveLocked(cheat);
++    if (!Data().configured.load(std::memory_order_acquire)) return OffValue(cheat);
++    return EffectiveValue(cheat);
 +}
 +
 +int Change(Cheat cheat, int direction) {
 +    RuntimeData& data = Data();
 +    std::lock_guard lock(data.mutex);
 +    InitializeLocked();
-+    if (!Usable(cheat)) return EffectiveLocked(cheat);
++    if (!Usable(cheat)) return EffectiveValue(cheat);
 +    const int saved = data.saved[Index(cheat)];
 +    data.session.Change(cheat, saved, direction);
-+    data.pending_apply.store(true, std::memory_order_relaxed);
-+    const int value = EffectiveLocked(cheat);
-+    return value;
++    g_work.fetch_or(kWorkApply, std::memory_order_release);
++    return EffectiveValue(cheat);
 +}
 +
 +void ResetAll() {
@@ -1877,7 +2199,7 @@ index 00000000..a5adc12d
 +        const Cheat cheat = static_cast<Cheat>(i);
 +        data.session.Set(cheat, data.saved[i], OffValue(cheat));
 +    }
-+    data.pending_apply.store(true, std::memory_order_relaxed);
++    g_work.fetch_or(kWorkApply, std::memory_order_release);
 +}
 +
 +uint32_t SupportedMask() {
@@ -1894,13 +2216,22 @@ index 00000000..a5adc12d
 +}
 +
 +void StatusLine(char* out, size_t size) {
++    if (size == 0) return;
 +    RuntimeData& data = Data();
-+    std::lock_guard lock(data.mutex);
-+    const cheats::Availability availability = Status();
++    // Asked every frame by the presenter: while a tick holds the lock, the previous line is shown again.
++    thread_local std::array<char, 192> previous{};
++    std::unique_lock lock(data.mutex, std::try_to_lock);
++    if (!lock.owns_lock()) {
++        std::snprintf(out, size, "%s", previous.data());
++        return;
++    }
 +    const char* detail = data.detail;
-+    switch (availability) {
++    switch (Status()) {
 +    case cheats::Availability::Ready:
-+        if (size != 0) out[0] = '\0';
++        out[0] = '\0';
++        break;
++    case cheats::Availability::NotChecked:
++        std::snprintf(out, size, "Checking which cheats this level offers...");
 +        break;
 +    case cheats::Availability::TreeNotReady:
 +    case cheats::Availability::Partial:
@@ -1922,6 +2253,7 @@ index 00000000..a5adc12d
 +        std::snprintf(out, size, "Runtime stopped. Cheats stay Off.");
 +        break;
 +    }
++    std::snprintf(previous.data(), previous.size(), "%s", out);
 +}
 +
 +bool CoinCounterFound() {
@@ -1938,13 +2270,28 @@ index 00000000..a5adc12d
 +    return data.stopped;
 +}
 +
++WorkCounters Counters() {
++    WorkCounters counters;
++    counters.ticks = g_counters.ticks.load(std::memory_order_relaxed);
++    counters.discoveries = g_counters.discoveries.load(std::memory_order_relaxed);
++    counters.memory_queries = g_counters.memory_queries.load(std::memory_order_relaxed);
++    counters.guest_reads = g_counters.guest_reads.load(std::memory_order_relaxed);
++    counters.guest_writes = g_counters.guest_writes.load(std::memory_order_relaxed);
++    counters.restores = g_counters.restores.load(std::memory_order_relaxed);
++    return counters;
++}
++
++uint32_t PendingWork() {
++    return g_work.load(std::memory_order_acquire);
++}
++
 +} // namespace astro::cheats::runtime
 diff --git a/src/hybrid/cheats/astroCheatRuntime.h b/src/hybrid/cheats/astroCheatRuntime.h
 new file mode 100644
-index 00000000..ce56275d
+index 00000000..d3b2168c
 --- /dev/null
 +++ b/src/hybrid/cheats/astroCheatRuntime.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,49 @@
 +// The cheat state shared by the F10 menu and the runtime readers. The saved values come from
 +// the launcher environment; F10 changes are session-only.
 +#pragma once
@@ -1959,9 +2306,12 @@ index 00000000..ce56275d
 +// Headless tests point the runtime at a synthetic image instead of the process executable.
 +void UseImageForTesting(uintptr_t base);
 +// Called by the guest's GPU submit NIDs; one submitting thread serializes every game access.
++// While no cheat is chosen, nothing is applied and the menu is closed, it only reads one atomic.
 +void GameThreadTick();
 +// Restores on the next game tick and stops the runtime.
 +void Shutdown();
++// The open F10 menu calls this every frame so the next tick refreshes what it shows.
++void MenuShown();
 +
 +bool Usable(Cheat cheat);
 +int MenuValue(Cheat cheat);
@@ -1976,6 +2326,19 @@ index 00000000..ce56275d
 +bool CoinCounterFound();
 +uint32_t GameThread();
 +bool Stopped();
++
++// Totals since the process started; the headless tests prove from them what a tick did.
++struct WorkCounters {
++    uint64_t ticks = 0;
++    uint64_t discoveries = 0;
++    uint64_t memory_queries = 0;
++    uint64_t guest_reads = 0;
++    uint64_t guest_writes = 0;
++    uint64_t restores = 0;
++};
++WorkCounters Counters();
++// Zero when a game tick has nothing to do.
++uint32_t PendingWork();
 +
 +} // namespace astro::cheats::runtime
 diff --git a/src/hybrid/cheats/astro_cheat_menu_logic.h b/src/hybrid/cheats/astro_cheat_menu_logic.h
@@ -2399,10 +2762,10 @@ index 00000000..fe1f54fe
 +} // namespace astro::cheats::menu
 diff --git a/src/hybrid/cheats/astro_cheats.h b/src/hybrid/cheats/astro_cheats.h
 new file mode 100644
-index 00000000..03987e35
+index 00000000..17c110a4
 --- /dev/null
 +++ b/src/hybrid/cheats/astro_cheats.h
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,481 @@
 +// The cheat registry shared by the launcher, the F10 menu, the runtime hooks and the tests.
 +// One list defines the identifiers, keys, labels, help, allowed values, defaults and build mask.
 +#pragma once
@@ -2854,6 +3217,7 @@ index 00000000..03987e35
 +    Partial,
 +    Ready,
 +    Stopped,
++    NotChecked,
 +};
 +
 +constexpr const char* AvailabilityName(Availability availability) {
@@ -2866,6 +3230,7 @@ index 00000000..03987e35
 +    case Availability::Partial: return "partly available";
 +    case Availability::Ready: return "available";
 +    case Availability::Stopped: return "runtime stopped";
++    case Availability::NotChecked: return "parameter tree not checked yet";
 +    }
 +    return "unknown";
 +}
@@ -2875,7 +3240,7 @@ index 00000000..03987e35
 +    return mask == (uint32_t{1} << kCheatCount) - 1u ? Availability::Ready : Availability::Partial;
 +}
 +
-+inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/4";
++inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/6";
 +inline constexpr char kMenuTitle[] = "CHEATS";
 +inline constexpr char kMenuNote[] = "Not saved to the launcher";
 +inline constexpr char kMenuHelp[] = "Changes apply only to this session. F10 closes.";
