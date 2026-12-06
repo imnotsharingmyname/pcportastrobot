@@ -1,6 +1,8 @@
 # Dot-sourced by make_release.ps1 and its test. The launcher never rebuilds kyty_gpu.dll, so a release
 # that packs one built from an older patch series ships that series to every player.
 
+. (Join-Path $PSScriptRoot '..\hybrid\kyty_build_record.ps1')
+
 function Get-SourceCheatRuntimeId([string]$Root) {
     $header = Join-Path $Root 'Source\hybrid\cheats\astro_cheats.h'
     $match = Select-String -LiteralPath $header -Pattern 'kRuntimeId\[\]\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -8,26 +10,12 @@ function Get-SourceCheatRuntimeId([string]$Root) {
     return $match.Matches[0].Groups[1].Value
 }
 
-function Get-SourcePatches([string]$Root) {
-    return @(Get-ChildItem -LiteralPath (Join-Path $Root 'Source\kyty-hybrid') -Filter '*.patch' -File | Sort-Object Name)
-}
-
 function Get-SourcePatchCount([string]$Root) {
-    return (Get-SourcePatches $Root).Count
+    return (Get-PatchList (Join-Path $Root 'Source\kyty-hybrid')).Count
 }
 
-function Get-Sha256Text([string]$Text) {
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))) -replace '-', '').ToLowerInvariant() }
-    finally { $sha.Dispose() }
-}
-
-# The patchFingerprint the Kyty builder writes into its build record: every patch name and content.
 function Get-SourcePatchFingerprint([string]$Root) {
-    $lines = foreach ($patch in Get-SourcePatches $Root) {
-        "$($patch.Name) $((Get-FileHash -LiteralPath $patch.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
-    }
-    return Get-Sha256Text ($lines -join "`n")
+    return Get-PatchFingerprint (Join-Path $Root 'Source\kyty-hybrid')
 }
 
 # Callers wrap the result in @(). It is empty when the DLL carries the cheat runtime of the sources and a
@@ -44,7 +32,7 @@ function Get-KytyRuntimeProblems([string]$Dll, [string]$Root, [string]$Record) {
     $patchCount = Get-SourcePatchCount $Root
     $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($Dll))
 
-    $ids = @([regex]::Matches($text, 'AstroHybridCheatRuntime/\d+(?=\x00)') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    $ids = @(Get-KytyDllRuntimeIds $text)
     if ($ids.Count -eq 0) {
         $problems.Add("kyty_gpu.dll has no cheat runtime; the sources have $expectedId")
     } elseif ($ids.Count -gt 1 -or $ids[0] -ne $expectedId) {
@@ -59,7 +47,7 @@ function Get-KytyRuntimeProblems([string]$Dll, [string]$Root, [string]$Record) {
     }
 
     if (-not (Test-Path -LiteralPath $Record -PathType Leaf)) {
-        $problems.Add("$Record is missing: copy it with kyty_gpu.dll from the folder the Kyty builder installed them in")
+        $problems.Add("$Record is missing: stage kyty_gpu.dll with Tools\hybrid\make_run_hybrid.py from the build folder that holds both")
         return $problems.ToArray()
     }
     try { $built = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json }
@@ -73,6 +61,12 @@ function Get-KytyRuntimeProblems([string]$Dll, [string]$Root, [string]$Record) {
             $problems.Add("kyty_gpu.dll was built from another Source\kyty-hybrid series (patch fingerprint $($built.patchFingerprint))")
         }
         if ($built.runtimeId -ne $expectedId) { $problems.Add("$Record names cheat runtime $($built.runtimeId); the sources have $expectedId") }
+        if ($built.sourceCommit -ne $KytyPinnedCommit) {
+            $problems.Add("$Record was built from Kyty commit '$($built.sourceCommit)'; the pinned commit is $KytyPinnedCommit")
+        }
+        if ($null -ne $built.patchCount -and [int]$built.patchCount -ne $patchCount) {
+            $problems.Add("$Record counts $($built.patchCount) patches; Source\kyty-hybrid has $patchCount")
+        }
     }
     return $problems.ToArray()
 }

@@ -220,11 +220,15 @@ else {
             $installed = Join-Path $sandbox 'kyty_gpu.dll'
             $previous = [byte[]](0x4d, 0x5a) + [byte[]](1..200)
             [IO.File]::WriteAllBytes($installed, $previous)
-            $tree = (Read-State).appliedTree
+            $record = [ordered]@{
+                runtimeId = $RuntimeId; patchFingerprint = Get-PatchFingerprint; patchCount = (Get-PatchList).Count
+                sourceCommit = $KytyCommit; sourceTag = $KytyTag; sourceTree = (Read-State).appliedTree
+                dllSha256 = $check.Sha256; dllSize = $check.Size
+            }
 
             $wrong = [pscustomobject]@{ Sha256 = ('0' * 64) }
             $failed = $false
-            try { Install-KytyDll $plan $linked $wrong $tree } catch { $failed = $true }
+            try { Install-KytyDll $plan $linked $wrong $record } catch { $failed = $true }
             if (-not $failed) { throw 'install accepted a DLL whose hash differs from the verified one' }
             if (Test-Path -LiteralPath $RuntimeMarker) { throw 'a failed install wrote the marker' }
             if (Test-Path -LiteralPath "$installed.new") { throw 'a failed install left the staged DLL' }
@@ -233,14 +237,14 @@ else {
             $lock = [IO.File]::Open($installed, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
             try {
                 $failed = $false
-                try { Install-KytyDll $plan $linked $check $tree } catch { $failed = $_.Exception.Message -match 'in use' }
+                try { Install-KytyDll $plan $linked $check $record } catch { $failed = $_.Exception.Message -match 'in use' }
                 if (-not $failed) { throw 'install did not report the DLL in use' }
             }
             finally { $lock.Dispose() }
             if (Test-Path -LiteralPath $RuntimeMarker) { throw 'an install blocked by a running game wrote the marker' }
             if ((Get-FileSha $installed) -ne (Get-StringHashBytes $previous)) { throw 'a blocked install replaced the previous DLL' }
 
-            Install-KytyDll $plan $linked $check $tree
+            Install-KytyDll $plan $linked $check $record
             $marker = Get-Content -LiteralPath $RuntimeMarker -Raw | ConvertFrom-Json
             if ((Get-FileSha $installed) -ne $check.Sha256 -or $marker.dllSha256 -ne $check.Sha256) {
                 throw 'installed DLL and marker do not carry the verified SHA-256'

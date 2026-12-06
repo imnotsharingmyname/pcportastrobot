@@ -210,11 +210,19 @@ series applies cleanly, and the runtime refuses to write unless the game image m
 verified build (see Builds).
 
 `Tools/release/make_release.ps1` packs `Build\RunHybrid\kyty_gpu.dll` only with the build
-record the Kyty builder writes beside it (`.astrobot-kyty.json`, not packed): the record must
-name the DLL's SHA-256 and the patch fingerprint of `Source/kyty-hybrid`, and the DLL must
-carry `kRuntimeId`. A Kyty build stamp with a patch count (`u59-...-<N>-g<sha>`) must count
-exactly that series. `-AllowStaleRuntime <SHA-256>` packs a DLL that fails these checks, only
-the one with that SHA-256 (`Tools/release/kyty_runtime_check.ps1`, tested by
+record (`.astrobot-kyty.json`, not packed) that `Tools/hybrid/build-kyty-pgo.cmd build` writes
+beside the DLL it links and `Tools/hybrid/make_run_hybrid.py` stages with it. The record must
+name the DLL's SHA-256, the pinned Kyty commit and the patch fingerprint of `Source/kyty-hybrid`,
+and the DLL must carry `kRuntimeId`. A Kyty build stamp with a patch count (`u59-...-<N>-g<sha>`)
+must count exactly that series.
+
+The record is written only by a build that was verified before it started (the checkout is the
+pinned commit plus the series) and whose source and series did not change until the link, and only
+for a DLL written after that point; nothing writes one for an existing DLL. If the check reports
+another patch fingerprint, the DLL was built from different patches than `Source/kyty-hybrid` now
+holds: apply the series to a clean checkout and run the build again. `-AllowStaleRuntime <SHA-256>`
+packs a DLL that fails these checks, only the one with that SHA-256
+(`Tools/release/kyty_runtime_check.ps1`, `Tools/hybrid/kyty_build_record.ps1`, tested by
 `Tests/test_release_runtime.ps1`). Bump `kRuntimeId` whenever the runtime changes; a branch
 merged later keeps the higher id and bumps it again if it changes the runtime too.
 
