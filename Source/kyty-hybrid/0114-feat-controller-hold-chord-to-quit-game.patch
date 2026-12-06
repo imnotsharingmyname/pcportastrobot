@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 6 Dec 2026 10:57:00 +0000
+Subject: [PATCH] feat(controller): hold L1+R1+Options (LB+RB+Start) for 1.5s to quit cleanly (#485)
+
+Adds a controller quit shortcut inside the input relay (enabled by default;
+set ASTROHYBRID_PAD_QUIT_COMBO=0 to disable). Holding L1 + R1 + Options
+(LB + RB + Start/Menu on Xbox, L + R + Plus on Switch) continuously for
+1.5 seconds invokes g_host.request_exit(g_host.user, 0) for a clean exit
+without needing a keyboard.
+---
+ src/hybrid/kytyGpuBridge.cpp | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -303,6 +303,13 @@
+ 	Log(0, "input relay: motion sensors %s", motion ? "-> host" : "not relayed");
+ 	uint32_t         output_seen = 0;
+ 	KytyGpuPadOutput output_applied {};
++	// ASTROHYBRID_PAD_QUIT_COMBO=0 disables the controller quit shortcut (#485).
++	const char* quit_env       = std::getenv("ASTROHYBRID_PAD_QUIT_COMBO");
++	const bool  quit_combo_on  = (quit_env == nullptr || quit_env[0] != '0') && g_host.request_exit != nullptr;
++	constexpr uint32_t kQuitChord = 0x0008u | 0x0400u | 0x0800u; // Options/Start + L1/LB + R1/RB
++	bool        quit_held      = false;
++	bool        quit_sent      = false;
++	auto        quit_since     = std::chrono::steady_clock::now();
+ 	while (!g_relay_stop.load(std::memory_order_acquire)) {
+ 		Controller::PadData data {};
+ 		if (Controller::PadReadState(handle, &data) == 0) {
+@@ -355,6 +362,23 @@
+ 				g_host.publish_pad_motion(g_host.user, 0, &sensors);
+ 			}
+ 			g_host.publish_pad(g_host.user, 0, &state);
++			if (quit_combo_on && !quit_sent) {
++				if ((data.buttons & kQuitChord) == kQuitChord) {
++					const auto now = std::chrono::steady_clock::now();
++					if (!quit_held) {
++						quit_held  = true;
++						quit_since = now;
++					} else if (now - quit_since >= std::chrono::milliseconds(1500)) {
++						quit_sent = true;
++						Log(0, "input relay: controller quit shortcut held (L1+R1+Options), asking the host to exit");
++						g_host.request_exit(g_host.user, 0);
++					}
++				} else {
++					quit_held = false;
++				}
++			}
+ 		}
+ 		ApplyPadOutput(handle, output_seen, output_applied);
+ 		std::this_thread::sleep_for(std::chrono::milliseconds(4));
+-- 
+2.55.0.windows.5
