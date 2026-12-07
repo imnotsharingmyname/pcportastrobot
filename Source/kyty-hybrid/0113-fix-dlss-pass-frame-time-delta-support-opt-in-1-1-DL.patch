@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From c30d6577745ff01d9e5f8d70cb97a37ab6e52ef8 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Wed, 2 Dec 2026 04:35:33 -0300
 Subject: [PATCH] fix(dlss): pass frame time delta, support opt-in 1:1 DLAA,
@@ -6,61 +6,59 @@ Subject: [PATCH] fix(dlss): pass frame time delta, support opt-in 1:1 DLAA,
 
 Populate eval.InFrameTimeDeltaInMsec (clamped 1..100 ms, 16.7 ms on first/reset frame) in TryDlssUpscale so NGX AutoExposure and temporal adaptation receive real frame deltas instead of 0.0f. Add opt-in ASTROHYBRID_DLSS_AUTO_DLAA=1 (default 0) with per-(output size, perf/quality) slot caching so 1:1 frames promote to DLAA without recreating NGX features on DRS transitions. Log loaded nvngx_dlss.dll PE version and replace last-frame-only size prints in DLSS/FSR/XeSS 10s summaries with a fixed-capacity per-window resolution histogram.
 ---
- CMakeLists.txt                                |   5 +
- src/graphics/host_gpu/renderer/dlss.cpp       |  84 +++++----
+ CMakeLists.txt                                |   4 +
+ src/graphics/host_gpu/renderer/dlss.cpp       |  86 +++++----
  src/graphics/host_gpu/renderer/dlss.h         |   8 +-
  src/graphics/host_gpu/renderer/fsr.inc        |   8 +-
  .../host_gpu/renderer/upscalerStats.h         | 164 ++++++++++++++++++
  src/graphics/host_gpu/renderer/xess.cpp       |  14 +-
  tests/UpscalerStatsTests.cpp                  |  99 +++++++++++
- 7 files changed, 343 insertions(+), 39 deletions(-)
+ 7 files changed, 343 insertions(+), 40 deletions(-)
  create mode 100644 src/graphics/host_gpu/renderer/upscalerStats.h
  create mode 100644 tests/UpscalerStatsTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 699a5ab..e90947e 100644
+index e284829..6a53f8f 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1091,6 +1091,10 @@ add_executable(occlusion_query_state_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/O
- target_include_directories(occlusion_query_state_tests PRIVATE ${inc_headers})
- add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_tests>)
- 
+@@ -1120,6 +1120,9 @@ add_test(NAME upscaler_camera COMMAND $<TARGET_FILE:upscaler_camera_tests>)
+ add_executable(low_latency_policy_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LowLatencyPolicyTests.cpp")
+ target_include_directories(low_latency_policy_tests PRIVATE ${inc_headers})
+ add_test(NAME low_latency_policy COMMAND $<TARGET_FILE:low_latency_policy_tests>)
 +add_executable(upscaler_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UpscalerStatsTests.cpp")
 +target_include_directories(upscaler_stats_tests PRIVATE ${inc_headers})
 +add_test(NAME upscaler_stats COMMAND $<TARGET_FILE:upscaler_stats_tests>)
-+
+ 
  # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
  add_executable(binding_path_tests EXCLUDE_FROM_ALL
- 	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
-@@ -2469,6 +2473,7 @@ if(BUILD_TESTING)
- 		lod_stats_report_tests
- 		occlusion_pairs_tests
- 		occlusion_query_state_tests
+@@ -2506,6 +2509,7 @@ if(BUILD_TESTING)
+ 		frame_gen_policy_tests
+ 		upscaler_camera_tests
+ 		low_latency_policy_tests
 +		upscaler_stats_tests
  		game_patch_filter_tests
  		u59_preset_tests
  		lru_cache_tests
 diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
-index a798a5c..327d296 100644
+index d4bbe35..39eca6b 100644
 --- a/src/graphics/host_gpu/renderer/dlss.cpp
 +++ b/src/graphics/host_gpu/renderer/dlss.cpp
-@@ -1,6 +1,7 @@
- #include "graphics/host_gpu/renderer/dlss.h"
+@@ -2,6 +2,7 @@
  #include "graphics/host_gpu/renderer/frameGen.h"
  #include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/upscalerCamera.h"
 +#include "graphics/host_gpu/renderer/upscalerStats.h"
  #include "graphics/host_gpu/renderer/xess.h"
  
  #include "graphics/host_gpu/renderer/cache/textureCache.h"
-@@ -216,6 +217,7 @@ struct State {
- 	uint64_t pass_hash = 0x2936e5eca99d75e7ull;
- 	float    jitter_sign = 1.0f;
- 	bool     depth_inverted = false;
+@@ -228,28 +229,33 @@ struct State {
+ 	bool                         camera_captured_frame = false;
+ 	float                        prev_camera_pos[3] {};
+ 	float                        prev_camera_fwd[3] {0.0f, 0.0f, -1.0f};
 +	bool     auto_dlaa      = false;
- 	int      quality = 0; // 0 quality, 1 balanced, 2 performance, 3 dlaa
  	std::array<DepthPair, 16> depth_pairs {};
  	uint32_t depth_next = 0;
-@@ -223,22 +225,26 @@ struct State {
+ 	bool     init_tried = false;
  	bool     ready      = false;
  #if KYTY_NGX
  	NVSDK_NGX_Parameter* params = nullptr;
@@ -96,9 +94,9 @@ index a798a5c..327d296 100644
  	std::array<uint64_t, static_cast<size_t>(Fallback::Count)> fallbacks {};
  	int64_t  print_ns = 0;
  	float    last_jitter[2] {};
-@@ -256,6 +262,11 @@ State& Get() {
- 		if (const char* value = std::getenv("ASTROHYBRID_DLSS_DEPTH_INVERTED"); value != nullptr) {
- 			s.depth_inverted = std::strcmp(value, "0") != 0;
+@@ -279,6 +285,11 @@ State& Get() {
+ 		if (const char* value = std::getenv("ASTROHYBRID_UPSCALER_CAM_CUT_RESET"); value != nullptr) {
+ 			s.cam_cut_reset = std::strcmp(value, "1") == 0;
  		}
 +		// ASTROHYBRID_DLSS_AUTO_DLAA=1 (default 0): use the DLAA preset family automatically on
 +		// 1:1 frames (in == out) instead of evaluating a scaled quality preset at native resolution.
@@ -108,7 +106,7 @@ index a798a5c..327d296 100644
  		if (const char* value = std::getenv("ASTROHYBRID_DLSS_QUALITY"); value != nullptr) {
  			s.quality = std::strcmp(value, "balanced") == 0      ? 1
  			            : std::strcmp(value, "performance") == 0 ? 2
-@@ -289,12 +300,14 @@ void Summary(State& s) {
+@@ -312,12 +323,14 @@ void Summary(State& s) {
  			text += " " + std::string(FALLBACK_NAMES[i]) + "=" + std::to_string(s.fallbacks[i]);
  		}
  	}
@@ -127,7 +125,7 @@ index a798a5c..327d296 100644
  	s.fallbacks   = {};
  }
  
-@@ -609,9 +622,12 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+@@ -659,9 +672,12 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  			NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver,
  			                         &needs_driver);
  			s.ready = available != 0;
@@ -142,7 +140,7 @@ index a798a5c..327d296 100644
  			std::fflush(stdout);
  		}
  	}
-@@ -639,9 +655,12 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+@@ -689,9 +705,12 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  		}
  		old = State::Slot {};
  	};
@@ -156,7 +154,7 @@ index a798a5c..327d296 100644
  			slot = &candidate;
  			break;
  		}
-@@ -675,10 +694,10 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+@@ -725,10 +744,10 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  		create.Feature.InTargetWidth  = out_w;
  		create.Feature.InTargetHeight = out_h;
  		create.Feature.InPerfQualityValue =
@@ -170,8 +168,8 @@ index a798a5c..327d296 100644
 +		                             : NVSDK_NGX_PerfQuality_Value_MaxQuality;
  		create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
  		                              NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
- 		                              NVSDK_NGX_DLSS_Feature_Flags_MVJittered |
-@@ -695,14 +714,16 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		                              (s.mv_jittered ? NVSDK_NGX_DLSS_Feature_Flags_MVJittered : 0) |
+@@ -745,14 +764,16 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  			s.ready = false;
  			return Fail(s, Fallback::CreateFailed);
  		}
@@ -195,14 +193,17 @@ index a798a5c..327d296 100644
  		            static_cast<double>(s.jitter_sign));
  		std::fflush(stdout);
  	}
-@@ -763,9 +784,13 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
- 	eval.InJitterOffsetY   = s.jitter_sign * jitter_uv[1] * static_cast<float>(in_h);
+@@ -814,11 +835,15 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  	eval.InMVScaleX        = -static_cast<float>(in_w);
  	eval.InMVScaleY        = -static_cast<float>(in_h);
+ 	const bool cam_cut = s.cam_cut_reset && s.camera_cut_pending;
+-	s.camera_cut_pending    = false;
++	s.camera_cut_pending = false;
+ 	s.camera_captured_frame = false;
 +	const auto now = NowNs();
-+	const bool reset = slot->last_frame == 0 || frame != slot->last_frame + 1;
++	const bool reset = slot->last_frame == 0 || frame != slot->last_frame + 1 || cam_cut;
  	eval.InRenderSubrectDimensions = {in_w, in_h};
--	eval.InReset = (slot->last_frame == 0 || frame != slot->last_frame + 1) ? 1 : 0;
+-	eval.InReset = (slot->last_frame == 0 || frame != slot->last_frame + 1 || cam_cut) ? 1 : 0;
 -	slot->last_frame = frame;
 +	eval.InReset                   = reset ? 1 : 0;
 +	eval.InFrameTimeDeltaInMsec    = UpscalerStats::FrameTimeDeltaMs(slot->last_eval_ns, now, reset);
@@ -211,7 +212,7 @@ index a798a5c..327d296 100644
  	s.last_jitter[0] = eval.InJitterOffsetX;
  	s.last_jitter[1] = eval.InJitterOffsetY;
  	const auto result =
-@@ -790,6 +815,7 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+@@ -843,6 +868,7 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  	out.NoteContentWrite();
  	cache.CommitGpuWrite(out);
  	s.evaluations++;
@@ -239,10 +240,10 @@ index b8606f6..102b9d7 100644
  
  [[nodiscard]] bool Requested();
 diff --git a/src/graphics/host_gpu/renderer/fsr.inc b/src/graphics/host_gpu/renderer/fsr.inc
-index 463e8e7..22bbd50 100644
+index 08e4906..e29f4b0 100644
 --- a/src/graphics/host_gpu/renderer/fsr.inc
 +++ b/src/graphics/host_gpu/renderer/fsr.inc
-@@ -54,6 +54,7 @@ struct FsrState {
+@@ -56,6 +56,7 @@ struct FsrState {
  	uint32_t                 last_frame   = 0;
  	int64_t                  last_eval_ns = 0;
  	uint64_t                 evaluations  = 0;
@@ -250,7 +251,7 @@ index 463e8e7..22bbd50 100644
  	std::array<uint64_t, static_cast<size_t>(Fallback::Count)> fallbacks {};
  	int64_t                  print_ns = 0;
  };
-@@ -88,12 +89,14 @@ void FsrSummary(FsrState& s) {
+@@ -90,12 +91,14 @@ void FsrSummary(FsrState& s) {
  			text += " " + std::string(FALLBACK_NAMES[i]) + "=" + std::to_string(s.fallbacks[i]);
  		}
  	}
@@ -267,7 +268,7 @@ index 463e8e7..22bbd50 100644
  	s.fallbacks   = {};
  }
  
-@@ -408,6 +411,7 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+@@ -417,6 +420,7 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
  	out.NoteContentWrite();
  	cache.CommitGpuWrite(out);
  	s.evaluations++;
@@ -446,18 +447,18 @@ index 0000000..e38c9c7
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERSTATS_H_
 diff --git a/src/graphics/host_gpu/renderer/xess.cpp b/src/graphics/host_gpu/renderer/xess.cpp
-index 1d9cca8..1236a35 100644
+index 4b909a0..2a54da4 100644
 --- a/src/graphics/host_gpu/renderer/xess.cpp
 +++ b/src/graphics/host_gpu/renderer/xess.cpp
-@@ -1,6 +1,7 @@
- #include "graphics/host_gpu/renderer/xess.h"
+@@ -2,6 +2,7 @@
  
  #include "common/threads.h"
+ #include "graphics/host_gpu/renderer/upscalerCamera.h"
 +#include "graphics/host_gpu/renderer/upscalerStats.h"
  #include "graphics/host_gpu/renderer/cache/textureCache.h"
  #include "graphics/host_gpu/renderer/colorRenderTarget.h"
  #include "graphics/host_gpu/renderer/commandScheduler.h"
-@@ -233,6 +234,7 @@ struct State {
+@@ -236,6 +237,7 @@ struct State {
  
  	uint32_t last_frame = 0;
  	uint64_t executions = 0;
@@ -465,7 +466,7 @@ index 1d9cca8..1236a35 100644
  	std::array<uint64_t, static_cast<size_t>(Fallback::Count)> fallbacks {};
  	int64_t  print_ns = 0;
  	float    last_jitter[2] {};
-@@ -302,13 +304,14 @@ void Summary(State& s) {
+@@ -314,13 +316,14 @@ void Summary(State& s) {
  		}
  	}
  	const auto& c = s.current;
@@ -485,7 +486,7 @@ index 1d9cca8..1236a35 100644
  	s.fallbacks  = {};
  }
  
-@@ -978,6 +981,7 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+@@ -1021,6 +1024,7 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
  	out.NoteContentWrite();
  	cache.CommitGpuWrite(out);
  	s.executions++;
@@ -599,5 +600,5 @@ index 0000000..49bf8d7
 +	return 0;
 +}
 -- 
-2.56.1.windows.2
+2.55.0.windows.5
 

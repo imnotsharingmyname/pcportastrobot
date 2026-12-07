@@ -1,5 +1,6 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 77ef7f1767fcd542e4c92000f236b73374e6693f Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Mon, 7 Dec 2026 06:10:45 +0000
 Subject: [PATCH] fix(present): pace the frame limit by vblanks when flips wait
  for a vblank
 
@@ -57,10 +58,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tests/VblankFrameLimitTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 699a5ab..a2bdbfb 100644
+index cfee5d5..1de3465 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1053,6 +1053,10 @@ target_include_directories(clear_register_decode_tests PRIVATE ${inc_headers})
+@@ -1062,6 +1062,10 @@ target_include_directories(clear_register_decode_tests PRIVATE ${inc_headers})
  add_executable(host_input_pulse_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostInputPulseTests.cpp")
  target_include_directories(host_input_pulse_tests PRIVATE "${KYTY_SOURCE_DIR}")
  
@@ -71,7 +72,7 @@ index 699a5ab..a2bdbfb 100644
  add_executable(eop_timestamp_tests EXCLUDE_FROM_ALL
  	"${KYTY_TESTS_DIR}/EopTimestampTests.cpp"
  )
-@@ -1214,6 +1218,7 @@ if(BUILD_TESTING)
+@@ -1223,6 +1227,7 @@ if(BUILD_TESTING)
  	add_test(NAME draw_prep COMMAND $<TARGET_FILE:draw_prep_tests>)
  	add_test(NAME eop_timestamp COMMAND $<TARGET_FILE:eop_timestamp_tests>)
  	add_test(NAME host_input_pulse COMMAND $<TARGET_FILE:host_input_pulse_tests>)
@@ -79,7 +80,7 @@ index 699a5ab..a2bdbfb 100644
  	add_test(NAME repeat_trace COMMAND $<TARGET_FILE:repeat_trace_tests>)
  	add_test(NAME binding_path COMMAND $<TARGET_FILE:binding_path_tests>)
  	add_test(NAME cp_recorder COMMAND $<TARGET_FILE:cp_recorder_tests>)
-@@ -2504,6 +2509,7 @@ if(BUILD_TESTING)
+@@ -2513,6 +2518,7 @@ if(BUILD_TESTING)
  		ces_tests
  		save_data_dialog_tests
  		http_uri_parse_tests
@@ -373,5 +374,5 @@ index 0000000..3b15c03
 +	return 0;
 +}
 -- 
-2.56.1.windows.2
+2.55.0.windows.5
 

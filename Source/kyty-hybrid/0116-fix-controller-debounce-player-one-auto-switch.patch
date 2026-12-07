@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 33dd3eca43a13b43a8db5d591a49d6f11f55febd Mon Sep 17 00:00:00 2001
 From: AstroHybrid Maintainers <noreply@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 13:28:00 +0000
-Subject: [PATCH] fix(controller): debounce player-1 auto-switch while active pad is in use
+Subject: [PATCH] fix(controller): debounce player-1 auto-switch while active
+ pad is in use
 
 When multiple controllers are connected (e.g. a DualSense plus a second pad or
 companion HID device that emits stray button/trigger events), FollowPad() in
@@ -15,14 +16,14 @@ while the current owner was pressed within the last 1.5 seconds. Putting down
 the active controller for 1.5 seconds or plugging in a new controller still
 switches player 1 cleanly.
 ---
- src/libs/controller.cpp | 26 +++++++++++++++++++++++---
- 1 file changed, 23 insertions(+), 3 deletions(-)
+ src/libs/controller.cpp | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
 
 diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
-index ad393f7e..7b4c9e12 100644
+index 61db7c3..470bb04 100644
 --- a/src/libs/controller.cpp
 +++ b/src/libs/controller.cpp
-@@ -1300,19 +1300,39 @@ static bool PreferredPadConnected(PadFamily family) {
+@@ -1435,19 +1435,41 @@ static bool PreferredPadConnected(PadFamily family) {
  	                   [family](const auto& pad) { return FamilyOf(pad.first) == family; });
  }
  
@@ -68,3 +69,4 @@ index ad393f7e..7b4c9e12 100644
  
 -- 
 2.55.0.windows.5
+

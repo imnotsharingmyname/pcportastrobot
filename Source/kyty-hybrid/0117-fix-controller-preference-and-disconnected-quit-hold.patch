@@ -1,0 +1,141 @@
+From 3f61f5e020263f4b937737e0db2e9a3b231ec407 Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.com>
+Date: Mon, 7 Dec 2026 06:24:46 +0000
+Subject: [PATCH] fix(controller): preserve explicit preference and reset quit
+ hold on disconnect
+
+---
+ src/hybrid/kytyGpuBridge.cpp      | 27 ++++++++-------------------
+ src/hybrid/padQuit.h              | 23 +++++++++++++++++++++++
+ src/libs/controller.cpp           |  2 +-
+ tests/ControllerSettingsTests.cpp | 16 ++++++++++++++++
+ 4 files changed, 48 insertions(+), 20 deletions(-)
+ create mode 100644 src/hybrid/padQuit.h
+
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index bc12e6c..0f4dc4b 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -1,3 +1,4 @@
++#include "hybrid/padQuit.h"
+ // AstroHybrid bridge: Kyty's GPU stack as kyty_gpu.dll for AnyPS5's native AstroBot.exe.
+ //
+ // The DLL exports every graphics NID the game imports from libSceAgc, libSceAgcDriver and
+@@ -311,10 +312,7 @@ void Relay() {
+ 	// ASTROHYBRID_PAD_QUIT_COMBO=0 disables the controller quit shortcut (#485).
+ 	const char* quit_env       = std::getenv("ASTROHYBRID_PAD_QUIT_COMBO");
+ 	const bool  quit_combo_on  = (quit_env == nullptr || quit_env[0] != '0') && g_host.request_exit != nullptr;
+-	constexpr uint32_t kQuitChord = 0x0008u | 0x0400u | 0x0800u; // Options/Start + L1/LB + R1/RB
+-	bool        quit_held      = false;
+-	bool        quit_sent      = false;
+-	auto        quit_since     = std::chrono::steady_clock::now();
++	AstroHybrid::PadQuitHold quit_hold;
+ 	while (!g_relay_stop.load(std::memory_order_acquire)) {
+ 		Controller::PadData data {};
+ 		if (Controller::PadReadState(handle, &data) == 0) {
+@@ -372,22 +370,13 @@ void Relay() {
+ 				g_host.publish_pad_motion(g_host.user, 0, &sensors);
+ 			}
+ 			g_host.publish_pad(g_host.user, 0, &state);
+-			if (quit_combo_on && !quit_sent) {
+-				if ((data.buttons & kQuitChord) == kQuitChord) {
+-					const auto now = std::chrono::steady_clock::now();
+-					if (!quit_held) {
+-						quit_held  = true;
+-						quit_since = now;
+-					} else if (now - quit_since >= std::chrono::milliseconds(1500)) {
+-						quit_sent = true;
+-						Log(0, "input relay: controller quit shortcut held (L1+R1+Options), asking the host to exit");
+-						g_host.request_exit(g_host.user, 0);
+-					}
+-				} else {
+-					quit_held = false;
+-				}
+-			}
+ 		}
++        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++            std::chrono::steady_clock::now().time_since_epoch()).count();
++        if (quit_hold.Update(quit_combo_on, data.connected, data.buttons, now_ms)) {
++            Log(0, "input relay: controller quit shortcut held (L1+R1+Options), asking the host to exit");
++            g_host.request_exit(g_host.user, 0);
++        }
+ 		ApplyPadOutput(handle, output_seen, output_applied);
+ 		std::this_thread::sleep_for(std::chrono::milliseconds(4));
+ 	}
+diff --git a/src/hybrid/padQuit.h b/src/hybrid/padQuit.h
+new file mode 100644
+index 0000000..86b53c7
+--- /dev/null
++++ b/src/hybrid/padQuit.h
+@@ -0,0 +1,23 @@
++#pragma once
++#include <cstdint>
++
++namespace AstroHybrid {
++class PadQuitHold {
++    bool held_ = false;
++    bool sent_ = false;
++    uint64_t since_ = 0;
++public:
++    bool Update(bool enabled, bool connected, uint32_t buttons, uint64_t now) {
++        constexpr uint32_t chord = 0x0008u | 0x0400u | 0x0800u;
++        if (!enabled || !connected || (buttons & chord) != chord) {
++            held_ = false;
++            return false;
++        }
++        if (sent_) return false;
++        if (!held_) { held_ = true; since_ = now; return false; }
++        if (now - since_ < 1500) return false;
++        sent_ = true;
++        return true;
++    }
++};
++}
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index 470bb04..c889a49 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -1449,7 +1449,7 @@ static void FollowPad(int id, bool connected) {
+ 	const uint64_t now_ms = SDL_GetTicks();
+ 	const auto     owner  = std::find_if(g_pad_players.begin(), g_pad_players.end(),
+ 	                                     [](const auto& pad) { return pad.second == 0; });
+-	if (!connected && owner != g_pad_players.end()) {
++	if (mode == 0 && !connected && owner != g_pad_players.end()) {
+ 		if (owner->first == id) {
+ 			g_player_one_last_press_ms = now_ms;
+ 			return;
+diff --git a/tests/ControllerSettingsTests.cpp b/tests/ControllerSettingsTests.cpp
+index 773551c..3d072e0 100644
+--- a/tests/ControllerSettingsTests.cpp
++++ b/tests/ControllerSettingsTests.cpp
+@@ -1,3 +1,4 @@
++#include "hybrid/padQuit.h"
+ // Exercise the production controller with deterministic host output and time.
+ #include <SDL3/SDL.h>
+ #include <array>
+@@ -621,7 +622,22 @@ void TestTriggerEffectState() {
+ }
+ } // namespace
+ 
++void TestQuitHold() {
++    constexpr uint32_t chord = 0x0c08;
++    AstroHybrid::PadQuitHold hold;
++    Check(!hold.Update(false, true, chord, 0), "disabled quit shortcut fired");
++    Check(!hold.Update(true, true, chord, 0), "quit fired on initial press");
++    Check(!hold.Update(true, true, chord, 1499), "quit fired early");
++    Check(!hold.Update(true, false, chord, 1500), "disconnected pad fired quit");
++    Check(!hold.Update(true, true, chord, 3000), "disconnect retained held duration");
++    Check(!hold.Update(true, true, 8, 4499), "partial chord fired quit");
++    Check(!hold.Update(true, true, chord, 5000), "released chord retained held duration");
++    Check(hold.Update(true, true, chord, 6500), "continuous 1.5 second hold did not quit");
++    Check(!hold.Update(true, true, chord, 8000), "quit was sent twice");
++}
++
+ int main() {
++    TestQuitHold();
+ 	Config::Initialize();
+ 	TestPlayerUserIds();
+ 	TestPadPortOwnership();
+-- 
+2.55.0.windows.5
+

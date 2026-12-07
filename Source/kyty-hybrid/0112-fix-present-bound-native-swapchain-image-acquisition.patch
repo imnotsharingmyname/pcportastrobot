@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 1ffb00b2d03a4e33799cff6a0a08130d80d3eeef Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Wed, 2 Dec 2026 05:06:46 -0300
 Subject: [PATCH] fix(present): bound native swapchain image acquisition
@@ -14,10 +14,10 @@ Add an opt-in 250 ms wait for native Vulkan image acquisition. When WSI cannot p
  create mode 100644 tests/SwapchainAcquireTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 699a5ab..64760b2 100644
+index 8e5f922..e284829 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -842,6 +842,10 @@ add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCom
+@@ -851,6 +851,10 @@ add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCom
  target_link_libraries(device_compat_tests Vulkan::Headers)
  target_include_directories(device_compat_tests PRIVATE ${inc_headers})
  
@@ -28,7 +28,7 @@ index 699a5ab..64760b2 100644
  add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
  	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"
  	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
-@@ -1224,6 +1228,7 @@ if(BUILD_TESTING)
+@@ -1252,6 +1256,7 @@ if(BUILD_TESTING)
  	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-pressure-retirement-only)
  	add_test(NAME present_box_downscale
  	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-box-downscale-only)
@@ -36,7 +36,7 @@ index 699a5ab..64760b2 100644
  	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
  	add_test(NAME image_gpu_keep_device
  	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
-@@ -2478,6 +2483,7 @@ if(BUILD_TESTING)
+@@ -2510,6 +2515,7 @@ if(BUILD_TESTING)
  		pipeline_list_tests
  		vram_budget_tests
  		device_compat_tests
@@ -45,7 +45,7 @@ index 699a5ab..64760b2 100644
  		shader_vertex_metadata_tests
  		resource_materialization_tests
 diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
-index 901a390..ca08552 100644
+index 4480356..ae6379c 100644
 --- a/src/graphics/presentation/window/swapchain.cpp
 +++ b/src/graphics/presentation/window/swapchain.cpp
 @@ -2,6 +2,7 @@
@@ -64,10 +64,10 @@ index 901a390..ca08552 100644
  #include "graphics/host_gpu/renderer/fsr.h"
  #include "graphics/host_gpu/renderer/render.h"
  #include "graphics/host_gpu/renderer/renderContext.h"
-@@ -19,11 +21,13 @@
- #include "graphics/presentation/presenter.h"
+@@ -21,11 +23,13 @@
  #include "graphics/presentation/systemOverlay.h"
  #include "graphics/presentation/videoOut.h"
+ #include "graphics/presentation/window/windowFit.h"
 +#include "graphics/presentation/window/swapchainAcquire.h"
  #include "graphics/presentation/window/windowInternal.h"
  
@@ -78,7 +78,7 @@ index 901a390..ca08552 100644
  #include <cstdlib>
  #include <cstring>
  #include <optional>
-@@ -269,7 +273,7 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
+@@ -271,7 +275,7 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
  
  class Swapchain final {
  public:
@@ -87,7 +87,7 @@ index 901a390..ca08552 100644
  
  	explicit Swapchain(WindowContext& window): m_window(window) {}
  	~Swapchain();
-@@ -334,6 +338,7 @@ private:
+@@ -336,6 +340,7 @@ private:
  	PresentFilter                  m_filter; // KYTY_PRESENT_BOX_DOWNSCALE
  	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
  	uint32_t                       m_frame_index         = 0;
@@ -95,7 +95,7 @@ index 901a390..ca08552 100644
  };
  
  struct Presenter::Impl {
-@@ -720,6 +725,10 @@ bool Swapchain::NeedsResize() const {
+@@ -730,6 +735,10 @@ bool Swapchain::NeedsResize() const {
  	       m_window_extent.height != m_window.graphic_ctx.screen_height;
  }
  
@@ -106,7 +106,7 @@ index 901a390..ca08552 100644
  Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
  	if (m_minimized || m_handle == nullptr) {
  		return Status::Minimized;
-@@ -729,15 +738,29 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
+@@ -739,15 +748,29 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
  		scheduler.Wait(m_frame_ticks[m_frame_index]);
  		m_frame_ticks[m_frame_index] = 0;
  	}
@@ -141,7 +141,7 @@ index 901a390..ca08552 100644
  	switch (result) {
  		case vk::Result::eSuccess: break;
  		case vk::Result::eSuboptimalKHR:
-@@ -1436,6 +1459,12 @@ void Presenter::Impl::Present() {
+@@ -1473,6 +1496,12 @@ void Presenter::Impl::Present() {
  	}
  	for (uint32_t attempt = 0; attempt < 2; attempt++) {
  		auto status = swapchain.AcquireNextImage(present_scheduler);
@@ -210,5 +210,5 @@ index 0000000..49727fb
 +
 +int main() {}
 -- 
-2.56.1.windows.2
+2.55.0.windows.5
 

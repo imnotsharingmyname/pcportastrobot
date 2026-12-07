@@ -1,4 +1,4 @@
-From 2be207de310b9bbe5f6d7d64f1d9c6142ec4ad85 Mon Sep 17 00:00:00 2001
+From 42470fabc958c40600bcb0f8139b5e82c837e2ab Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Wed, 2 Dec 2026 14:11:30 -0300
 Subject: [PATCH] fix(low-latency): do not hold swapchain mutex across
@@ -10,34 +10,33 @@ Avoids stalling guest simulation and command-processor Reflex markers behind VSy
 - Makes next_present_frame atomic and removes the manual lock/unlock pair that could leak the mutex if state toggled mid-present.
 - Adds optional ASTROHYBRID_LOW_LATENCY_BOOST=0 (default 1, preserving existing behavior) and ASTROHYBRID_LOW_LATENCY_FPS_CAP=n (setting VkLatencySleepModeInfoNV::minimumIntervalUs) via LowLatencyPolicy helper and native unit tests in tests/LowLatencyPolicyTests.cpp.
 ---
- CMakeLists.txt                                |  5 ++
+ CMakeLists.txt                                |  4 ++
  .../presentation/window/lowLatency.cpp        | 49 ++++++++--------
  src/graphics/presentation/window/lowLatency.h | 11 +++-
  .../presentation/window/lowLatencyPolicy.h    | 49 ++++++++++++++++
  tests/LowLatencyPolicyTests.cpp               | 58 +++++++++++++++++++
- 5 files changed, 146 insertions(+), 26 deletions(-)
+ 5 files changed, 145 insertions(+), 26 deletions(-)
  create mode 100644 src/graphics/presentation/window/lowLatencyPolicy.h
  create mode 100644 tests/LowLatencyPolicyTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 699a5ab..8d18853 100644
+index 4401884..8e5f922 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1091,6 +1091,10 @@ add_executable(occlusion_query_state_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/O
- target_include_directories(occlusion_query_state_tests PRIVATE ${inc_headers})
- add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_tests>)
- 
+@@ -1113,6 +1113,9 @@ add_test(NAME frame_gen_policy COMMAND $<TARGET_FILE:frame_gen_policy_tests>)
+ add_executable(upscaler_camera_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UpscalerCameraTests.cpp")
+ target_include_directories(upscaler_camera_tests PRIVATE ${inc_headers})
+ add_test(NAME upscaler_camera COMMAND $<TARGET_FILE:upscaler_camera_tests>)
 +add_executable(low_latency_policy_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LowLatencyPolicyTests.cpp")
 +target_include_directories(low_latency_policy_tests PRIVATE ${inc_headers})
 +add_test(NAME low_latency_policy COMMAND $<TARGET_FILE:low_latency_policy_tests>)
-+
+ 
  # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
  add_executable(binding_path_tests EXCLUDE_FROM_ALL
- 	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
-@@ -2469,6 +2473,7 @@ if(BUILD_TESTING)
- 		lod_stats_report_tests
- 		occlusion_pairs_tests
+@@ -2497,6 +2500,7 @@ if(BUILD_TESTING)
  		occlusion_query_state_tests
+ 		frame_gen_policy_tests
+ 		upscaler_camera_tests
 +		low_latency_policy_tests
  		game_patch_filter_tests
  		u59_preset_tests
@@ -303,5 +302,5 @@ index 0000000..c172fe9
 +	return 0;
 +}
 -- 
-2.56.1.windows.2
+2.55.0.windows.5
 

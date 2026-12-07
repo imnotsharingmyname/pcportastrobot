@@ -1,0 +1,94 @@
+From f5060f678a955323b205ea06474d7577580b58f9 Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.com>
+Date: Mon, 7 Dec 2026 06:24:50 +0000
+Subject: [PATCH] test(libkernel): target both queued condvar waiters with
+ bounded progress
+
+---
+ .../libs/tests/GuestPthreadCondContention.cpp | 65 ++++++++-----------
+ 1 file changed, 28 insertions(+), 37 deletions(-)
+
+diff --git a/core/libs/tests/GuestPthreadCondContention.cpp b/core/libs/tests/GuestPthreadCondContention.cpp
+index 730f194368..3340c9a793 100644
+--- a/core/libs/tests/GuestPthreadCondContention.cpp
++++ b/core/libs/tests/GuestPthreadCondContention.cpp
+@@ -32,48 +32,39 @@ void TestSignaltoIntrusiveWaiters() {
+     Require(scePthreadCondSignalto(&cond, mainThread) == SCE_KERNEL_ERROR_EPERM,
+             "signalto must return EPERM when thread is not waiting");
+ 
+-    std::atomic<Pthread> waiter1{nullptr};
+-    std::atomic<Pthread> waiter2{nullptr};
+-    std::atomic<bool> ready{false};
+-    std::atomic<int> woke{0};
+-
+-    auto waitFn = [&](std::atomic<Pthread>& slot) {
+-        slot.store(scePthreadSelf(), std::memory_order_release);
++    std::atomic<Pthread> waiter1{nullptr}, waiter2{nullptr};
++    std::atomic<int> entered{0}, woke{0};
++    bool ready1 = false, ready2 = false;
++    auto waitFn = [&](std::atomic<Pthread>& slot, bool& ready) {
+         Require(scePthreadMutexLock(&mutex) == 0, "waiter lock");
+-        while (!ready.load(std::memory_order_acquire)) {
+-            Require(scePthreadCondWait(&cond, &mutex) == 0, "waiter cond wait");
+-        }
+-        woke.fetch_add(1, std::memory_order_relaxed);
++        slot.store(scePthreadSelf(), std::memory_order_release);
++        entered.fetch_add(1, std::memory_order_release);
++        while (!ready) Require(scePthreadCondWait(&cond, &mutex) == 0, "waiter cond wait");
++        woke.fetch_add(1, std::memory_order_release);
+         Require(scePthreadMutexUnlock(&mutex) == 0, "waiter unlock");
+     };
+-
+-    std::thread t1(waitFn, std::ref(waiter1));
+-    std::thread t2(waitFn, std::ref(waiter2));
+-
+-    // Wait until both threads are registered in the intrusive waiter list.
+-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+-    while (std::chrono::steady_clock::now() < deadline) {
+-        const Pthread p1 = waiter1.load(std::memory_order_acquire);
+-        const Pthread p2 = waiter2.load(std::memory_order_acquire);
+-        if (p1 && p2) {
+-            Require(scePthreadMutexLock(&mutex) == 0, "main lock");
+-            ready.store(true, std::memory_order_release);
+-            const int r1 = scePthreadCondSignalto(&cond, p1);
+-            Require(scePthreadMutexUnlock(&mutex) == 0, "main unlock");
+-            if (r1 == 0) {
+-                break;
+-            }
+-            // Waiter hadn't entered wait list yet; reset ready and retry briefly.
+-            Require(scePthreadMutexLock(&mutex) == 0, "main relock");
+-            ready.store(false, std::memory_order_release);
+-            Require(scePthreadMutexUnlock(&mutex) == 0, "main reunlock");
+-        }
+-        std::this_thread::yield();
+-    }
+-
++    const auto waitFor = [](const std::atomic<int>& value, int expected) {
++        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++        while (value.load(std::memory_order_acquire) != expected &&
++               std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
++        Require(value.load(std::memory_order_acquire) == expected, "bounded waiter progress");
++    };
++    std::thread t1(waitFn, std::ref(waiter1), std::ref(ready1));
++    std::thread t2(waitFn, std::ref(waiter2), std::ref(ready2));
++    waitFor(entered, 2);
++    // Acquiring the guest mutex after 'entered' proves both waiters released it in CondWait.
++    Require(scePthreadMutexLock(&mutex) == 0, "main lock");
++    ready1 = true;
++    Require(scePthreadCondSignalto(&cond, waiter1.load()) == 0, "target first waiter");
++    Require(scePthreadMutexUnlock(&mutex) == 0, "main unlock");
++    waitFor(woke, 1);
++    Require(scePthreadMutexLock(&mutex) == 0, "main relock");
++    ready2 = true;
++    Require(scePthreadCondSignalto(&cond, waiter2.load()) == 0, "target second waiter");
++    Require(scePthreadMutexUnlock(&mutex) == 0, "main reunlock");
++    waitFor(woke, 2);
+     t1.join();
+     t2.join();
+-    Require(woke.load(std::memory_order_relaxed) == 2, "both waiters must wake");
+     Require(scePthreadCondSignalto(&cond, waiter1.load()) == SCE_KERNEL_ERROR_EPERM,
+             "signalto after wake must return EPERM (clean unlink)");
+     Require(scePthreadCondSignalto(&cond, waiter2.load()) == SCE_KERNEL_ERROR_EPERM,
+-- 
+2.55.0.windows.5
+

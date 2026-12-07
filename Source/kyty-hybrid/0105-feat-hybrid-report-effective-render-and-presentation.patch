@@ -1,4 +1,4 @@
-From fa7ef2f88cc00ed9fa02e6bd67fbb1b663a42129 Mon Sep 17 00:00:00 2001
+From 2de1fb7f662618a7e43b116e541b04260e672cc6 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Wed, 2 Dec 2026 04:42:25 -0300
 Subject: [PATCH] feat(hybrid): report effective render and presentation
@@ -19,10 +19,10 @@ Subject: [PATCH] feat(hybrid): report effective render and presentation
  create mode 100644 tests/ResolutionStatsTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 699a5ab..d381847 100644
+index 1de3465..5a5f7d5 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1045,6 +1045,9 @@ target_include_directories(image_clear_range_tests PRIVATE "${KYTY_SOURCE_DIR}")
+@@ -1054,6 +1054,9 @@ target_include_directories(image_clear_range_tests PRIVATE "${KYTY_SOURCE_DIR}")
  add_executable(image_gpu_keep_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ImageGpuKeepTests.cpp")
  target_include_directories(image_gpu_keep_tests PRIVATE "${KYTY_SOURCE_DIR}")
  
@@ -32,7 +32,7 @@ index 699a5ab..d381847 100644
  # Register clear decoding (imageInfo.h, KYTY_CLEAR_REGISTER_WIDE); no Vulkan device.
  add_executable(clear_register_decode_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ClearRegisterDecodeTests.cpp")
  target_link_libraries(clear_register_decode_tests common fmt::fmt Vulkan::Headers)
-@@ -1162,6 +1165,7 @@ if(NOT KYTY_CLANG_CL)
+@@ -1175,6 +1178,7 @@ if(NOT KYTY_CLANG_CL)
  endif()
  
  if(BUILD_TESTING)
@@ -40,7 +40,7 @@ index 699a5ab..d381847 100644
  	add_test(NAME emulator_user_name_cli
  	         COMMAND $<TARGET_FILE:kyty_emulator> --help --user-name 1234567890123456)
  	add_test(NAME emulator_user_name_too_long
-@@ -2457,6 +2461,7 @@ if(BUILD_TESTING)
+@@ -2471,6 +2475,7 @@ if(BUILD_TESTING)
  		image_page_table_tests
  		image_clear_range_tests
  		image_gpu_keep_tests
@@ -343,7 +343,7 @@ index 0000000..a7c14ab
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RESOLUTIONSTATS_H_
 diff --git a/src/graphics/presentation/performanceOverlay.cpp b/src/graphics/presentation/performanceOverlay.cpp
-index c2c9059..0d222e8 100644
+index bc447ba..a1abf4a 100644
 --- a/src/graphics/presentation/performanceOverlay.cpp
 +++ b/src/graphics/presentation/performanceOverlay.cpp
 @@ -6,6 +6,7 @@
@@ -446,7 +446,7 @@ index c2c9059..0d222e8 100644
  			frames.max_ms       = 0.0f;
  			frames.window_start = now;
 diff --git a/src/graphics/presentation/performanceOverlay.h b/src/graphics/presentation/performanceOverlay.h
-index 8b7b318..f1001ef 100644
+index c7c871d..983d7d4 100644
 --- a/src/graphics/presentation/performanceOverlay.h
 +++ b/src/graphics/presentation/performanceOverlay.h
 @@ -10,7 +10,7 @@ namespace Libs::Graphics {
@@ -459,7 +459,7 @@ index 8b7b318..f1001ef 100644
  [[nodiscard]] bool PerformanceOverlayEnabled() noexcept;
  void               TogglePerformanceOverlay() noexcept;
 diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
-index 901a390..4d98290 100644
+index 7a1d5b3..4480356 100644
 --- a/src/graphics/presentation/window/swapchain.cpp
 +++ b/src/graphics/presentation/window/swapchain.cpp
 @@ -12,6 +12,7 @@
@@ -470,7 +470,7 @@ index 901a390..4d98290 100644
  #include "graphics/host_gpu/vulkanCommon.h"
  #include "graphics/presentation/window/lowLatency.h"
  #include "graphics/presentation/openxrHeadset.h"
-@@ -1070,6 +1071,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+@@ -1079,6 +1080,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
  	auto       vk_command      = command.Handle();
  	const bool draw_overlay    = overlay.frame != nullptr;
  	const bool draw_attachment = draw_overlay || draw_system_overlay;
@@ -478,7 +478,7 @@ index 901a390..4d98290 100644
  	// KYTY_PRESENT_BOX_DOWNSCALE: shrinking by less than 2x draws with PresentFilter instead of
  	// the blit (windowInternal.h).
  	const vk::Extent2D source_extent =
-@@ -1147,12 +1149,22 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+@@ -1172,12 +1174,22 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
  		vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
  		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
  		                     &region, vk::Filter::eLinear);
@@ -550,5 +550,5 @@ index 0000000..1909c89
 +	Check(histogram.other == 1, "bounded window counts overflow");
 +}
 -- 
-2.56.1.windows.2
+2.55.0.windows.5
 

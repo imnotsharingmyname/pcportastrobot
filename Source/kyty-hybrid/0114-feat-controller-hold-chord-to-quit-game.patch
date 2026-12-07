@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From f410797351261225edec4c7841258c6835d322fe Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Sun, 6 Dec 2026 10:57:00 +0000
-Subject: [PATCH] feat(controller): hold L1+R1+Options (LB+RB+Start) for 1.5s to quit cleanly (#485)
+Subject: [PATCH] feat(controller): hold L1+R1+Options (LB+RB+Start) for 1.5s
+ to quit cleanly (#485)
 
 Adds a controller quit shortcut inside the input relay (enabled by default;
 set ASTROHYBRID_PAD_QUIT_COMBO=0 to disable). Holding L1 + R1 + Options
@@ -9,13 +10,14 @@ set ASTROHYBRID_PAD_QUIT_COMBO=0 to disable). Holding L1 + R1 + Options
 1.5 seconds invokes g_host.request_exit(g_host.user, 0) for a clean exit
 without needing a keyboard.
 ---
- src/hybrid/kytyGpuBridge.cpp | 24 ++++++++++++++++++++++++
- 1 file changed, 24 insertions(+)
+ src/hybrid/kytyGpuBridge.cpp | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
 
 diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 0744552..bc12e6c 100644
 --- a/src/hybrid/kytyGpuBridge.cpp
 +++ b/src/hybrid/kytyGpuBridge.cpp
-@@ -303,6 +303,13 @@
+@@ -308,6 +308,13 @@ void Relay() {
  	Log(0, "input relay: motion sensors %s", motion ? "-> host" : "not relayed");
  	uint32_t         output_seen = 0;
  	KytyGpuPadOutput output_applied {};
@@ -29,7 +31,7 @@ diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
  	while (!g_relay_stop.load(std::memory_order_acquire)) {
  		Controller::PadData data {};
  		if (Controller::PadReadState(handle, &data) == 0) {
-@@ -355,6 +362,23 @@
+@@ -365,6 +372,21 @@ void Relay() {
  				g_host.publish_pad_motion(g_host.user, 0, &sensors);
  			}
  			g_host.publish_pad(g_host.user, 0, &state);
@@ -53,3 +55,4 @@ diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
  		std::this_thread::sleep_for(std::chrono::milliseconds(4));
 -- 
 2.55.0.windows.5
+

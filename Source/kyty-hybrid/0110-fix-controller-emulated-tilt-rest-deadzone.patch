@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From ed97d57e2d6d08144fdd8fc9cc5c6b30d4d460ef Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Sun, 6 Dec 2026 10:53:00 +0000
-Subject: [PATCH] fix(controller): apply resting deadzone to emulated right-stick tilt on non-gyro pads
+Subject: [PATCH] fix(controller): apply resting deadzone to emulated
+ right-stick tilt on non-gyro pads
 
 On Xbox 360 / generic controllers without a gyroscope, UpdateEmulatedTilt()
 mapped raw stick bytes directly via (value - 128) / 127.0f with no deadzone.
@@ -12,28 +13,26 @@ the relay differentiated quantization jitter across ~4 ms intervals.
 Apply a smooth 10% rescaled deadzone inside UpdateEmulatedTilt() only (leaving
 real gyroscopes and normal camera stick movement completely untouched).
 ---
- src/libs/controller.cpp | 10 +++++++++-
- 1 file changed, 9 insertions(+), 1 deletion(-)
+ src/libs/controller.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index f35b729..61db7c3 100644
 --- a/src/libs/controller.cpp
 +++ b/src/libs/controller.cpp
-@@ -862,7 +862,15 @@
+@@ -891,7 +891,11 @@ void GameController::UpdateEmulatedTilt() {
  		return 0.7853982f * static_cast<float>(std::clamp(percent > 0 ? percent : 100L, 25L, 200L)) / 100.0f;
  	}();
  	const auto      angle     = [](int value) {
 -        return std::clamp((value - 128) / 127.0f, -1.0f, 1.0f) * max_angle;
 +        const float raw = std::clamp((value - 128) / 127.0f, -1.0f, 1.0f);
-+        // Emulated tilt only (non-gyro pads): ignore small resting stick bias (<10%)
-+        // so Xbox/generic pads do not drift or inject quantization gyro spikes at rest.
 +        constexpr float deadzone = 0.10f;
-+        const float     mag      = std::fabs(raw);
-+        if (mag <= deadzone) {
-+            return 0.0f;
-+        }
++        const float mag = std::fabs(raw);
++        if (mag <= deadzone) return 0.0f;
 +        return std::copysign((mag - deadzone) / (1.0f - deadzone), raw) * max_angle;
  	};
- 	const float     pitch     = -angle(m_state.ry);
- 	const float     roll      = angle(m_state.rx);
+ 	const float roll  = angle(m_emulated_stick[0]);
+ 	const float pitch = angle(m_emulated_stick[1]);
 -- 
 2.55.0.windows.5
+

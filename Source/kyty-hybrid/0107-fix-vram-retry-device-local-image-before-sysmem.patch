@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From c85b552e79115ad2da43578af614f7e67b98b0a4 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Sun, 6 Dec 2026 10:40:00 +0000
 Subject: [PATCH] fix(vram): retry DEVICE_LOCAL image allocations without
@@ -17,13 +17,14 @@ Retry real DEVICE_LOCAL allocation with flags = 0 after cache relief and before
 recording the cooldown or falling back to system memory. Preserve the existing
 system-memory fallback when physical VRAM is genuinely exhausted.
 ---
- src/graphics/host_gpu/vma.cpp | 28 ++++++++++++++++------------
- 1 file changed, 16 insertions(+), 12 deletions(-)
+ src/graphics/host_gpu/vma.cpp | 25 ++++++++++++++++---------
+ 1 file changed, 16 insertions(+), 9 deletions(-)
 
 diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index 28cf8d1..95c37ec 100644
 --- a/src/graphics/host_gpu/vma.cpp
 +++ b/src/graphics/host_gpu/vma.cpp
-@@ -591,20 +591,18 @@
+@@ -605,20 +605,19 @@ bool GraphicContext::BindSparseImageLevels(VulkanImage& image, uint32_t first_le
  				result = allocate();
  			}
  		}
@@ -52,7 +53,7 @@ diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
  		}
  		static std::atomic<uint32_t> reported {0};
  		if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
-@@ -986,10 +984,18 @@
+@@ -1006,11 +1005,19 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
  				result = allocate();
  			}
  		}
@@ -74,3 +75,4 @@ diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
  			result                    = allocate();
 -- 
 2.55.0.windows.5
+

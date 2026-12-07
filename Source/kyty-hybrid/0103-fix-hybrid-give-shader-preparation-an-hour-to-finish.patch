@@ -1,5 +1,6 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 2fea1ca8b3c53b7c6bd552f6a5feb69a72d729ee Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Mon, 7 Dec 2026 06:10:45 +0000
 Subject: [PATCH] fix(hybrid): give shader preparation an hour to finish, not
  the 120 s renderer start-up limit
 
@@ -20,10 +21,10 @@ game's own start keeps the 120 s limit.
  1 file changed, 8 insertions(+), 2 deletions(-)
 
 diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
-index 5d9aa65..3c70168 100644
+index ae1c91e..0744552 100644
 --- a/src/hybrid/kytyGpuBridge.cpp
 +++ b/src/hybrid/kytyGpuBridge.cpp
-@@ -700,8 +700,14 @@ int ApiStartGraphics() {
+@@ -748,8 +748,14 @@ int ApiStartGraphics() {
  	g_renderer_thread = std::thread(RendererThread);
  	std::unique_lock lock(g_renderer_mutex);
  	const auto started = std::chrono::steady_clock::now();
@@ -39,7 +40,7 @@ index 5d9aa65..3c70168 100644
 +		Log(2, "start_graphics: Kyty's renderer did not come up within %lld s", static_cast<long long>(limit.count()));
  		return KYTY_GPU_E_STATE;
  	}
- 	if (g_host.deliver_event != nullptr && !StartProxy()) {
+ 	astro::trophies::StartRelay({g_host.user, g_host.fetch_trophy_unlock, g_host.trophy_package_path});
 -- 
-2.56.1.windows.2
+2.55.0.windows.5
 

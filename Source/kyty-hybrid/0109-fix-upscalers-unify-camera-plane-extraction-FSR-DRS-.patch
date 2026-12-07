@@ -1,4 +1,4 @@
-From d5ec695c9ac6d2ec130bb6e20ff1509e8c806114 Mon Sep 17 00:00:00 2001
+From 8dc1a6e98f00085d8973e8c2d3189aeef3228358 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Wed, 2 Dec 2026 04:51:20 -0300
 Subject: [PATCH] fix(upscalers): unify camera plane extraction, FSR DRS
@@ -13,7 +13,7 @@ Extracts a shared UpscalerCamera helper for projection near/far/FOV/reverse-Z de
 - Captures camera matrices in renderDraw when FSR or camera-cut detection requests them even with FrameGen inactive.
 - Adds native unit tests in tests/UpscalerCameraTests.cpp.
 ---
- CMakeLists.txt                                |   5 +
+ CMakeLists.txt                                |   4 +
  src/graphics/host_gpu/renderer/dlss.cpp       |  81 ++++++++--
  src/graphics/host_gpu/renderer/frameGen.cpp   |  34 +++--
  src/graphics/host_gpu/renderer/fsr.inc        |  23 ++-
@@ -21,29 +21,28 @@ Extracts a shared UpscalerCamera helper for projection near/far/FOV/reverse-Z de
  .../host_gpu/renderer/upscalerCamera.h        | 144 ++++++++++++++++++
  src/graphics/host_gpu/renderer/xess.cpp       |  61 ++++++--
  tests/UpscalerCameraTests.cpp                 | 140 +++++++++++++++++
- 8 files changed, 451 insertions(+), 43 deletions(-)
+ 8 files changed, 450 insertions(+), 43 deletions(-)
  create mode 100644 src/graphics/host_gpu/renderer/upscalerCamera.h
  create mode 100644 tests/UpscalerCameraTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 699a5ab..4709875 100644
+index e20ddf0..4401884 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1091,6 +1091,10 @@ add_executable(occlusion_query_state_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/O
- target_include_directories(occlusion_query_state_tests PRIVATE ${inc_headers})
- add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_tests>)
- 
+@@ -1110,6 +1110,9 @@ add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_
+ add_executable(frame_gen_policy_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FrameGenPolicyTests.cpp")
+ target_include_directories(frame_gen_policy_tests PRIVATE ${inc_headers})
+ add_test(NAME frame_gen_policy COMMAND $<TARGET_FILE:frame_gen_policy_tests>)
 +add_executable(upscaler_camera_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UpscalerCameraTests.cpp")
 +target_include_directories(upscaler_camera_tests PRIVATE ${inc_headers})
 +add_test(NAME upscaler_camera COMMAND $<TARGET_FILE:upscaler_camera_tests>)
-+
+ 
  # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
  add_executable(binding_path_tests EXCLUDE_FROM_ALL
- 	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
-@@ -2469,6 +2473,7 @@ if(BUILD_TESTING)
- 		lod_stats_report_tests
+@@ -2493,6 +2496,7 @@ if(BUILD_TESTING)
  		occlusion_pairs_tests
  		occlusion_query_state_tests
+ 		frame_gen_policy_tests
 +		upscaler_camera_tests
  		game_patch_filter_tests
  		u59_preset_tests
@@ -193,18 +192,18 @@ index a798a5c..d4bbe35 100644
  	s.last_jitter[0] = eval.InJitterOffsetX;
  	s.last_jitter[1] = eval.InJitterOffsetY;
 diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
-index 1d0db8c..e17d383 100644
+index 50a1bf5..0fb7a3a 100644
 --- a/src/graphics/host_gpu/renderer/frameGen.cpp
 +++ b/src/graphics/host_gpu/renderer/frameGen.cpp
-@@ -1,6 +1,7 @@
- #include "graphics/host_gpu/renderer/frameGen.h"
+@@ -2,6 +2,7 @@
  
+ #include "graphics/host_gpu/renderer/frameGenPolicy.h"
  #include "graphics/host_gpu/renderer/fsr.h"
 +#include "graphics/host_gpu/renderer/upscalerCamera.h"
  
  #include <algorithm>
  #include <array>
-@@ -636,17 +637,24 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+@@ -710,17 +711,24 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
  		Copy(consts.clipToLensClip, identity);
  		Copy(consts.clipToPrevClip, clip_to_prev);
  		Copy(consts.prevClipToClip, prev_to_clip);
@@ -239,7 +238,7 @@ index 1d0db8c..e17d383 100644
  		consts.reset             = s.previous_valid && s.camera_valid ? sl::Boolean::eFalse : sl::Boolean::eTrue;
  		s.previous_view_projection = view_projection;
  		s.previous_valid           = s.camera_valid;
-@@ -656,6 +664,10 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+@@ -730,6 +738,10 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
  		const char* value = std::getenv("ASTROHYBRID_DLSS_JITTER_SIGN");
  		return value != nullptr && std::strtof(value, nullptr) < 0 ? -1.0f : 1.0f;
  	}();
@@ -250,14 +249,14 @@ index 1d0db8c..e17d383 100644
  	consts.jitterOffset              = sl::float2(jitter_sign * jitter_uv[0] * static_cast<float>(width),
  	                                              jitter_sign * jitter_uv[1] * static_cast<float>(height));
  	consts.mvecScale                 = sl::float2(-1.0f, -1.0f);
-@@ -664,7 +676,7 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+@@ -738,7 +750,7 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
  	consts.motionVectors3D           = sl::Boolean::eFalse;
  	consts.orthographicProjection    = sl::Boolean::eFalse;
  	consts.motionVectorsDilated      = sl::Boolean::eFalse;
 -	consts.motionVectorsJittered     = sl::Boolean::eTrue;
 +	consts.motionVectorsJittered     = mv_jittered ? sl::Boolean::eTrue : sl::Boolean::eFalse;
  	if (s.api.set_constants(consts, *token, viewport) != sl::Result::eOk) {
- 		s.tag_failures++;
+ 		s.tag_failures.fetch_add(1, std::memory_order_relaxed);
  		return false;
 diff --git a/src/graphics/host_gpu/renderer/fsr.inc b/src/graphics/host_gpu/renderer/fsr.inc
 index 463e8e7..08e4906 100644
@@ -309,10 +308,10 @@ index 463e8e7..08e4906 100644
  	slot->last_eval_ns = now;
  	const auto result = s.api.Dispatch(&slot->context, &dispatch.header);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 3000169..212e846 100644
+index e7a537a..bb3809b 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
-@@ -4191,9 +4191,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4192,9 +4192,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		if (state.color_count != 0 && Fsr::FrameGenActive()) {
  			NoteHudlessTarget(state.color_info[0]);
  		}
@@ -755,5 +754,5 @@ index 0000000..b371cd4
 +	return 0;
 +}
 -- 
-2.56.1.windows.2
+2.55.0.windows.5
 

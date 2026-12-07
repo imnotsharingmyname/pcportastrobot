@@ -1,4 +1,4 @@
-From 3d128c1df399435555fdda05ef83162e62e9cfb2 Mon Sep 17 00:00:00 2001
+From 9dcb4f748e94edbbd06df6f2b8f686740fcdd132 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Wed, 2 Dec 2026 19:33:35 -0300
 Subject: [PATCH] Add KYTY_VRAM_ACCOUNT_EXTERNAL and
@@ -319,3 +319,6 @@ index d5edbe2..d214a51 100644
  	if (g_failures != 0) {
  		std::printf("%d failure(s)\n", g_failures);
  		return 1;
+-- 
+2.55.0.windows.5
+
