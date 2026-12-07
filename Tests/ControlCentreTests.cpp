@@ -25,12 +25,18 @@ int main() {
     Require(m.Navigate(menu::Command::Confirm)==centre::Action::Vibration,"vibration not routed");
     m.Navigate(menu::Command::Down);
     Require(m.Navigate(menu::Command::Left)==centre::Action::Triggers,"triggers not routed");
+    m.Navigate(menu::Command::Down);
+    Require(m.Navigate(menu::Command::Confirm)==centre::Action::MouseSensitivity,"live mouse sensitivity not routed");
     m.Navigate(menu::Command::Close); m.Navigate(menu::Command::Right); m.Navigate(menu::Command::Confirm);
     Require(m.Navigate(menu::Command::Confirm)==centre::Action::Fps,"FPS not routed");
     m.Navigate(menu::Command::Down);
     Require(m.Navigate(menu::Command::Right)==centre::Action::Details,"monitoring not routed");
     m.Navigate(menu::Command::Down);
     Require(m.Navigate(menu::Command::Right)==centre::Action::FrameLimit,"frame cap not routed");
+    m.Open(); m.Navigate(menu::Command::Up); m.Navigate(menu::Command::Right);
+    Require(m.row==1 && m.panel,"activity cards are not navigable");
+    m.Navigate(menu::Command::Confirm);
+    Require(m.page==centre::Page::Performance && m.panel,"activity card did not open its real control panel");
     for (const auto size : {std::array<float,2>{1280,720}, {1920,1080}, {2560,1440}, {3840,2160}, {3440,1440}, {5120,1440}, {640,360}}) {
         const auto l=centre::ComputeLayout(size[0],size[1]);
         Require(l.left>=0 && l.left+l.width<=size[0],"horizontal layout outside display");

@@ -8,7 +8,7 @@ Grouping identifies investigation candidates, not confirmed shared causes. No re
 | [#533](https://github.com/imnotsharingmyname/pcportastrobot/issues/533) Game crash sometimes if the fluid simulation start. | performance | shader-preparation-and-stutter | 0 | 0 |
 | [#532](https://github.com/imnotsharingmyname/pcportastrobot/issues/532) What does this mean? | bug | crash-needs-symbolized-reproduction | 0 | 0 |
 | [#531](https://github.com/imnotsharingmyname/pcportastrobot/issues/531) Crash: closed with code -1073741819: leyó o escribió memoria que no debía (infracción de acceso) after 1160 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
-| [#530](https://github.com/imnotsharingmyname/pcportastrobot/issues/530) Crash: closed with code 321 after 528 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
+| [#530](https://github.com/imnotsharingmyname/pcportastrobot/issues/530) Crash: closed with code 321 after 528 s | bug | device-lost | 0 | 0 |
 | [#529](https://github.com/imnotsharingmyname/pcportastrobot/issues/529) Crash: closed with code -1073740791: it stopped itself after a serious error after 174 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
 | [#527](https://github.com/imnotsharingmyname/pcportastrobot/issues/527) Space Nebulax Battle - Cannot shoot | bug | trigger-or-level-interaction | 0 | 0 |
 | [#526](https://github.com/imnotsharingmyname/pcportastrobot/issues/526) Save slot 1 reads as empty after returning to title screen, and starting New Game overwrites the existing save | bug | save-data | 0 | 0 |
@@ -16,10 +16,10 @@ Grouping identifies investigation candidates, not confirmed shared causes. No re
 | [#522](https://github.com/imnotsharingmyname/pcportastrobot/issues/522) [Bug Report] Normal weapons cannot fire in "Play Squadron Go!" level | bug | trigger-or-level-interaction | 4 | 0 |
 | [#521](https://github.com/imnotsharingmyname/pcportastrobot/issues/521) Very low FPS (14 FPS game, 4 FPS 1% low) on RTX 4060 Laptop, build 1.2.31 | performance | shader-preparation-and-stutter | 0 | 2 |
 | [#520](https://github.com/imnotsharingmyname/pcportastrobot/issues/520) Crash during load (LLVM ERROR: out of memory) with FG off + 60 FPS cap on v1.2.33 | performance | shader-preparation-and-stutter | 0 | 0 |
-| [#519](https://github.com/imnotsharingmyname/pcportastrobot/issues/519) Crash: closed with code 321 after 327 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
-| [#518](https://github.com/imnotsharingmyname/pcportastrobot/issues/518) Crash: closed with code 321 after 591 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
+| [#519](https://github.com/imnotsharingmyname/pcportastrobot/issues/519) Crash: closed with code 321 after 327 s | performance | vram-and-memory | 0 | 0 |
+| [#518](https://github.com/imnotsharingmyname/pcportastrobot/issues/518) Crash: closed with code 321 after 591 s | performance | vram-and-memory | 0 | 0 |
 | [#517](https://github.com/imnotsharingmyname/pcportastrobot/issues/517) The recompilation doesn't detect my GPU (I think) on Linux | compatibility | linux-and-gpu-selection | 0 | 0 |
-| [#516](https://github.com/imnotsharingmyname/pcportastrobot/issues/516) Crash: closed with code 321 after 14 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
+| [#516](https://github.com/imnotsharingmyname/pcportastrobot/issues/516) Crash: closed with code 321 after 14 s | bug | pipeline-creation-failure | 0 | 0 |
 | [#515](https://github.com/imnotsharingmyname/pcportastrobot/issues/515) All The Seas in Game Are Flickering | bug | rendering-and-upscalers | 0 | 0 |
 | [#512](https://github.com/imnotsharingmyname/pcportastrobot/issues/512) graphical glitches on .36 | bug | rendering-and-upscalers | 0 | 0 |
 | [#511](https://github.com/imnotsharingmyname/pcportastrobot/issues/511) Unable to Complete the Cleaning Minigame (progress blocked) | bug | trigger-or-level-interaction | 0 | 0 |
@@ -54,23 +54,23 @@ Grouping identifies investigation candidates, not confirmed shared causes. No re
 | [#417](https://github.com/imnotsharingmyname/pcportastrobot/issues/417) someone help me im 1080 gtx | compatibility | unsupported-gpu | 2 | 0 |
 | [#416](https://github.com/imnotsharingmyname/pcportastrobot/issues/416) Feature Request: Compute fallback for mesh shaders to support older GPUs (GTX 10 series, RX 5000, Intel UHD) | compatibility | unsupported-gpu | 1 | 0 |
 | [#414](https://github.com/imnotsharingmyname/pcportastrobot/issues/414) Vsync support | bug | presentation | 3 | 0 |
-| [#413](https://github.com/imnotsharingmyname/pcportastrobot/issues/413) Crash: closed with code 321 after 1411 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
-| [#412](https://github.com/imnotsharingmyname/pcportastrobot/issues/412) Crash: closed with code 321 after 555 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
-| [#411](https://github.com/imnotsharingmyname/pcportastrobot/issues/411) Crash: closed with code 321 after 3670 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
+| [#413](https://github.com/imnotsharingmyname/pcportastrobot/issues/413) Crash: closed with code 321 after 1411 s | performance | vram-and-memory | 0 | 0 |
+| [#412](https://github.com/imnotsharingmyname/pcportastrobot/issues/412) Crash: closed with code 321 after 555 s | bug | device-lost | 0 | 0 |
+| [#411](https://github.com/imnotsharingmyname/pcportastrobot/issues/411) Crash: closed with code 321 after 3670 s | performance | vram-and-memory | 0 | 0 |
 | [#410](https://github.com/imnotsharingmyname/pcportastrobot/issues/410) Extremely bad performance/stuttering on Good PC - RTX 4070 Ti Super 16GB / Ryzen 9800X3D / 64 GB DDR5 6000 MHz | performance | shader-preparation-and-stutter | 2 | 2 |
 | [#409](https://github.com/imnotsharingmyname/pcportastrobot/issues/409) Crash: closed with code 321 | bug | crash-needs-symbolized-reproduction | 0 | 2 |
-| [#408](https://github.com/imnotsharingmyname/pcportastrobot/issues/408) Thanks | bug | feedback | 2 | 0 |
+| [#408](https://github.com/imnotsharingmyname/pcportastrobot/issues/408) Thanks | bug | trigger-or-level-interaction | 2 | 0 |
 | [#405](https://github.com/imnotsharingmyname/pcportastrobot/issues/405) Game won't start on my AMD GPU | compatibility | unsupported-gpu | 0 | 0 |
 | [#404](https://github.com/imnotsharingmyname/pcportastrobot/issues/404) Crash: closed with code -1073740791: il s'est arrêté après une erreur grave after 10 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
-| [#403](https://github.com/imnotsharingmyname/pcportastrobot/issues/403) Crash: closed with code 321 after 935 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
+| [#403](https://github.com/imnotsharingmyname/pcportastrobot/issues/403) Crash: closed with code 321 after 935 s | bug | device-lost | 0 | 0 |
 | [#401](https://github.com/imnotsharingmyname/pcportastrobot/issues/401) The performa. I need 540p resolution and fsr 4 I had is shit | feature/enhancement | additional-features | 1 | 0 |
 | [#400](https://github.com/imnotsharingmyname/pcportastrobot/issues/400) Error game crash | bug | crash-needs-symbolized-reproduction | 0 | 2 |
-| [#397](https://github.com/imnotsharingmyname/pcportastrobot/issues/397) Error 321 on two separate devices | bug | crash-needs-symbolized-reproduction | 0 | 0 |
+| [#397](https://github.com/imnotsharingmyname/pcportastrobot/issues/397) Error 321 on two separate devices | compatibility | unsupported-gpu | 0 | 0 |
 | [#396](https://github.com/imnotsharingmyname/pcportastrobot/issues/396) Crash: closed with code -1073740791: parou sozinho depois de um erro grave after 3 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
 | [#394](https://github.com/imnotsharingmyname/pcportastrobot/issues/394) Loco Roco level issue, can't finish it, got freezes and crashes. | bug | physics-and-transitions | 2 | 0 |
 | [#393](https://github.com/imnotsharingmyname/pcportastrobot/issues/393) No AMD FSR options | compatibility | linux-and-gpu-selection | 7 | 0 |
 | [#392](https://github.com/imnotsharingmyname/pcportastrobot/issues/392) nao consigo abrir na mnha1070ti com 32g i77770k | compatibility | unsupported-gpu | 1 | 0 |
-| [#391](https://github.com/imnotsharingmyname/pcportastrobot/issues/391) Crash: closed with code 321 after 0 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
+| [#391](https://github.com/imnotsharingmyname/pcportastrobot/issues/391) Crash: closed with code 321 after 0 s | performance | vram-and-memory | 0 | 0 |
 | [#389](https://github.com/imnotsharingmyname/pcportastrobot/issues/389) BUG Can't progress in World 4, Level 1 | bug | physics-and-transitions | 8 | 0 |
 | [#388](https://github.com/imnotsharingmyname/pcportastrobot/issues/388) Crashing shortly after the start. 1073741819 | bug | crash-needs-symbolized-reproduction | 0 | 0 |
 | [#385](https://github.com/imnotsharingmyname/pcportastrobot/issues/385) Crash: closed with code -1073740791: parou sozinho depois de um erro grave after 142 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
@@ -88,7 +88,7 @@ Grouping identifies investigation candidates, not confirmed shared causes. No re
 | [#346](https://github.com/imnotsharingmyname/pcportastrobot/issues/346) Astrobot level softlock | bug | physics-and-transitions | 0 | 0 |
 | [#345](https://github.com/imnotsharingmyname/pcportastrobot/issues/345) DualSense: no vibration at all on wired USB (motion works), while #240 reports USB vibration working | bug | controller-and-input | 1 | 0 |
 | [#344](https://github.com/imnotsharingmyname/pcportastrobot/issues/344) Error in first stage world 4 (Hieroglitch Pyramid) | bug | physics-and-transitions | 1 | 0 |
-| [#342](https://github.com/imnotsharingmyname/pcportastrobot/issues/342) Crash: closed with code 321 after 66 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
+| [#342](https://github.com/imnotsharingmyname/pcportastrobot/issues/342) Crash: closed with code 321 after 66 s | performance | vram-and-memory | 0 | 0 |
 | [#340](https://github.com/imnotsharingmyname/pcportastrobot/issues/340) [v1.2.30] Severe FPS drops & 5.75–6.45 GB VRAM spikes in dense foliage (RTX 3060 6GB Laptop) | performance | vram-and-memory | 0 | 0 |
 | [#337](https://github.com/imnotsharingmyname/pcportastrobot/issues/337) Game seems to run worse from a zar archive | performance | performance-investigation | 1 | 0 |
 | [#336](https://github.com/imnotsharingmyname/pcportastrobot/issues/336) graphics driver crash - Creamy Canyon | performance | vram-and-memory | 0 | 2 |
@@ -101,7 +101,7 @@ Grouping identifies investigation candidates, not confirmed shared causes. No re
 | [#292](https://github.com/imnotsharingmyname/pcportastrobot/issues/292) Crash / Infinite Loop on worldmap with CB(0)[parent:7] spam (v1.2.23, RX 7900 XT) | bug | crash-needs-symbolized-reproduction | 0 | 4 |
 | [#291](https://github.com/imnotsharingmyname/pcportastrobot/issues/291) I can’t enter the Sky Garden map | compatibility | compatibility-or-setup | 0 | 0 |
 | [#290](https://github.com/imnotsharingmyname/pcportastrobot/issues/290) HDR support? | feature/enhancement | additional-features | 3 | 0 |
-| [#286](https://github.com/imnotsharingmyname/pcportastrobot/issues/286) Crash: closed with code 321 after 12 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
+| [#286](https://github.com/imnotsharingmyname/pcportastrobot/issues/286) Crash: closed with code 321 after 12 s | bug | pipeline-creation-failure | 0 | 0 |
 | [#281](https://github.com/imnotsharingmyname/pcportastrobot/issues/281) DLSS causing effect flickering | bug | rendering-and-upscalers | 0 | 0 |
 | [#273](https://github.com/imnotsharingmyname/pcportastrobot/issues/273) Deterministic 321 on pistol pickup in the hero_drake level - 1.2.25, save attached (follow-up to closed #207) | bug | crash-needs-symbolized-reproduction | 0 | 0 |
 | [#271](https://github.com/imnotsharingmyname/pcportastrobot/issues/271) Crash: closed with code -1073741819: leu ou gravou memória que não devia (violação de acesso) after 373 s | bug | crash-needs-symbolized-reproduction | 0 | 0 |
