@@ -71,8 +71,8 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S Tools/AnyPS5 -B Build/anyps5-hybrid -DBUILD_TESTING=ON
-          cmake --build Build/anyps5-hybrid --parallel 2 --target guest_pthread_cond_contention_tests guest_cond_timedwait_tests guest_pthread_condattr_tests guest_pthread_cond_setname_tests guest_cond_recursive_mutex_tests guest_cond_unowned_mutex_tests audio_out2_pad_mix_tests
-          ctest --test-dir Build/anyps5-hybrid --output-on-failure --timeout 30 -R '^(guest_pthread_cond_contention(_coarse)?|guest_cond_timedwait|guest_pthread_condattr|guest_pthread_cond_setname|guest_cond_recursive_mutex|guest_cond_unowned_mutex|audio_out2_pad_mix)$'
+          cmake --build Build/anyps5-hybrid --parallel 2 --target guest_pthread_cond_contention_tests guest_cond_timedwait_tests guest_pthread_condattr_tests guest_pthread_cond_setname_tests guest_cond_recursive_mutex_tests guest_cond_unowned_mutex_tests audio_out2_pad_mix_tests guest_system_font_tests guest_font_writing_line_tests guest_font_tests
+          ctest --test-dir Build/anyps5-hybrid --output-on-failure --timeout 30 -R '^(guest_pthread_cond_contention(_coarse)?|guest_cond_timedwait|guest_pthread_condattr|guest_pthread_cond_setname|guest_cond_recursive_mutex|guest_cond_unowned_mutex|audio_out2_pad_mix|guest_system_font|guest_font_writing_line|guest_font)$'
 
       - name: Upload AnyPS5 outputs
         uses: actions/upload-artifact@v4
@@ -142,8 +142,8 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S Tools/KytyPS5-jetsku -B Build/kyty-clang -DBUILD_TESTING=ON
-          cmake --build Build/kyty-clang --parallel 2 --target controller_settings_tests swapchain_acquire_tests frame_gen_policy_tests upscaler_camera_tests low_latency_policy_tests upscaler_stats_tests
-          ctest --test-dir Build/kyty-clang --output-on-failure --timeout 30 -R '^(controller_settings|swapchain_acquire|frame_gen_policy|upscaler_camera|low_latency_policy|upscaler_stats)$'
+          cmake --build Build/kyty-clang --parallel 2 --target controller_settings_tests swapchain_acquire_tests frame_gen_policy_tests upscaler_camera_tests low_latency_policy_tests upscaler_stats_tests vram_budget_tests host_input_tests
+          ctest --test-dir Build/kyty-clang --output-on-failure --timeout 30 -R '^(controller_settings|controller_auto_switch|controller_prefer_family|host_input|vram_budget|swapchain_acquire|frame_gen_policy|upscaler_camera|low_latency_policy|upscaler_stats)$'
 
       - name: Upload kyty_gpu.so
         uses: actions/upload-artifact@v4
