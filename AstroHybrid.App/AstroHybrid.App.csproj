@@ -140,6 +140,7 @@
     <Compile Include="Views\ShaderPrepWindow.cs" />
     <Compile Include="Services\LauncherService.cs" />
     <Compile Include="Services\UpdateService.cs" />
+    <Compile Include="Services\GitHubReleaseFeed.cs" />
     <Compile Include="Services\SelfUnwrapper.cs" />
     <Compile Include="Services\GameSetup.cs" />
     <Compile Include="Services\RumbleSetting.cs" />

@@ -62,6 +62,7 @@
     <Compile Include="AsyncStagingTests.cs" />
     <Compile Include="UpscalerRecommendationTests.cs" />
     <Compile Include="SettingsPersistenceTests.cs" />
+    <Compile Include="UpdateFeedTests.cs" />
     <Compile Include="WindowSizeTests.cs" />
     <Compile Include="Batch2MaintenanceTests.cs" />
     <Compile Include="ControlCentreSettingsTests.cs" />

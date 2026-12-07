@@ -76,7 +76,8 @@ public sealed class UpdateService
         }
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var releases = await Http.GetFromJsonAsync<List<Release>>(ReleasesApi, cts.Token);
+        var json = await AstroHybrid.App.Services.GitHubReleaseFeed.FetchAsync(Http, "imnotsharingmyname/pcportastrobot", true, cts.Token);
+        var releases = JsonSerializer.Deserialize<List<Release>>(json);
         if (releases is null)
         {
             return null;

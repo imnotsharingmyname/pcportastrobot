@@ -25,6 +25,7 @@
     <Compile Include="..\AstroHybrid.App\Models\WindowSizeOptions.cs" Link="Services\WindowSizeOptions.cs" />
     <Compile Include="..\AstroHybrid.App\Models\CheatCatalog.cs" Link="Models\CheatCatalog.cs" />
     <Compile Include="..\AstroHybrid.App\Services\RenderResolutionPatcher.cs" Link="Services\RenderResolutionPatcher.cs" />
+    <Compile Include="..\AstroHybrid.App\Services\GitHubReleaseFeed.cs" Link="Services\GitHubReleaseFeed.cs" />
   </ItemGroup>
 
   <!-- Shared controller-prompt patcher and its generated BC7 block data. -->

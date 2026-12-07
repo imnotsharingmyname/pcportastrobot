@@ -113,6 +113,7 @@ namespace AstroHybrid.App.Services
                             DownloadUrl = asset.BrowserDownloadUrl,
                             FileName = asset.Name,
                             FileSize = asset.Size,
+                            Sha256 = GitHubReleaseFeed.Digest(asset.Digest),
                             IsPrerelease = release.Prerelease
                         };
 
@@ -167,7 +168,7 @@ namespace AstroHybrid.App.Services
 
         private async Task<List<GitHubRelease>> FetchReleasesAsync()
         {
-            var json = await _httpClient.GetStringAsync(GitHubApiUrl);
+            var json = await GitHubReleaseFeed.FetchAsync(_httpClient, "imnotsharingmyname/pcportastrobot", false);
             var releases = JsonSerializer.Deserialize<List<GitHubRelease>>(json, new JsonSerializerOptions
             {
                 PropertyNameCaseInsensitive = true
