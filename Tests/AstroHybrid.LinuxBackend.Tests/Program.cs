@@ -32,7 +32,7 @@ try
     Directory.CreateDirectory(Path.Combine(backend.HybridDirectory, "libs"));
     foreach (var name in new[] { "AstroBot", "libs/kyty_gpu.so", "libs/libAstroHybridHost.prx" })
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");
-    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3 };
+    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3, ControlCentreButton = "touchpad" };
     backend.StartGame(settings);
     if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
         throw new Exception("An unsupported game executable should report the fixed resolution mismatch");
@@ -59,6 +59,8 @@ if sys.argv[1] == "run":
     assert sys.argv[sys.argv.index("KYTY_GPU_WINDOW_WIDTH")+1] == "1280"
     assert sys.argv[sys.argv.index("KYTY_GPU_WINDOW_HEIGHT")+1] == "720"
     assert sys.argv[sys.argv.index("APS5_PAD_TRIGGER_STATE")+1] == "1"
+    assert sys.argv[sys.argv.index("ASTROHYBRID_PAD_MOTION")+1] == "1"
+    assert sys.argv[sys.argv.index("ASTROHYBRID_CONTROL_CENTRE_BUTTON")+1] == "touchpad"
     print("final stdout", flush=True)
     print("final stderr", file=sys.stderr, flush=True)
     sys.exit(17)

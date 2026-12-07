@@ -581,6 +581,12 @@ namespace AstroHybrid.App.Services
             // NVIDIA options, as AstroBotLauncher.cs: DLSS and frame generation need the CUDA address
             // window and the NVIDIA runtime files next to the game.
             bool dlssFrameGen = settings.FrameGenMode != 0 && DlssFrameGenRuntimeAvailable(_rootDirectory);
+            // The launcher's choice is authoritative even when a parent launcher configured a
+            // different session. Missing "off" values otherwise leave inherited upscalers/FG active.
+            env["ASTROHYBRID_DLSSG"] = dlssFrameGen ? "1" : "0";
+            env["ASTROHYBRID_DLSS"] = settings.Upscale == 1 ? "1" : "0";
+            env["ASTROHYBRID_FSR"] = settings.Upscale == 2 ? "1" : "0";
+            env["ASTROHYBRID_XESS"] = "0";
             if (settings.FrameGenMode != 0)
             {
                 env["ASTROHYBRID_DLSSG"] = dlssFrameGen ? "1" : "0";
@@ -647,6 +653,7 @@ namespace AstroHybrid.App.Services
             }
 
             // NVIDIA Reflex
+            env["ASTROHYBRID_LOW_LATENCY"] = settings.LowLatency ? "1" : "0";
             if (settings.LowLatency)
             {
                 env["ASTROHYBRID_LOW_LATENCY"] = "1";
@@ -727,8 +734,11 @@ namespace AstroHybrid.App.Services
             // wait for refreshes of high-refresh monitors (60/40 fps swings at 144 Hz, CPU and GPU idle); the
             // renderer falls back to FIFO when a driver offers no mailbox mode. It also applies with DLSS Frame
             // Generation: the generated frames go through the same swapchain (#15).
-            if (settings.VSync) env["KYTY_GPU_PRESENT_MODE"] = settings.StrictVSync ? "Fifo" : "Mailbox";
+            env["KYTY_GPU_PRESENT_MODE"] = settings.VSync ? (settings.StrictVSync ? "Fifo" : "Mailbox") : "Immediate";
             env["ASTROHYBRID_CONTROL_CENTRE_KEY"] = string.IsNullOrWhiteSpace(settings.ControlCentreKey) ? "F9" : settings.ControlCentreKey.Trim();
+            var centreButtons = new[] { "guide", "touchpad", "back", "start" };
+            var centreButton = (settings.ControlCentreButton ?? "guide").Trim().ToLowerInvariant();
+            env["ASTROHYBRID_CONTROL_CENTRE_BUTTON"] = Array.IndexOf(centreButtons, centreButton) >= 0 ? centreButton : "guide";
 
             // Advanced page: the variables Run-AstroHybrid.bat reads (it keeps its defaults when unset).
             if (settings.HangWatchdog) env["ASTROHYBRID_HANG_WATCHDOG"] = "1";

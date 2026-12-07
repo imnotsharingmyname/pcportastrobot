@@ -30,11 +30,12 @@ public sealed class AppSettings
     public bool VSync { get; set; }
     public bool StrictVSync { get; set; }
     public string ControlCentreKey { get; set; } = "F9";
+    public string ControlCentreButton { get; set; } = "guide";
     public bool Ultrawide { get; set; }
     public int GpuIndex { get; set; } = -1;
     public bool GameSpeed { get; set; } = true;
     public int GameSpeedPercent { get; set; } = 100;
-    public bool PadMotion { get; set; }
+    public bool PadMotion { get; set; } = true;
     /// <summary>"", "fsr3" or "fsr4".</summary>
     public string Fsr { get; set; } = "";
     public bool DirectAudio { get; set; } = true;
@@ -361,18 +362,16 @@ public sealed class Backend
         arguments.Add("--env");
         arguments.Add("ASTROHYBRID_CONTROL_CENTRE_KEY");
         arguments.Add(string.IsNullOrWhiteSpace(settings.ControlCentreKey) ? "F9" : settings.ControlCentreKey.Trim());
-        if (settings.FpsLimit > 0)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_FPS_LIMIT");
-            arguments.Add(settings.FpsLimit.ToString());
-        }
-        if (settings.VSync)
-        {
-            arguments.Add("--env");
-            arguments.Add("KYTY_GPU_PRESENT_MODE");
-            arguments.Add(settings.StrictVSync ? "Fifo" : "Mailbox");
-        }
+        var centreButtons = new[] { "guide", "touchpad", "back", "start" };
+        var centreButton = (settings.ControlCentreButton ?? "guide").Trim().ToLowerInvariant();
+        arguments.Add("--env");arguments.Add("ASTROHYBRID_CONTROL_CENTRE_BUTTON");
+        arguments.Add(Array.IndexOf(centreButtons,centreButton)>=0?centreButton:"guide");
+        arguments.Add("--env");
+        arguments.Add("ASTROHYBRID_FPS_LIMIT");
+        arguments.Add(settings.FpsLimit > 0 ? settings.FpsLimit.ToString() : "unlimited");
+        arguments.Add("--env");
+        arguments.Add("KYTY_GPU_PRESENT_MODE");
+        arguments.Add(settings.VSync ? (settings.StrictVSync ? "Fifo" : "Mailbox") : "Immediate");
         if (settings.GameSpeed)
         {
             arguments.Add("--env");
@@ -391,12 +390,8 @@ public sealed class Backend
             arguments.Add("ASTROHYBRID_FSR");
             arguments.Add(fsr);
         }
-        if (settings.PadMotion)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_PAD_MOTION");
-            arguments.Add("1");
-        }
+        else {arguments.Add("--env");arguments.Add("ASTROHYBRID_FSR");arguments.Add("0");}
+        arguments.Add("--env");arguments.Add("ASTROHYBRID_PAD_MOTION");arguments.Add(settings.PadMotion ? "1" : "0");
         if (!string.IsNullOrWhiteSpace(settings.OverlayMode))
         {
             arguments.Add("--env");
@@ -455,12 +450,7 @@ public sealed class Backend
             arguments.Add("KYTY_DRAW_PREP");
             arguments.Add("off");
         }
-        if (settings.LowLatency)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_LOW_LATENCY");
-            arguments.Add("1");
-        }
+        arguments.Add("--env");arguments.Add("ASTROHYBRID_LOW_LATENCY");arguments.Add(settings.LowLatency ? "1" : "0");
         if (!string.IsNullOrWhiteSpace(settings.ControllerPref) && settings.ControllerPref != "auto")
         {
             arguments.Add("--env");

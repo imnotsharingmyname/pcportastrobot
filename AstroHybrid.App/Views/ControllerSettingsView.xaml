@@ -27,6 +27,13 @@
                     </StackPanel>
                     <TextBlock Text="The controller Home / PS / Xbox button also opens the centre. Shortcut changes apply on next launch."
                                Style="{StaticResource MutedTextStyle}" TextWrapping="Wrap"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,4">
+                        <TextBlock Text="Additional pad button" Width="150" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center"/>
+                        <ComboBox ItemsSource="{Binding CentreButtonOptions}" SelectedIndex="{Binding CentreButtonIndex}"
+                                  Style="{StaticResource ModernComboBoxStyle}" Width="240"/>
+                    </StackPanel>
+                    <TextBlock Text="Home stays available. An additional button replaces that button's game action."
+                               Style="{StaticResource MutedTextStyle}" TextWrapping="Wrap"/>
 
                     <Grid Margin="0,10,0,0">
                         <Grid.ColumnDefinitions>

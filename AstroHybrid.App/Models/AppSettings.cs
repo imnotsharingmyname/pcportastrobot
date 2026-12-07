@@ -209,6 +209,8 @@ namespace AstroHybrid.App.Models
 
         [JsonPropertyName("controlCentreKey")]
         public string ControlCentreKey { get; set; } = "F9";
+        [JsonPropertyName("controlCentreButton")]
+        public string ControlCentreButton { get; set; } = "guide";
 
         // Graphics card the launcher describes and hands to the game: index into the detected
         // adapters, -1 = automatic (the best card, discrete over integrated) - issue #24.
