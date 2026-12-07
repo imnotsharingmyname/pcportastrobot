@@ -5,7 +5,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File Tests\test_trophies.ps1 [-Strict]
 # -Strict turns a native check that cannot run (compiler missing) into a failure.
 [CmdletBinding()]
-param([switch]$Strict)
+param([switch]$Strict, [string]$AnyPS5Source = "", [string]$AnyPS5Build = "", [string]$KytySource = "")
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $skipped = New-Object 'System.Collections.Generic.List[string]'
@@ -85,6 +85,10 @@ try {
     }
     Set-Content (Join-Path $bin 'TrophyTests.exe.config') "<configuration><runtime><assemblyBinding xmlns=`"urn:schemas-microsoft-com:asm.v1`">$($redirects -join '')</assemblyBinding></runtime></configuration>"
     $refs = Get-ChildItem $bin -Filter *.dll | ForEach-Object { "/r:$($_.FullName)" }
+    $facade = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\Facades\netstandard.dll'
+    if (-not (Test-Path -LiteralPath $facade)) { $facade = Join-Path $nuget 'microsoft.netframework.referenceassemblies.net48\1.0.3\build\.NETFramework\v4.8\Facades\netstandard.dll' }
+    if (-not (Test-Path -LiteralPath $facade)) { throw '.NET Framework 4.8 netstandard facade is missing' }
+    $refs += "/r:$facade"
     $sources = @(
         'AstroHybrid.App\Services\Trophies\TrophyPackage.cs',
         'AstroHybrid.App\Services\Trophies\TrophyProgress.cs',
@@ -106,9 +110,9 @@ try {
 
     # --- Kyty notification model, extracted from the patch
     $kytyPatch = (Get-ChildItem (Join-Path $root 'Source\kyty-hybrid') -Filter '0*-feat-hybrid-trophy-notifications-*.patch' | Select-Object -First 1).FullName
-    $vcvars = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio' -Recurse -Filter vcvars64.bat -ErrorAction SilentlyContinue | Select-Object -First 1
-    $clang = if ($vcvars) { Join-Path (Split-Path (Split-Path (Split-Path $vcvars.FullName))) 'Tools\Llvm\x64\bin\clang-cl.exe' }
-    if ($clang -and (Test-Path -LiteralPath $clang)) {
+    $vcvars = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio', 'C:\Program Files (x86)\Microsoft Visual Studio' -Recurse -Filter vcvars64.bat -ErrorAction SilentlyContinue | Select-Object -First 1
+    $clang = Find-Tool @('clang-cl.exe', $(if ($vcvars) { Join-Path (Split-Path (Split-Path (Split-Path $vcvars.FullName))) 'Tools\Llvm\x64\bin\clang-cl.exe' }))
+    if ($vcvars -and $clang -and (Test-Path -LiteralPath $clang)) {
         $kyty = Join-Path $temp 'kyty'
         [void](Write-Extracted $kytyPatch 'src/hybrid/trophies/astroTrophyNotice.h' $kyty)
         $test = Write-Extracted $kytyPatch 'tests/AstroTrophyNoticeTests.cpp' $kyty
@@ -117,7 +121,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'AstroTrophyNoticeTests does not compile' }
         & $exe
         if ($LASTEXITCODE -ne 0) { throw 'AstroTrophyNoticeTests failed' }
-        $managed = Join-Path $root 'work\kyty\src'
+        $managed = if ($KytySource) { $KytySource } else { Join-Path $root 'work\kyty\src' }
         if (Test-Path -LiteralPath (Join-Path $managed 'src\hybrid\trophies\astroTrophyNotice.h')) {
             $exe = Join-Path $bin 'astro_trophy_notice_abi_tests.exe'
             cmd /c "`"$($vcvars.FullName)`" >nul 2>nul && `"$clang`" /nologo /std:c++20 /EHsc /O2 /W4 /WX `"/I$managed\src`" `"$test`" `"/Fo$bin\astro_notice_abi.obj`" `"/Fe$exe`""
@@ -143,14 +147,15 @@ try {
     } else { $skipped.Add('TrophyRelay test: g++ not found') }
 
     # Direct unlocks with statistics this port does not support, against the built AnyPS5 libraries.
-    $build = Join-Path $root 'Build\anyps5'
+    $build = if ($AnyPS5Build) { $AnyPS5Build } else { Join-Path $root 'Build\anyps5' }
+    $anySource = if ($AnyPS5Source) { $AnyPS5Source } else { Join-Path $root 'Tools\AnyPS5' }
     $implib = Join-Path $build 'core\libs\libs\implib'
     $exitShim = Join-Path $build 'CMakeFiles\anyps5_windows_test_exit.dir\cmake\WindowsTestExit.cpp.obj'
-    $headers = Join-Path $root 'Tools\AnyPS5\core\libs\prx\libSceNpTrophy2\include\Api.hpp'
+    $headers = Join-Path $anySource 'core\libs\prx\libSceNpTrophy2\include\Api.hpp'
     if ($gcc -and (Test-Path -LiteralPath (Join-Path $implib 'liblibSceNpUniversalDataSystem.dll.a')) -and (Test-Path -LiteralPath $exitShim) -and (Test-Path -LiteralPath $headers)) {
         $test = Write-Extracted $hostPatch 'core/libs/tests/GuestNpTrophyUnsupportedStats.cpp' $anyps5
         $exe = Join-Path $bin 'unsupported_stats_tests.exe'
-        & $gcc -DAPS5_ENABLE_TIMING_LOG=0 "-I$(Join-Path $root 'Tools\AnyPS5\core\libs')" -O1 -Wall -Wextra -Werror -std=gnu++20 -fno-asynchronous-unwind-tables '-Wl,--wrap=main' $exitShim $test -o $exe `
+        & $gcc -DAPS5_ENABLE_TIMING_LOG=0 "-I$(Join-Path $anySource 'core\libs')" -O1 -Wall -Wextra -Werror -std=gnu++20 -fno-asynchronous-unwind-tables '-Wl,--wrap=main' $exitShim $test -o $exe `
             (Join-Path $implib 'liblibSceNpUniversalDataSystem.dll.a') (Join-Path $implib 'liblibSceNpTrophy2.dll.a') (Join-Path $implib 'liblibc.dll.a') -lkernel32 -ladvapi32
         if ($LASTEXITCODE -ne 0) { throw 'the unsupported statistics test does not compile' }
         & (Join-Path (Split-Path $gcc) 'objcopy.exe') --rename-section .eh_frame=.ehfram --rename-section .eh_fram=.ehfram $exe

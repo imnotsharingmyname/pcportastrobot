@@ -126,7 +126,7 @@ if (Test-Path (Join-Path $src 'libxess.dll')) {
     Copy-Item (Join-Path $src 'xess.license.txt') $run
     Copy-Item (Join-Path $src 'xess.license.txt') (Join-Path $stage 'licenses')
 } else {
-    Write-Warning 'Build\RunHybrid\libxess.dll missing: the download will have no XeSS runtime'
+    throw 'Build\RunHybrid\libxess.dll missing: run Tools\release\get_xess.ps1 before packaging'
 }
 
 # System fonts: the game lays out its menu and prompt text in the console's system fonts. The Noto

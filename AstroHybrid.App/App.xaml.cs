@@ -22,6 +22,13 @@ namespace AstroHybrid.App
         {
             base.OnStartup(e);
 
+            if (e.Args.Length == 1 && e.Args[0] == "--probe-legacy-controllers")
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                Shutdown(ControllerDetector.RunLegacyProbe());
+                return;
+            }
+
             // Optional software rendering fallback (#110, #137) for GPUs/overlays that crash WPF D3D9 on cold boot.
             if (Environment.GetEnvironmentVariable("ASTROHYBRID_SOFTWARE_RENDER") == "1" ||
                 e.Args.Any(a => string.Equals(a, "--software-render", StringComparison.OrdinalIgnoreCase)))

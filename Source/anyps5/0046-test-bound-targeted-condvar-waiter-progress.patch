@@ -1,18 +1,18 @@
-From f5060f678a955323b205ea06474d7577580b58f9 Mon Sep 17 00:00:00 2001
+From 794b812903badbf79f7c0721f0f8edd7d4335eae Mon Sep 17 00:00:00 2001
 From: Codex <codex@example.com>
 Date: Mon, 7 Dec 2026 06:24:50 +0000
 Subject: [PATCH] test(libkernel): target both queued condvar waiters with
  bounded progress
 
 ---
- .../libs/tests/GuestPthreadCondContention.cpp | 65 ++++++++-----------
- 1 file changed, 28 insertions(+), 37 deletions(-)
+ .../libs/tests/GuestPthreadCondContention.cpp | 64 ++++++++-----------
+ 1 file changed, 27 insertions(+), 37 deletions(-)
 
 diff --git a/core/libs/tests/GuestPthreadCondContention.cpp b/core/libs/tests/GuestPthreadCondContention.cpp
-index 730f194368..3340c9a793 100644
+index 730f194368..97da6b21ee 100644
 --- a/core/libs/tests/GuestPthreadCondContention.cpp
 +++ b/core/libs/tests/GuestPthreadCondContention.cpp
-@@ -32,48 +32,39 @@ void TestSignaltoIntrusiveWaiters() {
+@@ -32,48 +32,38 @@ void TestSignaltoIntrusiveWaiters() {
      Require(scePthreadCondSignalto(&cond, mainThread) == SCE_KERNEL_ERROR_EPERM,
              "signalto must return EPERM when thread is not waiting");
  
@@ -72,7 +72,6 @@ index 730f194368..3340c9a793 100644
 +    std::thread t1(waitFn, std::ref(waiter1), std::ref(ready1));
 +    std::thread t2(waitFn, std::ref(waiter2), std::ref(ready2));
 +    waitFor(entered, 2);
-+    // Acquiring the guest mutex after 'entered' proves both waiters released it in CondWait.
 +    Require(scePthreadMutexLock(&mutex) == 0, "main lock");
 +    ready1 = true;
 +    Require(scePthreadCondSignalto(&cond, waiter1.load()) == 0, "target first waiter");

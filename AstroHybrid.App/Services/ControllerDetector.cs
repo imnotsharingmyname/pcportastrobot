@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
 using System.Management;
 using System.Runtime.InteropServices;
 using AstroHybrid.App.Models;
@@ -34,7 +37,14 @@ namespace AstroHybrid.App.Services
 
             try
             {
-                DetectWinMmControllers(controllers);
+                var probe = new ProcessStartInfo(typeof(ControllerDetector).Assembly.Location,
+                    "--probe-legacy-controllers");
+                foreach (var controller in ReadLegacyProbe(probe, 5000))
+                {
+                    if (!controllers.Any(c => !string.IsNullOrEmpty(c.Type) && c.Type == controller.Type ||
+                        string.Equals(c.Name, controller.Name, StringComparison.OrdinalIgnoreCase)))
+                        controllers.Add(controller);
+                }
             }
             catch (Exception ex)
             {
@@ -133,6 +143,55 @@ namespace AstroHybrid.App.Services
 
             return controller;
         }
+
+        internal static List<ControllerInfo> ReadLegacyProbe(ProcessStartInfo start, int timeoutMs)
+        {
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            start.WindowStyle = ProcessWindowStyle.Hidden;
+            start.RedirectStandardOutput = true;
+            start.RedirectStandardError = true;
+            try
+            {
+                using var process = Process.Start(start);
+                if (process == null) return new List<ControllerInfo>();
+                var output = process.StandardOutput.ReadToEndAsync();
+                var errors = process.StandardError.ReadToEndAsync();
+                if (!process.WaitForExit(timeoutMs))
+                {
+                    try { process.Kill(); process.WaitForExit(1000); } catch (InvalidOperationException) { }
+                    return new List<ControllerInfo>();
+                }
+                if (process.ExitCode != 0 || !output.Wait(1000) || !errors.Wait(1000) ||
+                    output.Result.Length > 65536) return new List<ControllerInfo>();
+                return (JsonSerializer.Deserialize<List<ControllerInfo>>(output.Result) ?? new List<ControllerInfo>())
+                    .Where(c => c != null && c.IsConnected && !string.IsNullOrWhiteSpace(c.Name)).Take(16).ToList();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("Legacy controller probe failed: " + ex.Message);
+                return new List<ControllerInfo>();
+            }
+        }
+
+        internal static int RunLegacyProbe()
+        {
+            // A broken legacy joystick driver may raise a native access violation (#514).
+            // This mode runs before the launcher's exception/dialog handlers in a disposable child.
+            SetErrorMode(0x0001 | 0x0002 | 0x8000);
+            try
+            {
+                var controllers = new List<ControllerInfo>();
+                DetectWinMmControllers(controllers);
+                using var output = new StreamWriter(Console.OpenStandardOutput());
+                output.Write(JsonSerializer.Serialize(controllers));
+                return 0;
+            }
+            catch (Exception) { return 1; }
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern uint SetErrorMode(uint mode);
 
         private static void DetectWinMmControllers(List<ControllerInfo> controllers)
         {
