@@ -305,6 +305,18 @@ namespace AstroHybrid.App.ViewModels
             ? "Locks presentation to your screen's refresh (no tearing)."
             : "Locks presentation to your screen's refresh (no tearing), generated frames included. Keep the frame generation target at or below your screen's refresh rate; with a G-Sync / FreeSync screen you can also leave VSync off.";
 
+        public bool StrictVSync
+        {
+            get => _mainViewModel.Settings.StrictVSync;
+            set
+            {
+                if (_mainViewModel.Settings.StrictVSync == value) return;
+                _mainViewModel.Settings.StrictVSync = value;
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
+
         // VSync
         public bool VSync
         {

@@ -172,6 +172,8 @@
                                   IsChecked="{Binding VSync}" IsEnabled="{Binding IsVSyncAvailable}"
                                   Style="{StaticResource ModernCheckBoxStyle}" Margin="0,12,0,0"/>
                         <TextBlock Text="{Binding VSyncNote}" Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                        <CheckBox Content="Strict VSync (FIFO; use if Mailbox still tears)"
+                                  IsChecked="{Binding StrictVSync}" IsEnabled="{Binding VSync}" Margin="0,8,0,0"/>
 
                         <Grid Margin="0,12,0,0" Visibility="{Binding ShowDlssQuality, Converter={StaticResource BooleanToVisibilityConverter}}">
                             <Grid.ColumnDefinitions>

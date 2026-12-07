@@ -139,6 +139,8 @@ public partial class GraphicsView : UserControl, IPageRefresh
         RenderScaleSlider.Value = Math.Clamp(_settings.RenderScalePercent, 50, 100);
         ShowRenderScale();
         VsyncBox.IsChecked = _settings.VSync;
+        StrictVsyncBox.IsChecked = _settings.StrictVSync;
+        StrictVsyncBox.IsEnabled = _settings.VSync;
         LowLatencyBox.IsChecked = _settings.LowLatency;
 
         HardwareText.Text = _backend.HardwareSummary();
@@ -268,6 +270,8 @@ public partial class GraphicsView : UserControl, IPageRefresh
         ShowRenderScale();
         _settings.GpuIndex = GpuBox.SelectedIndex > 0 ? GpuBox.SelectedIndex - 1 : -1;
         _settings.VSync = VsyncBox.IsChecked == true;
+        _settings.StrictVSync = StrictVsyncBox.IsChecked == true;
+        StrictVsyncBox.IsEnabled = _settings.VSync;
         _settings.LowLatency = LowLatencyBox.IsChecked == true && LowLatencyBox.IsEnabled;
         _settings.Lighting = RayTracingBox.SelectedIndex == 1 ? 1 : 0;
         if (updateUpscale)

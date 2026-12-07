@@ -203,6 +203,10 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("vsync")]
         public bool VSync { get; set; } = true;
 
+        // Mailbox is retained for existing installations; FIFO is an explicit strict VSync choice.
+        [JsonPropertyName("strictVsync")]
+        public bool StrictVSync { get; set; } = false;
+
         // Graphics card the launcher describes and hands to the game: index into the detected
         // adapters, -1 = automatic (the best card, discrete over integrated) - issue #24.
         [JsonPropertyName("gpu")]

@@ -1,0 +1,46 @@
+#include "astroControlCentre.h"
+#include <cstdio>
+#include <cstdlib>
+
+using namespace astro::cheats;
+void Require(bool value, const char* text) {
+    if (!value) { std::fprintf(stderr,"Control centre: %s\n",text); std::exit(1); }
+}
+int main() {
+    centre::Model m;
+    m.Open();
+    Require(m.Navigate(menu::Command::Confirm)==centre::Action::Close,"resume did not close");
+    m.Navigate(menu::Command::Left);
+    Require(m.page==centre::Page::Power,"dock wrapping failed");
+    Require(m.Navigate(menu::Command::Confirm)==centre::Action::None,"first press quit without confirmation");
+    Require(m.row==0 && m.panel,"quit did not default to cancel");
+    Require(m.Navigate(menu::Command::Right)==centre::Action::None,"direction confirmed quit");
+    m.Navigate(menu::Command::Down);
+    Require(m.Navigate(menu::Command::Left)==centre::Action::None,"direction confirmed selected quit");
+    Require(m.Navigate(menu::Command::Confirm)==centre::Action::Quit,"explicit quit confirmation failed");
+    Require(m.Navigate(menu::Command::Close)==centre::Action::None && !m.panel,"back did not return to dock");
+    m.Open(); m.Navigate(menu::Command::Right); m.Navigate(menu::Command::Confirm);
+    Require(m.Navigate(menu::Command::Right)==centre::Action::Speaker,"speaker not routed");
+    m.Navigate(menu::Command::Down);
+    Require(m.Navigate(menu::Command::Confirm)==centre::Action::Vibration,"vibration not routed");
+    m.Navigate(menu::Command::Down);
+    Require(m.Navigate(menu::Command::Left)==centre::Action::Triggers,"triggers not routed");
+    m.Navigate(menu::Command::Close); m.Navigate(menu::Command::Right); m.Navigate(menu::Command::Confirm);
+    Require(m.Navigate(menu::Command::Confirm)==centre::Action::Fps,"FPS not routed");
+    m.Navigate(menu::Command::Down);
+    Require(m.Navigate(menu::Command::Right)==centre::Action::Details,"monitoring not routed");
+    m.Navigate(menu::Command::Down);
+    Require(m.Navigate(menu::Command::Right)==centre::Action::FrameLimit,"frame cap not routed");
+    for (const auto size : {std::array<float,2>{1280,720}, {1920,1080}, {2560,1440}, {3840,2160}, {3440,1440}, {5120,1440}, {640,360}}) {
+        const auto l=centre::ComputeLayout(size[0],size[1]);
+        Require(l.left>=0 && l.left+l.width<=size[0],"horizontal layout outside display");
+        Require(l.card_y>=0 && l.card_y+l.card_height+96*l.scale<=size[1],"vertical layout outside display");
+        Require(l.width/6>75*l.scale,"dock labels overlap");
+    }
+    menu::Lifecycle life;
+    life.Open(); life.RequestClose();
+    Require(!life.Step(true,0.0),"held confirmation leaked into game");
+    Require(life.Step(false,0.2) && !life.Captures(),"input not restored on release");
+    life.Open(); Require(life.ForceClose() && !life.Captures(),"focus loss did not restore input");
+    std::puts("Control centre navigation, quit confirmation, input lifecycle and seven display sizes passed");
+}

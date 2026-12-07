@@ -28,6 +28,7 @@ public sealed class AppSettings
     /// <summary>Windowed size (WindowSizeOptions); 0, and a file without it, is Automatic.</summary>
     public int WindowSize { get; set; }
     public bool VSync { get; set; }
+    public bool StrictVSync { get; set; }
     public bool Ultrawide { get; set; }
     public int GpuIndex { get; set; } = -1;
     public bool GameSpeed { get; set; } = true;
@@ -366,7 +367,7 @@ public sealed class Backend
         {
             arguments.Add("--env");
             arguments.Add("KYTY_GPU_PRESENT_MODE");
-            arguments.Add("Mailbox"); // FIFO stalls the game on high-refresh displays; falls back to FIFO when unavailable
+            arguments.Add(settings.StrictVSync ? "Fifo" : "Mailbox");
         }
         if (settings.GameSpeed)
         {

@@ -11,6 +11,8 @@ bool Visible();
 // The panel is on screen or just closing: input still belongs to the menu and the game gets none.
 bool Captures();
 void Toggle();
+// Optional startup diagnostic and controller control-centre entry point.
+void OpenControlCentre();
 // Closes at once, e.g. when the window loses focus.
 void ForceClose(const char* reason);
 // Draws below the performance overlay, whose real bottom edge is `performance_bottom` (0: not drawn).
@@ -21,3 +23,8 @@ bool ProcessEvent(const SDL_Event& event);
 void DrainInput();
 
 } // namespace astro::cheats::menu
+
+namespace astro::cheats::menu {
+// Only the SDL window thread changes fullscreen state.
+bool TakeFullscreenRequest();
+}

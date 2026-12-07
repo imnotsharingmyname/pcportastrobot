@@ -727,7 +727,7 @@ namespace AstroHybrid.App.Services
             // wait for refreshes of high-refresh monitors (60/40 fps swings at 144 Hz, CPU and GPU idle); the
             // renderer falls back to FIFO when a driver offers no mailbox mode. It also applies with DLSS Frame
             // Generation: the generated frames go through the same swapchain (#15).
-            if (settings.VSync) env["KYTY_GPU_PRESENT_MODE"] = "Mailbox";
+            if (settings.VSync) env["KYTY_GPU_PRESENT_MODE"] = settings.StrictVSync ? "Fifo" : "Mailbox";
 
             // Advanced page: the variables Run-AstroHybrid.bat reads (it keeps its defaults when unset).
             if (settings.HangWatchdog) env["ASTROHYBRID_HANG_WATCHDOG"] = "1";

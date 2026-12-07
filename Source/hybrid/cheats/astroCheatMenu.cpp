@@ -1,4 +1,8 @@
 #include "hybrid/cheats/astroCheatMenu.h"
+#include "hybrid/cheats/astroControlCentre.h"
+#include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/hostInput.h"
 
 #include "hybrid/cheats/astro_cheat_menu_logic.h"
 #include "hybrid/cheats/astroCheatRuntime.h"
@@ -39,6 +43,13 @@ HeldInputs g_held;
 std::vector<RawEvent> g_events;
 uint64_t g_generation = 0;
 std::atomic<uint8_t> g_state{static_cast<uint8_t>(MenuState::Closed)};
+
+std::atomic<bool> g_open_centre{false};
+std::atomic<bool> g_fullscreen_request{false};
+bool g_centre = false;
+bool g_return_to_centre = false;
+double g_centre_close_started = 0.0;
+bool g_centre_render_reported = false;
 
 NavInput g_nav;
 MenuList g_list;
@@ -168,10 +179,12 @@ void RequestCloseLocked(const char* reason) {
     PublishState();
 }
 
-void ToggleFromKey() {
+void ToggleFromKey(bool centre = false) {
     std::lock_guard lock(g_mutex);
     if (g_life.state() == MenuState::Closed) {
         g_life.Open();
+        g_open_centre.store(centre, std::memory_order_relaxed);
+        std::printf("AstroHybrid: %s opened\n", centre ? "control centre" : "cheat menu");
         g_held.Clear();
         g_events.clear();
         ++g_generation;
@@ -234,7 +247,31 @@ void Apply(const RawEvent& event, ImGuiIO& io, double now) {
     }
 }
 
+void CentreAction(centre::Action action) {
+    using centre::Action;
+    switch (action) {
+    case Action::Close: {
+        std::lock_guard lock(g_mutex);
+        RequestCloseLocked("control-centre");
+        break;
+    }
+    case Action::Cheats: g_centre = false; g_return_to_centre = true; break;
+    case Action::Speaker: Libs::Controller::CycleSetting(Libs::Controller::Setting::SpeakerVolume); break;
+    case Action::Vibration: Libs::Controller::CycleSetting(Libs::Controller::Setting::VibrationIntensity); break;
+    case Action::Triggers: Libs::Controller::CycleSetting(Libs::Controller::Setting::TriggerEffectIntensity); break;
+    case Action::MouseSensitivity: Libs::Graphics::HostInputCycleMouseSensitivity(); break;
+    case Action::Fps: Libs::Graphics::TogglePerformanceOverlay(); break;
+    case Action::Details: Libs::Graphics::TogglePerformanceOverlayDetails(); break;
+    case Action::FrameLimit: Libs::VideoOut::CycleFrameLimit(); break;
+    case Action::Fullscreen: g_fullscreen_request.store(true, std::memory_order_release); WakeWindowLoop(); break;
+    case Action::Quit: { SDL_Event quit{}; quit.type = SDL_EVENT_QUIT; SDL_PushEvent(&quit); break; }
+    case Action::None: break;
+    }
+}
+
 void Run(Command command, uint32_t supported) {
+    if (g_centre) { CentreAction(centre::Navigate(command)); return; }
+    if (command == Command::Close && g_return_to_centre) { g_centre = true; g_return_to_centre = false; centre::Open(); return; }
     const bool valid_row = g_list.selected >= 0 && g_list.selected < static_cast<int>(kRowCount);
     switch (command) {
     case Command::Up: g_list.Step(-1, supported); break;
@@ -317,6 +354,10 @@ void Toggle() {
     ToggleFromKey();
 }
 
+void OpenControlCentre() {
+    if (!Captures()) ToggleFromKey(true);
+}
+
 void ForceClose(const char* reason) {
     std::lock_guard lock(g_mutex);
     if (!g_life.ForceClose()) return;
@@ -325,7 +366,27 @@ void ForceClose(const char* reason) {
     PublishState();
 }
 
+bool TakeFullscreenRequest() {
+    return g_fullscreen_request.exchange(false, std::memory_order_acq_rel);
+}
+
 bool ProcessEvent(const SDL_Event& event) {
+    // Resolve once. F9 is unused by the existing runtime; F10 remains the direct cheat shortcut.
+    static const SDL_Keycode centre_key = [] {
+        const char* value = std::getenv("ASTROHYBRID_CONTROL_CENTRE_KEY");
+        const auto key = value != nullptr ? SDL_GetKeyFromName(value) : SDLK_F9;
+        return key == SDLK_UNKNOWN ? SDLK_F9 : key;
+    }();
+    if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+        event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) {
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) ToggleFromKey(true);
+        return true;
+    }
+    if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && event.key.key == centre_key) {
+        if (event.type == SDL_EVENT_KEY_DOWN && event.key.repeat == 0) ToggleFromKey(true);
+        return true;
+    }
+
     if (event.type == WakeEventType()) return true;
     if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && event.key.key == SDLK_F10) {
         if (event.type == SDL_EVENT_KEY_DOWN && event.key.repeat == 0) {
@@ -446,6 +507,11 @@ void DrainInput() {
         g_nav.Clear();
         g_stick_x = g_stick_y = 0.0f;
         g_list.Open(supported);
+        g_centre = g_open_centre.load(std::memory_order_relaxed);
+        g_return_to_centre = false;
+        g_centre_close_started = 0.0;
+        g_centre_render_reported = false;
+        if (g_centre) centre::Open();
         io.ClearInputKeys();
         io.ClearInputMouse();
     }
@@ -455,6 +521,10 @@ void DrainInput() {
     if (state == MenuState::Open) {
         for (size_t i = 0; i < count; ++i) Run(commands[i], supported);
         return;
+    }
+    if (g_centre) {
+        if (g_centre_close_started == 0.0) g_centre_close_started = now;
+        if (now - g_centre_close_started < 0.18) return;
     }
     std::lock_guard lock(g_mutex);
     if (g_life.Step(g_held.Any(), now)) {
@@ -466,7 +536,16 @@ void DrainInput() {
 }
 
 void Draw(float performance_bottom) {
-    if (!Visible() || ImGui::GetCurrentContext() == nullptr) return;
+    if (!Captures() || ImGui::GetCurrentContext() == nullptr) return;
+    if (g_centre) {
+        CentreAction(centre::Draw(!Visible()));
+        if (!g_centre_render_reported) {
+            g_centre_render_reported = true;
+            std::printf("AstroHybrid: control centre submitted to the existing Vulkan overlay\n");
+        }
+        return;
+    }
+    if (!Visible()) return;
     ImGuiIO& io = ImGui::GetIO();
     const Layout layout = ComputeLayout(io.DisplaySize.x, io.DisplaySize.y, performance_bottom);
     const uint32_t supported = runtime::SupportedMask();

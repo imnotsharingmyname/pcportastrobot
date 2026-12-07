@@ -142,8 +142,8 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S Tools/KytyPS5-jetsku -B Build/kyty-clang -DBUILD_TESTING=ON
-          cmake --build Build/kyty-clang --parallel 2 --target controller_settings_tests swapchain_acquire_tests frame_gen_policy_tests upscaler_camera_tests low_latency_policy_tests upscaler_stats_tests vram_budget_tests host_input_tests
-          ctest --test-dir Build/kyty-clang --output-on-failure --timeout 30 -R '^(controller_settings|controller_auto_switch|controller_prefer_family|host_input|vram_budget|swapchain_acquire|frame_gen_policy|upscaler_camera|low_latency_policy|upscaler_stats)$'
+          cmake --build Build/kyty-clang --parallel 2 --target controller_settings_tests swapchain_acquire_tests frame_gen_policy_tests upscaler_camera_tests low_latency_policy_tests upscaler_stats_tests vram_budget_tests host_input_tests latency_interval_tests upscaler_paths_tests control_centre_tests control_centre_runtime_tests
+          ctest --test-dir Build/kyty-clang --output-on-failure --timeout 30 -R '^(controller_settings|controller_auto_switch|controller_prefer_family|host_input|vram_budget|swapchain_acquire|frame_gen_policy|upscaler_camera|low_latency_policy|upscaler_stats|latency_interval|upscaler_paths|control_centre|control_centre_runtime)$'
 
       - name: Upload kyty_gpu.so
         uses: actions/upload-artifact@v4
