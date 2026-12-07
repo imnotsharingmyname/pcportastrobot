@@ -29,6 +29,7 @@ public sealed class AppSettings
     public int WindowSize { get; set; }
     public bool VSync { get; set; }
     public bool StrictVSync { get; set; }
+    public string ControlCentreKey { get; set; } = "F9";
     public bool Ultrawide { get; set; }
     public int GpuIndex { get; set; } = -1;
     public bool GameSpeed { get; set; } = true;
@@ -357,6 +358,9 @@ public sealed class Backend
         arguments.Add("--env");
         arguments.Add(WindowSizeOptions.HeightVariable);
         arguments.Add(windowHeight.ToString(CultureInfo.InvariantCulture));
+        arguments.Add("--env");
+        arguments.Add("ASTROHYBRID_CONTROL_CENTRE_KEY");
+        arguments.Add(string.IsNullOrWhiteSpace(settings.ControlCentreKey) ? "F9" : settings.ControlCentreKey.Trim());
         if (settings.FpsLimit > 0)
         {
             arguments.Add("--env");

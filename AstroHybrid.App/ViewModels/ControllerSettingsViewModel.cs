@@ -38,6 +38,19 @@ namespace AstroHybrid.App.ViewModels
 
         public string[] PromptLabels => new[] { ControllerPrompts.PlayStationLabel, ControllerPrompts.XboxLabel };
 
+        public string[] CentreShortcutOptions => new[] { "F9", "Home", "F12", "Insert" };
+        public int CentreShortcutIndex
+        {
+            get => Math.Max(0, Array.IndexOf(CentreShortcutOptions, _mainViewModel.Settings.ControlCentreKey));
+            set
+            {
+                if (value < 0 || value >= CentreShortcutOptions.Length) return;
+                _mainViewModel.Settings.ControlCentreKey = CentreShortcutOptions[value];
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
+
         public int PromptIndex
         {
             get => _mainViewModel.Settings.ControllerPrompts;

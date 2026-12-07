@@ -2,6 +2,7 @@
 #pragma once
 #include "astro_cheat_menu_logic.h"
 struct ImTextureRef;
+struct ImFont;
 
 namespace astro::cheats::centre {
 enum class Page { Resume, Controller, Performance, Cheats, Display, Power, Count };
@@ -74,4 +75,5 @@ Action Navigate(menu::Command command);
 Action Draw(bool closing = false);
 // Supplied by the existing overlay texture owner; never owns or destroys a GPU resource.
 void SetArtwork(const ImTextureRef& texture);
+void SetFont(ImFont* font);
 } // namespace astro::cheats::centre

@@ -1,19 +1,21 @@
-From d7e487ea9b8d7a105958dcb64b4ff3932b924e3f Mon Sep 17 00:00:00 2001
+From f92a23cbc320d2439807e2bb9d9059588ef9892a Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Mon, 7 Dec 2026 15:09:48 +0000
 Subject: [PATCH] feat(overlay): match console activity cards and floating
  control dock
 
 ---
- src/graphics/presentation/systemOverlay.cpp |  12 ++
- src/hybrid/cheats/astroControlCentre.cpp    | 224 ++++++++++++--------
- src/hybrid/cheats/astroControlCentre.h      |  26 ++-
+ src/graphics/presentation/systemOverlay.cpp |  29 ++-
+ src/hybrid/cheats/astroCheatMenu.cpp        |  10 +
+ src/hybrid/cheats/astroCheatMenu.h          |   1 +
+ src/hybrid/cheats/astroControlCentre.cpp    | 230 ++++++++++++--------
+ src/hybrid/cheats/astroControlCentre.h      |  28 ++-
  tests/ControlCentreRuntimeTests.cpp         |   1 +
  tests/ControlCentreTests.cpp                |   6 +
- 5 files changed, 170 insertions(+), 99 deletions(-)
+ 7 files changed, 202 insertions(+), 103 deletions(-)
 
 diff --git a/src/graphics/presentation/systemOverlay.cpp b/src/graphics/presentation/systemOverlay.cpp
-index fe8e5da..7a6c5cb 100644
+index fe8e5da..e57ec47 100644
 --- a/src/graphics/presentation/systemOverlay.cpp
 +++ b/src/graphics/presentation/systemOverlay.cpp
 @@ -11,6 +11,7 @@
@@ -24,55 +26,149 @@ index fe8e5da..7a6c5cb 100644
  #include "hybrid/cheats/astroCheatRuntime.h"
  #include "graphics/presentation/window/hostInput.h"
  #include "hybrid/trophies/astroTrophyNoticeDraw.h"
-@@ -872,6 +873,8 @@ struct SystemOverlay::Impl {
+@@ -872,6 +873,9 @@ struct SystemOverlay::Impl {
  			if (trophy_notification_image) {
  				ImGui::UnregisterUserTexture(trophy_notification_image.get());
  			}
 +			astro::cheats::centre::SetArtwork(ImTextureRef());
++			astro::cheats::centre::SetFont(nullptr);
 +			if (control_centre_image) ImGui::UnregisterUserTexture(control_centre_image.get());
  			for (const auto& texture: retired_trophy_images) {
  				ImGui::UnregisterUserTexture(texture.get());
  			}
-@@ -1695,6 +1698,13 @@ struct SystemOverlay::Impl {
+@@ -904,15 +908,15 @@ struct SystemOverlay::Impl {
+ 		drawing_cursor_image = LoadTouchCursorImage("drawing.png");
+ 	}
+ 
+-	std::unique_ptr<ImTextureData> LoadTouchCursorImage(std::string_view filename) {
++	std::unique_ptr<ImTextureData> LoadTouchCursorImage(std::string_view filename, bool runtime_relative = false) {
+ 		const char* base_path = SDL_GetBasePath();
+ 		if (base_path == nullptr) {
+ 			LOGF("Could not locate the emulator folder for touchpad cursor images: %s\n",
+ 			     SDL_GetError());
+ 			return nullptr;
+ 		}
+-		const std::filesystem::path path =
+-		    std::filesystem::path(base_path) / "assets" / "cursors" / std::string(filename);
++		const std::filesystem::path path = std::filesystem::u8path(base_path) /
++		    (runtime_relative ? std::filesystem::path(filename) : std::filesystem::path("assets/cursors") / filename);
+ 
+ 		Common::File file;
+ 		if (!file.Open(path, Common::File::Mode::Read)) {
+@@ -1666,6 +1670,15 @@ struct SystemOverlay::Impl {
+ 		}
+ 		const auto prepared_session = snapshot.session;
+ 		EnsureVulkan(format, image_count);
++		if (astro::cheats::menu::Captures() && !control_centre_font_attempted) {
++			control_centre_font_attempted = true;
++			if (const char* base = SDL_GetBasePath()) {
++				const auto path = std::filesystem::u8path(base) / "anyps5-fonts/NotoSans-Regular.ttf";
++				if (Common::File::IsFileExisting(path)) {
++					astro::cheats::centre::SetFont(ImGui::GetIO().Fonts->AddFontFromFileTTF(Common::PathToString(path).c_str(), 19.0f));
++				}
++			}
++		}
+ 		if (session != snapshot.session) {
+ 			session       = snapshot.session;
+ 			focus_pending = true;
+@@ -1695,6 +1708,13 @@ struct SystemOverlay::Impl {
  		DrawSplash(frame_extent);
  		float       performance_left   = 0.0f;
  		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent, &performance_left);
 +		if (astro::cheats::menu::Captures()) {
 +			if (!control_centre_image_attempted) {
 +				control_centre_image_attempted = true;
-+				control_centre_image = LoadTouchCursorImage("app0/sce_sys/icon0.png");
++				control_centre_image = LoadTouchCursorImage("app0/sce_sys/icon0.png", true);
 +			}
 +			astro::cheats::centre::SetArtwork(control_centre_image ? control_centre_image->GetTexRef() : ImTextureRef());
 +		}
  		astro::cheats::menu::Draw(performance_bottom);
  		GetOverlaySnapshot(&snapshot);
  		if (has_overlay && snapshot.session == prepared_session) {
-@@ -1767,6 +1777,8 @@ struct SystemOverlay::Impl {
+@@ -1767,6 +1787,9 @@ struct SystemOverlay::Impl {
  	std::unique_ptr<ImTextureData>              trophy_notification_image;
  	std::unique_ptr<ImTextureData>              hand_cursor_image;
  	std::unique_ptr<ImTextureData>              drawing_cursor_image;
 +	std::unique_ptr<ImTextureData>              control_centre_image;
 +	bool                                      control_centre_image_attempted = false;
++	bool                                      control_centre_font_attempted = false;
  	bool                                        cursor_initialized = false;
  	ImVec2                                      cursor_position {};
  	float                                       particle_distance  = 0.0f;
+diff --git a/src/hybrid/cheats/astroCheatMenu.cpp b/src/hybrid/cheats/astroCheatMenu.cpp
+index 2d00639..fa9f55d 100644
+--- a/src/hybrid/cheats/astroCheatMenu.cpp
++++ b/src/hybrid/cheats/astroCheatMenu.cpp
+@@ -61,6 +61,7 @@ constexpr int kNoPadSeen = -9999;
+ int g_prompt_pad_id = kNoPadSeen;
+ bool g_prompt_ps_symbols = false;
+ std::array<char, kPromptLineSize> g_prompt_line{};
++std::array<char, kPromptLineSize> g_centre_prompt_line{};
+ 
+ PromptStyle PadStyleForId(int id) {
+     if (id == -1 || id == Libs::Controller::HOST_INPUT_CONTROLLER_ID) return PromptStyle::Keyboard;
+@@ -111,6 +112,9 @@ const char* PromptLine(bool ps_symbols) {
+     const PromptButtons buttons =
+         ResolvePromptButtons(pad, device, prefer != nullptr ? ParsePreferredStyle(prefer) : PromptStyle::Auto);
+     g_prompt_line = PromptActionLine(buttons, ps_symbols);
++    std::snprintf(g_centre_prompt_line.data(), g_centre_prompt_line.size(), "%s select    %s back",
++                  buttons.Known() ? FaceLabelText(buttons.confirm, ps_symbols) : "Enter",
++                  buttons.Known() ? FaceLabelText(buttons.close, ps_symbols) : "Esc");
+     return g_prompt_line.data();
+ }
+ 
+@@ -358,6 +362,12 @@ void OpenControlCentre() {
+     if (!Captures()) ToggleFromKey(true);
+ }
+ 
++const char* NavigationPrompt() {
++    ImFont* font = ImGui::GetFont();
++    PromptLine(font != nullptr && font->IsGlyphInFont(0x00D7) && font->IsGlyphInFont(0x25CB));
++    return g_centre_prompt_line.data();
++}
++
+ void ForceClose(const char* reason) {
+     std::lock_guard lock(g_mutex);
+     if (!g_life.ForceClose()) return;
+diff --git a/src/hybrid/cheats/astroCheatMenu.h b/src/hybrid/cheats/astroCheatMenu.h
+index 82b4760..1dec2ba 100644
+--- a/src/hybrid/cheats/astroCheatMenu.h
++++ b/src/hybrid/cheats/astroCheatMenu.h
+@@ -13,6 +13,7 @@ bool Captures();
+ void Toggle();
+ // Optional startup diagnostic and controller control-centre entry point.
+ void OpenControlCentre();
++const char* NavigationPrompt();
+ // Closes at once, e.g. when the window loses focus.
+ void ForceClose(const char* reason);
+ // Draws below the performance overlay, whose real bottom edge is `performance_bottom` (0: not drawn).
 diff --git a/src/hybrid/cheats/astroControlCentre.cpp b/src/hybrid/cheats/astroControlCentre.cpp
-index 06f0a3d..0de909f 100644
+index 06f0a3d..d5ee892 100644
 --- a/src/hybrid/cheats/astroControlCentre.cpp
 +++ b/src/hybrid/cheats/astroControlCentre.cpp
-@@ -13,8 +13,10 @@ namespace astro::cheats::centre {
+@@ -1,4 +1,5 @@
+ #include "hybrid/cheats/astroControlCentre.h"
++#include "hybrid/cheats/astroCheatMenu.h"
+ #include "graphics/presentation/performanceOverlay.h"
+ #include "graphics/presentation/videoOut.h"
+ #include "graphics/presentation/window/hostInput.h"
+@@ -13,11 +14,13 @@ namespace astro::cheats::centre {
  namespace {
  Model model;
  float animation = 0.0f;
 +ImTextureRef artwork;
++ImFont* centre_font = nullptr;
 +float card_focus[4] = {1,0,0,0};
  const auto session_start = std::chrono::steady_clock::now();
 -constexpr const char* titles[] = {"Resume", "Controller", "Performance", "Cheats", "Display", "Power"};
 +constexpr const char* titles[] = {"Home", "Controller", "Performance", "Cheats", "Display", "Power"};
  constexpr ImU32 white = IM_COL32(240, 245, 255, 255);
  constexpr ImU32 muted = IM_COL32(166, 181, 201, 255);
- constexpr ImU32 accent = IM_COL32(91, 210, 255, 255);
-@@ -45,7 +47,11 @@ const char* ControllerStatus() {
+-constexpr ImU32 accent = IM_COL32(91, 210, 255, 255);
+ 
+ const char* ControllerStatus() {
+     static char text[96] = "Keyboard / mouse";
+@@ -45,7 +48,11 @@ const char* ControllerStatus() {
  
  void Icon(ImDrawList* draw, ImVec2 at, int icon, float s, ImU32 color) {
      const float r = 12.0f * s;
@@ -85,13 +181,14 @@ index 06f0a3d..0de909f 100644
      if (icon == 1) {
          draw->AddRect({at.x-r*1.4f,at.y-r*.8f},{at.x+r*1.4f,at.y+r*.8f},color,6*s,0,2*s);
          draw->AddLine({at.x-r,at.y},{at.x,at.y},color,2*s);
-@@ -75,116 +81,148 @@ void Icon(ImDrawList* draw, ImVec2 at, int icon, float s, ImU32 color) {
+@@ -75,116 +82,151 @@ void Icon(ImDrawList* draw, ImVec2 at, int icon, float s, ImU32 color) {
  }
  }
  
 +
  void Open() { model.Open(); animation = 0.0f; }
 +void SetArtwork(const ImTextureRef& texture) { artwork=texture; }
++void SetFont(ImFont* font) { centre_font=font; }
  Action Navigate(menu::Command command) { return model.Navigate(command); }
  
  Action Draw(bool closing) {
@@ -134,7 +231,7 @@ index 06f0a3d..0de909f 100644
 -    draw->AddRect(card,{card.x+card_w,card.y+l.card_height},IM_COL32(130,176,209,50),18*s);
 -    draw->AddText({card.x+28*s,card.y+22*s},accent,"ASTROHYBRID");
 -    std::time_t clock = std::time(nullptr); std::tm local{};
-+    ImGui::PushFont(nullptr,19*s);
++    ImGui::PushFont(centre_font,19*s);
 +    constexpr auto flags=ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoNav;
 +    ImGui::Begin("##astro_control_centre",nullptr,flags); ImGui::BeginDisabled(closing);
 +    auto* draw=ImGui::GetWindowDrawList(); const int first_vertex=draw->VtxBuffer.Size;
@@ -150,7 +247,7 @@ index 06f0a3d..0de909f 100644
 -    ImGui::PushFont(nullptr,28*s);
 -    draw->AddText({card.x+28*s,card.y+64*s},white,titles[static_cast<int>(model.page)]);
 +    char time[48]{};std::strftime(time,sizeof(time),"%H:%M",&local);
-+    ImGui::PushFont(nullptr,23*s);
++    ImGui::PushFont(centre_font,23*s);
 +    draw->AddText({io.DisplaySize.x-42*s-ImGui::CalcTextSize(time).x,28*s},white,time);
      ImGui::PopFont();
 -    Action action = Action::None;
@@ -190,14 +287,14 @@ index 06f0a3d..0de909f 100644
 +                draw->AddRect({a.x-3*s,a.y-3*s},{b.x+3*s,b.y+3*s},IM_COL32(242,245,255,120),15*s,0,2*s);
 +                draw->AddRect(a,b,IM_COL32(242,245,255,230),12*s,0,1*s);
 +            }
-+            ImGui::PushFont(nullptr,12*s);
++            ImGui::PushFont(centre_font,12*s);
 +            draw->AddText({x+17*s,a.y+19*s},white,"ASTROHYBRID");
 +            draw->AddText({x+17*s,b.y-82*s},muted,"ASTRO BOT");
 +            ImGui::PopFont();
-+            ImGui::PushFont(nullptr,21*s);
++            ImGui::PushFont(centre_font,21*s);
 +            draw->AddText({x+17*s,b.y-57*s},white,names[i]);
 +            ImGui::PopFont();
-+            ImGui::PushFont(nullptr,12*s);
++            ImGui::PushFont(centre_font,12*s);
 +            char session[64]{};
 +            const auto minutes=std::chrono::duration_cast<std::chrono::minutes>(std::chrono::steady_clock::now()-session_start).count();
 +            std::snprintf(session,sizeof(session),"This session  %lldh %02lldm",static_cast<long long>(minutes/60),static_cast<long long>(minutes%60));
@@ -209,8 +306,10 @@ index 06f0a3d..0de909f 100644
 +            }
 +            ImGui::PopID(); x+=w+13*s;
 +        }
-+        ImGui::PushFont(nullptr,13*s);
-+        draw->AddText({l.left,io.DisplaySize.y-109*s+slide},white,model.panel ? "Enter / A  Select       Down  Control centre       Back  Return" : "Up  Activities       Enter / A  Select       Back  Resume");
++        ImGui::PushFont(centre_font,13*s);
++        char hint[128]{};
++        std::snprintf(hint,sizeof(hint),"%s    %s",model.panel?"Down  Control centre":"Up  Activities",menu::NavigationPrompt());
++        draw->AddText({l.left,io.DisplaySize.y-109*s+slide},white,hint);
          ImGui::PopFont();
 -        labels[0]="Speaker volume"; labels[1]="Vibration"; labels[2]="Adaptive triggers"; labels[3]="Mouse sensitivity"; rows=4;
 -        for (int i=0;i<3;++i) { std::snprintf(numbers[i],sizeof(numbers[i]),"%.0f%%",Libs::Controller::GetSettingScale(static_cast<Libs::Controller::Setting>(i))*100); values[i]=numbers[i]; }
@@ -249,10 +348,10 @@ index 06f0a3d..0de909f 100644
 +        const ImVec2 a{x,y},b{x+w,y+h};
 +        draw->AddRectFilled({a.x-2*s,a.y+6*s},{b.x+2*s,b.y+6*s},IM_COL32(0,0,0,55),13*s);
 +        draw->AddRectFilled(a,b,IM_COL32(22,25,31,244),12*s);
-+        ImGui::PushFont(nullptr,18*s);draw->AddText({x+22*s,y+20*s},muted,titles[static_cast<int>(model.page)]);ImGui::PopFont();
++        ImGui::PushFont(centre_font,18*s);draw->AddText({x+22*s,y+20*s},muted,titles[static_cast<int>(model.page)]);ImGui::PopFont();
 +        const char* labels[4]{};const char* values[4]{};char numbers[4][32]{};int rows=0;
 +        if(model.page==Page::Controller) {
-+            ImGui::PushFont(nullptr,12*s);draw->AddText({x+22*s,y+51*s},muted,ControllerStatus());ImGui::PopFont();
++            ImGui::PushFont(centre_font,12*s);draw->AddText({x+22*s,y+51*s},muted,ControllerStatus());ImGui::PopFont();
 +            labels[0]="Speaker volume";labels[1]="Vibration";labels[2]="Adaptive triggers";labels[3]="Mouse sensitivity";rows=4;
 +            for(int i=0;i<3;++i) {std::snprintf(numbers[i],sizeof(numbers[i]),"%.0f%%",Libs::Controller::GetSettingScale(static_cast<Libs::Controller::Setting>(i))*100);values[i]=numbers[i];}
 +            std::snprintf(numbers[3],sizeof(numbers[3]),"%.1fx",Libs::Graphics::HostInputMouseSensitivity());values[3]=numbers[3];
@@ -270,15 +369,15 @@ index 06f0a3d..0de909f 100644
 +                draw->AddRectFilled({x+5*s,top},{x+w-5*s,top+56*s},IM_COL32(255,255,255,9),3*s);
 +                if(model.row==i)draw->AddRect({x+5*s,top},{x+w-5*s,top+56*s},IM_COL32(234,236,244,225),3*s,0,1.5f*s);
 +            }
-+            ImGui::PushFont(nullptr,21*s);
++            ImGui::PushFont(centre_font,21*s);
 +            draw->AddText({x+24*s,top+16*s},white,labels[i]);
 +            ImGui::PopFont();
-+            if(values[i]) {ImGui::PushFont(nullptr,17*s);draw->AddText({x+w-24*s-ImGui::CalcTextSize(values[i]).x,top+18*s},muted,values[i]);ImGui::PopFont();}
++            if(values[i]) {ImGui::PushFont(centre_font,17*s);draw->AddText({x+w-24*s-ImGui::CalcTextSize(values[i]).x,top+18*s},muted,values[i]);ImGui::PopFont();}
 +            if(click){model.row=i;action=model.Activate(true);}ImGui::PopID();
 +        }
 +        if(model.page==Page::Display || model.page==Page::Power) {
 +            const char* note=model.page==Page::Power?"Unsaved progress may be lost.":"Resolution, upscaling, lighting and frame generation";
-+            ImGui::PushFont(nullptr,13*s);draw->AddText({x+22*s,y+h-70*s},muted,note);
++            ImGui::PushFont(centre_font,13*s);draw->AddText({x+22*s,y+h-70*s},muted,note);
 +            if(model.page==Page::Display)draw->AddText({x+22*s,y+h-46*s},muted,"use launcher settings and require a game restart.");
 +            ImGui::PopFont();
          }
@@ -310,7 +409,7 @@ index 06f0a3d..0de909f 100644
 +        const bool click=ImGui::InvisibleButton("dock",{slot,60*s});
 +        if(selected&&!model.panel)draw->AddCircleFilled({x+slot*.5f,dock_y+23*s},24*s,IM_COL32(255,255,255,22));
 +        Icon(draw,{x+slot*.5f,dock_y+23*s},i,s,selected?white:IM_COL32(160,164,174,190));
-+        if(selected) {ImGui::PushFont(nullptr,11*s);draw->AddText({x+(slot-ImGui::CalcTextSize(titles[i]).x)*.5f,dock_y+45*s},white,titles[i]);ImGui::PopFont();}
++        if(selected) {ImGui::PushFont(centre_font,11*s);draw->AddText({x+(slot-ImGui::CalcTextSize(titles[i]).x)*.5f,dock_y+45*s},white,titles[i]);ImGui::PopFont();}
 +        if(click){model.page=static_cast<Page>(i);model.panel=false;model.row=0;action=model.Navigate(menu::Command::Confirm);}
          ImGui::PopID();
      }
@@ -326,18 +425,19 @@ index 06f0a3d..0de909f 100644
  }
  } // namespace astro::cheats::centre
 diff --git a/src/hybrid/cheats/astroControlCentre.h b/src/hybrid/cheats/astroControlCentre.h
-index 5a856bf..36e983e 100644
+index 5a856bf..c475156 100644
 --- a/src/hybrid/cheats/astroControlCentre.h
 +++ b/src/hybrid/cheats/astroControlCentre.h
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  // Controller-first control centre. Pure navigation/layout is shared by the runtime and tests.
  #pragma once
  #include "astro_cheat_menu_logic.h"
 +struct ImTextureRef;
++struct ImFont;
  
  namespace astro::cheats::centre {
  enum class Page { Resume, Controller, Performance, Cheats, Display, Power, Count };
-@@ -10,10 +11,14 @@ struct Model {
+@@ -10,10 +12,14 @@ struct Model {
      bool panel = false;
      int row = 0;
      void Open() { page = Page::Resume; panel = false; row = 0; }
@@ -354,7 +454,7 @@ index 5a856bf..36e983e 100644
          case Page::Cheats: return Action::Cheats;
          case Page::Controller: return row == 0 ? Action::Speaker : row == 1 ? Action::Vibration : row == 2 ? Action::Triggers : Action::MouseSensitivity;
          case Page::Performance: return row == 0 ? Action::Fps : row == 1 ? Action::Details : Action::FrameLimit;
-@@ -28,13 +33,20 @@ struct Model {
+@@ -28,13 +34,20 @@ struct Model {
              if (panel) { panel = false; row = 0; return Action::None; }
              return Action::Close;
          }
@@ -376,7 +476,7 @@ index 5a856bf..36e983e 100644
                  panel = true;
                  row = 0; // Quit always starts on Cancel.
              }
-@@ -51,13 +63,15 @@ struct Model {
+@@ -51,13 +64,16 @@ struct Model {
  struct Layout { float scale, width, left, dock_y, card_y, card_height; };
  inline Layout ComputeLayout(float width, float height) {
      const float scale = std::clamp(std::min(width / 1280.0f, height / 720.0f), 0.5f, 3.0f);
@@ -394,6 +494,7 @@ index 5a856bf..36e983e 100644
  Action Draw(bool closing = false);
 +// Supplied by the existing overlay texture owner; never owns or destroys a GPU resource.
 +void SetArtwork(const ImTextureRef& texture);
++void SetFont(ImFont* font);
  } // namespace astro::cheats::centre
 diff --git a/tests/ControlCentreRuntimeTests.cpp b/tests/ControlCentreRuntimeTests.cpp
 index b6a9877..1a9c534 100644

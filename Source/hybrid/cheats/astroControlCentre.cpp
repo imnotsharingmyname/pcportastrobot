@@ -1,4 +1,5 @@
 #include "hybrid/cheats/astroControlCentre.h"
+#include "hybrid/cheats/astroCheatMenu.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/hostInput.h"
@@ -14,12 +15,12 @@ namespace {
 Model model;
 float animation = 0.0f;
 ImTextureRef artwork;
+ImFont* centre_font = nullptr;
 float card_focus[4] = {1,0,0,0};
 const auto session_start = std::chrono::steady_clock::now();
 constexpr const char* titles[] = {"Home", "Controller", "Performance", "Cheats", "Display", "Power"};
 constexpr ImU32 white = IM_COL32(240, 245, 255, 255);
 constexpr ImU32 muted = IM_COL32(166, 181, 201, 255);
-constexpr ImU32 accent = IM_COL32(91, 210, 255, 255);
 
 const char* ControllerStatus() {
     static char text[96] = "Keyboard / mouse";
@@ -84,6 +85,7 @@ void Icon(ImDrawList* draw, ImVec2 at, int icon, float s, ImU32 color) {
 
 void Open() { model.Open(); animation = 0.0f; }
 void SetArtwork(const ImTextureRef& texture) { artwork=texture; }
+void SetFont(ImFont* font) { centre_font=font; }
 Action Navigate(menu::Command command) { return model.Navigate(command); }
 
 Action Draw(bool closing) {
@@ -101,7 +103,7 @@ Action Draw(bool closing) {
     ImGui::SetNextWindowPos({0,0}); ImGui::SetNextWindowSize(io.DisplaySize);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{0,0});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize,0);
-    ImGui::PushFont(nullptr,19*s);
+    ImGui::PushFont(centre_font,19*s);
     constexpr auto flags=ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoNav;
     ImGui::Begin("##astro_control_centre",nullptr,flags); ImGui::BeginDisabled(closing);
     auto* draw=ImGui::GetWindowDrawList(); const int first_vertex=draw->VtxBuffer.Size;
@@ -113,7 +115,7 @@ Action Draw(bool closing) {
     localtime_r(&clock,&local);
 #endif
     char time[48]{};std::strftime(time,sizeof(time),"%H:%M",&local);
-    ImGui::PushFont(nullptr,23*s);
+    ImGui::PushFont(centre_font,23*s);
     draw->AddText({io.DisplaySize.x-42*s-ImGui::CalcTextSize(time).x,28*s},white,time);
     ImGui::PopFont();
     const bool activities=!model.panel || model.page==Page::Resume;
@@ -141,14 +143,14 @@ Action Draw(bool closing) {
                 draw->AddRect({a.x-3*s,a.y-3*s},{b.x+3*s,b.y+3*s},IM_COL32(242,245,255,120),15*s,0,2*s);
                 draw->AddRect(a,b,IM_COL32(242,245,255,230),12*s,0,1*s);
             }
-            ImGui::PushFont(nullptr,12*s);
+            ImGui::PushFont(centre_font,12*s);
             draw->AddText({x+17*s,a.y+19*s},white,"ASTROHYBRID");
             draw->AddText({x+17*s,b.y-82*s},muted,"ASTRO BOT");
             ImGui::PopFont();
-            ImGui::PushFont(nullptr,21*s);
+            ImGui::PushFont(centre_font,21*s);
             draw->AddText({x+17*s,b.y-57*s},white,names[i]);
             ImGui::PopFont();
-            ImGui::PushFont(nullptr,12*s);
+            ImGui::PushFont(centre_font,12*s);
             char session[64]{};
             const auto minutes=std::chrono::duration_cast<std::chrono::minutes>(std::chrono::steady_clock::now()-session_start).count();
             std::snprintf(session,sizeof(session),"This session  %lldh %02lldm",static_cast<long long>(minutes/60),static_cast<long long>(minutes%60));
@@ -160,8 +162,10 @@ Action Draw(bool closing) {
             }
             ImGui::PopID(); x+=w+13*s;
         }
-        ImGui::PushFont(nullptr,13*s);
-        draw->AddText({l.left,io.DisplaySize.y-109*s+slide},white,model.panel ? "Enter / A  Select       Down  Control centre       Back  Return" : "Up  Activities       Enter / A  Select       Back  Resume");
+        ImGui::PushFont(centre_font,13*s);
+        char hint[128]{};
+        std::snprintf(hint,sizeof(hint),"%s    %s",model.panel?"Down  Control centre":"Up  Activities",menu::NavigationPrompt());
+        draw->AddText({l.left,io.DisplaySize.y-109*s+slide},white,hint);
         ImGui::PopFont();
     } else {
         const float w=470*s,h=(model.page==Page::Controller?366:320)*s;
@@ -172,10 +176,10 @@ Action Draw(bool closing) {
         const ImVec2 a{x,y},b{x+w,y+h};
         draw->AddRectFilled({a.x-2*s,a.y+6*s},{b.x+2*s,b.y+6*s},IM_COL32(0,0,0,55),13*s);
         draw->AddRectFilled(a,b,IM_COL32(22,25,31,244),12*s);
-        ImGui::PushFont(nullptr,18*s);draw->AddText({x+22*s,y+20*s},muted,titles[static_cast<int>(model.page)]);ImGui::PopFont();
+        ImGui::PushFont(centre_font,18*s);draw->AddText({x+22*s,y+20*s},muted,titles[static_cast<int>(model.page)]);ImGui::PopFont();
         const char* labels[4]{};const char* values[4]{};char numbers[4][32]{};int rows=0;
         if(model.page==Page::Controller) {
-            ImGui::PushFont(nullptr,12*s);draw->AddText({x+22*s,y+51*s},muted,ControllerStatus());ImGui::PopFont();
+            ImGui::PushFont(centre_font,12*s);draw->AddText({x+22*s,y+51*s},muted,ControllerStatus());ImGui::PopFont();
             labels[0]="Speaker volume";labels[1]="Vibration";labels[2]="Adaptive triggers";labels[3]="Mouse sensitivity";rows=4;
             for(int i=0;i<3;++i) {std::snprintf(numbers[i],sizeof(numbers[i]),"%.0f%%",Libs::Controller::GetSettingScale(static_cast<Libs::Controller::Setting>(i))*100);values[i]=numbers[i];}
             std::snprintf(numbers[3],sizeof(numbers[3]),"%.1fx",Libs::Graphics::HostInputMouseSensitivity());values[3]=numbers[3];
@@ -193,15 +197,15 @@ Action Draw(bool closing) {
                 draw->AddRectFilled({x+5*s,top},{x+w-5*s,top+56*s},IM_COL32(255,255,255,9),3*s);
                 if(model.row==i)draw->AddRect({x+5*s,top},{x+w-5*s,top+56*s},IM_COL32(234,236,244,225),3*s,0,1.5f*s);
             }
-            ImGui::PushFont(nullptr,21*s);
+            ImGui::PushFont(centre_font,21*s);
             draw->AddText({x+24*s,top+16*s},white,labels[i]);
             ImGui::PopFont();
-            if(values[i]) {ImGui::PushFont(nullptr,17*s);draw->AddText({x+w-24*s-ImGui::CalcTextSize(values[i]).x,top+18*s},muted,values[i]);ImGui::PopFont();}
+            if(values[i]) {ImGui::PushFont(centre_font,17*s);draw->AddText({x+w-24*s-ImGui::CalcTextSize(values[i]).x,top+18*s},muted,values[i]);ImGui::PopFont();}
             if(click){model.row=i;action=model.Activate(true);}ImGui::PopID();
         }
         if(model.page==Page::Display || model.page==Page::Power) {
             const char* note=model.page==Page::Power?"Unsaved progress may be lost.":"Resolution, upscaling, lighting and frame generation";
-            ImGui::PushFont(nullptr,13*s);draw->AddText({x+22*s,y+h-70*s},muted,note);
+            ImGui::PushFont(centre_font,13*s);draw->AddText({x+22*s,y+h-70*s},muted,note);
             if(model.page==Page::Display)draw->AddText({x+22*s,y+h-46*s},muted,"use launcher settings and require a game restart.");
             ImGui::PopFont();
         }
@@ -215,7 +219,7 @@ Action Draw(bool closing) {
         const bool click=ImGui::InvisibleButton("dock",{slot,60*s});
         if(selected&&!model.panel)draw->AddCircleFilled({x+slot*.5f,dock_y+23*s},24*s,IM_COL32(255,255,255,22));
         Icon(draw,{x+slot*.5f,dock_y+23*s},i,s,selected?white:IM_COL32(160,164,174,190));
-        if(selected) {ImGui::PushFont(nullptr,11*s);draw->AddText({x+(slot-ImGui::CalcTextSize(titles[i]).x)*.5f,dock_y+45*s},white,titles[i]);ImGui::PopFont();}
+        if(selected) {ImGui::PushFont(centre_font,11*s);draw->AddText({x+(slot-ImGui::CalcTextSize(titles[i]).x)*.5f,dock_y+45*s},white,titles[i]);ImGui::PopFont();}
         if(click){model.page=static_cast<Page>(i);model.panel=false;model.row=0;action=model.Navigate(menu::Command::Confirm);}
         ImGui::PopID();
     }

@@ -207,6 +207,9 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("strictVsync")]
         public bool StrictVSync { get; set; } = false;
 
+        [JsonPropertyName("controlCentreKey")]
+        public string ControlCentreKey { get; set; } = "F9";
+
         // Graphics card the launcher describes and hands to the game: index into the detected
         // adapters, -1 = automatic (the best card, discrete over integrated) - issue #24.
         [JsonPropertyName("gpu")]

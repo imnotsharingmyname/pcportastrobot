@@ -20,6 +20,13 @@
             <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
                 <StackPanel>
                     <TextBlock Text="Controller" Style="{StaticResource SectionHeaderStyle}"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,4">
+                        <TextBlock Text="Control centre shortcut" Width="150" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center"/>
+                        <ComboBox ItemsSource="{Binding CentreShortcutOptions}" SelectedIndex="{Binding CentreShortcutIndex}"
+                                  Style="{StaticResource ModernComboBoxStyle}" Width="180"/>
+                    </StackPanel>
+                    <TextBlock Text="The controller Home / PS / Xbox button also opens the centre. Shortcut changes apply on next launch."
+                               Style="{StaticResource MutedTextStyle}" TextWrapping="Wrap"/>
 
                     <Grid Margin="0,10,0,0">
                         <Grid.ColumnDefinitions>

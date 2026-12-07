@@ -61,6 +61,7 @@ constexpr int kNoPadSeen = -9999;
 int g_prompt_pad_id = kNoPadSeen;
 bool g_prompt_ps_symbols = false;
 std::array<char, kPromptLineSize> g_prompt_line{};
+std::array<char, kPromptLineSize> g_centre_prompt_line{};
 
 PromptStyle PadStyleForId(int id) {
     if (id == -1 || id == Libs::Controller::HOST_INPUT_CONTROLLER_ID) return PromptStyle::Keyboard;
@@ -111,6 +112,9 @@ const char* PromptLine(bool ps_symbols) {
     const PromptButtons buttons =
         ResolvePromptButtons(pad, device, prefer != nullptr ? ParsePreferredStyle(prefer) : PromptStyle::Auto);
     g_prompt_line = PromptActionLine(buttons, ps_symbols);
+    std::snprintf(g_centre_prompt_line.data(), g_centre_prompt_line.size(), "%s select    %s back",
+                  buttons.Known() ? FaceLabelText(buttons.confirm, ps_symbols) : "Enter",
+                  buttons.Known() ? FaceLabelText(buttons.close, ps_symbols) : "Esc");
     return g_prompt_line.data();
 }
 
@@ -356,6 +360,12 @@ void Toggle() {
 
 void OpenControlCentre() {
     if (!Captures()) ToggleFromKey(true);
+}
+
+const char* NavigationPrompt() {
+    ImFont* font = ImGui::GetFont();
+    PromptLine(font != nullptr && font->IsGlyphInFont(0x00D7) && font->IsGlyphInFont(0x25CB));
+    return g_centre_prompt_line.data();
 }
 
 void ForceClose(const char* reason) {

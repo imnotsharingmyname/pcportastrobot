@@ -13,6 +13,7 @@ bool Captures();
 void Toggle();
 // Optional startup diagnostic and controller control-centre entry point.
 void OpenControlCentre();
+const char* NavigationPrompt();
 // Closes at once, e.g. when the window loses focus.
 void ForceClose(const char* reason);
 // Draws below the performance overlay, whose real bottom edge is `performance_bottom` (0: not drawn).

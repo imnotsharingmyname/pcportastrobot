@@ -3,7 +3,8 @@
 Press the controller Home / PS / Xbox Guide button, or **F9**, to open the centre.
 F10 retains direct access to the existing gameplay cheats. OS or Steam shortcuts
 can intercept Guide before SDL receives it; F9 remains available in that case.
-Set `ASTROHYBRID_CONTROL_CENTRE_KEY` to an SDL key name to change the keyboard shortcut.
+Choose the keyboard shortcut on the launcher's **Controller** page (F9, Home,
+F12 or Insert). Changes apply on the next game launch.
 
 Navigate the dock with left/right, enter a panel with up or confirm, and use
 up/down to select controls. Confirm cycles a value; back returns to the dock.
@@ -27,7 +28,10 @@ The Display panel states this explicitly.
 
 The interface uses custom geometry and the existing ImGui Vulkan backend, rather
 than introducing an injected overlay or another renderer. Its cards animate over
-a translucent dimmed background. Background blur is not implemented yet.
+a translucent dimmed background. Its horizontal activity cards, floating icon
+dock and anchored settings panels follow the supplied console references. Cards
+use the player's local game artwork and the bundled Noto font; they do not invent
+level progress or trophy statistics. Background blur is not implemented yet.
 Input remains captured through closing and button release, and focus loss closes
 the menu and restores the existing input path. Gameplay is **not paused**.
 

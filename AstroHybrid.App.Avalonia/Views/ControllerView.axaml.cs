@@ -20,6 +20,7 @@ public partial class ControllerView : UserControl, IPageRefresh
     private static readonly string[] ControllerValues = { "auto", "ps", "xbox", "switch", "generic" };
 
     private static readonly string[] PromptLabels = { "PlayStation (Default)", "Xbox" };
+    private static readonly string[] CentreShortcuts = { "F9", "Home", "F12", "Insert" };
 
     private static readonly (string Label, int Percent)[] RumbleOptions =
     {
@@ -46,6 +47,7 @@ public partial class ControllerView : UserControl, IPageRefresh
 
         ControllerBox.ItemsSource = ControllerLabels;
         PromptBox.ItemsSource = PromptLabels;
+        CentreShortcutBox.ItemsSource = CentreShortcuts;
         SpeakerVolumeBox.ItemsSource = Enumerable.Range(0, 21).Select(i => $"{i * 5}%").ToArray();
         RumbleBox.ItemsSource = RumbleOptions.Select(option => option.Label).ToArray();
 
@@ -59,6 +61,7 @@ public partial class ControllerView : UserControl, IPageRefresh
         var controllerIndex = Array.IndexOf(ControllerValues, _settings.ControllerPref);
         ControllerBox.SelectedIndex = controllerIndex >= 0 ? controllerIndex : 0;
         PromptBox.SelectedIndex = _settings.ControllerPrompts == 1 ? 1 : 0;
+        CentreShortcutBox.SelectedIndex = Math.Max(0, Array.IndexOf(CentreShortcuts, _settings.ControlCentreKey));
 
         var rumbleIndex = Array.FindIndex(RumbleOptions, option => option.Percent == _settings.RumblePercent);
         RumbleBox.SelectedIndex = rumbleIndex >= 0 && _settings.RumblePercent >= 0 ? rumbleIndex : 8;
@@ -114,6 +117,7 @@ public partial class ControllerView : UserControl, IPageRefresh
             _settings.ControllerPref = ControllerValues[ControllerBox.SelectedIndex];
         }
         _settings.ControllerPrompts = PromptBox.SelectedIndex == 1 ? 1 : 0;
+        if (CentreShortcutBox.SelectedIndex >= 0) _settings.ControlCentreKey = CentreShortcuts[CentreShortcutBox.SelectedIndex];
 
         if (RumbleBox.SelectedIndex >= 0 && RumbleBox.SelectedIndex != 8)
         {
