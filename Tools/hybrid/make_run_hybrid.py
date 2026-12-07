@@ -22,11 +22,14 @@ Build\\Run stays the working AnyPS5 build and is only read. RunHybrid gets:
   _PipelineCache                          copy of Kyty's warm pipeline cache, made once
 
 Usage: python -I Tools/hybrid/make_run_hybrid.py [--game DUMP]
+       python -I Tools/hybrid/make_run_hybrid.py --stage-runtime BUILD_DIR
        python -I Tools/hybrid/make_run_hybrid.py --layout-only --game DUMP --output RUN
 The dump defaults to ASTROHYBRID_GAME_DUMP, then Build\\Run\\app0, then Game\\PPSA21567-app.
 """
 
 import argparse
+import hashlib
+import json
 import os
 import pathlib
 import re
@@ -44,9 +47,17 @@ KYTY = pathlib.Path(r"E:\AstroHybrid-Work")
 # ASTROHYBRID_KYTY_GPU=plain or a directory picks another build.
 KYTY_GPU_BUILDS = {"pgo": KYTY / "build" / "kyty-gpu-pgo", "plain": KYTY / "build" / "kyty-gpu"}
 _choice = os.environ.get("ASTROHYBRID_KYTY_GPU", "pgo")
-KYTY_GPU = KYTY_GPU_BUILDS.get(_choice, pathlib.Path(_choice))
-if not (KYTY_GPU / "kyty_gpu.dll").exists() and _choice == "pgo":
-    KYTY_GPU = KYTY_GPU_BUILDS["plain"]
+RECORD = ".astrobot-kyty.json"
+
+
+def select_kyty_gpu(choice, builds=KYTY_GPU_BUILDS):
+    chosen = builds.get(choice, pathlib.Path(choice))
+    if choice == "pgo" and not (chosen / "kyty_gpu.dll").exists():
+        return builds["plain"]
+    return chosen
+
+
+KYTY_GPU = select_kyty_gpu(_choice)
 NIDS = KYTY / "source" / "kyty" / "src" / "hybrid" / "kytyGpuNids.inc"
 LLVM = pathlib.Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin")
 GAME = pathlib.Path(os.environ.get("ASTROHYBRID_GAME_DUMP") or
@@ -79,6 +90,47 @@ HOST_FORWARDS = {
         "KMphJjTcNgk": "astrohybrid_host.AstroHybridNoteReportedToneMapPeak_nid_no_patch",
     },
 }
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verified_record(build):
+    """The build record of the DLL in `build`, or SystemExit when it is missing or describes another DLL."""
+    build = pathlib.Path(build)
+    dll, record = build / "kyty_gpu.dll", build / RECORD
+    if not dll.is_file():
+        sys.exit(f"missing {dll}")
+    if not record.is_file():
+        sys.exit(f"{record} is missing: build kyty_gpu.dll with Tools/hybrid/build-kyty-pgo.cmd, which writes it")
+    try:
+        described = json.loads(record.read_text(encoding="utf-8-sig"))["dllSha256"]
+    except (ValueError, KeyError, TypeError):
+        sys.exit(f"{record} is not a Kyty build record")
+    if described != sha256_file(dll):
+        sys.exit(f"{dll} is not the DLL {record} describes: build kyty_gpu.dll again")
+    return record
+
+
+def stage_kyty_runtime(build, target):
+    """Copy kyty_gpu.dll, its PDB and its build record from one build directory, record last and only if it matches."""
+    build, target = pathlib.Path(build), pathlib.Path(target)
+    record = verified_record(build)
+    if same_file(build / "kyty_gpu.dll", target / "kyty_gpu.dll"):
+        return
+    remove_generated_path(target / RECORD)
+    for name in ("kyty_gpu.dll", "kyty_gpu.pdb"):
+        if (build / name).exists():
+            copy(build / name, target / name)
+        else:
+            remove_generated_path(target / name)
+    copy(record, target / RECORD)
+    verified_record(target)
 
 
 def same_file(source, target):
@@ -233,9 +285,7 @@ def main(game=GAME):
     for name in FRESH:
         copy(BUILT / name, libs / name)
     copy(BUILT / "libAstroHybridHost.prx", HYBRID / "astrohybrid_host.dll")
-    for name in ("kyty_gpu.dll", "kyty_gpu.pdb"):
-        if (KYTY_GPU / name).exists():
-            copy(KYTY_GPU / name, HYBRID / name)
+    stage_kyty_runtime(KYTY_GPU, HYBRID)
     rows = [re.match(r'KYTY_GPU_NID\(\d+, "([^"]+)", "([^"]+)"', line) for line in NIDS.read_text(encoding="utf-8").splitlines()]
     per_library = {name: [m.group(1) for m in rows if m and m.group(2) == name] for name in SHIMS}
     shims = {name: build_shim(name, nids, libs / name) for name, nids in per_library.items()}
@@ -264,10 +314,15 @@ def main(game=GAME):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=pathlib.Path, default=GAME, help="source game dump (never modified)")
+    parser.add_argument("--stage-runtime", type=pathlib.Path, metavar="BUILD_DIR",
+                        help="only replace kyty_gpu.dll, its PDB and build record in Build/RunHybrid from BUILD_DIR")
     parser.add_argument("--layout-only", action="store_true", help="only link app0 and its sibling archive")
     parser.add_argument("--output", type=pathlib.Path, default=HYBRID, help="runtime directory for --layout-only")
     args = parser.parse_args()
-    if args.layout_only:
+    if args.stage_runtime:
+        stage_kyty_runtime(args.stage_runtime, HYBRID)
+        print(f"kyty_gpu.dll from {args.stage_runtime}")
+    elif args.layout_only:
         setup_game_layout(args.game, args.output)
     else:
         if args.output != HYBRID:

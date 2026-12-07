@@ -27,22 +27,26 @@ if (-not $gpp) {
 Write-Host '==> Runtime initialization tests'
 $runtimeTest = Join-Path $TempDir 'runtime_tests.exe'
 $runtimeCpp = Join-Path $PSScriptRoot 'runtime_tests.cpp'
-& $gpp -std=c++20 -O2 -Wall -Wextra -static -I (Join-Path $RepoRoot 'Source') -I $PSScriptRoot $runtimeCpp `
-    (Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp') -o $runtimeTest
+# vq_probe.h counts the runtime's memory queries from outside it, for the idle and active-cost checks.
+& $gpp -std=c++20 -O2 -Wall -Wextra -static -include (Join-Path $PSScriptRoot 'vq_probe.h') -I (Join-Path $RepoRoot 'Source') `
+    -I $PSScriptRoot $runtimeCpp (Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp') -o $runtimeTest
 if ($LASTEXITCODE -ne 0) { throw 'runtime test compilation failed' }
-$runtimeLog = Join-Path $TempDir 'runtime_tests.log'
-$previousErrorAction = $ErrorActionPreference
-$ErrorActionPreference = 'SilentlyContinue'
-try {
-    & $runtimeTest 2>$runtimeLog | ForEach-Object { Write-Host $_ }
-    $runtimeExit = $LASTEXITCODE
-}
-finally {
-    $ErrorActionPreference = $previousErrorAction
-}
-if ($runtimeExit -ne 0) {
-    Get-Content -LiteralPath $runtimeLog -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
-    throw 'runtime tests failed'
+foreach ($mode in @('', 'idle')) {
+    $runtimeLog = Join-Path $TempDir "runtime_tests$(if ($mode) { "_$mode" }).log"
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    try {
+        if ($mode) { & $runtimeTest $mode 2>$runtimeLog | ForEach-Object { Write-Host $_ } }
+        else { & $runtimeTest 2>$runtimeLog | ForEach-Object { Write-Host $_ } }
+        $runtimeExit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    if ($runtimeExit -ne 0) {
+        Get-Content -LiteralPath $runtimeLog -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
+        throw "runtime tests failed$(if ($mode) { " ($mode)" })"
+    }
 }
 
 Write-Host '==> Native cheat tests'
@@ -216,11 +220,15 @@ else {
             $installed = Join-Path $sandbox 'kyty_gpu.dll'
             $previous = [byte[]](0x4d, 0x5a) + [byte[]](1..200)
             [IO.File]::WriteAllBytes($installed, $previous)
-            $tree = (Read-State).appliedTree
+            $record = [ordered]@{
+                runtimeId = $RuntimeId; patchFingerprint = Get-PatchFingerprint; patchCount = (Get-PatchList).Count
+                sourceCommit = $KytyCommit; sourceTag = $KytyTag; sourceTree = (Read-State).appliedTree
+                dllSha256 = $check.Sha256; dllSize = $check.Size
+            }
 
             $wrong = [pscustomobject]@{ Sha256 = ('0' * 64) }
             $failed = $false
-            try { Install-KytyDll $plan $linked $wrong $tree } catch { $failed = $true }
+            try { Install-KytyDll $plan $linked $wrong $record } catch { $failed = $true }
             if (-not $failed) { throw 'install accepted a DLL whose hash differs from the verified one' }
             if (Test-Path -LiteralPath $RuntimeMarker) { throw 'a failed install wrote the marker' }
             if (Test-Path -LiteralPath "$installed.new") { throw 'a failed install left the staged DLL' }
@@ -229,14 +237,14 @@ else {
             $lock = [IO.File]::Open($installed, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
             try {
                 $failed = $false
-                try { Install-KytyDll $plan $linked $check $tree } catch { $failed = $_.Exception.Message -match 'in use' }
+                try { Install-KytyDll $plan $linked $check $record } catch { $failed = $_.Exception.Message -match 'in use' }
                 if (-not $failed) { throw 'install did not report the DLL in use' }
             }
             finally { $lock.Dispose() }
             if (Test-Path -LiteralPath $RuntimeMarker) { throw 'an install blocked by a running game wrote the marker' }
             if ((Get-FileSha $installed) -ne (Get-StringHashBytes $previous)) { throw 'a blocked install replaced the previous DLL' }
 
-            Install-KytyDll $plan $linked $check $tree
+            Install-KytyDll $plan $linked $check $record
             $marker = Get-Content -LiteralPath $RuntimeMarker -Raw | ConvertFrom-Json
             if ((Get-FileSha $installed) -ne $check.Sha256 -or $marker.dllSha256 -ne $check.Sha256) {
                 throw 'installed DLL and marker do not carry the verified SHA-256'

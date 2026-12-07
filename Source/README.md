@@ -58,6 +58,15 @@ Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clan
 4. `python -I tools/hybrid/build_kyty_gpu.py <build> <out>` links `<out>\kyty_gpu.dll` from the
    emulator's objects and the bridge.
 
+`Tools/hybrid/build-kyty-pgo.cmd build` runs steps 3 and 4 and wraps them in
+`Tools/hybrid/record_kyty_build.ps1`: `Begin` refuses a Kyty checkout that is not the pinned commit
+plus `Source/kyty-hybrid` and clears the old `kyty_gpu.dll`, PDB and record from `<out>`; `Finish`,
+after a successful link, writes `<out>\.astrobot-kyty.json` (DLL SHA-256, runtime id, pinned commit,
+patch fingerprint and count, source tree). A build that skips the wrapper has no record, and
+`Tools/hybrid/make_run_hybrid.py` and `Tools/release/make_release.ps1` refuse its DLL.
+`make_run_hybrid.py` copies the DLL, PDB and record together from one build folder after checking the
+SHA-256 (`--stage-runtime <build>` does only that).
+
 ## AnyPS5 system libraries and relinker
 
 Base: https://github.com/boykopovar/AnyPS5, commit `319621ba2e578bd053b0baba2877fe70520e0737` (on `main`).
