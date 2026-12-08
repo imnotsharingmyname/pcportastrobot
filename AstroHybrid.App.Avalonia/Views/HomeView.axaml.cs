@@ -43,7 +43,7 @@ public partial class HomeView : UserControl, IPageRefresh
         try {
             var releases = await _updates.GetReleaseHistoryAsync();
             ReleaseHistoryBox.ItemsSource = releases;
-            ReleaseHistoryBox.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<UpdateInfo>((item, _) => new TextBlock { Text = item?.Version });
+            ReleaseHistoryBox.ItemTemplate = new global::Avalonia.Controls.Templates.FuncDataTemplate<UpdateInfo>((item, _) => new TextBlock { Text = item?.Version });
             ReleaseHistoryBox.SelectedIndex = releases.Count > 0 ? 0 : -1;
         } catch (Exception error) { _backend.SetStatus("Release list failed: " + error.Message); }
         finally { _releaseOperation = false; ReleaseHistoryButton.IsEnabled = true; }
