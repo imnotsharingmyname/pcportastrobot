@@ -3,6 +3,17 @@
              x:Class="AstroHybrid.App.Avalonia.Views.HomeView">
   <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
     <StackPanel Margin="0,0,0,30">
+      <Border Classes="heroCard" Margin="0,0,0,16">
+        <StackPanel Spacing="8">
+          <TextBlock Text="Previous builds" FontSize="18" />
+          <Button x:Name="ReleaseHistoryButton" Content="Load release history" Click="LoadReleaseHistory" />
+          <ComboBox x:Name="ReleaseHistoryBox" MaxDropDownHeight="280" />
+          <TextBlock x:Name="SelectedReleaseNotes" TextWrapping="Wrap" MaxHeight="80" />
+          <CheckBox x:Name="ConfirmBuildChange" Content="I backed up saves and want to replace this launcher/runtime." />
+          <Button x:Name="InstallReleaseButton" Content="Install selected build" Click="InstallSelectedRelease" />
+          <TextBlock Text="Older builds may not support current settings or saves. Close the game before installing." TextWrapping="Wrap" />
+        </StackPanel>
+      </Border>
 
       <!-- Hero -->
       <Border Classes="heroCard">

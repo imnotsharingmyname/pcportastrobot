@@ -20,6 +20,21 @@ namespace AstroHybrid.App.Tests
             File.WriteAllText(path, message);
             Assert.Equal(message, MainWindowViewModel.ReadCrashLogSample(path));
         }
+        [Fact]
+        public void GuestCommitFailureDoesNotBlameVramOrMeshSupport()
+        {
+            var hint=MainWindowViewModel.HintFromLog("could not reserve 13824 MB for guest direct memory. Windows commits this up front",null,out var whole);
+            Assert.True(whole);
+            Assert.Contains("system commit/page-file",hint);
+        }
+        [Theory]
+        [InlineData("ErrorOutOfDeviceMemory","could not allocate GPU resources")]
+        [InlineData("ErrorDeviceLost","device loss")]
+        public void ConcreteFailureTakesPriorityOverCapabilityNames(string failure,string expected)
+        {
+            var hint=MainWindowViewModel.HintFromLog("VK_EXT_mesh_shader supported\n"+failure,null,out var whole);
+            Assert.False(whole);Assert.Contains(expected,hint);
+        }
 
         [Theory]
         [InlineData(false)]

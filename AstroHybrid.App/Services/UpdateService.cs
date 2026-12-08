@@ -176,6 +176,25 @@ namespace AstroHybrid.App.Services
             return releases ?? new List<GitHubRelease>();
         }
 
+        public async Task<List<UpdateInfo>> GetReleaseHistoryAsync()
+        {
+            var result = new List<UpdateInfo>();
+            var json = await GitHubReleaseFeed.HistoryAsync(_httpClient, "imnotsharingmyname/pcportastrobot");
+            foreach (var release in JsonSerializer.Deserialize<List<GitHubRelease>>(json) ?? new List<GitHubRelease>())
+            {
+                var asset = FindLauncherAsset(release);
+                if (asset == null) continue;
+                result.Add(new UpdateInfo {
+                    Version = release.TagName.TrimStart('v'),
+                    ReleaseName = (release.Name ?? release.TagName) + (release.Prerelease ? " (prerelease)" : ""),
+                    ReleaseNotes = release.Body ?? "", PublishedAt = release.PublishedAt,
+                    DownloadUrl = asset.BrowserDownloadUrl, FileName = asset.Name, FileSize = asset.Size,
+                    Sha256 = GitHubReleaseFeed.Digest(asset.Digest), IsPrerelease = release.Prerelease
+                });
+            }
+            return result;
+        }
+
         private GitHubAsset? FindLauncherAsset(GitHubRelease release)
         {
             // Look for the launcher update package (zip file containing the launcher)
@@ -212,6 +231,10 @@ namespace AstroHybrid.App.Services
 
             try
             {
+                if (string.IsNullOrWhiteSpace(updateInfo.FileName) || Path.GetFileName(updateInfo.FileName) != updateInfo.FileName || updateInfo.FileName.IndexOfAny(new[] {'/', '\\', ':'}) >= 0)
+                    throw new InvalidDataException("Invalid update package filename");
+                if (updateInfo.FileSize <= 0 || updateInfo.FileSize >= MaxUpdatePackageBytes)
+                    throw new InvalidDataException("Invalid update package size");
                 var tempFile = Path.Combine(_tempDirectory, updateInfo.FileName);
 
                 // Clean up any existing temp file
@@ -236,6 +259,8 @@ namespace AstroHybrid.App.Services
                 {
                     await fileStream.WriteAsync(buffer, 0, bytesRead);
                     totalRead += bytesRead;
+                    if (totalRead > updateInfo.FileSize || totalRead >= MaxUpdatePackageBytes)
+                        throw new InvalidDataException("Update download exceeds its published size");
 
                     if (totalBytes > 0)
                     {
@@ -250,6 +275,10 @@ namespace AstroHybrid.App.Services
                     }
                 }
 
+                // Release the exclusive write handle before opening the package for hashing.
+                await fileStream.FlushAsync();
+                fileStream.Dispose();
+                if (totalRead != updateInfo.FileSize) throw new InvalidDataException("Update download is incomplete");
                 state.DownloadProgress = 1.0;
                 state.DownloadStatus = $"Updating to {updateInfo.Version}... verifying download";
                 StateChanged?.Invoke(state);

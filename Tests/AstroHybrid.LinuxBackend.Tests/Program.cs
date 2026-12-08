@@ -29,6 +29,11 @@ try
     var scripts = Path.Combine(root, "Tools", "linux");
     Directory.CreateDirectory(scripts);
     var backend = new Backend(root);
+    if (!backend.TryBeginBuildChange() || backend.TryBeginBuildChange()) throw new Exception("Build change gate is not exclusive");
+    backend.StartGame(new AppSettings { GamePath = root });
+    if (backend.GameRunning || !backend.StatusMessage.Contains("build installation")) throw new Exception("Game launch was not blocked during build replacement");
+    backend.EndBuildChange();
+    if (backend.BuildChangeInProgress) throw new Exception("Build change gate was not released");
     Directory.CreateDirectory(Path.Combine(backend.HybridDirectory, "libs"));
     foreach (var name in new[] { "AstroBot", "libs/kyty_gpu.so", "libs/libAstroHybridHost.prx" })
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");

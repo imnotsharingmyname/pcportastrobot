@@ -100,6 +100,8 @@ namespace AstroHybrid.App.ViewModels
             IgnoreUpdateCommand = new RelayCommand(IgnoreUpdate);
             DismissUpdateNotificationCommand = new RelayCommand(() => ShowUpdateNotification = false);
             RestartToUpdateCommand = new RelayCommand(async () => await RestartToUpdateAsync(), () => UpdateState.IsReadyToRestart);
+            LoadReleaseHistoryCommand = new RelayCommand(async () => await LoadReleaseHistoryAsync());
+            InstallSelectedReleaseCommand = new RelayCommand(async () => await InstallSelectedReleaseAsync());
 
             _ = InitializeAsync();
         }
@@ -832,7 +834,8 @@ namespace AstroHybrid.App.ViewModels
 
         private async Task DownloadAndInstallUpdateAsync()
         {
-            if (_updateService == null || UpdateState.LatestUpdate == null) return;
+            if (_releaseOperation || _updateService == null || UpdateState.IsDownloading || UpdateState.IsInstalling || UpdateState.IsReadyToRestart) return;
+            if (IsLaunching || _launcherService.IsGameRunning()) { StatusMessage = "Close Astro Bot before updating"; return; }
 
             var updateInfo = UpdateState.LatestUpdate ?? UpdateState.IgnoredUpdate;
             if (updateInfo == null) return;
@@ -856,6 +859,43 @@ namespace AstroHybrid.App.ViewModels
                 _settingsManager.Save(settings);
 
             }
+        }
+
+        public ObservableCollection<UpdateInfo> ReleaseHistory { get; } = new();
+        private UpdateInfo? _selectedRelease;
+        public UpdateInfo? SelectedRelease { get => _selectedRelease; set => SetProperty(ref _selectedRelease, value); }
+        public ICommand LoadReleaseHistoryCommand { get; }
+        public ICommand InstallSelectedReleaseCommand { get; }
+        private bool _releaseOperation;
+
+        private async Task LoadReleaseHistoryAsync()
+        {
+            if (_releaseOperation || _updateService == null) return;
+            _releaseOperation = true;
+            try {
+                StatusMessage = "Loading previous releases...";
+                var releases = await _updateService.GetReleaseHistoryAsync();
+                ReleaseHistory.Clear();
+                foreach (var release in releases) ReleaseHistory.Add(release);
+                SelectedRelease = ReleaseHistory.FirstOrDefault();
+                StatusMessage = releases.Count == 0 ? "No Windows releases found" : "Choose a release, then install it";
+            } catch (Exception error) { StatusMessage = "Release list failed: " + error.Message; }
+            finally { _releaseOperation = false; }
+        }
+
+        private async Task InstallSelectedReleaseAsync()
+        {
+            var release = SelectedRelease;
+            if (_releaseOperation || _updateService == null || release == null || UpdateState.IsDownloading || UpdateState.IsInstalling || UpdateState.IsReadyToRestart) return;
+            if (IsLaunching || _launcherService.IsGameRunning()) { StatusMessage = "Close Astro Bot before changing builds"; return; }
+            if (UpdateService.IsManagedByRecompLauncher()) { StatusMessage = "Change builds through RecompLauncher for this managed installation"; return; }
+            if (MessageBox.Show($"Install {release.ReleaseName}?\n\nThis replaces the launcher and runtime after restart. Your game dump and saves are retained. Older builds may not support your current settings or saves. Back up saves before downgrading.",
+                "Change AstroHybrid build", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            _releaseOperation = true;
+            try {
+                ShowUpdateNotification = true;
+                if (await _updateService.DownloadUpdateAsync(release)) await _updateService.InstallUpdateAsync(release);
+            } finally { _releaseOperation = false; }
         }
 
         private async Task RestartToUpdateAsync()
@@ -943,7 +983,7 @@ namespace AstroHybrid.App.ViewModels
         internal static string DescribeKnownExitCode(int exitCode, string? runHybridPath = null)
         {
             if (exitCode == 321)
-                return "Renderer initialization or runtime failure (code 321). Make sure your GPU supports Vulkan VK_EXT_mesh_shader and drivers are up to date.";
+                return "AstroHybrid runtime failure (code 321). This code alone does not identify the cause. Check Logs\\hybrid-run.out.log and Logs\\hybrid-run.err.log for the first error.";
             if (exitCode == -1073741819)
                 return "Access violation (0xC0000005). Try 'Repair Installation' or 'Rebuild Installation' on the Installation page.";
             if (exitCode == -1073740791)
@@ -1035,17 +1075,19 @@ namespace AstroHybrid.App.ViewModels
         {
             wholeMessage = false;
             bool Has(string s) => text.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (Has("could not reserve") && Has("guest direct memory")) {
+                wholeMessage = true;
+                return "Windows could not allocate the guest's direct-memory backing store. This is system commit/page-file pressure, not GPU VRAM. Enable a system-managed paging file on a drive with enough free space, close memory-heavy applications, then restart the game. Do not delete game files or saves.";
+            }
+            if (Has("VK_ERROR_DEVICE_LOST") || Has("ErrorDeviceLost"))
+                return "Vulkan reported device loss. This can come from a driver reset or an invalid GPU workload; the exit code does not prove VRAM exhaustion. Please attach both run logs. Try Frame Generation off and disable third-party GPU overlays when reproducing.";
+            if (Has("ErrorOutOfDeviceMemory") || Has("failed to create image") || Has("allocate sparse image memory failed"))
+                return "Vulkan could not allocate GPU resources. This can involve the device budget, allocation limits or system backing memory even when Task Manager shows free VRAM. Try a lower resolution and Frame Generation off; attach both run logs if it persists.";
             if (Has("VK_EXT_mesh_shader") || Has("meshShader"))
             {
                 wholeMessage = true;
                 return "Your GPU or Vulkan driver does not support VK_EXT_mesh_shader (required by Astro Bot's NGG mesh shaders).\n\nIf you have an RTX 20+, RX 6000+, or Intel Arc GPU, update your GPU drivers or select your discrete GPU in Graphics Settings.\n(Older GPUs such as GTX 10/16 or RX 5000/RDNA1 lack hardware mesh shader support.)";
             }
-            // Kyty prints Vulkan results by their vk::Result names ("ErrorDeviceLost"), not VK_ERROR_* (#66).
-            if (Has("VK_ERROR_DEVICE_LOST") || Has("ErrorDeviceLost"))
-                return "The graphics driver reset the GPU (Vulkan device lost). Update the GPU driver, close GPU overlays and recording tools, and try a lower resolution or Frame Generation off. If it keeps happening at the same spot, please report it with the logs.";
-            // Video memory ran out (#107, #6): Kyty stops when an image or sparse image can't be allocated.
-            if (Has("ErrorOutOfDeviceMemory") || Has("failed to create image") || Has("allocate sparse image memory failed"))
-                return "The GPU ran out of video memory. Lower the resolution, use 'Ray Tracing OFF' (faster lighting), turn Frame Generation off, and close other programs that use the GPU (browsers, recording, overlays). Cards with 8 GB or less are the most affected.";
             // A PS5 system function the runtime does not provide yet (#73, #53): name it so it can be reported.
             var notImplemented = System.Text.RegularExpressions.Regex.Match(text, @"what\(\):\s+(\S[^\r\n]*?) not implemented");
             if (notImplemented.Success)

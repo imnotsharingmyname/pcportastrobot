@@ -13,6 +13,26 @@ namespace AstroHybrid.App.Services
     // use GitHub's stable-release redirect and its public asset list, with a mandatory checksum.
     internal static class GitHubReleaseFeed
     {
+        internal static async Task<string> HistoryAsync(HttpClient http, string repository, CancellationToken token = default)
+        {
+            var rows = new System.Collections.Generic.List<JsonElement>();
+            for (int page = 1; page <= 10; page++) {
+                using (var response = await http.GetAsync("https://api.github.com/repos/" + repository + "/releases?per_page=100&page=" + page, token)) {
+                    response.EnsureSuccessStatusCode();
+                    var json = await response.Content.ReadAsStringAsync();
+                    if (json.Length > 16 * 1024 * 1024) throw new InvalidOperationException("Release history is too large");
+                    using (var document = JsonDocument.Parse(json)) {
+                        foreach (var release in document.RootElement.EnumerateArray()) {
+                            if (release.TryGetProperty("draft", out var draft) && draft.GetBoolean()) continue;
+                            rows.Add(release.Clone());
+                        }
+                        if (document.RootElement.GetArrayLength() < 100) break;
+                    }
+                }
+            }
+            return JsonSerializer.Serialize(rows);
+        }
+
         internal static async Task<string> FetchAsync(HttpClient http, string repository, bool linux, CancellationToken token = default)
         {
             using (var response = await http.GetAsync("https://api.github.com/repos/" + repository + "/releases", token))

@@ -170,6 +170,10 @@ public sealed class Backend
     private bool _stopping;
     private string _statusMessage = "Loading…";
     private bool _isBusy;
+    private int _buildChange;
+    public bool BuildChangeInProgress => Volatile.Read(ref _buildChange) != 0;
+    public bool TryBeginBuildChange() => !GameRunning && Interlocked.CompareExchange(ref _buildChange,1,0)==0;
+    public void EndBuildChange() => Interlocked.Exchange(ref _buildChange,0);
     private readonly AppSettingsStore _store = new();
 
     public event Action<bool>? GameRunningChanged;
@@ -287,6 +291,7 @@ public sealed class Backend
 
     public void StartGame(AppSettings settings)
     {
+        if (BuildChangeInProgress) { SetStatus("Wait for the build installation to finish"); return; }
         if (GameRunning)
         {
             return;

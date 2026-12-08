@@ -29,6 +29,36 @@ namespace AstroHybrid.App.Tests
             using var client=new HttpClient(new FeedHandler(200,false));
             Assert.Equal("[]",await GitHubReleaseFeed.FetchAsync(client,"imnotsharingmyname/pcportastrobot",false));
         }
+        [Fact]
+        public async Task HistoryIncludesOlderAndPrereleaseBuildsAcrossPagesAndExcludesDrafts()
+        {
+            var handler = new HistoryHandler();
+            using var client = new HttpClient(handler);
+            using var document = JsonDocument.Parse(await GitHubReleaseFeed.HistoryAsync(client,"imnotsharingmyname/pcportastrobot"));
+            Assert.Equal(2,handler.Requests);
+            Assert.Equal(100,document.RootElement.GetArrayLength());
+            Assert.True(document.RootElement[0].GetProperty("prerelease").GetBoolean());
+            Assert.Equal("v1.0.0",document.RootElement[99].GetProperty("tag_name").GetString());
+        }
+        [Fact]
+        public async Task HistoryReportsRateLimitWithoutPretendingLatestIsTheWholeHistory()
+        {
+            using var client = new HttpClient(new FeedHandler(403,false));
+            await Assert.ThrowsAsync<HttpRequestException>(()=>GitHubReleaseFeed.HistoryAsync(client,"imnotsharingmyname/pcportastrobot"));
+        }
+        private sealed class HistoryHandler : HttpMessageHandler
+        {
+            public int Requests;
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)
+            {
+                Requests++;
+                Assert.Contains("per_page=100&page="+Requests,request.RequestUri.Query);
+                var rows = new System.Collections.Generic.List<object>();
+                if(Requests==1) for(int i=0;i<100;i++) rows.Add(new {tag_name="v2.0."+i,draft=i==99,prerelease=i==0});
+                else rows.Add(new {tag_name="v1.0.0",draft=false,prerelease=false});
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(rows))});
+            }
+        }
         [Theory]
         [InlineData("checksum")] [InlineData("size")] [InlineData("redirect")] [InlineData("foreign-asset")]
         public async Task InvalidFallbackCannotProduceAnInstallableUpdate(string failure)

@@ -115,6 +115,20 @@ public sealed class UpdateService
         return null;
     }
 
+    public async Task<List<UpdateInfo>> GetReleaseHistoryAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var json = await AstroHybrid.App.Services.GitHubReleaseFeed.HistoryAsync(Http, "imnotsharingmyname/pcportastrobot", cts.Token);
+        var result = new List<UpdateInfo>();
+        foreach (var release in JsonSerializer.Deserialize<List<Release>>(json) ?? new()) {
+            var asset = FindLinuxAsset(release);
+            if (asset is null) continue;
+            result.Add(new UpdateInfo(release.TagName + (release.Prerelease ? " (prerelease)" : ""), release.Body ?? "",
+                new UpdateAsset(asset.Name, asset.Url, asset.Size, AstroHybrid.App.Services.GitHubReleaseFeed.Digest(asset.Digest))));
+        }
+        return result;
+    }
+
     /// <summary>
     /// The Windows launcher accepts "astrohybrid*.zip". Linux also requires the
     /// package name to say Linux, in .tar.gz or .zip form.

@@ -63,6 +63,8 @@
     <Compile Include="UpscalerRecommendationTests.cs" />
     <Compile Include="SettingsPersistenceTests.cs" />
     <Compile Include="UpdateFeedTests.cs" />
+    <Compile Include="ReleaseInstallTests.cs" />
+    <Compile Include="NavigationCommandTests.cs" />
     <Compile Include="WindowSizeTests.cs" />
     <Compile Include="Batch2MaintenanceTests.cs" />
     <Compile Include="ControlCentreSettingsTests.cs" />
