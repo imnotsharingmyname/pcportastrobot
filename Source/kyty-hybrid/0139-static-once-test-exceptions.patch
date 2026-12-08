@@ -1,0 +1,27 @@
+From 2a508cf52a5e8b22f75498d8ba5efe3aa159a6ae Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Tue, 8 Dec 2026 22:36:12 +0000
+Subject: [PATCH] Enable exceptions for the StaticOnce retry test on GCC and
+ clang
+
+---
+ CMakeLists.txt | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3a44f59..6b431be 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2813,6 +2813,9 @@ add_executable(upscaler_view_cache_tests EXCLUDE_FROM_ALL tests/UpscalerViewCach
+ target_include_directories(upscaler_view_cache_tests PRIVATE src)
+ add_executable(static_once_tests EXCLUDE_FROM_ALL tests/StaticOnceTests.cpp)
+ target_link_libraries(static_once_tests common)
++if(NOT KYTY_CLANG_CL)
++  target_compile_options(static_once_tests PRIVATE -fexceptions)
++endif()
+ if(LINUX)
+   target_link_libraries(draw_prep_cert_lean_tests Threads::Threads)
+   target_link_libraries(static_once_tests Threads::Threads)
+-- 
+2.55.0.windows.5
+

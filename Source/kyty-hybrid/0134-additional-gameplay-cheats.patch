@@ -1,4 +1,4 @@
-From: AstroHybrid contributors
+From: AstroHybrid contributors <noreply@localhost>
 Subject: [PATCH] Add fail-closed Runtime/7 gameplay cheats (PR #500)
 
 Preserves the already integrated #524 idle path and build provenance checks.
