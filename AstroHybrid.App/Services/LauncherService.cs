@@ -490,7 +490,9 @@ namespace AstroHybrid.App.Services
                     ? new[] { "AstroBot-NonRT-SoftAssert.exe", "AstroBot-NonRT.exe", "AstroBot.exe" }
                     : new[] { "AstroBot.exe" });
 
-            if (!File.Exists(Path.Combine(runHybrid, candidates[0])))
+            bool needsWideUpgrade = useUltrawide &&
+                (features == null || features.UltrawidePatchVersion < NativeUltrawidePatcher.CurrentPatchVersion);
+            if (needsWideUpgrade || !File.Exists(Path.Combine(runHybrid, candidates[0])))
                 new GameSetup(_rootDirectory).EnsureVariantExecutables();
 
             if (useUltrawide || (settings.Lighting >= 0 && settings.Lighting <= 1))
@@ -529,9 +531,10 @@ namespace AstroHybrid.App.Services
             {
                 var source = env.TryGetValue("ASTROHYBRID_EXE", out string chosen) ? chosen : "AstroBot.exe";
                 string path = Path.Combine(runHybrid, source);
+                int aspectRatio = useSuperUltrawide ? 32 : useUltrawide ? 21 : 16;
                 env["ASTROHYBRID_EXE"] = settings.Fixed4K
-                    ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
-                    : RenderResolutionPatcher.CreateFixed1080pVariant(path);
+                    ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent, aspectRatio)
+                    : RenderResolutionPatcher.CreateFixed1080pVariant(path, aspectRatio);
             }
             // FPS limit
             var fpsValues = new[] { "30", "35", "45", "50", "55", "60", "unlimited" };

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -30,9 +31,14 @@ GENERATED_VARIANTS = (
     "AstroBot-NonRT",
     "AstroBot-Ultrawide",
     "AstroBot-NonRT-Ultrawide",
+    "AstroBot-SuperUltrawide",
+    "AstroBot-NonRT-SuperUltrawide",
     "AstroBot-NonRT-SoftAssert",
     "AstroBot-NonRT-Ultrawide-SoftAssert",
+    "AstroBot-NonRT-SuperUltrawide-SoftAssert",
 )
+
+ULTRAWIDE_PATCH_VERSION = 2
 
 # (name, original hex, patched hex) ported from AstroHybrid.App/Services/GameSetup.cs.
 SOFT_ASSERT = (
@@ -41,9 +47,51 @@ SOFT_ASSERT = (
     "554889e5eb2a3ded6fbb07488d0dc47fc2074c8d052299e407be1f000000ba0100000031c0e8660eb6ff85c07402cd42488d3d3c54d20731c0e88235fbff909031c05dc3",
 )
 
-# Astro Bot's internal render aspect constant: 16:9 -> 21:9-class (3440x1440).
-# All occurrences are patched, as the Windows setup does.
-ULTRAWIDE = ("ultrawide render aspect", "398ee33f", "8ee31840")
+# Native ultrawide profiles matching NativeUltrawidePatcher.cs.
+ULTRAWIDE_PROFILES = {
+    21: {
+        "label": "Ultrawide",
+        "width": 3440,
+        "height": 1440,
+        "tiers": [(2176, 912), (2432, 1016), (2432, 1016), (3072, 1288), (3440, 1440)],
+    },
+    32: {
+        "label": "SuperUltrawide",
+        "width": 3840,
+        "height": 1080,
+        "tiers": [(2048, 576), (2304, 648), (2304, 648), (3328, 936), (3840, 1080)],
+    },
+}
+
+_CAM_DEFAULT_SIG = bytes.fromhex("FFFF7FFFFFFF7F7F00000000398EE33F0000000000000000")
+_CAM_PROJ_SIG = bytes.fromhex("A5AA2A3D0090043E0000404B398EE33F3333333FCDCCCC3E")
+_LEGACY_ASPECT_SIG = bytes.fromhex("398EE33F")
+
+_VIDEO_OUT_SIG = bytes.fromhex("48B8000F000070080000BF5000000049898500050000")
+_CANVAS_SIG = bytes.fromhex("B9000F000041B870080000E8FA967106488B9D60")
+_PAUSE_BG_SIG = bytes.fromhex("41B8000F000041B9700800006A006A006A00")
+_PSSR_VEL_SIG = bytes.fromhex("48B8000F000070080000C605B52C110801488905B92C1108")
+_DISP_784_SIG = bytes.fromhex("48B8000F000070080000C5F81185D0FEFFFF48898518FFFF")
+_DISP_FLOAT_SIG = bytes.fromhex("000000000000000000007045000007450000000000000000")
+_TAA_ALLOC_SIG = bytes.fromhex("BB80090000B970080000488D35ED37D400488DBDC0FEFFFFC5F857C0664489A0B216050041BC5805000080B85001000000B8000F0000")
+_TAA_SHARPEN_SIG = bytes.fromhex("B9000F0000BA80090000BE70080000BF58050000")
+_TAA_LOW_HISTORY_SIG = bytes.fromhex("80090000800900008009000058050000FF00000000FF0000")
+_PSSR_RESULT_SIG = bytes.fromhex("C78424BC030000000F0000C5FA7F8C24E800000048C78424F800000000000000C78424FC00000070080000")
+_REND_TEMP_SIG = bytes.fromhex("C7857CFDFFFF000F0000C5F8118D28FDFFFF48C78538FDFFFF00000000C7853CFDFFFF70080000")
+_REND_POST_SIG = bytes.fromhex("C785BCFDFFFF000F0000C5F8118DE8FAFFFF48C785F8FAFFFF00000000C785FCFAFFFF70080000")
+_FINAL_OUT_SIG = bytes.fromhex("C7855CFDFFFF000F0000C5F8118D08FDFFFF48C78518FDFFFF00000000C7851CFDFFFF70080000")
+_UI_3556_SIG = bytes.fromhex("000000000000000081956340000000400000A0C100000040")
+_UI_INV960_SIG = bytes.fromhex("8000005358FF7FBF8988883A000049BF00008028BD378635")
+_UI_ORTHO1080_SIG = bytes.fromhex("C5FA100531710A08C5F8100D35750908C5FA10153D620A08")
+_CAM_BCAST_ASPECT_SIG = bytes.fromhex("C4E27918D0C4E279188738020000C4E269A8CBC4E2791815")
+_CAM_PUB_ASPECT_SIG = bytes.fromhex("C5FA118060010000C5FA108338020000C5FA118064010000")
+
+_RET_SWITCH_034_SIG = bytes.fromhex("C70780070000C70638040000C3C707000D0000C70650070000C3C707000F0000C70670080000C3")
+_JMP_SWITCH_034_SIG = bytes.fromhex("C70780070000C70638040000EB1AC707000D0000C70650070000EB0CC707000F0000C70670080000")
+_RET_SWITCH_12_SIG = bytes.fromhex("486304814801C8FFE0C70780090000C70658050000C3")
+_JMP_SWITCH_12_SIG = bytes.fromhex("486304814801C8FFE0C70780090000C70658050000EB5D")
+_TIER_WIDTH_TABLE_SIG = bytes.fromhex("800700008009000080090000000D0000000F0000")
+_TIER_HEIGHT_TABLE_SIG = bytes.fromhex("3804000058050000580500005007000070080000")
 
 
 LIGHTING = [
@@ -99,6 +147,224 @@ def load_toml_patches(directory: Path, names: list[str]) -> list[tuple[str, byte
                 raise SystemExit(f"{path.name}: {entry.get('name')}: length mismatch")
             patches.append((entry.get("name", path.stem), original, patched))
     return patches
+
+
+def _find_all(buffer: bytearray, pattern: bytes, limit: int) -> list[int]:
+    matches: list[int] = []
+    start = 0
+    while len(matches) < limit:
+        idx = buffer.find(pattern, start)
+        if idx < 0:
+            break
+        matches.append(idx)
+        start = idx + len(pattern)
+    return matches
+
+
+def _map_offset_to_va(buffer: bytearray, file_offset: int) -> int | None:
+    if len(buffer) >= 0x100 and buffer[:2] == b"MZ":
+        pe_off = struct.unpack_from("<I", buffer, 0x3C)[0]
+        if pe_off <= 0 or pe_off + 0x108 > len(buffer) or buffer[pe_off : pe_off + 4] != b"PE\x00\x00":
+            return None
+        num_sec = struct.unpack_from("<H", buffer, pe_off + 6)[0]
+        opt_size = struct.unpack_from("<H", buffer, pe_off + 20)[0]
+        if opt_size < 32 or pe_off + 24 + opt_size + num_sec * 40 > len(buffer):
+            return None
+        image_base = struct.unpack_from("<Q", buffer, pe_off + 24 + 24)[0]
+        sec_table = pe_off + 24 + opt_size
+        for i in range(num_sec):
+            off = sec_table + i * 40
+            vaddr, raw_size, raw_ptr = struct.unpack_from("<3I", buffer, off + 12)
+            if raw_ptr <= file_offset < raw_ptr + raw_size:
+                return image_base + vaddr + (file_offset - raw_ptr)
+        return None
+    if len(buffer) >= 64 and buffer[:5] == b"\x7fELF\x02":
+        phoff = struct.unpack_from("<Q", buffer, 32)[0]
+        phentsize, phnum = struct.unpack_from("<HH", buffer, 54)
+        if phentsize < 56 or phoff + phentsize * phnum > len(buffer):
+            return None
+        for i in range(phnum):
+            off = phoff + i * phentsize
+            if struct.unpack_from("<I", buffer, off)[0] != 1:
+                continue
+            p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<4Q", buffer, off + 8)
+            if p_offset <= file_offset < p_offset + p_filesz:
+                return p_vaddr + (file_offset - p_offset)
+    return None
+
+
+def _locate_rodata_slot(buffer: bytearray, code_file_offset: int) -> tuple[int, int, int, int] | None:
+    """Return (code_base_va, code_raw_off, slot_va, slot_raw_off) for PE64 or ELF64 binaries."""
+    if len(buffer) >= 0x100 and buffer[:2] == b"MZ":
+        pe_off = struct.unpack_from("<I", buffer, 0x3C)[0]
+        if pe_off <= 0 or pe_off + 0x108 > len(buffer) or buffer[pe_off : pe_off + 4] != b"PE\x00\x00":
+            return None
+        num_sec = struct.unpack_from("<H", buffer, pe_off + 6)[0]
+        opt_size = struct.unpack_from("<H", buffer, pe_off + 20)[0]
+        if opt_size < 32 or pe_off + 24 + opt_size + num_sec * 40 > len(buffer):
+            return None
+        image_base = struct.unpack_from("<Q", buffer, pe_off + 24 + 24)[0]
+        sec_table = pe_off + 24 + opt_size
+        code_info = None
+        ro_info = None
+        for i in range(num_sec):
+            off = sec_table + i * 40
+            name = bytes(buffer[off : off + 8]).rstrip(b"\x00").decode("ascii", "ignore")
+            vaddr, raw_size, raw_ptr = struct.unpack_from("<3I", buffer, off + 12)
+            if name == ".elf0" and raw_ptr <= code_file_offset < raw_ptr + raw_size:
+                code_info = (image_base + vaddr, raw_ptr)
+            elif name == ".elf2" and raw_size >= 0x100:
+                ro_info = (image_base + vaddr, raw_ptr, raw_size)
+        if code_info and ro_info:
+            rel = (ro_info[2] - 0x100) & ~0xF
+            return (code_info[0], code_info[1], ro_info[0] + rel, ro_info[1] + rel)
+        return None
+
+    if len(buffer) >= 64 and buffer[:5] == b"\x7fELF\x02":
+        phoff = struct.unpack_from("<Q", buffer, 32)[0]
+        phentsize, phnum = struct.unpack_from("<HH", buffer, 54)
+        if phentsize < 56 or phoff + phentsize * phnum > len(buffer):
+            return None
+        orig_disp = struct.unpack_from("<i", buffer, code_file_offset + 12)[0]
+        code_info = None
+        ro_target_va = None
+        for i in range(phnum):
+            off = phoff + i * phentsize
+            p_type = struct.unpack_from("<I", buffer, off)[0]
+            if p_type != 1:
+                continue
+            p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<4Q", buffer, off + 8)
+            if p_offset <= code_file_offset < p_offset + p_filesz:
+                code_info = (p_vaddr, p_offset)
+                instr_va = p_vaddr + (code_file_offset - p_offset) + 8
+                ro_target_va = instr_va + 8 + orig_disp
+                break
+        if code_info is None or ro_target_va is None:
+            return None
+        for i in range(phnum):
+            off = phoff + i * phentsize
+            p_type = struct.unpack_from("<I", buffer, off)[0]
+            if p_type != 1:
+                continue
+            p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<4Q", buffer, off + 8)
+            if p_vaddr <= ro_target_va < p_vaddr + p_filesz and p_filesz >= 0x100:
+                rel = (p_filesz - 0x100) & ~0xF
+                return (code_info[0], code_info[1], p_vaddr + rel, p_offset + rel)
+    return None
+
+
+def apply_native_ultrawide(buffer: bytearray, aspect_category: int) -> bool:
+    """Apply selective Hor+ camera aspect and native 21:9/32:9 VideoOut/TAA/tiers/UI patches."""
+    profile = ULTRAWIDE_PROFILES[aspect_category]
+    width = profile["width"]
+    height = profile["height"]
+    tiers = profile["tiers"]
+    aspect = float(width) / float(height)
+    aspect_bytes = struct.pack("<f", aspect)
+
+    # Step 1: Selective 2-site camera aspect (keeps 2D clamp untouched) or legacy fallback.
+    m1 = _find_all(buffer, _CAM_DEFAULT_SIG, 2)
+    m2 = _find_all(buffer, _CAM_PROJ_SIG, 2)
+    if len(m1) == 1 and len(m2) == 1:
+        buffer[m1[0] + 12 : m1[0] + 16] = aspect_bytes
+        buffer[m2[0] + 12 : m2[0] + 16] = aspect_bytes
+    else:
+        if apply_all(buffer, f"ultrawide {aspect_category}:9 legacy", _LEGACY_ASPECT_SIG, aspect_bytes) == 0:
+            return False
+        log(f"==   ultrawide {aspect_category}:9: applied legacy all-occurrences fallback")
+        return True
+
+    # Step 2: Native VideoOut, canvas, TAA/Sharpen, post-TAA, tiers, and 2D UI ortho (all-or-nothing).
+    (w0, h0), (w1, h1), (w2, h2), (w3, h3), (w4, h4) = tiers
+
+    def make_patch(sig: bytes, writes: list[tuple[int, str, tuple]]) -> bytes:
+        out = bytearray(sig)
+        for off, fmt, vals in writes:
+            struct.pack_into(fmt, out, off, *vals)
+        return bytes(out)
+
+    sites: list[tuple[str, bytes, bytes, int]] = [
+        ("videoout", _VIDEO_OUT_SIG, make_patch(_VIDEO_OUT_SIG, [(2, "<II", (width, height))]), 1),
+        ("canvas", _CANVAS_SIG, make_patch(_CANVAS_SIG, [(1, "<I", (width,)), (7, "<I", (height,))]), 1),
+        ("pause_bg", _PAUSE_BG_SIG, make_patch(_PAUSE_BG_SIG, [(2, "<I", (width,)), (8, "<I", (height,))]), 1),
+        ("pssr_vel", _PSSR_VEL_SIG, make_patch(_PSSR_VEL_SIG, [(2, "<II", (width, height))]), 1),
+        ("disp_784", _DISP_784_SIG, make_patch(_DISP_784_SIG, [(2, "<II", (width, height))]), 1),
+        ("disp_f32", _DISP_FLOAT_SIG, make_patch(_DISP_FLOAT_SIG, [(8, "<ff", (float(width), float(height)))]), 1),
+        ("taa_alloc", _TAA_ALLOC_SIG, make_patch(_TAA_ALLOC_SIG, [(1, "<I", (w1,)), (6, "<I", (height,)), (38, "<I", (h1,)), (50, "<I", (width,))]), 1),
+        ("taa_sharpen", _TAA_SHARPEN_SIG, make_patch(_TAA_SHARPEN_SIG, [(1, "<I", (width,)), (6, "<I", (w1,)), (11, "<I", (height,)), (16, "<I", (h1,))]), 1),
+        ("taa_low_history", _TAA_LOW_HISTORY_SIG, make_patch(_TAA_LOW_HISTORY_SIG, [(0, "<4I", (w1, w1, w1, h1))]), 1),
+        ("pssr_result", _PSSR_RESULT_SIG, make_patch(_PSSR_RESULT_SIG, [(7, "<I", (width,)), (39, "<I", (height,))]), 1),
+        ("rend_temp", _REND_TEMP_SIG, make_patch(_REND_TEMP_SIG, [(6, "<I", (width,)), (35, "<I", (height,))]), 1),
+        ("rend_post", _REND_POST_SIG, make_patch(_REND_POST_SIG, [(6, "<I", (width,)), (35, "<I", (height,))]), 1),
+        ("final_out", _FINAL_OUT_SIG, make_patch(_FINAL_OUT_SIG, [(6, "<I", (width,)), (35, "<I", (height,))]), 1),
+        ("ui_3556", _UI_3556_SIG, make_patch(_UI_3556_SIG, [(8, "<f", (2.0 * aspect,))]), 1),
+        ("ret_switch_034", _RET_SWITCH_034_SIG, make_patch(_RET_SWITCH_034_SIG, [(2, "<I", (w0,)), (8, "<I", (h0,)), (15, "<I", (w3,)), (21, "<I", (h3,)), (28, "<I", (w4,)), (34, "<I", (h4,))]), 2),
+        ("jmp_switch_034", _JMP_SWITCH_034_SIG, make_patch(_JMP_SWITCH_034_SIG, [(2, "<I", (w0,)), (8, "<I", (h0,)), (16, "<I", (w3,)), (22, "<I", (h3,)), (30, "<I", (w4,)), (36, "<I", (h4,))]), 1),
+        ("ret_switch_12", _RET_SWITCH_12_SIG, make_patch(_RET_SWITCH_12_SIG, [(11, "<I", (w1,)), (17, "<I", (h1,))]), 2),
+        ("jmp_switch_12", _JMP_SWITCH_12_SIG, make_patch(_JMP_SWITCH_12_SIG, [(11, "<I", (w1,)), (17, "<I", (h1,))]), 1),
+        ("tier_widths", _TIER_WIDTH_TABLE_SIG, struct.pack("<5I", w0, w1, w2, w3, w4), 3),
+        ("tier_heights", _TIER_HEIGHT_TABLE_SIG, struct.pack("<5I", h0, h1, h2, h3, h4), 3),
+    ]
+
+    located: list[tuple[int, bytes]] = []
+    for name, sig, rep, expected in sites:
+        hits = _find_all(buffer, sig, expected + 1)
+        if len(hits) != expected:
+            log(f"==   native ultrawide {aspect_category}:9 targets skipped ({name}: expected {expected}, found {len(hits)})")
+            return True
+        for h in hits:
+            located.append((h, rep))
+
+    for off, rep in located:
+        buffer[off : off + len(rep)] = rep
+
+    # Step 3: Centered 16:9 2D HUD/menu ortho (0x6a47db + 0x874b914) using rodata zero padding.
+    inv_hits = _find_all(buffer, _UI_INV960_SIG, 2)
+    ortho_hits = _find_all(buffer, _UI_ORTHO1080_SIG, 2)
+    if len(inv_hits) == 1 and len(ortho_hits) == 1:
+        slot = _locate_rodata_slot(buffer, ortho_hits[0])
+        if slot is not None:
+            code_base_va, code_raw_off, slot_va, slot_raw_off = slot
+            if 0 <= slot_raw_off <= len(buffer) - 16 and buffer[slot_raw_off : slot_raw_off + 16] == b"\x00" * 16:
+                instr_va = code_base_va + (ortho_hits[0] - code_raw_off) + 8
+                delta = slot_va - (instr_va + 8)
+                if -0x80000000 <= delta <= 0x7FFFFFFF:
+                    s = (16.0 / 9.0) / aspect
+                    struct.pack_into("<f", buffer, inv_hits[0] + 8, s / 960.0)
+                    struct.pack_into("<4f", buffer, slot_raw_off, -s, 1.0, 0.0, 1.0)
+                    struct.pack_into("<i", buffer, ortho_hits[0] + 12, delta)
+
+    # Step 4: Unify Camera::m_aspect readers (0x13de6f1 & 0x13de8e5 -> 0x8730864) for TvHud/cutscene cameras.
+    bcast_hits = _find_all(buffer, _CAM_BCAST_ASPECT_SIG, 2)
+    pub_hits = _find_all(buffer, _CAM_PUB_ASPECT_SIG, 2)
+    if len(bcast_hits) == 1 and len(pub_hits) == 1:
+        bcast_va = _map_offset_to_va(buffer, bcast_hits[0])
+        pub_va = _map_offset_to_va(buffer, pub_hits[0])
+        aspect_va = _map_offset_to_va(buffer, m1[0] + 12)
+        if bcast_va is not None and pub_va is not None and aspect_va is not None:
+            bcast_delta = aspect_va - (bcast_va + 5 + 9)
+            pub_delta = aspect_va - (pub_va + 8 + 8)
+            if -0x80000000 <= bcast_delta <= 0x7FFFFFFF and -0x80000000 <= pub_delta <= 0x7FFFFFFF:
+                buffer[bcast_hits[0] + 9] = 0x05
+                struct.pack_into("<i", buffer, bcast_hits[0] + 10, bcast_delta)
+                buffer[pub_hits[0] + 11] = 0x05
+                struct.pack_into("<i", buffer, pub_hits[0] + 12, pub_delta)
+
+    log(f"==   native ultrawide {aspect_category}:9: patched VideoOut/canvas/TAA/tiers/UI to {width}x{height}")
+    return True
+
+
+def write_ultrawide_variant(run: Path, base: bytes | bytearray, aspect_category: int, label: str, written: list[str]) -> bytearray | None:
+    buffer = bytearray(base)
+    if not apply_native_ultrawide(buffer, aspect_category):
+        log(f"==   {label}: ultrawide pattern did not match; variant skipped")
+        return None
+    target = run / f"AstroBot-{label}"
+    target.write_bytes(buffer)
+    target.chmod(0o755)
+    written.append(target.name)
+    log(f"==   wrote {target.name}")
+    return buffer
 
 
 def write_variant(run: Path, base: bytes | bytearray, patches, label: str, written: list[str]) -> bytearray | None:
@@ -157,6 +423,8 @@ def main(argv: list[str]) -> int:
         "setupAt": dt.datetime.now().isoformat(timespec="seconds"),
         "nonTiledLighting": False,
         "ultrawide": False,
+        "superUltrawide": False,
+        "ultrawidePatchVersion": ULTRAWIDE_PATCH_VERSION,
         "softAssert": False,
         "variants": written,
     }
@@ -169,11 +437,11 @@ def main(argv: list[str]) -> int:
         except (OSError, ValueError):
             pass
 
-    # Generate the plain ultrawide variant before modifying the base buffer for faster lighting.
-    # Only two executable buffers are needed at this point.
-    ultra_patch = [(ULTRAWIDE[0], bytes.fromhex(ULTRAWIDE[1]), bytes.fromhex(ULTRAWIDE[2]))]
-    if write_variant(run, base, ultra_patch, "Ultrawide", written) is not None:
+    # Generate the plain ultrawide variants before modifying the base buffer for faster lighting.
+    if write_ultrawide_variant(run, base, 21, "Ultrawide", written) is not None:
         features["ultrawide"] = True
+    if write_ultrawide_variant(run, base, 32, "SuperUltrawide", written) is not None:
+        features["superUltrawide"] = True
 
     # Faster lighting (non-tiled renderer + GI probes off).
     if lighting:
@@ -195,10 +463,13 @@ def main(argv: list[str]) -> int:
         soft_patch = [(SOFT_ASSERT[0], bytes.fromhex(SOFT_ASSERT[1]), bytes.fromhex(SOFT_ASSERT[2]))]
         if write_variant(run, nonrt, soft_patch, "NonRT-SoftAssert", written) is not None:
             features["softAssert"] = True
-        nonrt_ultra = write_variant(run, nonrt, ultra_patch, "NonRT-Ultrawide", written)
+        nonrt_ultra = write_ultrawide_variant(run, nonrt, 21, "NonRT-Ultrawide", written)
+        nonrt_super = write_ultrawide_variant(run, nonrt, 32, "NonRT-SuperUltrawide", written)
         del nonrt, base
         if nonrt_ultra is not None:
             write_variant(run, nonrt_ultra, soft_patch, "NonRT-Ultrawide-SoftAssert", written)
+        if nonrt_super is not None:
+            write_variant(run, nonrt_super, soft_patch, "NonRT-SuperUltrawide-SoftAssert", written)
 
     # The launcher selects variants by file existence. A previous installation
     # must not leave an old executable selectable if its signature no longer matches.

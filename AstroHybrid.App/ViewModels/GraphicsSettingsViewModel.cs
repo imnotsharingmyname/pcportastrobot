@@ -233,7 +233,7 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string UltrawideNote => "Uses the matching 21:9 or 32:9 game patch and render resolution (2560x1080 / 3440x1440 / 5120x2160 / 3840x1080 / 5120x1440) when enabled; 16:9 remains unchanged. The window size is set separately under Window size.";
+        public string UltrawideNote => "Renders 3D natively in 21:9 (3440x1440) or 32:9 (3840x1080) with Hor+ camera and aspect-preserving presentation (black bars if the window shape differs). 16:9 remains unchanged. The window size is set separately under Window size.";
 
         public string[] RenderResolutionLabels => new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
 

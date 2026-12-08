@@ -313,15 +313,27 @@ public sealed class Backend
             GameOutput?.Invoke($"Controller prompts skipped: {exception.Message}");
         }
 
-        string executable = VariantName(settings);
+        string executable;
+        try
+        {
+            executable = VariantName(settings);
+        }
+        catch (FileNotFoundException ex)
+        {
+            SetStatus(ex.Message);
+            return;
+        }
         if (settings.Fixed4K || settings.Fixed1080p)
         {
             try
             {
                 string path = Path.Combine(HybridDirectory, executable);
+                int aspectRatio = settings.Ultrawide
+                    ? (settings.Width > 0 && settings.Height > 0 && (double)settings.Width / settings.Height >= 3.0 ? 32 : 21)
+                    : 16;
                 executable = settings.Fixed4K
-                    ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
-                    : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path);
+                    ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent, aspectRatio)
+                    : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path, aspectRatio);
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
             {
@@ -901,11 +913,15 @@ public sealed class Backend
     {
         var nonRt = settings.Lighting == 0;
         var ultrawide = settings.Ultrawide;
-        var candidates = (nonRt, ultrawide) switch
+        var superUltrawide = ultrawide && settings.Width > 0 && settings.Height > 0 &&
+                             (double)settings.Width / settings.Height >= 3.0;
+        var candidates = (nonRt, ultrawide, superUltrawide) switch
         {
-            (true, true) => new[] { "AstroBot-NonRT-Ultrawide-SoftAssert", "AstroBot-NonRT-Ultrawide", "AstroBot-NonRT", "AstroBot" },
-            (true, false) => new[] { "AstroBot-NonRT-SoftAssert", "AstroBot-NonRT", "AstroBot" },
-            (false, true) => new[] { "AstroBot-Ultrawide", "AstroBot" },
+            (true, true, true) => new[] { "AstroBot-NonRT-SuperUltrawide-SoftAssert", "AstroBot-NonRT-SuperUltrawide" },
+            (true, true, false) => new[] { "AstroBot-NonRT-Ultrawide-SoftAssert", "AstroBot-NonRT-Ultrawide" },
+            (false, true, true) => new[] { "AstroBot-SuperUltrawide" },
+            (false, true, false) => new[] { "AstroBot-Ultrawide" },
+            (true, false, _) => new[] { "AstroBot-NonRT-SoftAssert", "AstroBot-NonRT", "AstroBot" },
             _ => new[] { "AstroBot" },
         };
 
@@ -915,6 +931,13 @@ public sealed class Backend
             {
                 return candidate;
             }
+        }
+
+        if (ultrawide)
+        {
+            var ratioLabel = superUltrawide ? "32:9" : "21:9";
+            throw new FileNotFoundException(
+                $"The {ratioLabel} ultrawide executable ({candidates[0]}) is missing. Run setup again to build it, or turn off Ultrawide.");
         }
 
         return "AstroBot";

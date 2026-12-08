@@ -27,6 +27,8 @@ namespace AstroHybrid.App.Services
         public bool Ultrawide { get; set; }
         // 32:9 render-space patch, used by the 5120x1440 preset.
         public bool SuperUltrawide { get; set; }
+        // Version of the ultrawide binary patch written to the variant executables (2 = native VideoOut/tiers/UI).
+        public int UltrawidePatchVersion { get; set; }
         // Guest address of the game's frame-rate block (f64 60.0, f32 1/60, u64 16666 microseconds), found by
         // those values in AstroBot.exe; 0 = not found. Passed to the engine as ASTROHYBRID_GAME_STEP_ADDR.
         public ulong GameStepAddress { get; set; }
@@ -215,7 +217,9 @@ namespace AstroHybrid.App.Services
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
             if (clothPatched || havokPatched || cmdbufPatched || garlicPatched)
                 File.WriteAllBytes(basePath, baseBytes);
-            ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
+            ApplyVariantPatches(baseBytes, features, overwriteExisting: true, overwriteUltrawide: true, Log);
+            if (features.Ultrawide || features.SuperUltrawide)
+                features.UltrawidePatchVersion = NativeUltrawidePatcher.CurrentPatchVersion;
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
             // engine checks the block again before every use and turns the feature off if it is not one).
             features.GameStepAddress = FindGameStepBlock(baseBytes, Log);
@@ -241,7 +245,10 @@ namespace AstroHybrid.App.Services
             var logFn = log ?? (_ => { });
             var baseBytes = File.ReadAllBytes(basePath);
             var features = GameFeatures.Load(_runHybrid) ?? new GameFeatures { SetupAt = DateTime.UtcNow };
-            ApplyVariantPatches(baseBytes, features, overwriteExisting: false, logFn);
+            bool upgradeUltrawide = features.UltrawidePatchVersion < NativeUltrawidePatcher.CurrentPatchVersion;
+            ApplyVariantPatches(baseBytes, features, overwriteExisting: false, overwriteUltrawide: upgradeUltrawide, logFn);
+            if (features.Ultrawide || features.SuperUltrawide)
+                features.UltrawidePatchVersion = NativeUltrawidePatcher.CurrentPatchVersion;
             if (features.GameStepAddress == 0)
             {
                 features.GameStepAddress = FindGameStepBlock(baseBytes, logFn);
@@ -258,34 +265,35 @@ namespace AstroHybrid.App.Services
             }
         }
 
-        private void ApplyVariantPatches(byte[] baseBytes, GameFeatures features, bool overwriteExisting, Action<string> log)
+        private void ApplyVariantPatches(byte[] baseBytes, GameFeatures features, bool overwriteExisting, bool overwriteUltrawide, Action<string> log)
         {
             bool ShouldWrite(string name) => overwriteExisting || !File.Exists(Path.Combine(_runHybrid, name + ".exe"));
+            bool ShouldWriteWide(string name) => overwriteExisting || overwriteUltrawide || !File.Exists(Path.Combine(_runHybrid, name + ".exe"));
 
             // Preserve known feature flags when an existing variant is merely being skipped during repair.
-            if (!features.Ultrawide || ShouldWrite("AstroBot-Ultrawide"))
+            if (!features.Ultrawide || ShouldWriteWide("AstroBot-Ultrawide"))
             {
                 var ultrawide = (byte[])baseBytes.Clone();
-                features.Ultrawide = ApplyAllOccurrences(ultrawide, UltrawidePatches, log);
-                if (features.Ultrawide && ShouldWrite("AstroBot-Ultrawide"))
+                features.Ultrawide = NativeUltrawidePatcher.Apply(ultrawide, superUltrawide: false, log);
+                if (features.Ultrawide && ShouldWriteWide("AstroBot-Ultrawide"))
                     WriteVariant(ultrawide, "AstroBot-Ultrawide");
             }
 
-            if (!features.SuperUltrawide || ShouldWrite("AstroBot-SuperUltrawide"))
+            if (!features.SuperUltrawide || ShouldWriteWide("AstroBot-SuperUltrawide"))
             {
                 var superUltrawide = (byte[])baseBytes.Clone();
-                features.SuperUltrawide = ApplyAllOccurrences(superUltrawide, SuperUltrawidePatches, log);
-                if (features.SuperUltrawide && ShouldWrite("AstroBot-SuperUltrawide"))
+                features.SuperUltrawide = NativeUltrawidePatcher.Apply(superUltrawide, superUltrawide: true, log);
+                if (features.SuperUltrawide && ShouldWriteWide("AstroBot-SuperUltrawide"))
                     WriteVariant(superUltrawide, "AstroBot-SuperUltrawide");
             }
 
-            var nonRtNames = new[]
+            var nonRtStandardNames = new[] { "AstroBot-NonRT", "AstroBot-NonRT-SoftAssert" };
+            var nonRtWideNames = new[]
             {
-                "AstroBot-NonRT", "AstroBot-NonRT-Ultrawide", "AstroBot-NonRT-SuperUltrawide",
-                "AstroBot-NonRT-SoftAssert", "AstroBot-NonRT-Ultrawide-SoftAssert",
-                "AstroBot-NonRT-SuperUltrawide-SoftAssert"
+                "AstroBot-NonRT-Ultrawide", "AstroBot-NonRT-SuperUltrawide",
+                "AstroBot-NonRT-Ultrawide-SoftAssert", "AstroBot-NonRT-SuperUltrawide-SoftAssert"
             };
-            if (!features.FasterLighting || nonRtNames.Any(ShouldWrite))
+            if (!features.FasterLighting || nonRtStandardNames.Any(ShouldWrite) || nonRtWideNames.Any(ShouldWriteWide))
             {
                 var nonRt = (byte[])baseBytes.Clone();
                 features.FasterLighting = ApplyAll(nonRt, FasterLightingPatches, log);
@@ -304,13 +312,13 @@ namespace AstroHybrid.App.Services
                         WriteVariant(nonRt, "AstroBot-NonRT");
 
                     if (features.Ultrawide &&
-                        (ShouldWrite("AstroBot-NonRT-Ultrawide") || ShouldWrite("AstroBot-NonRT-Ultrawide-SoftAssert")))
+                        (ShouldWriteWide("AstroBot-NonRT-Ultrawide") || ShouldWriteWide("AstroBot-NonRT-Ultrawide-SoftAssert")))
                     {
                         var nonRtUltrawide = (byte[])nonRt.Clone();
-                        bool hasNonRtUltrawide = ApplyAllOccurrences(nonRtUltrawide, UltrawidePatches, log);
-                        if (hasNonRtUltrawide && ShouldWrite("AstroBot-NonRT-Ultrawide"))
+                        bool hasNonRtUltrawide = NativeUltrawidePatcher.Apply(nonRtUltrawide, superUltrawide: false, log);
+                        if (hasNonRtUltrawide && ShouldWriteWide("AstroBot-NonRT-Ultrawide"))
                             WriteVariant(nonRtUltrawide, "AstroBot-NonRT-Ultrawide");
-                        if (hasNonRtUltrawide && ShouldWrite("AstroBot-NonRT-Ultrawide-SoftAssert"))
+                        if (hasNonRtUltrawide && ShouldWriteWide("AstroBot-NonRT-Ultrawide-SoftAssert"))
                         {
                             var softUltrawide = (byte[])nonRtUltrawide.Clone();
                             if (ApplyAll(softUltrawide, SoftAssertPatches, log))
@@ -319,13 +327,13 @@ namespace AstroHybrid.App.Services
                     }
 
                     if (features.SuperUltrawide &&
-                        (ShouldWrite("AstroBot-NonRT-SuperUltrawide") || ShouldWrite("AstroBot-NonRT-SuperUltrawide-SoftAssert")))
+                        (ShouldWriteWide("AstroBot-NonRT-SuperUltrawide") || ShouldWriteWide("AstroBot-NonRT-SuperUltrawide-SoftAssert")))
                     {
                         var nonRtSuperUltrawide = (byte[])nonRt.Clone();
-                        bool hasNonRtSuperUltrawide = ApplyAllOccurrences(nonRtSuperUltrawide, SuperUltrawidePatches, log);
-                        if (hasNonRtSuperUltrawide && ShouldWrite("AstroBot-NonRT-SuperUltrawide"))
+                        bool hasNonRtSuperUltrawide = NativeUltrawidePatcher.Apply(nonRtSuperUltrawide, superUltrawide: true, log);
+                        if (hasNonRtSuperUltrawide && ShouldWriteWide("AstroBot-NonRT-SuperUltrawide"))
                             WriteVariant(nonRtSuperUltrawide, "AstroBot-NonRT-SuperUltrawide");
-                        if (hasNonRtSuperUltrawide && ShouldWrite("AstroBot-NonRT-SuperUltrawide-SoftAssert"))
+                        if (hasNonRtSuperUltrawide && ShouldWriteWide("AstroBot-NonRT-SuperUltrawide-SoftAssert"))
                         {
                             var softSuperUltrawide = (byte[])nonRtSuperUltrawide.Clone();
                             if (ApplyAll(softSuperUltrawide, SoftAssertPatches, log))

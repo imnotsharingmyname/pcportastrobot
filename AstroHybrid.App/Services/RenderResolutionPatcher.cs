@@ -40,31 +40,65 @@ namespace AstroHybrid.App.Services
                 "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8")
         };
 
-        internal static string CreateFixed1080pVariant(string sourcePath) =>
-            CreateVariant(sourcePath, "Fixed1080p", "Fixed 1080p", Fixed1080pSites);
+        internal static string CreateFixed1080pVariant(string sourcePath, int aspectRatio = 16)
+        {
+            if (aspectRatio == 16)
+                return CreateVariant(sourcePath, "Fixed1080p", "Fixed 1080p", Fixed1080pSites);
+
+            var profile = NativeUltrawidePatcher.GetProfileForAspect(aspectRatio)
+                ?? throw new InvalidDataException($"Unsupported ultrawide aspect ratio: {aspectRatio}.");
+            var target = profile.Fixed1080pSize;
+            var targetTiers = new[] { target, target, target, target, target };
+            return CreateVariantWithFallbackTiers(sourcePath, "Fixed1080p", $"Fixed {target.Width}x{target.Height}",
+                profile.Tiers, targetTiers, Array.Empty<Site>());
+        }
 
         internal static string CreateFixed4KVariant(string sourcePath) =>
             CreateVariant(sourcePath, "Fixed4K", "Fixed 4K", Fixed4KSites);
 
-        internal static (int Width, int Height) Scaled4KRenderSize(int percent)
+        internal static (int Width, int Height) Scaled4KRenderSize(int percent, int aspectRatio = 16)
         {
             if (percent < 50 || percent > 100)
                 throw new InvalidDataException("Set the 4K render scale to a value from 50% to 100%.");
 
-            // 128 × 72 is the smallest 16:9 block aligned to the game's 64 × 8 requirements.
-            const int blocksAt4K = 30;
-            int blocks = (percent * blocksAt4K + 50) / 100;
-            return (128 * blocks, 72 * blocks);
+            return NativeUltrawidePatcher.ScaledRenderSize(aspectRatio, percent);
         }
 
-        internal static string CreateScaled4KVariant(string sourcePath, int percent)
+        internal static string CreateScaled4KVariant(string sourcePath, int percent, int aspectRatio = 16)
         {
             if (percent == 100)
                 return CreateFixed4KVariant(sourcePath);
-            var size = Scaled4KRenderSize(percent);
-            var sites = Fixed4KSites.Concat(InternalSizeSites(size.Width, size.Height)).ToArray();
-            return CreateVariant(sourcePath, "Fixed4K", "Fixed 4K output", sites);
+            var size = Scaled4KRenderSize(percent, aspectRatio);
+            if (aspectRatio == 16)
+            {
+                var sites = Fixed4KSites.Concat(InternalSizeSites(size.Width, size.Height)).ToArray();
+                return CreateVariant(sourcePath, "Fixed4K", "Fixed 4K output", sites);
+            }
+
+            var profile = NativeUltrawidePatcher.GetProfileForAspect(aspectRatio)
+                ?? throw new InvalidDataException($"Unsupported ultrawide aspect ratio: {aspectRatio}.");
+            var targetTiers = new[] { size, size, size, size, size };
+            return CreateVariantWithFallbackTiers(sourcePath, "Fixed4K", $"Fixed {aspectRatio}:9 output",
+                profile.Tiers, targetTiers, Fixed4KSites);
         }
+
+        private static string CreateVariantWithFallbackTiers(string sourcePath, string suffix, string mode,
+            (int Width, int Height)[] nativeTiers, (int Width, int Height)[] targetTiers, Site[] extraSites)
+        {
+            var nativeSites = extraSites.Concat(ConvertTierSites(NativeUltrawidePatcher.BuildTierSites(nativeTiers, targetTiers))).ToArray();
+            try
+            {
+                return CreateVariant(sourcePath, suffix, mode, nativeSites);
+            }
+            catch (InvalidDataException)
+            {
+                var stockSites = extraSites.Concat(ConvertTierSites(NativeUltrawidePatcher.BuildTierSites(NativeUltrawidePatcher.Standard16By9Tiers, targetTiers))).ToArray();
+                return CreateVariant(sourcePath, suffix, mode, stockSites);
+            }
+        }
+
+        private static Site[] ConvertTierSites((string Name, byte[] Signature, byte[] Replacement, int ExpectedCount)[] sites) =>
+            sites.Select(s => new Site(s.Name, s.Signature, s.Replacement, s.ExpectedCount)).ToArray();
 
         private static string CreateVariant(string sourcePath, string suffix, string mode, Site[] sites)
         {
@@ -181,6 +215,16 @@ namespace AstroHybrid.App.Services
                 Count = 1;
                 Signature = Parse(hex);
                 Replacement = Parse(replacement);
+                if (Signature.Length != Replacement.Length)
+                    throw new ArgumentException("A game patch needs equal-length signatures and replacements.");
+            }
+
+            internal Site(string name, byte[] signature, byte[] replacement, int count)
+            {
+                Name = name;
+                Count = count;
+                Signature = signature;
+                Replacement = replacement;
                 if (Signature.Length != Replacement.Length)
                     throw new ArgumentException("A game patch needs equal-length signatures and replacements.");
             }
