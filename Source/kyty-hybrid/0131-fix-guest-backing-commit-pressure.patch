@@ -1,0 +1,157 @@
+From 4aaefcd32dd3b8eb2c2878ccd50f6d7daaf451e6 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Tue, 8 Dec 2026 21:20:42 +0000
+Subject: [PATCH] fix(memory): retry shared guest backing with per-range
+ commitment under Windows commit pressure
+
+---
+ src/kernel/memory.cpp                  | 21 +++++++++++++++++
+ src/kernel/memory.h                    |  1 +
+ src/kernel/memoryAddressSpace.inc      | 31 +++++++++++++++++++++-----
+ tests/VirtualMemoryAllocationTests.cpp | 16 +++++++++++++
+ 4 files changed, 63 insertions(+), 6 deletions(-)
+
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 6ea7c17..d32547e 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -233,6 +233,7 @@ static bool VirtualRangesOverlap(uint64_t left_start, uint64_t left_size, uint64
+ static uint32_t        g_test_backing_store_unmaps_before_failure = UINT32_MAX;
+ static callback_func_t g_test_before_backing_map                   = nullptr;
+ static callback_func_t g_test_backing_read                         = nullptr;
++static bool            g_test_fail_backing_section_commit          = false;
+ #endif
+ 
+ static std::vector<std::pair<uint64_t, uint64_t>> g_host_placeholders;
+@@ -4393,6 +4394,26 @@ void TestFailGuestBackingStoreUnmapAfter(uint32_t successful_unmaps) {
+ 	g_test_backing_store_unmaps_before_failure = successful_unmaps;
+ }
+ 
++bool TestGuestBackingCommitFallback() {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++    g_test_fail_backing_section_commit = true;
++    GuestBackingStore backing(0x10000);
++    g_test_fail_backing_section_commit = false;
++    if (!backing.IsAvailable()) return false;
++    auto* base = reinterpret_cast<uint8_t*>(backing.GetBackingBase());
++    MEMORY_BASIC_INFORMATION info {};
++    if (VirtualQuery(base, &info, sizeof(info)) != sizeof(info) || info.State != MEM_RESERVE) return false;
++    if (!backing.ZeroRange(0, 0x4000)) return false;
++    if (VirtualQuery(base, &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT) return false;
++    if (*reinterpret_cast<uint64_t*>(base) != 0) return false;
++    *reinterpret_cast<uint64_t*>(base) = 0x123456789abcdef0ull;
++    if (!backing.ZeroRange(0x4000, 0x4000) || *reinterpret_cast<uint64_t*>(base) != 0x123456789abcdef0ull) return false;
++    return VirtualQuery(base + 0x8000, &info, sizeof(info)) == sizeof(info) && info.State == MEM_RESERVE;
++#else
++    return true;
++#endif
++}
++
+ void TestFailNextFixedReserveRangeRegistration() {
+ 	g_test_fail_next_fixed_reserve_range_add = true;
+ }
+diff --git a/src/kernel/memory.h b/src/kernel/memory.h
+index d22ef90..c166c35 100644
+--- a/src/kernel/memory.h
++++ b/src/kernel/memory.h
+@@ -281,6 +281,7 @@ bool     TestTryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
+ void     TestFailNextPhysicalMemoryUnmap();
+ void     TestFailPhysicalMemoryUnmapAfter(uint32_t successful_unmaps);
+ void     TestFailGuestBackingStoreUnmapAfter(uint32_t successful_unmaps);
++bool     TestGuestBackingCommitFallback();
+ void     TestFailNextFixedReserveRangeRegistration();
+ void     TestFailNextVirtualRangeReplacement();
+ bool     TestPlaceholderRangeIsFree(uint64_t vaddr, uint64_t size);
+diff --git a/src/kernel/memoryAddressSpace.inc b/src/kernel/memoryAddressSpace.inc
+index 24f538d..7ddc0c2 100644
+--- a/src/kernel/memoryAddressSpace.inc
++++ b/src/kernel/memoryAddressSpace.inc
+@@ -138,10 +138,28 @@ public:
+ 		m_lazy_commit = lazy != nullptr && std::strcmp(lazy, "1") == 0;
+ 		const auto* lazy_zero = std::getenv("KYTY_GUEST_BACKING_LAZY_ZERO");
+ 		m_lazy_zero = m_lazy_commit && lazy_zero != nullptr && std::strcmp(lazy_zero, "1") == 0;
+-		m_handle = CreateFileMappingA(
+-		    INVALID_HANDLE_VALUE, nullptr,
+-		    PAGE_EXECUTE_READWRITE | (m_lazy_commit ? SEC_RESERVE : SEC_COMMIT),
+-		    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
++		const auto create_section = [&] {
++#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
++            if (!m_lazy_commit && std::exchange(g_test_fail_backing_section_commit, false)) {
++                SetLastError(ERROR_COMMITMENT_LIMIT); return static_cast<HANDLE>(nullptr);
++            }
++#endif
++            return CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr,
++                PAGE_EXECUTE_READWRITE | (m_lazy_commit ? SEC_RESERVE : SEC_COMMIT),
++                static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
++        };
++        m_handle = create_section();
++        // Preserve the normal eager path. Under commit pressure, the existing per-range
++        // commitment path can reserve the same shared backing without committing unused
++        // capacity. Explicit KYTY_GUEST_BACKING_LAZY_COMMIT=0 remains an opt-out.
++        if (m_handle == nullptr && !m_lazy_commit &&
++            (lazy == nullptr || std::strcmp(lazy, "auto") == 0) &&
++            (GetLastError() == ERROR_COMMITMENT_LIMIT || GetLastError() == ERROR_NOT_ENOUGH_MEMORY)) {
++            m_lazy_commit = true;
++            m_handle = create_section();
++            if (m_handle != nullptr) LOGF_COLOR(Log::Color::Yellow,
++                "\t direct-memory backing: eager commit unavailable; using per-range commitment\n");
++        }
+ 		if (m_handle == nullptr) {
+ 			LOGF_COLOR(Log::Color::Red,
+ 			           "\t direct-memory backing: CreateFileMapping failed: 0x%08" PRIx32 "\n",
+@@ -1192,8 +1210,9 @@ public:
+ 		m_backing = new GuestBackingStore(backing_size);
+ 		if (!m_backing->IsAvailable()) {
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+-			EXIT("could not reserve %" PRIu64 " MB for guest direct memory. Windows commits\n"
+-			     "this up front, so the paging file is usually what needs to be larger.\n",
++			EXIT("could not reserve %" PRIu64 " MB for guest direct memory. Windows could not\n"
++			     "create or map the shared backing store; check commit/page-file capacity\n"
++                 "and the preceding Windows error.\n",
+ 			     backing_size / (1024U * 1024U));
+ #else
+ 			EXIT("could not reserve %" PRIu64 " MB for guest direct memory\n",
+diff --git a/tests/VirtualMemoryAllocationTests.cpp b/tests/VirtualMemoryAllocationTests.cpp
+index ccbeafb..561c555 100644
+--- a/tests/VirtualMemoryAllocationTests.cpp
++++ b/tests/VirtualMemoryAllocationTests.cpp
+@@ -471,6 +471,16 @@ void TestGuestBackingCommitPolicy() {
+ #endif
+ }
+ 
++void TestAutomaticGuestBackingCommitFallback() {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++    const auto* lazy = std::getenv("KYTY_GUEST_BACKING_LAZY_COMMIT");
++    if (lazy != nullptr && std::strcmp(lazy, "auto") != 0 && std::strcmp(lazy, "0") != 0) return;
++    const bool expected = lazy == nullptr || std::strcmp(lazy, "0") != 0;
++    Check("AutomaticGuestBackingCommitFallback", Libs::LibKernel::Memory::TestGuestBackingCommitFallback() == expected,
++          "commit-limit fallback did not preserve demand commitment and existing bytes");
++#endif
++}
++
+ void TestFlexibleBackingDemandZero() {
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ 	namespace Memory = Libs::LibKernel::Memory;
+@@ -5120,6 +5130,11 @@ void TestTlsStubsPreserveFlags() {
+ 
+ int main(int argc, char** argv) {
+ 	InitSubsystems();
++    if (argc == 2 && std::strcmp(argv[1], "--backing-commit-policy-only") == 0) {
++        RunTest(TestGuestBackingCommitPolicy);
++        RunTest(TestAutomaticGuestBackingCommitFallback);
++        return g_failed_tests == 0 ? 0 : 1;
++    }
+ 	if (argc == 2 && std::strcmp(argv[1], "--backing-transfers-only") == 0) {
+ 		RunTest(TestConcurrentBackingReads);
+ 		RunTest(TestBackingReadExcludesWritesAndUnmap);
+@@ -5138,6 +5153,7 @@ int main(int argc, char** argv) {
+ 	}
+ #endif
+ 	RunTest(TestGuestBackingCommitPolicy);
++	RunTest(TestAutomaticGuestBackingCommitFallback);
+ 	RunTest(TestFlexibleBackingDemandZero);
+ #if defined(__x86_64__) || defined(_M_X64)
+ 	if (argc == 2 && std::strcmp(argv[1], "--fiber-only") == 0) {
+-- 
+2.55.0.windows.5
+

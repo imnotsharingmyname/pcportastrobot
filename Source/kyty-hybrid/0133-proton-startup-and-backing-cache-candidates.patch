@@ -1,0 +1,1131 @@
+From 3ff00802ccd384a00bd10ba73e197fc31a47d08b Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Tue, 8 Dec 2026 22:01:01 +0000
+Subject: [PATCH] Adapt PR481 startup, alias caching and driver-cache saves;
+ retain Unicode paths and conservative Wine defaults
+
+---
+ CMakeLists.txt                                |  10 +
+ src/common/cpuPlacement.cpp                   | 232 +++++++++++++++++-
+ src/common/cpuPlacement.h                     |  20 +-
+ src/graphics/guest_gpu/graphicsRun.cpp        |   3 +
+ src/graphics/host_gpu/renderer/dlss.cpp       | 161 ++++++++----
+ src/graphics/host_gpu/renderer/dlss.h         |   4 +
+ src/graphics/host_gpu/renderer/dlssStartup.h  |  51 ++++
+ .../renderer/pipeline/pipelineCache.cpp       |  48 ++++
+ src/kernel/memoryAddressSpace.inc             |  24 +-
+ tests/CpuPlacementTests.cpp                   | 149 ++++++++++-
+ tests/DlssStartupTests.cpp                    |  78 ++++++
+ tests/VirtualMemoryAllocationTests.cpp        |  28 +++
+ 12 files changed, 755 insertions(+), 53 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/dlssStartup.h
+ create mode 100644 tests/DlssStartupTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1661c69..8167136 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2833,3 +2833,13 @@ if(BUILD_TESTING)
+   add_test(NAME guest_backing_eager_policy COMMAND virtual_memory_allocation_tests --backing-commit-policy-only)
+   set_tests_properties(guest_backing_eager_policy PROPERTIES ENVIRONMENT "KYTY_GUEST_BACKING_LAZY_COMMIT=0")
+ endif()
++
++if(BUILD_TESTING)
++    add_executable(dlss_startup_tests tests/DlssStartupTests.cpp)
++    target_include_directories(dlss_startup_tests PRIVATE src)
++    add_test(NAME dlss_startup COMMAND dlss_startup_tests)
++    add_test(NAME virtual_memory_backing_alias_cache
++        COMMAND virtual_memory_allocation_tests --backing-transfers-only)
++    set_tests_properties(virtual_memory_backing_alias_cache PROPERTIES
++        ENVIRONMENT "KYTY_BACKING_ALIAS_CACHE=1;KYTY_MAP_REGION_EPOCH=0")
++endif()
+diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
+index 88c5e59..0498237 100644
+--- a/src/common/cpuPlacement.cpp
++++ b/src/common/cpuPlacement.cpp
+@@ -673,6 +673,15 @@ struct State {
+ 	// The threads placed on reserved cores (their sets are re-applied when the layout changes).
+ 	std::array<HANDLE, static_cast<size_t>(ThreadRole::Count)> threads {};
+ 	bool applied_default = false; // our process default CPU sets are in effect
++	struct WineAffinity {
++		HANDLE   handle   = nullptr;
++		uint64_t original = 0;
++		uint64_t observed = 0; // original or last verified mask written by us
++		bool     owned    = false;
++		bool     yielded  = false;
++	};
++	std::map<DWORD, WineAffinity> wine_threads;
++	uint64_t wine_reserved = 0;
+ 	// The constraint without KYTY_CPU_SETS: the default CPU sets found at startup, replaced by
+ 	// another process's when it replaces ours (KYTY_CPU_RESERVE_REASSERT). Restored when nothing
+ 	// is reserved.
+@@ -751,6 +760,181 @@ void ApplyThreadSets(HANDLE thread, const std::vector<uint32_t>& ids) {
+ #endif
+ 
+ #if defined(_WIN32)
++bool IsWine() {
++	static const bool wine =
++	    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
++	return wine;
++}
++
++bool WineCpuSetsUnavailable(HANDLE thread) {
++	using GetSets = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
++	static const auto get_sets = reinterpret_cast<GetSets>(
++	    GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadSelectedCpuSets"));
++	if (get_sets == nullptr) {
++		return true;
++	}
++	ULONG count = 0;
++	if (get_sets(thread, nullptr, 0, &count) != 0) {
++		return count == 0;
++	}
++	return GetLastError() == ERROR_CALL_NOT_IMPLEMENTED;
++}
++
++bool WineReservationEnabled() {
++	static const bool enabled = [] {
++		const auto* value = EnvValue("KYTY_WINE_CPU_RESERVE");
++		if (!IsWine() || value == nullptr || std::strcmp(value, "1") != 0) {
++			return false;
++		}
++		using GetGroupCount = WORD(WINAPI*)();
++		const auto group_count = reinterpret_cast<GetGroupCount>(
++		    GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetActiveProcessorGroupCount"));
++		return group_count != nullptr && group_count() == 1;
++	}();
++	return enabled;
++}
++
++uint64_t WineThreadMask(HANDLE thread) {
++	GROUP_AFFINITY affinity {};
++	return GetThreadGroupAffinity(thread, &affinity) != 0 && affinity.Group == 0
++	           ? static_cast<uint64_t>(affinity.Mask)
++	           : 0;
++}
++
++// Keep open handles so a reused Windows thread ID cannot inherit our ownership record.
++void RefreshWineThreads(State& state, bool discover) {
++	std::erase_if(state.wine_threads, [](const auto& entry) {
++		if (WaitForSingleObject(entry.second.handle, 0) == WAIT_OBJECT_0) {
++			CloseHandle(entry.second.handle);
++			return true;
++		}
++		return false;
++	});
++	if (!discover) {
++		return;
++	}
++	const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++	if (snapshot == INVALID_HANDLE_VALUE) {
++		return;
++	}
++	const auto pid = GetCurrentProcessId();
++	THREADENTRY32 entry {};
++	entry.dwSize = sizeof(entry);
++	for (BOOL more = Thread32First(snapshot, &entry); more != 0; more = Thread32Next(snapshot, &entry)) {
++		if (entry.th32OwnerProcessID != pid || state.wine_threads.contains(entry.th32ThreadID)) {
++			continue;
++		}
++		const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION |
++		                                     SYNCHRONIZE, FALSE, entry.th32ThreadID);
++		if (thread == nullptr) {
++			continue;
++		}
++		if (GetProcessIdOfThread(thread) != pid) {
++			CloseHandle(thread);
++			continue;
++		}
++		const auto original = WineThreadMask(thread);
++		if (original == 0 || (original & state.affinity) != original) {
++			CloseHandle(thread);
++			continue;
++		}
++		state.wine_threads.emplace(entry.th32ThreadID,
++		                           State::WineAffinity {thread, original, original});
++	}
++	CloseHandle(snapshot);
++}
++
++// Return the observed affinity. A foreign edit relinquishes ownership, so later layout changes
++// and restoration cannot overwrite it. When selected is zero, restore the original affinity.
++uint64_t ApplyWineThreadMask(State::WineAffinity& thread, uint64_t process, uint64_t selected) {
++	const auto current = WineThreadMask(thread.handle);
++	if (current == 0 || thread.yielded || (selected == 0 && !thread.owned)) {
++		return current;
++	}
++	if (current != thread.observed) {
++		thread.owned = false;
++		thread.yielded = true;
++		return current;
++	}
++	const auto target = WineAffinityMask(thread.original, process, selected);
++	if (target == current) {
++		thread.owned = current != (thread.original & process);
++		return current;
++	}
++	if (target == 0 || SetThreadAffinityMask(thread.handle, static_cast<DWORD_PTR>(target)) == 0) {
++		return current;
++	}
++	const auto applied = WineThreadMask(thread.handle);
++	if (applied != target) {
++		thread.owned = false;
++		thread.yielded = true;
++		return applied;
++	}
++	thread.observed = applied;
++	thread.owned = applied != (thread.original & process);
++	return applied;
++}
++
++// State mutex held. Install role masks before excluding their cores from the rest of the process.
++// Toolhelp sees Windows threads. Do not infer ownership from a native child's inherited mask or
++// name: Wine already resets a Windows child's affinity from the process in its thread startup.
++void ApplyWineReservationLocked(State& state) {
++	if (!WineReservationEnabled()) {
++		return;
++	}
++	const auto cp = state.threads[static_cast<size_t>(ThreadRole::Cp)];
++	const bool enabled = cp != nullptr && WaitForSingleObject(cp, 0) == WAIT_TIMEOUT &&
++	                     state.layout.reserved && !state.layout.vcache &&
++	                     WineCpuSetsUnavailable(cp) && ProcessDefaultCpuSets().empty();
++	if (!enabled && state.wine_threads.empty()) {
++		return;
++	}
++	RefreshWineThreads(state, enabled);
++	const auto recorder = state.threads[static_cast<size_t>(ThreadRole::Recorder)];
++	const auto cp_id = cp != nullptr ? GetThreadId(cp) : 0;
++	const auto recorder_id = recorder != nullptr ? GetThreadId(recorder) : 0;
++	const auto place_role = [&](DWORD tid, uint64_t selected) -> uint64_t {
++		if (const auto it = state.wine_threads.find(tid); it != state.wine_threads.end()) {
++			const auto mask = ApplyWineThreadMask(it->second, state.affinity, selected);
++			if (mask != 0 && (mask & selected) == mask) {
++				return selected;
++			}
++		}
++		return 0;
++	};
++	const auto cp_core = place_role(cp_id, enabled ? state.layout.cp_mask : 0);
++	const auto recorder_core = cp_core != 0 && state.layout.recorder_mask != 0
++	                               ? place_role(recorder_id, state.layout.recorder_mask)
++	                               : 0;
++	const auto reserved = cp_core | recorder_core;
++	const auto allowed = reserved != 0
++	                         ? state.layout.cp_mask | state.layout.recorder_mask | state.layout.general_mask
++	                         : state.affinity;
++	const auto general = reserved != 0 ? allowed & ~reserved : 0;
++	for (auto& [tid, thread]: state.wine_threads) {
++		if (tid != cp_id && (tid != recorder_id || recorder_core == 0)) {
++			(void)ApplyWineThreadMask(thread, state.affinity, general);
++		}
++	}
++	if (!enabled) {
++		std::erase_if(state.wine_threads, [](const auto& entry) {
++			if (entry.second.owned) {
++				return false;
++			}
++			CloseHandle(entry.second.handle);
++			return true;
++		});
++	}
++	if (state.wine_reserved != reserved) {
++		const auto logged_general = reserved != 0 ? general : state.affinity;
++		std::printf("Kyty CPU placement (Wine): CP core %s, recorder core %s, "
++		            "other Windows threads on %s where allowed\n",
++		            MaskText(cp_core).c_str(), MaskText(recorder_core).c_str(), MaskText(logged_general).c_str());
++		std::fflush(stdout);
++		state.wine_reserved = reserved;
++	}
++}
++
+ // The logical processors (group 0) of CPU set ids, by the last CPU set table read.
+ uint64_t LogicalMaskOfIds(const State& state, const std::vector<ULONG>& ids) {
+ 	uint64_t mask = 0;
+@@ -964,6 +1148,7 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
+ 		ApplyThreadSets(thread.handle, guest_ids);
+ 	}
+ 	state.vcache_applied = state.layout.vcache;
++	ApplyWineReservationLocked(state);
+ #else
+ 	state.layout.reserved = false;
+ 	state.layout.vcache   = false;
+@@ -1091,6 +1276,7 @@ void MaintainCpuPlacement() {
+ 		return;
+ 	}
+ 	if (!ReassertEnabled() || !state.applied_default) {
++		ApplyWineReservationLocked(state);
+ 		return;
+ 	}
+ 	// KYTY_CPU_RESERVE_REASSERT: another process replaced the default CPU sets applied here (Process
+@@ -1098,6 +1284,7 @@ void MaintainCpuPlacement() {
+ 	// its sets become the constraint, then the layout is applied again.
+ 	auto current = ProcessDefaultCpuSets();
+ 	if (current == state.applied) {
++		ApplyWineReservationLocked(state);
+ 		return;
+ 	}
+ 	const auto count    = g_reasserts.fetch_add(1, std::memory_order_relaxed) + 1u;
+@@ -1143,6 +1330,7 @@ void PlaceCurrentThread(ThreadRole role) {
+ 	if (state.layout.reserved) {
+ 		ApplyThreadSets(GetCurrentThread(),
+ 		                role == ThreadRole::Cp ? state.layout.cp_ids : state.layout.recorder_ids);
++		ApplyWineReservationLocked(state);
+ 	}
+ #else
+ 	(void)role;
+@@ -1237,7 +1425,12 @@ AffinityScan ScanThreadAffinities(bool repin) {
+ 	AffinityScan scan;
+ #if defined(_WIN32)
+ 	InitCpuPlacement();
+-	const auto layout       = CurrentCpuLayout();
++	auto& state = GetState();
++	std::unique_lock placement_lock(state.mutex, std::defer_lock);
++	if (repin && WineReservationEnabled()) {
++		placement_lock.lock();
++	}
++	const auto layout       = placement_lock.owns_lock() ? state.layout : CurrentCpuLayout();
+ 	DWORD_PTR  process_mask = 0;
+ 	DWORD_PTR  system_mask  = 0;
+ 	if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) == 0) {
+@@ -1248,7 +1441,16 @@ AffinityScan ScanThreadAffinities(bool repin) {
+ 	if (snapshot == INVALID_HANDLE_VALUE) {
+ 		return scan;
+ 	}
+-	auto&           state = GetState();
++	const bool wine_reservation = placement_lock.owns_lock() && state.wine_reserved != 0;
++	const auto role_id = [&](ThreadRole role) -> DWORD {
++		if (!wine_reservation) {
++			return 0;
++		}
++		const auto thread = state.threads[static_cast<size_t>(role)];
++		return thread != nullptr ? GetThreadId(thread) : 0;
++	};
++	const auto cp_id = role_id(ThreadRole::Cp);
++	const auto recorder_id = role_id(ThreadRole::Recorder);
+ 	std::lock_guard lock(state.scan_mutex);
+ 	const auto      pid = GetCurrentProcessId();
+ 	THREADENTRY32   entry {};
+@@ -1259,12 +1461,17 @@ AffinityScan ScanThreadAffinities(bool repin) {
+ 			continue;
+ 		}
+ 		scan.threads++;
+-		const DWORD access =
+-		    THREAD_QUERY_LIMITED_INFORMATION | (repin ? THREAD_SET_LIMITED_INFORMATION : 0u);
++		const DWORD set_access =
++		    wine_reservation ? THREAD_SET_INFORMATION : THREAD_SET_LIMITED_INFORMATION;
++		const DWORD access = THREAD_QUERY_LIMITED_INFORMATION | (repin ? set_access : 0u);
+ 		HANDLE thread = OpenThread(access, FALSE, entry.th32ThreadID);
+ 		if (thread == nullptr) {
+ 			continue;
+ 		}
++		if (wine_reservation && GetProcessIdOfThread(thread) != pid) {
++			CloseHandle(thread);
++			continue;
++		}
+ 		GROUP_AFFINITY affinity {};
+ 		const auto     mask = GetThreadGroupAffinity(thread, &affinity) != 0 && affinity.Group == 0
+ 		                          ? static_cast<uint64_t>(affinity.Mask)
+@@ -1288,10 +1495,23 @@ AffinityScan ScanThreadAffinities(bool repin) {
+ 				}
+ 			}
+ 			uint64_t repinned_to = 0;
+-			if (reserved && repin) {
+-				const auto target = GeneralPoolAffinity(mask, layout) & process;
++			if (reserved && repin && tid != cp_id && tid != recorder_id) {
++				State::WineAffinity* tracked = nullptr;
++				if (wine_reservation) {
++					const auto it = state.wine_threads.find(tid);
++					if (it != state.wine_threads.end()) {
++						tracked = &it->second;
++					}
++				}
++				const bool owned = tracked != nullptr && tracked->owned && tracked->observed == mask;
++				const auto target = owned ? 0 : GeneralPoolAffinity(mask, layout) & process;
+ 				if (target != 0 &&
+ 				    SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(target)) != 0) {
++					if (tracked != nullptr) {
++						// Explicit repinning is a user-directed hard affinity, not a lease.
++						tracked->owned = false;
++						tracked->yielded = true;
++					}
+ 					scan.repinned++;
+ 					repinned_to = target;
+ 					Profiler::CountFrameEvent(Profiler::FrameEvent::CpuPlacementRepinned);
+diff --git a/src/common/cpuPlacement.h b/src/common/cpuPlacement.h
+index 446239a..21b1bba 100644
+--- a/src/common/cpuPlacement.h
++++ b/src/common/cpuPlacement.h
+@@ -19,6 +19,13 @@
+ // CP recorder, and driver threads alike.
+ // cp+recorder: the CP recorder thread (KYTY_CP_RECORDER=1) gets a second core the same way.
+ //
++// In a single processor group on Wine with unavailable CPU sets, Kyty uses thread affinity
++// for the reserved roles and the other Windows threads in this process. Existing hard masks
++// are intersected only when the intersection is nonempty, and Win32 affinity changes take
++// precedence. Active V-cache thread policies use the native CPU-set path. Wine's Win32 affinity
++// query cannot see Linux per-thread affinity edits made after launch; disable this fallback with
++// KYTY_WINE_CPU_RESERVE=0 if a separate host tool manages the process's thread affinities.
++//
+ // Details:
+ // - The allowed processors are read at runtime: the process affinity mask (Process Lasso pins
+ //   Astro Bot to 0-15, the V-cache CCD) and any process default CPU sets.
+@@ -29,8 +36,8 @@
+ // - Reservation is skipped (and logged) when fewer than 6 logical processors would remain.
+ // - A monitor thread re-applies the layout when the process affinity changes (Process Lasso sets it
+ //   after the process has started), checking once a second.
+-// - CPU sets never override a hard thread affinity (SetThreadAffinityMask). Kyty sets none: guest
+-//   pthread affinities are only stored. The monitor scans the process's threads every 5 s for one
++// - CPU sets never override a hard thread affinity (SetThreadAffinityMask). Guest pthread
++//   affinities are only stored. The monitor scans the process's threads every 5 s for one
+ //   anyway (drivers, overlays): a hard affinity that meets the general processors is already
+ //   narrowed to them by the CPU sets; one confined to the reserved cores runs there regardless.
+ //   KYTY_CPU_RESERVE_REPIN=1 moves such threads to the general processors (default: counted and
+@@ -143,6 +150,15 @@ struct VCacheDecision {
+ 
+ inline constexpr uint32_t kMinGeneralProcessors = 6;
+ 
++// Apply a selection within the original and process masks. An empty intersection leaves the
++// thread on its original allowed CPUs, as an incompatible hard affinity takes precedence.
++[[nodiscard]] constexpr uint64_t WineAffinityMask(uint64_t original, uint64_t process,
++                                                  uint64_t selected) {
++	const auto allowed = original & process;
++	const auto intersection = allowed & selected;
++	return intersection != 0 ? intersection : allowed;
++}
++
+ // Pure (tested): the reserved cores for `sets` (only group 0 is considered). The cache holding most
+ // allowed processors is used; ties go to the cache with processors in `preferred_mask` (the V-cache
+ // CCD), then to the lower index.
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index f604136..57c4f12 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -27,6 +27,7 @@
+ #include "graphics/host_gpu/pageManager.h"
+ #include "graphics/host_gpu/readFaultDiag.h"
+ #include "graphics/host_gpu/renderer/cpCommit.h"
++#include "graphics/host_gpu/renderer/dlss.h"
+ #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
+@@ -1598,6 +1599,7 @@ void GuestGpu::ThreadRun(void* data) {
+ 	(void)CpCommit::Parts();
+ 	// KYTY_RENDER_LOCK_ASYMMETRIC (RenderMutex): this thread is the renderer lock's owner.
+ 	gpu->m_renderer.GetMutex().BecomeOwner();
++	Dlss::WarmStart(gpu->m_renderer.GetGraphics());
+ 
+ 	const bool wakeups       = CpWakeupsEnabled();
+ 	uint64_t   spin_deadline = 0; // 0: not spinning on blocked queues
+@@ -1706,6 +1708,7 @@ void GuestGpu::ThreadRun(void* data) {
+ 			// Deferred label writes still queued on the completion runner write the backing
+ 			// directly once commands are refused; finish them while this GuestGpu exists.
+ 			gpu->m_renderer.GetCommandScheduler().DrainPriorityOperations();
++			Dlss::ShutdownUnusedWarmStart(gpu->m_renderer.GetGraphics());
+ 			gpu->m_renderer.GetMutex().ResignOwner();
+ 			g_gpu_state  = nullptr;
+ 			g_gpu_thread = false;
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index 64369b5..7f55b66 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/dlss.h"
++#include "graphics/host_gpu/renderer/dlssStartup.h"
+ #include "graphics/host_gpu/renderer/upscalerViewCache.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
+@@ -238,9 +239,10 @@ struct State {
+     UpscalerView::ImageViewCache<vk::ImageView, vk::Image, vk::Format, vk::ImageAspectFlags> view_cache;
+ 	std::array<DepthPair, 16> depth_pairs {};
+ 	uint32_t depth_next = 0;
+-	bool     init_tried = false;
+ 	bool     ready      = false;
+ #if KYTY_NGX
++	VkDevice ngx_device = nullptr;
++	Dlss::StartupState startup;
+ 	NVSDK_NGX_Parameter* params = nullptr;
+ 	// One DLSS feature per (output size, perf/quality family) so 1:1 auto-DLAA and DRS scaled
+ 	// frames can coexist without recreating NGX features on resolution changes (TryDlssUpscale).
+@@ -318,6 +320,77 @@ State& Get() {
+ 	return state;
+ }
+ 
++#if KYTY_NGX
++bool WarmStartEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("ASTROHYBRID_DLSS_WARM_START");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	return enabled;
++}
++
++void EnsureNgxStarted(State& s, GraphicContext& graphics, bool warm_start) {
++	const auto device = static_cast<VkDevice>(graphics.device);
++	if ((s.ngx_device != nullptr && s.ngx_device != device) || !s.startup.Begin(warm_start)) {
++		return;
++	}
++	if (s.ngx_device == nullptr) {
++		// ASTROHYBRID_DLSS_PATH: folder holding nvngx_dlss.dll (default: this module's folder).
++		// ASTROHYBRID_NGX_DATA_PATH: NGX logs/data folder (default: <module folder>\ngx-data).
++		const std::wstring module_dir =
++		    UpscalerPaths::ModuleDirectoryW(reinterpret_cast<const void*>(&Dlss::Requested));
++		const std::wstring path = UpscalerPaths::ResolveSdkDirectoryW(
++		    UpscalerPaths::WideEnv(L"ASTROHYBRID_DLSS_PATH"), module_dir);
++		const std::wstring data_path = UpscalerPaths::ResolveNgxDataDirectoryW(
++		    UpscalerPaths::WideEnv(L"ASTROHYBRID_NGX_DATA_PATH"), module_dir);
++		CreateDirectoryW(data_path.c_str(), nullptr);
++		const wchar_t*              paths[] = {path.c_str()};
++		NVSDK_NGX_FeatureCommonInfo info {};
++		info.PathListInfo.Path   = paths;
++		info.PathListInfo.Length = 1;
++		const auto result = NVSDK_NGX_VULKAN_Init_with_ProjectID(
++		    "8e5a33f4-7e0f-4c5b-9a5c-1c2e7d4b3a10", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
++		    data_path.c_str(), static_cast<VkInstance>(graphics.instance),
++		    static_cast<VkPhysicalDevice>(graphics.physical_device),
++		    device, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
++		    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, &info);
++		if (NVSDK_NGX_FAILED(result)) {
++			// Retry only an explicit resource shortage, and only at the original first-use point.
++			s.startup.Failed(warm_start, result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory);
++			std::printf("DLSS: NGX initialisation failed (0x%08x)\n", static_cast<unsigned>(result));
++			std::fflush(stdout);
++			return;
++		}
++		s.ngx_device = device;
++		s.startup.DeviceInitialized(warm_start);
++	}
++
++	// An early capability failure can retry without initializing the SDK a second time.
++	NVSDK_NGX_Parameter* params = nullptr;
++	const auto result = NVSDK_NGX_VULKAN_GetCapabilityParameters(&params);
++	if (NVSDK_NGX_FAILED(result) || params == nullptr) {
++		s.startup.Failed(warm_start, result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory);
++		std::printf("DLSS: NGX capability query failed (0x%08x)\n", static_cast<unsigned>(result));
++		std::fflush(stdout);
++		return;
++	}
++	s.params = params;
++	int available = 0;
++	int needs_driver = 0;
++	NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_Available, &available);
++	NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver,
++	                         &needs_driver);
++	s.ready = available != 0;
++	const auto dll_version = UpscalerStats::QueryLoadedDllVersion(L"nvngx_dlss.dll");
++	std::printf("DLSS: NGX initialised, Super Resolution %s%s%s%s\n",
++	            available != 0 ? "available" : "NOT available",
++	            needs_driver != 0 ? " (driver update needed)" : "",
++	            dll_version.empty() ? "" : ", nvngx_dlss.dll ",
++	            dll_version.empty() ? "" : dll_version.c_str());
++	std::fflush(stdout);
++}
++#endif
++
+ int64_t NowNs() {
+ 	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	           std::chrono::steady_clock::now().time_since_epoch())
+@@ -637,6 +710,46 @@ void RenderExecutor::NoteDlssTargets(std::span<const RenderColorInfo> colors, Im
+ 	}
+ }
+ 
++void Dlss::WarmStart(GraphicContext& graphics) {
++#if KYTY_NGX
++	if (WarmStartEnabled() && Requested() && !FrameGen::Requested()) {
++		EnsureNgxStarted(Get(), graphics, true);
++	}
++#else
++	(void)graphics;
++#endif
++}
++
++void Dlss::ShutdownUnusedWarmStart(GraphicContext& graphics) {
++#if KYTY_NGX
++	if (!WarmStartEnabled() || !Requested() || FrameGen::Requested()) {
++		return;
++	}
++	auto& s = Get();
++	const auto device = static_cast<VkDevice>(graphics.device);
++	const bool has_features = std::any_of(
++	    s.slots.begin(), s.slots.end(), [](const State::Slot& slot) { return slot.feature != nullptr; });
++	if (!s.startup.TakeUnusedDevice(device != nullptr && s.ngx_device == device, has_features)) {
++		return;
++	}
++	if (s.params != nullptr) {
++		NVSDK_NGX_VULKAN_DestroyParameters(s.params);
++		s.params = nullptr;
++	}
++	s.ready = false;
++	const auto result = NVSDK_NGX_VULKAN_Shutdown1(device);
++	if (NVSDK_NGX_FAILED(result)) {
++		std::printf("DLSS: NGX shutdown failed (0x%08x)\n", static_cast<unsigned>(result));
++		std::fflush(stdout);
++		return;
++	}
++	s.ngx_device = nullptr;
++	s.startup.DeviceShutdown();
++#else
++	(void)graphics;
++#endif
++}
++
+ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pixel, ImageId output) {
+ 	if (!Dlss::Requested() || pixel.runtime == nullptr || !*pixel.runtime) {
+ 		return false;
+@@ -688,50 +801,11 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		return Fail(s, Fallback::Sizes);
+ 	}
+ 	auto& graphics = m_context.GetGraphics();
+-	if (!s.init_tried) {
+-		s.init_tried = true;
+-		// ASTROHYBRID_DLSS_PATH: folder holding nvngx_dlss.dll (default: this module's folder).
+-		// ASTROHYBRID_NGX_DATA_PATH: NGX logs/data folder (default: <module folder>\ngx-data).
+-		const std::wstring module_dir =
+-		    UpscalerPaths::ModuleDirectoryW(reinterpret_cast<const void*>(&Dlss::Requested));
+-		const std::wstring path = UpscalerPaths::ResolveSdkDirectoryW(
+-		    UpscalerPaths::WideEnv(L"ASTROHYBRID_DLSS_PATH"), module_dir);
+-		const std::wstring data_path = UpscalerPaths::ResolveNgxDataDirectoryW(
+-		    UpscalerPaths::WideEnv(L"ASTROHYBRID_NGX_DATA_PATH"), module_dir);
+-		CreateDirectoryW(data_path.c_str(), nullptr);
+-		const wchar_t*              paths[] = {path.c_str()};
+-		NVSDK_NGX_FeatureCommonInfo info {};
+-		info.PathListInfo.Path   = paths;
+-		info.PathListInfo.Length = 1;
+-		const auto result = NVSDK_NGX_VULKAN_Init_with_ProjectID(
+-		    "8e5a33f4-7e0f-4c5b-9a5c-1c2e7d4b3a10", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
+-		    data_path.c_str(), static_cast<VkInstance>(graphics.instance),
+-		    static_cast<VkPhysicalDevice>(graphics.physical_device),
+-		    static_cast<VkDevice>(graphics.device), VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
+-		    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, &info);
+-		if (NVSDK_NGX_FAILED(result) ||
+-		    NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetCapabilityParameters(&s.params))) {
+-			std::printf("DLSS: NGX initialisation failed (0x%08x)\n", static_cast<unsigned>(result));
+-			std::fflush(stdout);
+-		} else {
+-			int available = 0;
+-			int needs_driver = 0;
+-			NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_Available, &available);
+-			NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver,
+-			                         &needs_driver);
+-			s.ready = available != 0;
+-			const auto dll_version = UpscalerStats::QueryLoadedDllVersion(L"nvngx_dlss.dll");
+-			std::printf("DLSS: NGX initialised, Super Resolution %s%s%s%s\n",
+-			            available != 0 ? "available" : "NOT available",
+-			            needs_driver != 0 ? " (driver update needed)" : "",
+-			            dll_version.empty() ? "" : ", nvngx_dlss.dll ",
+-			            dll_version.empty() ? "" : dll_version.c_str());
+-			std::fflush(stdout);
+-		}
+-	}
+-	if (s.params == nullptr) {
++	EnsureNgxStarted(s, graphics, false);
++	if (s.params == nullptr || s.ngx_device != static_cast<VkDevice>(graphics.device)) {
+ 		return Fail(s, Fallback::InitFailed);
+ 	}
++
+ 	if (!s.ready) {
+ 		return Fail(s, Fallback::Unavailable);
+ 	}
+@@ -801,6 +875,7 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		                              (s.mv_jittered ? NVSDK_NGX_DLSS_Feature_Flags_MVJittered : 0) |
+ 		                              (s.auto_exposure ? NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0) |
+ 		                              (s.depth_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0);
++		s.startup.FeatureAttempted();
+ 		NVSDK_NGX_Handle* created = nullptr;
+         if (s.render_preset != 0)
+             NVSDK_NGX_Parameter_SetUI(s.params, UpscalerView::DlssPresetHintKey(effective_quality), s.render_preset);
+diff --git a/src/graphics/host_gpu/renderer/dlss.h b/src/graphics/host_gpu/renderer/dlss.h
+index 2ed138d..ec708e2 100644
+--- a/src/graphics/host_gpu/renderer/dlss.h
++++ b/src/graphics/host_gpu/renderer/dlss.h
+@@ -34,9 +34,13 @@
+ // ASTROHYBRID_DLSS_DEPTH_INVERTED=1|0 (default 0: the game's projection maps the near plane to depth 0);
+ // ASTROHYBRID_DLSS_PATH: the folder holding nvngx_dlss.dll.
+ // One "DLSS 10s:" console line every 10 s with evaluations, per-window in->out histogram and fallbacks by reason.
++namespace Libs::Graphics { struct GraphicContext; }
+ namespace Libs::Graphics::Dlss {
+ 
+ [[nodiscard]] bool Requested();
++// Optional CP-owned early initialization; defaults off.
++void WarmStart(GraphicContext& graphics);
++void ShutdownUnusedWarmStart(GraphicContext& graphics);
+ // Device creation: the extensions NGX needs (empty when not requested or not built in).
+ void RequiredExtensions(std::vector<const char*>& instance, std::vector<const char*>& device);
+ // ASTROHYBRID_DLSS_PROBE=1: whether a device with VK_NVX_binary_import can be created now.
+diff --git a/src/graphics/host_gpu/renderer/dlssStartup.h b/src/graphics/host_gpu/renderer/dlssStartup.h
+new file mode 100644
+index 0000000..b5ead04
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dlssStartup.h
+@@ -0,0 +1,51 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_STARTUP_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_STARTUP_H_
++
++namespace Libs::Graphics::Dlss {
++
++// Device and feature handles stay in the renderer. The CP owns this startup state.
++class StartupState {
++public:
++	bool Begin(bool early) {
++		if (m_attempted && (early || !m_retry_on_draw)) {
++			return false;
++		}
++		m_attempted = true;
++		m_retry_on_draw = false;
++		return true;
++	}
++
++	void Failed(bool early, bool out_of_gpu_memory) {
++		m_retry_on_draw = early && out_of_gpu_memory;
++	}
++
++	void DeviceInitialized(bool early) {
++		m_unused_warm_init = early;
++	}
++
++	void FeatureAttempted() {
++		m_unused_warm_init = false;
++	}
++
++	bool TakeUnusedDevice(bool matches_device, bool has_features) {
++		if (!m_unused_warm_init || !matches_device || has_features) {
++			return false;
++		}
++		m_unused_warm_init = false;
++		m_retry_on_draw = false;
++		return true;
++	}
++
++	void DeviceShutdown() {
++		m_attempted = false;
++	}
++
++private:
++	bool m_attempted = false;
++	bool m_retry_on_draw = false;
++	bool m_unused_warm_init = false;
++};
++
++} // namespace Libs::Graphics::Dlss
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_STARTUP_H_
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 6c4e7d0..8dd0a05 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -219,6 +219,44 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
+ 	Log::WriteToConsoleAndLog(message);
+ }
+ 
++// Compare the opened file with this snapshot. Its stored hash cheaply rejects changed snapshots,
++// but only the complete byte comparison can prove equality (including after on-disk corruption).
++bool DriverCacheFileMatches(const std::filesystem::path& path, std::string_view prefix,
++                            std::span<const uint8_t> payload) {
++	constexpr size_t CompareBufferSize = 64 * 1024;
++	if (prefix.empty() || prefix.size() > CompareBufferSize) {
++		return false;
++	}
++	std::error_code error;
++	if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error))) {
++		return false;
++	}
++	// The regular cache reader shares deletion on Windows, allowing an atomic replacement
++	// even while another process compares its snapshot against the previously opened file.
++	Common::File file(path, Common::File::Mode::Read);
++	const auto file_size = prefix.size() + payload.size();
++	if (file.IsInvalid() || file.Size() != file_size) {
++		return false;
++	}
++	std::array<char, CompareBufferSize> buffer;
++	const auto matches = [&](const void* data, size_t size) {
++		uint32_t bytes_read = 0;
++		file.Read(buffer.data(), static_cast<uint32_t>(size), &bytes_read);
++		return bytes_read == size && std::memcmp(buffer.data(), data, size) == 0;
++	};
++	if (!matches(prefix.data(), prefix.size())) {
++		return false;
++	}
++	while (!payload.empty()) {
++		const auto size = std::min(payload.size(), buffer.size());
++		if (!matches(payload.data(), size)) {
++			return false;
++		}
++		payload = payload.subspan(size);
++	}
++	return file.Size() == file_size;
++}
++
+ // Cache file layout: DriverCacheSignature text, XXH3-64 of the payload, payload
+ // (vkGetPipelineCacheData output). Fills `payload` and returns true only for a complete,
+ // matching file within MaxDriverCacheFileSize.
+@@ -6175,6 +6213,16 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 		                 payload.size(), MaxDriverCacheFileSize);
+ 		return DriverCacheSaver::WriteOversized;
+ 	}
++	if (DriverCacheFileMatches(m_driver_cache_path, prefix, payload)) {
++		if (m_known != nullptr) m_known->Flush();
++		const auto complete = CompileClockNs();
++		PipelineCacheLog("Vulkan pipeline cache: unchanged {} bytes at {} ({}, serialize {:.1f} ms, "
++		                 "compare {:.1f} ms)",
++		                 payload.size(), Common::PathToString(m_driver_cache_path), kind,
++		                 static_cast<double>(serialized - begin) / 1.0e6,
++		                 static_cast<double>(complete - serialized) / 1.0e6);
++		return payload.size();
++	}
+ 	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
+ 		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
+ 		return 0;
+diff --git a/src/kernel/memoryAddressSpace.inc b/src/kernel/memoryAddressSpace.inc
+index 7ddc0c2..af26021 100644
+--- a/src/kernel/memoryAddressSpace.inc
++++ b/src/kernel/memoryAddressSpace.inc
+@@ -501,13 +501,35 @@ public:
+ 		if (!IsAvailable() || size == 0 || UINT64_MAX - vaddr < size) {
+ 			return nullptr;
+ 		}
++		// KYTY_BACKING_ALIAS_CACHE=1: the global tag covers every mutation before it
++		// changes m_maps. Regional tags are used for reads validated after copying;
++		// an escaping alias keeps the original locked lookup in regional mode.
++		static const bool use_cache = [] {
++			const auto* value = std::getenv("KYTY_BACKING_ALIAS_CACHE");
++			return value != nullptr && std::strcmp(value, "1") == 0 && !MapRegionEpochEnabled();
++		}();
++		if (use_cache) {
++			uint64_t generation = 0;
++			const auto* entry = FindCachedMapping(vaddr, size, generation);
++			if (entry != nullptr && s_map_generation.load(std::memory_order_acquire) == generation) {
++				// Linearize at the generation check. The backing view outlives guest
++				// mappings, just as it does after the locked lookup releases m_mutex.
++				return m_backing_base + entry->backing_offset + (vaddr - entry->vaddr);
++			}
++		}
+ 		MapReadLock lock(m_mutex);
+ 		MapEntry entry {};
+ 		if (!FindContainingUnlocked(vaddr, 1, &entry) || size > entry.size - (vaddr - entry.vaddr)) {
+ 			return nullptr;
+ 		}
+ 		const auto offset = entry.backing_offset + (vaddr - entry.vaddr);
+-		return RangeOk(offset, size) ? m_backing_base + offset : nullptr;
++		if (!RangeOk(offset, size)) {
++			return nullptr;
++		}
++		if (use_cache) {
++			RememberMappingUnlocked(entry.vaddr, entry.size, entry.backing_offset, vaddr);
++		}
++		return m_backing_base + offset;
+ 	}
+ 
+ 	// The zero-filling sparse read (gaps between backing mappings read as zeros).
+diff --git a/tests/CpuPlacementTests.cpp b/tests/CpuPlacementTests.cpp
+index 6ddcea3..70f8411 100644
+--- a/tests/CpuPlacementTests.cpp
++++ b/tests/CpuPlacementTests.cpp
+@@ -389,6 +389,15 @@ void TestAffinityAndModes() {
+ 	Check(Common::GeneralPoolAffinity(0x14, layout) == 0x14,
+ 	      "a hard affinity that meets the general processors is kept");
+ 	Check(Common::GeneralPoolAffinity(0x4, CpuLayout {}) == 0x4, "nothing reserved: kept");
++	Check(Common::WineAffinityMask(0xFF, 0xFF, 0xC) == 0xC, "Wine CP receives its core");
++	Check(Common::WineAffinityMask(0x14, 0xFF, 0xF3) == 0x10,
++	      "Wine general placement narrows a restricted thread");
++	Check(Common::WineAffinityMask(0x4, 0xFF, 0xF3) == 0x4,
++	      "Wine general placement preserves a disjoint hard mask");
++	Check(Common::WineAffinityMask(0xF0, 0x7F, 0) == 0x70,
++	      "Wine releases placement within a changed process mask");
++	Check(Common::WineAffinityMask(0x80, 0x7F, 0xC) == 0,
++	      "Wine does not widen a thread mask outside the process mask");
+ 	bool valid = false;
+ 	Check(Common::ParseCpuReserveMode("cp", &valid) == CpuReserveMode::Cp && valid, "mode cp");
+ 	Check(Common::ParseCpuReserveMode("1", &valid) == CpuReserveMode::Cp && valid, "mode 1");
+@@ -445,6 +454,133 @@ uint64_t ProcessMask() {
+ 	return process;
+ }
+ 
++bool WineWithoutThreadCpuSets() {
++	if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") == nullptr) {
++		return false;
++	}
++	using GetSets = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
++	const auto get_sets = reinterpret_cast<GetSets>(
++	    GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadSelectedCpuSets"));
++	ULONG count = 0;
++	return get_sets == nullptr ||
++	       (get_sets(GetCurrentThread(), nullptr, 0, &count) == 0 &&
++	        GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
++}
++
++struct ParkedThread {
++	explicit ParkedThread(Common::ThreadRole role = Common::ThreadRole::Host)
++	    : thread([this, role] {
++		    if (role == Common::ThreadRole::Cp || role == Common::ThreadRole::Recorder) {
++			    Common::PlaceCurrentThread(role);
++		    }
++		    ready.store(true);
++		    ready.notify_one();
++		    phase.wait(0);
++		    if (phase.load() == 1) {
++			    sampled = RunAndRecord(50);
++			    phase.store(2);
++			    phase.notify_one();
++			    phase.wait(2);
++		    }
++	    }) {
++		ready.wait(false);
++	}
++
++	~ParkedThread() { Stop(); }
++
++	void Stop() {
++		if (thread.joinable()) {
++			phase.store(3);
++			phase.notify_one();
++			thread.join();
++		}
++	}
++
++	uint64_t Sample() {
++		phase.store(1);
++		phase.notify_one();
++		phase.wait(1);
++		return sampled;
++	}
++
++	uint64_t Mask() {
++		GROUP_AFFINITY mask {};
++		Check(GetThreadGroupAffinity(thread.native_handle(), &mask) != 0 && mask.Group == 0,
++		      "Wine fixture thread affinity");
++		return mask.Mask;
++	}
++
++	void SetMask(uint64_t mask) {
++		Check(SetThreadAffinityMask(thread.native_handle(), static_cast<DWORD_PTR>(mask)) != 0,
++		      "Wine fixture set hard affinity");
++	}
++
++	std::atomic<bool> ready {false};
++	std::atomic<int> phase {0};
++	uint64_t sampled = 0;
++	std::thread thread;
++};
++
++void TestWineLive(CpuReserveMode mode) {
++	// Wine discovers threads through Toolhelp, so test after an explicit sweep. The native
++	// Windows fixture still asserts inherited CPU-set placement without a sweep.
++	ParkedThread early;
++	const auto original = ProcessMask();
++	Common::InitCpuPlacement();
++	const auto layout = Common::CurrentCpuLayout();
++	if (!layout.reserved || GetActiveProcessorGroupCount() != 1) {
++		std::puts("CpuPlacementTests: Wine live skipped (single group and a reserved core required)");
++		return;
++	}
++
++	const auto cp_bit = uint64_t {1} << std::countr_zero(layout.cp_mask);
++	const auto general_bit = uint64_t {1} << std::countr_zero(layout.general_mask);
++	const auto other_general_bit = uint64_t {1}
++	                               << std::countr_zero(layout.general_mask & ~general_bit);
++	ParkedThread mixed;
++	mixed.SetMask(cp_bit | general_bit);
++	ParkedThread confined;
++	confined.SetMask(cp_bit);
++	ParkedThread edited;
++	ParkedThread cp(Common::ThreadRole::Cp);
++	ParkedThread recorder(Common::ThreadRole::Recorder);
++	ParkedThread late;
++
++	Common::MaintainCpuPlacement();
++	const auto recorder_mask = mode == CpuReserveMode::CpRecorder
++	                               ? layout.recorder_mask
++	                               : layout.general_mask;
++	Check(cp.Mask() == layout.cp_mask, "Wine CP mask after sweep");
++	Check(recorder.Mask() == recorder_mask, "Wine recorder mask after sweep");
++	Check(early.Mask() == layout.general_mask && late.Mask() == layout.general_mask,
++	      "Wine sweep discovered both early and late Windows threads");
++	Check(mixed.Mask() == general_bit, "Wine narrowed a mixed hard mask");
++	Check(confined.Mask() == cp_bit, "Wine preserved a disjoint hard mask");
++	const auto cp_seen = cp.Sample();
++	const auto late_seen = late.Sample();
++	Check(cp_seen != 0 && (cp_seen & ~layout.cp_mask) == 0, "Wine CP ran off core after sweep");
++	Check(late_seen != 0 && (late_seen & ~layout.general_mask) == 0,
++	      "Wine late thread ran outside the general pool after sweep");
++
++	edited.SetMask(other_general_bit);
++	Common::MaintainCpuPlacement();
++	Check(edited.Mask() == other_general_bit, "Wine respected a subsequent external edit");
++	const auto repin = Common::ScanThreadAffinities(true);
++	Check(repin.repinned >= 1 && confined.Mask() == layout.general_mask,
++	      "Wine explicit repin moved a disjoint hard affinity");
++	Check(cp.Mask() == layout.cp_mask && recorder.Mask() == recorder_mask,
++	      "Wine explicit repin preserved the reserved roles");
++
++	cp.Stop();
++	Common::MaintainCpuPlacement();
++	Check(early.Mask() == original && late.Mask() == original && recorder.Mask() == original,
++	      "Wine restored owned masks after the CP exited");
++	Check(mixed.Mask() == (cp_bit | general_bit), "Wine restored a narrowed hard mask");
++	Check(edited.Mask() == other_general_bit && confined.Mask() == layout.general_mask,
++	      "Wine did not restore externally edited or explicitly repinned masks");
++	std::puts("CpuPlacementTests: Wine live placement ok");
++}
++
+ // One busy thread per logical processor, recording where each ran.
+ struct Load {
+ 	explicit Load(uint64_t& seen): seen(seen) {
+@@ -1215,6 +1351,10 @@ int main(int argc, char** argv) {
+ 	if (argc >= 3 && std::strcmp(argv[1], "--vcache") == 0) {
+ 		Profiler::Detail::g_event_sink.store(Profiler::Detail::CounterSink::Thread);
+ 		TestVCache();
++		if (WineWithoutThreadCpuSets() && std::strcmp(argv[2], "pending") != 0) {
++			std::puts("CpuPlacementTests: V-cache live skipped (Wine soft CPU sets unavailable)");
++			return 0;
++		}
+ 		return TestVCacheLive(argv[2]);
+ 	}
+ 	if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
+@@ -1243,7 +1383,14 @@ int main(int argc, char** argv) {
+ 	TestAffinityAndModes();
+ 	Check(Common::GetCpuReserveMode() == mode, "KYTY_CPU_RESERVE");
+ #if defined(_WIN32)
+-	TestLive(mode);
++	if (WineWithoutThreadCpuSets()) {
++		SetEnv("KYTY_WINE_CPU_RESERVE", "1");
++		SetEnv("KYTY_CPU_RESERVE_REASSERT", "");
++		SetEnv("KYTY_CPU_RESERVE_REPIN", "");
++		TestWineLive(mode);
++	} else {
++		TestLive(mode);
++	}
+ #else
+ 	std::puts("CpuPlacementTests: live placement skipped (Windows only)");
+ #endif
+diff --git a/tests/DlssStartupTests.cpp b/tests/DlssStartupTests.cpp
+new file mode 100644
+index 0000000..269c4de
+--- /dev/null
++++ b/tests/DlssStartupTests.cpp
+@@ -0,0 +1,78 @@
++#include "graphics/host_gpu/renderer/dlssStartup.h"
++
++#include <cstdio>
++
++namespace {
++
++using Libs::Graphics::Dlss::StartupState;
++int failures = 0;
++
++void Check(bool condition, const char* message) {
++	if (!condition) {
++		std::fprintf(stderr, "DlssStartupTests: %s\n", message);
++		++failures;
++	}
++}
++
++void CheckRetry() {
++	StartupState lazy;
++	Check(lazy.Begin(false), "lazy path starts");
++	lazy.Failed(false, true);
++	Check(!lazy.Begin(false), "a draw failure remains sticky");
++
++	StartupState early;
++	Check(early.Begin(true), "early path starts");
++	early.Failed(true, true);
++	Check(!early.Begin(true), "early resource failure does not repeat before a draw");
++	Check(early.Begin(false), "resource failure can retry at the first draw");
++	early.Failed(false, true);
++	Check(!early.Begin(false), "failed draw retry remains sticky");
++
++	StartupState sticky;
++	Check(sticky.Begin(true), "early path starts before an unsupported result");
++	sticky.Failed(true, false);
++	Check(!sticky.Begin(false), "non-resource failure remains sticky");
++
++	StartupState capabilities;
++	Check(capabilities.Begin(true), "early path starts for capability lookup");
++	capabilities.DeviceInitialized(true);
++	capabilities.Failed(true, true);
++	Check(capabilities.Begin(false), "transient capability failure can retry at a draw");
++	Check(capabilities.TakeUnusedDevice(true, false), "successful early device retains ownership until feature creation");
++}
++
++void CheckShutdown() {
++	StartupState empty;
++	Check(!empty.TakeUnusedDevice(true, false), "empty state has nothing to shut down");
++	Check(empty.Begin(true), "warm setup starts");
++	empty.DeviceInitialized(true);
++	Check(!empty.TakeUnusedDevice(false, false), "a different device cannot be shut down");
++	Check(!empty.TakeUnusedDevice(true, true), "live feature prevents shutdown");
++	Check(empty.TakeUnusedDevice(true, false), "unused early device can be shut down");
++	Check(!empty.TakeUnusedDevice(true, false), "shutdown consumes ownership once");
++	Check(!empty.Begin(false), "shutdown failure leaves the previous attempt sticky");
++	empty.DeviceShutdown();
++	Check(empty.Begin(true), "successful shutdown permits startup on a new device");
++
++	StartupState evaluated;
++	Check(evaluated.Begin(true), "warm setup starts before an actual draw");
++	evaluated.DeviceInitialized(true);
++	evaluated.FeatureAttempted();
++	Check(!evaluated.TakeUnusedDevice(true, false), "even a failed or retired feature keeps normal ownership");
++
++	StartupState lazy;
++	Check(lazy.Begin(false), "lazy device initializes");
++	lazy.DeviceInitialized(false);
++	Check(!lazy.TakeUnusedDevice(true, false), "lazy setup retains its normal lifetime");
++}
++
++} // namespace
++
++int main() {
++	CheckRetry();
++	CheckShutdown();
++	if (failures == 0) {
++		std::puts("DLSS startup policy tests passed");
++	}
++	return failures == 0 ? 0 : 1;
++}
+diff --git a/tests/VirtualMemoryAllocationTests.cpp b/tests/VirtualMemoryAllocationTests.cpp
+index 561c555..ebf867a 100644
+--- a/tests/VirtualMemoryAllocationTests.cpp
++++ b/tests/VirtualMemoryAllocationTests.cpp
+@@ -1712,6 +1712,27 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
+ 	Check(test, backing_read == backing_write,
+ 	      "backing reads and writes should preserve direct-memory aliasing");
+ 
++	namespace Memory = Libs::LibKernel::Memory;
++	const auto* backed = static_cast<const uint8_t*>(
++	    Memory::GuestBackingAlias(base, SceKernelPageSize * 4));
++	Check(test, backed != nullptr &&
++	                Memory::GuestBackingAlias(base + SceKernelPageSize, 1) ==
++	                    backed + SceKernelPageSize,
++	      "backing alias should cover an interior range of the same mapping");
++	Check(test, Memory::GuestBackingAlias(base, 0) == nullptr &&
++	                Memory::GuestBackingAlias(UINT64_MAX, 2) == nullptr,
++	      "backing alias should reject empty and overflowing ranges");
++	Check(test, Memory::ProtectGuestHostMemory(base + SceKernelPageSize, SceKernelPageSize,
++	                                           Common::VirtualMemory::Mode::NoAccess),
++	      "could not change the guest view access");
++	Check(test, backed != nullptr &&
++	                Memory::GuestBackingAlias(base + SceKernelPageSize, 1) ==
++	                    backed + SceKernelPageSize,
++	      "guest protection should not revoke the physical backing alias");
++	Check(test, Memory::ProtectGuestHostMemory(base + SceKernelPageSize, SceKernelPageSize,
++	                                           Common::VirtualMemory::Mode::ReadWrite),
++	      "could not restore the guest view access");
++
+ 	auto info = Query(test, base);
+ 	ExpectRange(test, info, base, base + SceKernelPageSize * 4, SceKernelProtCpuRw, 0, 1, 0, 1,
+ 	            "prospero_direct", phys);
+@@ -1721,6 +1742,13 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
+ 	        Libs::LibKernel::Memory::KernelMunmap(base + SceKernelPageSize, SceKernelPageSize),
+ 	        "KernelMunmap(direct middle page)");
+ 	ExpectUnmapped(test, base + SceKernelPageSize);
++	Check(test, Memory::GuestBackingAlias(base + SceKernelPageSize, 1) == nullptr &&
++	                Memory::GuestBackingAlias(base + SceKernelPageSize - 4, 8) == nullptr,
++	      "partial unmap must invalidate cached ranges crossing the hole");
++	Check(test, backed != nullptr &&
++	                Memory::GuestBackingAlias(base + 2 * SceKernelPageSize, 1) ==
++	                    backed + 2 * SceKernelPageSize,
++	      "partial unmap must preserve the surviving mapping's physical alias");
+ 
+ 	constexpr uint64_t transaction_sentinel = 0x5452414e53414354ull; // "TRANSACT"
+ 	constexpr uint64_t sparse_write         = 0x4e4f504152544941ull; // "NOPARTIA"
+-- 
+2.55.0.windows.5
+

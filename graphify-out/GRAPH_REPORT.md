@@ -1,18 +1,18 @@
-# Graph Report - AstroBot-PC-Port  (2026-12-07)
+# Graph Report - AstroBot-PC-Port  (2026-12-08)
 
 ## Corpus Check
-- 278 files · ~237,285 words
+- 282 files · ~239,593 words
 - Verdict: corpus is large enough that graph structure adds value.
-- Unclassified: 280 file(s) not represented in the graph (top: .patch 241, .axaml 14, (none) 5)
-- WARNING: 280 of 569 files seen (49%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
+- Unclassified: 281 file(s) not represented in the graph (top: .patch 242, .axaml 14, (none) 5)
+- WARNING: 281 of 574 files seen (49%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 4821 nodes · 9882 edges · 281 communities (218 shown, 63 thin omitted)
-- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 787 edges (avg confidence: 0.85)
+- 4896 nodes · 10028 edges · 299 communities (222 shown, 77 thin omitted)
+- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 796 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `b53f68b5`
+- Built from commit: `fb2879ee`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -52,8 +52,8 @@
 - GameValidator
 - UpdateService
 - system_io
-- AstroHybrid.App.ViewModels
-- MainWindow.GetPage
+- Failure evidence
+- AdvancedView
 - astroCheatMenu.cpp
 - ControllerPrompts
 - Fact
@@ -74,9 +74,9 @@
 - ResourceDictionary
 - PromptBundle
 - TrophyLoader.Load
-- cstdio
+- context_smoke.cpp
 - CheatInfo
-- ControllerSettingsView
+- KeyBindingRow
 - subprocess
 - SettingsManager
 - pathlib
@@ -87,7 +87,7 @@
 - NavInput
 - ResourceDictionary
 - Listing
-- HardwareDetector
+- GpuAdapter
 - SetupWizardViewModel
 - System.Buffers
 - ZarLayoutTests
@@ -120,7 +120,7 @@
 - sys
 - CancellationToken
 - SystemAudio
-- with
+- env
 - HeldInputs
 - TreeAddresses
 - App.OnStartup
@@ -136,8 +136,8 @@
 - IUcpSource
 - AstroHybrid.App/packages.lock.json
 - .NETFramework,Version=v4.8
-- TrophyGrade
-- PageTemplateSelector.Convert
+- TrophyPreviewWindow
+- UserControl
 - AudioSnapshot
 - ShaderPrepWindow
 - AstroHybrid.App.Tests.csproj
@@ -145,7 +145,7 @@
 - IntPtr
 - dependencies
 - GameSetup.DeleteTree
-- IDisposable
+- GameSetup.GameSetup
 - astroControlCentreAudio.h
 - gpu_report.py
 - AstroHybrid: native AstroBot.exe with Kyty's GPU stack
@@ -156,7 +156,7 @@
 - DisplaySize
 - Using a PS5 fake package (.pkg) or image (.ffpfsc, .ffpfs, .ffpkg, .exfat)
 - FSR 4.1.2 upscale (optional, Linux)
-- astroControlCentre.h
+- TrophyListItem
 - TrophyNoticePhase
 - RelayCommand
 - Async compute on its own Vulkan queue — plan
@@ -168,7 +168,7 @@
 - route-audio.py
 - GameFeatures
 - Astro Bot — Native PC Port (AstroHybrid)
-- astro_cheat_menu_logic.h
+- cstdio
 - RealMemory
 - patch_game.py
 - AstroHybrid.App.Avalonia.csproj
@@ -181,7 +181,7 @@
 - Using ZArchive game data
 - Microsoft.NET.Test.Sdk
 - xunit.runner.visualstudio
-- KeyBindingRow
+- ZArchiveReader.ReadEntry
 - ImageState
 - Microsoft.NETFramework.ReferenceAssemblies
 - Microsoft.NETFramework.ReferenceAssemblies
@@ -192,7 +192,7 @@
 - AstroHybrid milestone 1: kyty_gpu.dll
 - Performance measurements
 - Reverse-engineering findings — Astro Bot PPSA21567
-- env
+- ZArchiveFixture.ValidFiles
 - GitHubReleaseFeed.FetchAsync
 - System.Reflection.Metadata
 - Microsoft.TestPlatform.ObjectModel
@@ -212,7 +212,7 @@
 - ZstdSharp.Port
 - Result
 - Plan: Astro Bot on this PC at 30+ FPS without graphical errors
-- steps
+- HardwareDetector
 - Progress — Astro Bot (PPSA21567 v01.019.000) on Windows
 - ProbeQueryWorkingSetEx
 - rdc_actions.py
@@ -234,7 +234,7 @@
 - Microsoft.Bcl.AsyncInterfaces
 - Microsoft.CodeCoverage
 - .NETFramework,Version=v4.8
-- TrophyPreviewWindow.Build
+- CheatsView
 - System.Runtime.CompilerServices.Unsafe
 - System.Text.Encodings.Web
 - System.Text.Json
@@ -266,7 +266,7 @@
 - launch-gui.sh
 - ISSUE_INVENTORY.md
 - PR_REVIEW.md
-- CheatChoice
+- ControllerView
 - MapRange
 - dependencies
 - QueryCacheScope
@@ -274,18 +274,35 @@
 - System.Memory
 - xunit.analyzers
 - xunit.assert
-- InstallationView
+- UpdateInfo
+- Linux build and run
+- Review Focus
+- ControllerSettingsView
+- TrophyDefinition
+- MainWindow
+- TrophyFilter
+- RowUsable
+- Layout
+- CounterSet
+- RootState
+- NavigationAudio
+- with
+- HardwareDetector.RecommendUpscaler
+- PageTemplateSelector.Convert
+- HardwareDetector.DetectHardware
+- 1.2.39 maintenance validation
+- HomeView
 
 ## God Nodes (most connected - your core abstractions)
-1. `AppSettings` - 117 edges
-2. `MainWindowViewModel` - 97 edges
+1. `AppSettings` - 115 edges
+2. `MainWindowViewModel` - 104 edges
 3. `GraphicsSettingsViewModel` - 80 edges
-4. `Backend` - 76 edges
-5. `RuntimeData` - 68 edges
-6. `TrophiesViewModel` - 66 edges
-7. `AppSettings` - 64 edges
+4. `Backend` - 79 edges
+5. `AppSettings` - 70 edges
+6. `RuntimeData` - 68 edges
+7. `TrophiesViewModel` - 66 edges
 8. `UserControl` - 61 edges
-9. `AstroHybrid.App.Services` - 59 edges
+9. `AstroHybrid.App.Services` - 60 edges
 10. `GameSetup` - 55 edges
 
 ## Surprising Connections (you probably didn't know these)
@@ -303,35 +320,35 @@
 ## Import Cycles
 - None detected.
 
-## Communities (281 total, 63 thin omitted)
+## Communities (299 total, 77 thin omitted)
 
 ### Community 0 - "CultureInfo"
 Cohesion: 0.05
 Nodes (30): BooleanToVisibilityConverter, BoolToStatusBrushConverter, BoolToStatusConverter, BytesToStringConverter, ControllerTypeToIconConverter, InverseBooleanToVisibilityConverter, UpdateStateToVisibilityConverter, Resources (+22 more)
 
 ### Community 1 - "astroCheatRuntime.cpp"
-Cohesion: 0.06
-Nodes (61): AllSlots(), AppliedMask(), ApplyLocked(), ApplyScaled(), CheatSlots, count, slots, ClearRoots() (+53 more)
+Cohesion: 0.05
+Nodes (67): AllSlots(), AppliedMask(), ApplyLocked(), ApplyScaled(), Change(), CheatSlots, count, slots (+59 more)
 
 ### Community 2 - "cheats_tests.cpp"
 Cohesion: 0.06
-Nodes (57): ExtraPendingCoins(), IsCoinPickup(), JumpVelocityScale(), ScaleSpeed(), SpeedMultiplier(), CallTarget(), Check(), CheckSignature() (+49 more)
+Nodes (55): Bit(), ExtraPendingCoins(), IsCoinPickup(), CallTarget(), Check(), CheckSignature(), Collect(), FakeMemory (+47 more)
 
 ### Community 3 - "AppSettings"
 Cohesion: 0.03
 Nodes (74): AppSettings, AllowRtx30FgOverride, ApplyBestOnStart, AsyncVulkanStaging, AutoCheckUpdates, CheatCoinMultiplier, CheatInfiniteGlide, CheatInfiniteHealth (+66 more)
 
 ### Community 4 - "RuntimeData"
-Cohesion: 0.03
-Nodes (66): CounterSet, discoveries, guest_reads, guest_writes, memory_queries, restores, ticks, Data() (+58 more)
+Cohesion: 0.04
+Nodes (52): Data(), Gate, Closed, NotEvaluated, Open, Retry, RuntimeData, apply_at (+44 more)
 
 ### Community 5 - "List"
-Cohesion: 0.07
-Nodes (12): Bc7, BitReader, KeyboardPrompts, Box, H, W, Template, SelfUnwrapper (+4 more)
+Cohesion: 0.05
+Nodes (25): GitHubAsset, BrowserDownloadUrl, ContentType, Digest, Name, Size, GitHubRelease, Assets (+17 more)
 
 ### Community 6 - "Backend"
 Cohesion: 0.05
-Nodes (27): AppSettingsStore, ConfigPath, Backend, BuildSha, CpuName, DefaultGamePath, Fsr3ProviderReady, Fsr4ProviderReady (+19 more)
+Nodes (25): Backend, BuildChangeInProgress, BuildSha, CpuName, DefaultGamePath, Fsr3ProviderReady, Fsr4ProviderReady, GameInfo (+17 more)
 
 ### Community 7 - "UserControl"
 Cohesion: 0.03
@@ -342,32 +359,32 @@ Cohesion: 0.04
 Nodes (56): GraphicsSettingsViewModel, ActiveSummary, DlssQualityLabels, FpsLabels, FpsLimitLabel, FpsLimitNote, FpsLimitNoteWithoutFsr, FrameGenIndex (+48 more)
 
 ### Community 9 - "astro_cheats.h"
-Cohesion: 0.09
-Nodes (45): Bit(), BuildSupport, mask, title, version_prefix, Cheat, CoinMultiplier, InfiniteGlide (+37 more)
+Cohesion: 0.10
+Nodes (39): BuildSupport, mask, title, version_prefix, Cheat, CoinMultiplier, InfiniteGlide, InfiniteHealth (+31 more)
 
 ### Community 10 - "TrophiesViewModel"
 Cohesion: 0.05
-Nodes (43): TrophiesViewModel, BronzeText, CountPercent, CountPercentText, DurationIndex, DurationLabels, EmptyText, FilterIndex (+35 more)
+Nodes (42): TrophiesViewModel, BronzeText, CountPercent, CountPercentText, DurationIndex, DurationLabels, EmptyText, FilterIndex (+34 more)
 
 ### Community 11 - "MainWindowViewModel"
 Cohesion: 0.04
-Nodes (46): FrameGenLabels, MainWindowViewModel, ApplyBestSettingsCommand, AppVersionText, ChangeInstallLocationCommand, CheckForUpdatesCommand, Controllers, Current (+38 more)
+Nodes (48): FrameGenLabels, MainWindowViewModel, ApplyBestSettingsCommand, AppVersionText, ChangeInstallLocationCommand, CheckForUpdatesCommand, Controllers, Current (+40 more)
 
 ### Community 12 - "GameSetup"
-Cohesion: 0.13
+Cohesion: 0.12
 Nodes (3): GameSetup, IsReleaseLayout, Patch0107
 
 ### Community 13 - "Task"
-Cohesion: 0.12
-Nodes (10): SetupStep, Description, ErrorMessage, HasError, IsComplete, Name, ProgressPercent, BuildManager (+2 more)
+Cohesion: 0.20
+Nodes (3): BuildManager, PythonPath, BuildManagerTests
 
 ### Community 14 - "ZArchiveReader"
-Cohesion: 0.08
-Nodes (15): TrophyArchive, ArchiveEntry, FileOffset, IsDirectory, Path, Size, ZArchiveReader, Entries (+7 more)
+Cohesion: 0.12
+Nodes (13): ArchiveEntry, FileOffset, IsDirectory, Path, Size, ZArchiveReader, Entries, Node (+5 more)
 
 ### Community 15 - "AppSettings"
 Cohesion: 0.04
-Nodes (52): AppSettings, AudioSink, CheatCoinMultiplier, CheatInfiniteGlide, CheatInfiniteHealth, CheatJumpHeight, CheatMovementSpeed, ControlCentreButton (+44 more)
+Nodes (54): AppSettings, AudioSink, CheatCoinMultiplier, CheatInfiniteGlide, CheatInfiniteHealth, CheatJumpHeight, CheatMovementSpeed, ControlCentreButton (+46 more)
 
 ### Community 17 - "kyty_build_record.ps1"
 Cohesion: 0.09
@@ -386,12 +403,12 @@ Cohesion: 0.04
 Nodes (46): actions, file, config, exit_codes, 0, -1073740791, -1073741511, -1073741515 (+38 more)
 
 ### Community 21 - "TrophyRow"
-Cohesion: 0.05
-Nodes (39): TrophyCatalog, Rows, Summary, TrophyFilter, All, Bronze, Gold, Hidden (+31 more)
+Cohesion: 0.06
+Nodes (31): TrophyCatalog, Rows, Summary, TrophyRow, Definition, DisplayDetail, DisplayName, Grade (+23 more)
 
 ### Community 22 - "TrophyPackage"
-Cohesion: 0.11
-Nodes (18): TrophyDefinition, Detail, Grade, GroupId, Hidden, Id, Name, PlatinumId (+10 more)
+Cohesion: 0.12
+Nodes (14): TrophyPreview, TrophyGrade, Bronze, Gold, Platinum, Silver, Unknown, TrophyPackage (+6 more)
 
 ### Community 23 - "MainWindowViewModel.OnPropertyChanged"
 Cohesion: 0.05
@@ -406,8 +423,8 @@ Cohesion: 0.05
 Nodes (42): B, PageHost, RootWindowBorder, Window, BooleanToVisibilityConverter, InverseBooleanToVisibilityConverter, StatusMessage, UpdateState.LatestUpdate.Version (+34 more)
 
 ### Community 26 - "astro_cheat_menu_logic.h"
-Cohesion: 0.09
-Nodes (30): FaceLabel, A, B, Circle, Cross, Unknown, X, Y (+22 more)
+Cohesion: 0.08
+Nodes (33): ComputeLayout(), DisplayScale(), FaceLabel, A, B, Circle, Cross, Unknown (+25 more)
 
 ### Community 27 - "Action"
 Cohesion: 0.10
@@ -417,29 +434,29 @@ Nodes (21): Action, Cheats, Close, Details, Fps, FrameLimit, Fullscreen, GameMut
 Cohesion: 0.08
 Nodes (7): ffxProviderExternal, GetProvider(), GetProviderVersions(), Providers(), GetProvider(), GetProviderVersions(), Providers()
 
+### Community 29 - "Dictionary"
+Cohesion: 0.13
+Nodes (3): PassProgress, ShaderPrep, ShaderPrepTests
+
 ### Community 30 - "HomeView"
-Cohesion: 0.08
+Cohesion: 0.09
 Nodes (15): UpdateAsset, UpdateInfo, UpdateService, Asset, Digest, Name, Size, Url (+7 more)
 
 ### Community 31 - "LauncherService.BuildEnvironmentVariables"
-Cohesion: 0.11
-Nodes (4): LauncherService, PassProgress, ControlCentreSettingsTests, FrameGenLaunchTests
+Cohesion: 0.16
+Nodes (4): LauncherService, XessRuntimeInstalled, ControlCentreSettingsTests, FrameGenLaunchTests
 
 ### Community 32 - "GameValidator"
 Cohesion: 0.08
 Nodes (22): GameInfo, EbootPath, EbootSize, IsValid, LastValidated, Path, TitleId, ValidationError (+14 more)
 
-### Community 33 - "UpdateService"
-Cohesion: 0.06
-Nodes (25): GitHubAsset, BrowserDownloadUrl, ContentType, Digest, Name, Size, GitHubRelease, Assets (+17 more)
+### Community 34 - "system_io"
+Cohesion: 0.15
+Nodes (3): AstroHybrid.App.Services, AstroHybrid.App.Tests, AstroHybrid.Tests
 
-### Community 35 - "AstroHybrid.App.ViewModels"
-Cohesion: 0.24
-Nodes (3): AstroHybrid.App, AstroHybrid.App.Views, AstroHybrid.App.ViewModels
-
-### Community 36 - "MainWindow.GetPage"
+### Community 35 - "Failure evidence"
 Cohesion: 0.10
-Nodes (5): AdvancedView, CheatsView, UnavailableReason, ControllerView, IPageRefresh
+Nodes (20): #273, #286, #342, #356, #391, #397, #403, #409 (+12 more)
 
 ### Community 37 - "astroCheatMenu.cpp"
 Cohesion: 0.18
@@ -449,17 +466,17 @@ Nodes (19): Captures(), CentreAction(), DrainInput(), Draw(), ForceClose(), Now(
 Cohesion: 0.15
 Nodes (10): ControllerPrompts, Assets, Bundle, SyncResult, Applied, Messages, Removed, Skipped (+2 more)
 
-### Community 40 - "RoutedEventArgs"
-Cohesion: 0.09
-Nodes (3): MainWindow, SetupWindow, MainWindow
+### Community 39 - "Fact"
+Cohesion: 0.19
+Nodes (3): ControllerDetectorTests, ControllerPromptsTests, GameSourceTests
 
 ### Community 41 - "TrophiesView"
-Cohesion: 0.06
-Nodes (20): TrophiesView, TrophyBrushes, TrophyListItem, Detail, Grade, GradeBrush, HasIcon, HasProgress (+12 more)
+Cohesion: 0.10
+Nodes (6): TrophiesView, TrophyLoadResult, Catalog, Message, Package, PackageSource
 
 ### Community 42 - "Window"
-Cohesion: 0.09
-Nodes (26): CompletePanel, FinishButton, GameInfoBorder, GameSelectionPanel, InstallButton, InstallPanel, NextButton, WelcomePanel (+18 more)
+Cohesion: 0.08
+Nodes (32): CompletePanel, FinishButton, GameInfoBorder, GameSelectionPanel, InstallButton, InstallErrorText, InstallPanel, NextButton (+24 more)
 
 ### Community 43 - "window_fit_tests.cpp"
 Cohesion: 0.14
@@ -478,8 +495,8 @@ Cohesion: 0.09
 Nodes (5): GraphicsLayoutTests, ReportTests, RebuildSourceTests, RuntimeVariantTests, HybridCacheTests
 
 ### Community 47 - "GameValidator"
-Cohesion: 0.11
-Nodes (11): GameValidator, Global Constraints, Review Focus, Standalone ZArchive Selection and Quick Validation Implementation Plan, Task 1: Managed ZArchive reader and real-format fixtures, Task 2: Standalone archive validation with quick-check progress, Task 4: Documentation, local build, and verification against the supplied archive, GameValidatorArchiveTests (+3 more)
+Cohesion: 0.21
+Nodes (4): GameValidator, GameValidatorArchiveTests, GameValidatorFolderTests, Program
 
 ### Community 48 - "thread_sampler.py"
 Cohesion: 0.14
@@ -494,8 +511,8 @@ Cohesion: 0.07
 Nodes (27): ControllerSettingsViewModel, CentreButtonIndex, CentreButtonOptions, CentreShortcutIndex, CentreShortcutOptions, ConnectedControllers, ControllerIndex, ControllerLabels (+19 more)
 
 ### Community 51 - "astro_param_tree.h"
-Cohesion: 0.14
-Nodes (26): EffectiveParamNode(), IsGroup(), ParamHeader, first, hash, kind, last, next (+18 more)
+Cohesion: 0.16
+Nodes (24): EffectiveParamNode(), IsGroup(), ParamHeader, first, hash, kind, last, next (+16 more)
 
 ### Community 52 - "AstroHybrid.App.Avalonia.Services"
 Cohesion: 0.18
@@ -513,21 +530,17 @@ Nodes (28): Animation, Arrow, B, C, Glow, Indicator, Knob, PART_ContentHost (+20
 Cohesion: 0.10
 Nodes (19): PromptAsset, Name, Patches, PayloadHash, PromptBundle, Texts, Textures, PromptPatch (+11 more)
 
-### Community 56 - "TrophyLoader.Load"
-Cohesion: 0.18
-Nodes (5): TrophyLoader, TrophyChime, MemoryUcpSource, Length, TrophyTests
-
-### Community 57 - "cstdio"
-Cohesion: 0.06
-Nodes (7): main(), Require(), swprintf_s(), wcscpy_s(), main(), OnMessage(), PickDevice()
+### Community 57 - "context_smoke.cpp"
+Cohesion: 0.12
+Nodes (3): main(), OnMessage(), PickDevice()
 
 ### Community 58 - "CheatInfo"
 Cohesion: 0.08
 Nodes (27): CheatInfo, cheat, choices, environment, help, key, label, CheckLength() (+19 more)
 
-### Community 59 - "ControllerSettingsView"
-Cohesion: 0.13
-Nodes (4): KeyBindings, MouseSensitivity, ResetKeysCommand, ControllerSettingsView
+### Community 59 - "KeyBindingRow"
+Cohesion: 0.10
+Nodes (13): KeyBindings, Action, Control, Defaults, Label, KeyRows, MouseSensitivity, ResetKeysCommand (+5 more)
 
 ### Community 60 - "subprocess"
 Cohesion: 0.21
@@ -538,8 +551,8 @@ Cohesion: 0.19
 Nodes (13): build_shim(), copy(), link(), link_directory(), main(), make_non_rt(), remove_generated_path(), same_file() (+5 more)
 
 ### Community 63 - "HomeViewModel"
-Cohesion: 0.07
-Nodes (25): HomeViewModel, CanLaunch, CompactMemoryDisplayInfo, CpuInfo, CurrentGraphicsConfig, DisplayInfo, DownloadUpdateCommand, GameStatus (+17 more)
+Cohesion: 0.08
+Nodes (24): HomeViewModel, CanLaunch, CompactMemoryDisplayInfo, CpuInfo, CurrentGraphicsConfig, DisplayInfo, DownloadUpdateCommand, GameStatus (+16 more)
 
 ### Community 64 - "struct"
 Cohesion: 0.15
@@ -550,7 +563,7 @@ Cohesion: 0.13
 Nodes (22): Microsoft.Bcl.AsyncInterfaces@8.0.0, System.Buffers@4.6.0, System.Memory@4.6.0, System.Numerics.Vectors@4.6.0, System.Runtime.CompilerServices.Unsafe@6.1.0, System.Text.Encodings.Web@8.0.0, System.Threading.Tasks.Extensions@4.5.4, System.ValueTuple@4.5.0 (+14 more)
 
 ### Community 67 - "IProgress"
-Cohesion: 0.17
+Cohesion: 0.15
 Nodes (8): InlineProgress, PackageReader, ArchiveProgress, Message, Percent, ProcessedBytes, TotalBytes, ProgressWriter
 
 ### Community 68 - "NavInput"
@@ -562,15 +575,15 @@ Cohesion: 0.11
 Nodes (22): Arrow, Bd, Border, CheckBorder, CheckMark, ContentSite, ItemBorder, PART_ContentHost (+14 more)
 
 ### Community 70 - "Listing"
-Cohesion: 0.18
+Cohesion: 0.17
 Nodes (11): Entry, IsDirectory, Path, Size, Listing, ContentId, Entries, HasGameFiles (+3 more)
 
-### Community 71 - "HardwareDetector"
-Cohesion: 0.09
-Nodes (22): GpuAdapter, DriverVersion, IsDiscrete, IsIntegrated, IsPrimaryDisplay, KindLabel, Label, MaxFrameGenMultiplier (+14 more)
+### Community 71 - "GpuAdapter"
+Cohesion: 0.11
+Nodes (18): GpuAdapter, DriverVersion, IsDiscrete, IsIntegrated, IsPrimaryDisplay, KindLabel, Label, MaxFrameGenMultiplier (+10 more)
 
 ### Community 72 - "SetupWizardViewModel"
-Cohesion: 0.09
+Cohesion: 0.10
 Nodes (17): SetupWizardViewModel, BrowseArchiveCommand, BrowseCommand, CancelCommand, CanProceed, CurrentStep, GameDumpPath, GameInfo (+9 more)
 
 ### Community 73 - "System.Buffers"
@@ -594,7 +607,7 @@ Cohesion: 0.16
 Nodes (12): ParamSlot, address, applied, captured, hash, kind, name, node (+4 more)
 
 ### Community 79 - "InstallationViewModel"
-Cohesion: 0.10
+Cohesion: 0.09
 Nodes (19): InstallationViewModel, AnyPs5Version, ChangeLocationCommand, ExportSupportLogsCommand, GameDumpPath, GameTitleId, GameVersion, InstalledAt (+11 more)
 
 ### Community 80 - "TrophyItem"
@@ -614,8 +627,8 @@ Cohesion: 0.18
 Nodes (11): InstallationState, GameDumpPath, GameTitleId, GameVersion, InstalledAt, InstallPath, InstallSizeBytes, IsInstalled (+3 more)
 
 ### Community 84 - "CheatRowViewModel"
-Cohesion: 0.12
-Nodes (14): CheatRowViewModel, Help, Id, Label, Labels, SelectedIndex, Status, ValueLabel (+6 more)
+Cohesion: 0.11
+Nodes (15): CheatRowViewModel, Help, Id, Label, Labels, SelectedIndex, Status, ValueLabel (+7 more)
 
 ### Community 85 - "AstroHybrid.ValidationProbe/packages.lock.json"
 Cohesion: 0.15
@@ -626,12 +639,12 @@ Cohesion: 0.11
 Nodes (18): UpdateState, CurrentVersion, DownloadPercent, DownloadProgress, DownloadStatus, ErrorMessage, IgnoredUpdate, IgnoredVersion (+10 more)
 
 ### Community 87 - "CheatId"
-Cohesion: 0.22
+Cohesion: 0.24
 Nodes (8): CheatCatalog, Ordered, CheatId, CoinMultiplier, InfiniteGlide, InfiniteHealth, JumpHeight, MovementSpeed
 
 ### Community 88 - "system"
-Cohesion: 0.12
-Nodes (3): AstroHybrid.ValidationProbe, AstroHybrid.App.Models, AstroHybrid.Tests
+Cohesion: 0.11
+Nodes (5): AstroHybrid.ValidationProbe, AstroHybrid.App, AstroHybrid.App.Views, AstroHybrid.App.ViewModels, AstroHybrid.App.Models
 
 ### Community 89 - "build-linux.yml"
 Cohesion: 0.13
@@ -642,40 +655,40 @@ Cohesion: 0.11
 Nodes (10): Com, value, DeviceName(), MicMonitor, capture, client, id, meter (+2 more)
 
 ### Community 92 - "CheatDefinition"
-Cohesion: 0.17
-Nodes (11): CheatDefinition, Choices, EnvironmentVariable, Help, Id, Key, Kind, Label (+3 more)
+Cohesion: 0.12
+Nodes (15): CheatChoice, Label, Saved, Value, CheatDefinition, Choices, EnvironmentVariable, Help (+7 more)
 
 ### Community 93 - "RenderResolutionPatcher"
 Cohesion: 0.24
 Nodes (3): RenderResolutionPatcher, Site, RenderScaleText
 
 ### Community 94 - "TrophyPreviewWindow"
-Cohesion: 0.11
-Nodes (6): TrophyPreviewWindow, TrophyPreviewCard, Grade, Icon, Name, TrophyPreviewWindow
+Cohesion: 0.15
+Nodes (8): TrophyPreviewCard, Grade, Icon, Name, Heart, Path, TrophiesView, TrophyPreviewWindow
 
 ### Community 95 - "Model"
-Cohesion: 0.10
+Cohesion: 0.11
 Nodes (16): Model, audio_game, audio_master, custom_from_preferences, customizing, hidden, microphone, microphone_input (+8 more)
 
 ### Community 96 - "Lifecycle"
-Cohesion: 0.07
-Nodes (21): Audio routing, Baseline (AnyPS5's own renderer), FSR 3.1 frame generation (not working), FSR 4.1.2 details, FSR upscaling (optional, off by default), How the hybrid is wired, Layout, Linux build and run (+13 more)
+Cohesion: 0.14
+Nodes (9): FSR 3.1 frame generation (not working), FSR upscaling (optional, off by default), InputReleased(), Lifecycle, since_, MenuState, Closed, Closing (+1 more)
 
 ### Community 97 - "fake_game.h"
-Cohesion: 0.22
-Nodes (16): ParamKind, Bool, Float, Group, BuildGameTree(), MakeBool(), MakeFloat(), MakeGroup() (+8 more)
+Cohesion: 0.12
+Nodes (18): ParamKind, Bool, Float, Group, GameTree, fake, BuildGameTree(), MakeBool() (+10 more)
 
 ### Community 98 - "tests_only"
 Cohesion: 0.12
 Nodes (16): release_tag, tests_only, version, on, workflow_dispatch, default, description, required (+8 more)
 
 ### Community 99 - "ZArchiveFixture"
-Cohesion: 0.29
+Cohesion: 0.32
 Nodes (3): ZArchiveFixture, Node, IsFile
 
 ### Community 100 - "astroControlCentre.cpp"
-Cohesion: 0.09
-Nodes (12): ApplyAudio(), ControllerStatus(), Draw(), Icon(), LoadPreferences(), Navigate(), NavigationAudio, select (+4 more)
+Cohesion: 0.07
+Nodes (22): ApplyAudio(), ComputeLayout(), ControllerStatus(), Draw(), Icon(), ImFont, ImTextureRef, Layout (+14 more)
 
 ### Community 101 - "sys"
 Cohesion: 0.23
@@ -687,11 +700,11 @@ Nodes (4): ProcessResult, ExitCode, Output, Success
 
 ### Community 103 - "SystemAudio"
 Cohesion: 0.08
-Nodes (15): SystemAudio, active, game_mute_request, game_request, input_request, master_mute_request, master_request, mic_mute_request (+7 more)
+Nodes (16): SystemAudio, active, forced_closed, game_mute_request, game_request, input_request, master_mute_request, master_request (+8 more)
 
-### Community 104 - "with"
-Cohesion: 0.22
-Nodes (15): steps, steps, steps, steps, if, name, run, uses (+7 more)
+### Community 104 - "env"
+Cohesion: 0.16
+Nodes (20): steps, steps, steps, ASTROHYBRID_PACKAGE_VERSION, CC, CXX, GH_TOKEN, TAG (+12 more)
 
 ### Community 105 - "HeldInputs"
 Cohesion: 0.20
@@ -726,16 +739,16 @@ Cohesion: 0.14
 Nodes (14): xunit.extensibility.core, xunit.extensibility.execution, xunit.extensibility.core@[2.9.3], xunit.extensibility.execution@[2.9.3], xunit.core, xunit.extensibility.execution, contentHash, dependencies (+6 more)
 
 ### Community 114 - "Availability"
-Cohesion: 0.17
-Nodes (12): Availability, ExecutableRejected, NotChecked, NotStarted, Partial, Ready, Stopped, TreeNotReady (+4 more)
+Cohesion: 0.14
+Nodes (14): Availability, ExecutableRejected, NotChecked, NotStarted, Partial, Ready, Stopped, TreeNotReady (+6 more)
 
 ### Community 115 - "argparse"
 Cohesion: 0.24
 Nodes (7): build_and_test(), compiler(), main(), run(), fail(), main(), relink_or_copy()
 
 ### Community 117 - "IUcpSource"
-Cohesion: 0.16
-Nodes (9): FileUcpSource, Length, IUcpSource, Length, UcpEntry, Length, Name, Offset (+1 more)
+Cohesion: 0.12
+Nodes (12): TrophyLoader, FileUcpSource, Length, IUcpSource, Length, MemoryUcpSource, Length, UcpEntry (+4 more)
 
 ### Community 118 - "AstroHybrid.App/packages.lock.json"
 Cohesion: 0.22
@@ -745,13 +758,9 @@ Nodes (12): System.Buffers@4.5.1, System.Memory@4.5.5, System.Numerics.Vectors@4
 Cohesion: 0.15
 Nodes (13): .NETFramework,Version=v4.8, contentHash, resolved, type, Microsoft.NETFramework.ReferenceAssemblies.net48, System.Numerics.Vectors, System.Runtime.CompilerServices.Unsafe, contentHash (+5 more)
 
-### Community 120 - "TrophyGrade"
-Cohesion: 0.21
-Nodes (8): GradeLabel, TrophyPreview, TrophyGrade, Bronze, Gold, Platinum, Silver, Unknown
-
-### Community 121 - "PageTemplateSelector.Convert"
-Cohesion: 0.11
-Nodes (12): AdvancedSettingsView, CheatsSettingsView, GraphicsSettingsView, UserControl, HomeView, BooleanToVisibilityConverter, UpdateState.LatestUpdate.Version, StatusToBrushConverter (+4 more)
+### Community 121 - "UserControl"
+Cohesion: 0.15
+Nodes (12): UserControl, BooleanToVisibilityConverter, UpdateState.LatestUpdate.Version, StatusToBrushConverter, DataContext.InstallSelectedReleaseCommand, DataContext.LoadReleaseHistoryCommand, DataContext.OpenContributeCommand, DataContext.OpenSupportCommand (+4 more)
 
 ### Community 122 - "AudioSnapshot"
 Cohesion: 0.11
@@ -765,10 +774,6 @@ Nodes (5): ShaderPrepWindow, Outcome, Closed, Done, PlayNow
 Cohesion: 0.17
 Nodes (9): Microsoft.NETFramework.ReferenceAssemblies (1.0.3), ZstdSharp.Port (0.8.8), Microsoft.NET.Test.Sdk (17.14.1), System.Text.Json (8.0.5), xunit (2.9.3), xunit.runner.visualstudio (2.8.2), Microsoft.NETFramework.ReferenceAssemblies (1.0.3), ZstdSharp.Port (0.8.8) (+1 more)
 
-### Community 126 - "GameSource"
-Cohesion: 0.28
-Nodes (3): GameSource, Task 3: Setup, Repair/Rebuild and cleanup from a standalone archive, GameSourceTests
-
 ### Community 127 - "IntPtr"
 Cohesion: 0.38
 Nodes (4): VulkanDevices, Device, VkApplicationInfo, VkInstanceCreateInfo
@@ -777,12 +782,8 @@ Nodes (4): VulkanDevices, Device, VkApplicationInfo, VkInstanceCreateInfo
 Cohesion: 0.17
 Nodes (12): Microsoft.Bcl.AsyncInterfaces@8.0.0, System.Text.Encodings.Web@8.0.0, System.ValueTuple@4.5.0, Microsoft.Bcl.AsyncInterfaces, System.Text.Encodings.Web, System.ValueTuple, System.Text.Json, contentHash (+4 more)
 
-### Community 130 - "IDisposable"
-Cohesion: 0.10
-Nodes (8): Fixed1080pState, Action, Control, Defaults, Label, ArchiveSetupTests, CrashLogTests, GameSetupPatchTests
-
 ### Community 131 - "astroControlCentreAudio.h"
-Cohesion: 0.19
+Cohesion: 0.18
 Nodes (4): InputPreferencePath(), LoadInputPreference(), SaveInputPreference(), CloseHandle()
 
 ### Community 132 - "gpu_report.py"
@@ -795,7 +796,7 @@ Nodes (11): 1. What the measurements say, 2. Architecture, 3. Milestones (each o
 
 ### Community 134 - "jobs"
 Cohesion: 0.17
-Nodes (12): if, runs-on, timeout-minutes, jobs, build-anyps5, package-linux-x64, regression-tests, needs (+4 more)
+Nodes (12): if, runs-on, timeout-minutes, if, runs-on, timeout-minutes, jobs, build-anyps5 (+4 more)
 
 ### Community 135 - "xunit"
 Cohesion: 0.17
@@ -806,7 +807,7 @@ Cohesion: 0.17
 Nodes (12): dependencies, type, .NETFramework,Version=v4.8, System.Text.Json@[8.0.5, ), ZstdSharp.Port@[0.8.8, ), System.Text.Json, ZstdSharp.Port, AstroHybrid (+4 more)
 
 ### Community 138 - "DisplaySize"
-Cohesion: 0.38
+Cohesion: 0.33
 Nodes (3): DisplaySize, DisplaySizes, DisplaySizeTests
 
 ### Community 139 - "Using a PS5 fake package (.pkg) or image (.ffpfsc, .ffpfs, .ffpkg, .exfat)"
@@ -817,12 +818,12 @@ Nodes (8): Limits, Runtime, Selecting the file, Using a PS5 fake package (.pkg) 
 Cohesion: 0.18
 Nodes (10): A3: Ghidra follow-up (2026-11-14 15:31), A3: resolution-selection RE (2026-11-14 11:37), A4: scene-target instrumentation (2026-11-14 15:40), Current result (2026-11-14 10:03), Env switches, Fixed-1080p / A2 attempt (2026-11-14 11:05), FSR 4.1.2 upscale (optional, Linux), Headless test harness (+2 more)
 
-### Community 141 - "astroControlCentre.h"
-Cohesion: 0.17
-Nodes (12): ComputeLayout(), ImFont, ImTextureRef, Layout, card_height, card_y, dock_y, left (+4 more)
+### Community 141 - "TrophyListItem"
+Cohesion: 0.14
+Nodes (14): TrophyBrushes, TrophyListItem, Detail, Grade, GradeBrush, HasIcon, HasProgress, Icon (+6 more)
 
 ### Community 142 - "TrophyNoticePhase"
-Cohesion: 0.25
+Cohesion: 0.22
 Nodes (7): TrophyNoticeFrame, TrophyNoticePhase, Done, Enter, Exit, Hold, TrophyNoticeTimeline
 
 ### Community 144 - "Async compute on its own Vulkan queue — plan"
@@ -857,9 +858,9 @@ Nodes (10): GameFeatures, FasterLighting, GameStepAddress, IntelConversion, Real
 Cohesion: 0.22
 Nodes (9): Astro Bot — Native PC Port (AstroHybrid), Download and Play, Features & Progress, Gameplay, How It Works, Launcher, Notes on Upscaling & Frame Generation, Screenshots (+1 more)
 
-### Community 153 - "astro_cheat_menu_logic.h"
-Cohesion: 0.08
-Nodes (18): ComputeLayout(), DisplayScale(), FirstUsableRow(), Layout, gap, margin, max_height, scale (+10 more)
+### Community 153 - "cstdio"
+Cohesion: 0.11
+Nodes (4): main(), Wait(), swprintf_s(), wcscpy_s()
 
 ### Community 154 - "RealMemory"
 Cohesion: 0.25
@@ -886,8 +887,8 @@ Cohesion: 0.32
 Nodes (5): TrophyProgress, Problem, Stats, Unlocks, UserId
 
 ### Community 162 - "LauncherPage"
-Cohesion: 0.25
-Nodes (8): LauncherPage, AdvancedSettings, CheatsSettings, ControllerSettings, GraphicsSettings, Home, Installation, Trophies
+Cohesion: 0.17
+Nodes (10): LauncherPage, AdvancedSettings, CheatsSettings, ControllerSettings, GraphicsSettings, Home, Installation, Trophies (+2 more)
 
 ### Community 163 - "Using ZArchive game data"
 Cohesion: 0.25
@@ -900,10 +901,6 @@ Nodes (8): Microsoft.CodeCoverage, Microsoft.CodeCoverage@17.14.1, contentHash, 
 ### Community 165 - "xunit.runner.visualstudio"
 Cohesion: 0.25
 Nodes (8): Microsoft.TestPlatform.ObjectModel, Microsoft.TestPlatform.ObjectModel@17.10.0, xunit.runner.visualstudio, contentHash, dependencies, requested, resolved, type
-
-### Community 166 - "KeyBindingRow"
-Cohesion: 0.27
-Nodes (6): KeyRows, KeyBindingRow, Control, Label, MainKey, SecondKey
 
 ### Community 167 - "ImageState"
 Cohesion: 0.25
@@ -921,6 +918,10 @@ Nodes (8): Microsoft.NETFramework.ReferenceAssemblies.net48@1.0.3, Microsoft.NET
 Cohesion: 0.29
 Nodes (7): System.Threading.Tasks.Extensions@4.5.4, System.Threading.Tasks.Extensions, contentHash, dependencies, resolved, type, Microsoft.Bcl.AsyncInterfaces
 
+### Community 172 - "InstallationManager"
+Cohesion: 0.10
+Nodes (9): SetupStep, Description, ErrorMessage, HasError, IsComplete, Name, ProgressPercent, InstallationManager (+1 more)
+
 ### Community 173 - "ASTROHYBRID — PERFORMANCE BENCHMARKS"
 Cohesion: 0.29
 Nodes (6): ASTROHYBRID — PERFORMANCE BENCHMARKS, Hardware & Test Environment, Historical Baselines (Existing Valid Measurements), Optimization Experiments Log, Run 1 — Clean v1.2.4 Baseline (`Build\RunHybridTest`, 95s Sky Garden), Run 2 — Batch 1 Engine Optimizations (`Build\RunHybridTest`, 95s Sky Garden)
@@ -937,13 +938,9 @@ Nodes (6): Hardware notes (verified 2026-10-28), Performance measurements, Resul
 Cohesion: 0.29
 Nodes (6): Executable format, Existing projects evaluated (source inspected, 2026-10-28), Observed runtime behaviour (AnyPS5, see `Logs/run-*`), Package contents, Reverse-engineering findings — Astro Bot PPSA21567, Runtime dependencies (1,747 imports from 61 modules, `Analysis/eboot_dyn.json`)
 
-### Community 177 - "env"
-Cohesion: 0.29
-Nodes (7): ASTROHYBRID_PACKAGE_VERSION, CC, CXX, GH_TOKEN, TAG, VER, env
-
 ### Community 178 - "GitHubReleaseFeed.FetchAsync"
-Cohesion: 0.21
-Nodes (4): GitHubReleaseFeed, DelayedReleases, UpdateFeedTests, FeedHandler
+Cohesion: 0.12
+Nodes (7): GitHubReleaseFeed, ReleaseInstallTests, PackageHandler, DelayedReleases, UpdateFeedTests, FeedHandler, HistoryHandler
 
 ### Community 179 - "System.Reflection.Metadata"
 Cohesion: 0.29
@@ -966,8 +963,8 @@ Cohesion: 0.29
 Nodes (7): System.Threading.Tasks.Extensions@4.5.4, System.Threading.Tasks.Extensions, contentHash, dependencies, resolved, type, Microsoft.Bcl.AsyncInterfaces
 
 ### Community 184 - "InlineData"
-Cohesion: 0.17
-Nodes (4): AsyncStagingTests, HardwareDetectorTests, UpscalerRecommendationTests, XessRuntimeTests
+Cohesion: 0.13
+Nodes (4): AsyncStagingTests, CrashLogTests, HardwareDetectorTests, XessRuntimeTests
 
 ### Community 186 - "AstroHybrid tuning — November 7, 2026"
 Cohesion: 0.33
@@ -1012,10 +1009,6 @@ Nodes (5): Result, Cancelled, Done, Failed, NoList
 ### Community 196 - "Plan: Astro Bot on this PC at 30+ FPS without graphical errors"
 Cohesion: 0.40
 Nodes (4): How it works (the theory), Plan: Astro Bot on this PC at 30+ FPS without graphical errors, The plan, What exists already (researched 2026-10-28)
-
-### Community 197 - "steps"
-Cohesion: 0.40
-Nodes (5): if, runs-on, steps, timeout-minutes, build-kyty-gpu
 
 ### Community 198 - "Progress — Astro Bot (PPSA21567 v01.019.000) on Windows"
 Cohesion: 0.40
@@ -1085,10 +1078,6 @@ Nodes (4): contentHash, resolved, type, Microsoft.CodeCoverage
 Cohesion: 0.11
 Nodes (19): type, .NETFramework,Version=v4.8, contentHash, resolved, type, AstroHybrid, Microsoft.NETFramework.ReferenceAssemblies.net48, System.Numerics.Vectors (+11 more)
 
-### Community 219 - "TrophyPreviewWindow.Build"
-Cohesion: 0.27
-Nodes (8): Heart, Path, InstallErrorText, ValidationErrorText, BooleanToVisibilityConverter, ShowError, ValidationError, TextBlock
-
 ### Community 220 - "System.Runtime.CompilerServices.Unsafe"
 Cohesion: 0.50
 Nodes (4): System.Runtime.CompilerServices.Unsafe, contentHash, resolved, type
@@ -1149,10 +1138,6 @@ Nodes (4): ZstdSharp.Port, contentHash, resolved, type
 Cohesion: 0.33
 Nodes (5): ASTROHYBRID — PERFORMANCE ENGINEERING PROGRESS, Completed Tasks, Key Discoveries, Modified Files, Next Actions
 
-### Community 272 - "CheatChoice"
-Cohesion: 0.40
-Nodes (4): CheatChoice, Label, Saved, Value
-
 ### Community 273 - "MapRange"
 Cohesion: 0.40
 Nodes (5): MapRange, begin, end, readable, writable
@@ -1177,25 +1162,73 @@ Nodes (4): xunit.analyzers, contentHash, resolved, type
 Cohesion: 0.50
 Nodes (4): xunit.assert, contentHash, resolved, type
 
+### Community 280 - "UpdateInfo"
+Cohesion: 0.18
+Nodes (10): UpdateInfo, DownloadUrl, FileName, FileSize, IsPrerelease, PublishedAt, ReleaseName, ReleaseNotes (+2 more)
+
+### Community 281 - "Linux build and run"
+Cohesion: 0.15
+Nodes (12): Audio routing, Baseline (AnyPS5's own renderer), FSR 4.1.2 details, How the hybrid is wired, Layout, Linux build and run, Manual stages, One-shot hybrid build (+4 more)
+
+### Community 282 - "Review Focus"
+Cohesion: 0.22
+Nodes (7): Global Constraints, Review Focus, Standalone ZArchive Selection and Quick Validation Implementation Plan, Task 1: Managed ZArchive reader and real-format fixtures, Task 2: Standalone archive validation with quick-check progress, Task 4: Documentation, local build, and verification against the supplied archive, SetupWizardViewModelTests
+
+### Community 284 - "TrophyDefinition"
+Cohesion: 0.18
+Nodes (11): TrophyDefinition, Detail, Grade, GroupId, Hidden, Id, Name, PlatinumId (+3 more)
+
+### Community 286 - "TrophyFilter"
+Cohesion: 0.22
+Nodes (9): TrophyFilter, All, Bronze, Gold, Hidden, Locked, Platinum, Silver (+1 more)
+
+### Community 287 - "RowUsable"
+Cohesion: 0.36
+Nodes (5): FirstUsableRow(), MenuList, reveal, selected, RowUsable()
+
+### Community 288 - "Layout"
+Cohesion: 0.25
+Nodes (8): Layout, gap, margin, max_height, scale, top, width, x
+
+### Community 289 - "CounterSet"
+Cohesion: 0.25
+Nodes (7): CounterSet, discoveries, guest_reads, guest_writes, memory_queries, restores, ticks
+
+### Community 290 - "RootState"
+Cohesion: 0.25
+Nodes (7): RootState, address, found_hash, hash, kind, name, problem
+
+### Community 291 - "NavigationAudio"
+Cohesion: 0.25
+Nodes (4): NavigationAudio, select, sequence, worker
+
+### Community 292 - "with"
+Cohesion: 0.29
+Nodes (7): with, dotnet-version, fetch-depth, if-no-files-found, name, path, retention-days
+
+### Community 297 - "1.2.39 maintenance validation"
+Cohesion: 0.40
+Nodes (4): 1.2.39 maintenance validation, Integration, Performance, Windows
+
 ## Knowledge Gaps
-- **1316 isolated node(s):** `net8.0`, `Avalonia (11.3.23)`, `Avalonia.Desktop (11.3.23)`, `Avalonia.Themes.Fluent (11.3.23)`, `Avalonia.Fonts.Inter (11.3.23)` (+1311 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 2114 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **63 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **1325 isolated node(s):** `GamePath`, `Width`, `Height`, `Fixed1080p`, `Fixed4K` (+1320 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 2151 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **77 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `MainWindowViewModel` connect `MainWindowViewModel` to `GameSetup.DeleteTree`, `AppSettings`, `GraphicsSettingsViewModel`, `TrophiesViewModel`, `Task`, `MainWindowViewModel.OnPropertyChanged`, `Window`, `LauncherService.BuildEnvironmentVariables`, `UpdateService`, `LauncherPage`, `InstallationManager`, `GameValidator`, `HardwareInfo`, `ControllerSettingsViewModel`, `ControllerDetector`, `SettingsManager`, `HomeViewModel`, `HardwareDetector`, `InstallationViewModel`, `TrophyItem`, `InstallationState`, `CheatRowViewModel`, `UpdateState`, `system`, `App.OnStartup`?**
-  _High betweenness centrality (0.121) - this node is a cross-community bridge._
-- **Are the 12 inferred relationships involving `AppSettings` (e.g. with `SettingsManager.Load()` and `MainWindowViewModel.RestoreGraphicsDefaults()`) actually correct?**
-  _`AppSettings` has 12 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `net8.0`, `Avalonia (11.3.23)`, `Avalonia.Desktop (11.3.23)` to the rest of the system?**
-  _1316 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Why does `TrophiesViewModel` connect `TrophiesViewModel` to `TrophiesView`, `MainWindowViewModel`, `RelayCommand`, `TrophyItem`, `UserControl`, `CheatRowViewModel`, `TrophyRow`, `TrophyPackage`, `system`, `Dictionary`, `TrophyPreviewWindow`?**
+  _High betweenness centrality (0.110) - this node is a cross-community bridge._
+- **Are the 11 inferred relationships involving `AppSettings` (e.g. with `SettingsManager.Load()` and `WindowSizeTests.AutomaticWritesZeroSoNoInheritedValueSurvives()`) actually correct?**
+  _`AppSettings` has 11 INFERRED edges - model-reasoned connections that need verification._
+- **What connects `GamePath`, `Width`, `Height` to the rest of the system?**
+  _1325 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `CultureInfo` be split into smaller, more focused modules?**
   _Cohesion score 0.051131354687040845 - nodes in this community are weakly interconnected._
-- **Why does `AppSettings` connect `AppSettings` to `InstallationManifest`, `ControllerPrompts`, `TrophiesView`, `App.OnStartup`, `WindowSizeTests`, `MainWindowViewModel`, `SettingsManager`, `InlineData`, `system`, `TrophyLoader.Load`, `ControllerSettingsView`, `TrophyNotificationOptions.Environment`, `RumbleSetting`, `LauncherService.BuildEnvironmentVariables`?**
-  _High betweenness centrality (0.097) - this node is a cross-community bridge._
+- **Why does `MainWindowViewModel` connect `MainWindowViewModel` to `GameSetup.DeleteTree`, `GraphicsSettingsViewModel`, `TrophiesViewModel`, `Task`, `RelayCommand`, `MainWindowViewModel.OnPropertyChanged`, `Window`, `LauncherService.BuildEnvironmentVariables`, `UpdateService`, `LauncherPage`, `InstallationManager`, `GameValidator`, `ControllerSettingsViewModel`, `InlineData`, `KeyBindingRow`, `SettingsManager`, `HomeViewModel`, `InstallationViewModel`, `TrophyItem`, `CheatRowViewModel`, `system`, `CheatsView`, `App.OnStartup`?**
+  _High betweenness centrality (0.076) - this node is a cross-community bridge._
 - **Are the 2 inferred relationships involving `MainWindowViewModel` (e.g. with `App.ShowMainWindow()` and `Window`) actually correct?**
   _`MainWindowViewModel` has 2 INFERRED edges - model-reasoned connections that need verification._
 - **Should `astroCheatRuntime.cpp` be split into smaller, more focused modules?**
-  _Cohesion score 0.056842105263157895 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.05450165612767239 - nodes in this community are weakly interconnected._

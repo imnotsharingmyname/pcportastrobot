@@ -1,0 +1,2010 @@
+From 4f1416eb4e30411ef442c70133bdd0ac601873eb Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Tue, 8 Dec 2026 22:06:30 +0000
+Subject: [PATCH] Rebase PR528 pipeline scheduling and bounded opt-in buffer
+ growth preserving merged scheduler fixes
+
+---
+ CMakeLists.txt                                |  12 +-
+ .../host_gpu/renderer/cache/bufferCache.cpp   |  89 +++--
+ .../host_gpu/renderer/cache/bufferCache.h     |   1 +
+ .../host_gpu/renderer/cache/streamBuffer.cpp  |  19 +-
+ .../host_gpu/renderer/cache/streamBuffer.h    |  12 +-
+ .../host_gpu/renderer/cache/textureCache.cpp  |   1 +
+ .../host_gpu/renderer/commandScheduler.cpp    |   7 +-
+ .../host_gpu/renderer/drawPrep/cpGaps.cpp     |   5 +-
+ .../host_gpu/renderer/drawPrep/cpGaps.h       |   4 +
+ .../host_gpu/renderer/drawPrep/drawPrep.cpp   |   9 +-
+ .../host_gpu/renderer/image/tiler.cpp         |  10 +-
+ .../renderer/pipeline/pipelineCache.cpp       | 314 +++++++++++-------
+ .../renderer/pipeline/pipelineCache.h         |  10 +-
+ .../renderer/pipeline/pipelineCompileQueue.h  |  36 +-
+ .../renderer/pipeline/pipelineFastFirst.h     |   5 +-
+ src/graphics/host_gpu/renderer/renderDraw.cpp |  72 ++++
+ src/graphics/host_gpu/renderer/renderDraw.h   |  12 +
+ src/graphics/host_gpu/vma.cpp                 |   2 +
+ .../presentation/window/swapchain.cpp         |  10 +
+ src/graphics/presentation/window/window.cpp   |  29 +-
+ src/kernel/memoryAddressSpace.inc             |  62 +---
+ tests/PipelineCompileQueueTests.cpp           |  37 +++
+ tests/ShaderRecompilerComputeTests.cpp        | 158 ++++++++-
+ tools/pipeline-list/kytyPipelineList.cpp      |  32 +-
+ 24 files changed, 717 insertions(+), 231 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 86ed719..3a44f59 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2834,6 +2834,12 @@ if(BUILD_TESTING)
+   set_tests_properties(guest_backing_eager_policy PROPERTIES ENVIRONMENT "KYTY_GUEST_BACKING_LAZY_COMMIT=0")
+ endif()
+ 
++if(BUILD_TESTING)
++    add_executable(present_filter_policy_tests tests/PresentFilterPolicyTests.cpp)
++    target_include_directories(present_filter_policy_tests PRIVATE src)
++    add_test(NAME present_filter_policy COMMAND present_filter_policy_tests)
++endif()
++
+ if(BUILD_TESTING)
+     add_executable(dlss_startup_tests tests/DlssStartupTests.cpp)
+     target_include_directories(dlss_startup_tests PRIVATE src)
+@@ -2843,9 +2849,3 @@ if(BUILD_TESTING)
+     set_tests_properties(virtual_memory_backing_alias_cache PROPERTIES
+         ENVIRONMENT "KYTY_BACKING_ALIAS_CACHE=1;KYTY_MAP_REGION_EPOCH=0")
+ endif()
+-
+-if(BUILD_TESTING)
+-    add_executable(present_filter_policy_tests tests/PresentFilterPolicyTests.cpp)
+-    target_include_directories(present_filter_policy_tests PRIVATE src)
+-    add_test(NAME present_filter_policy COMMAND present_filter_policy_tests)
+-endif()
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 1e38a6f..3bbb0a2 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1201,6 +1201,22 @@ Buffer* BufferCache::GetBdaPageTableBuffer() {
+ 	return &m_bda_pagetable_buffer;
+ }
+ 
++void BufferCache::RegisterPages(BufferId id, uint64_t address, uint64_t bytes) {
++	auto& buffer = m_slot_buffers[id];
++	PageTable::PageRange pages {};
++	EXIT_IF(!PageTable::TryGetPageRange(address, bytes, pages));
++	const auto count = pages.last_exclusive - pages.first;
++	const auto first_address = buffer.BufferDeviceAddress() + buffer.Offset(address);
++	std::vector<vk::DeviceAddress> addresses(count);
++	for (size_t i = 0; i < count; ++i) {
++		m_page_table[pages.first + i] = id;
++		addresses[i] = first_address + (i << CACHING_PAGEBITS);
++	}
++	EnsureBdaTableResident(pages.first, count);
++	WriteDataBuffer(m_bda_pagetable_buffer, pages.first * sizeof(vk::DeviceAddress),
++	                addresses.data(), count * sizeof(vk::DeviceAddress));
++}
++
+ template <bool insert>
+ void BufferCache::ChangeRegister(BufferId id) {
+ 	InvalidateBdaSynchronization();
+@@ -1208,30 +1224,19 @@ void BufferCache::ChangeRegister(BufferId id) {
+ 	auto& buffer = m_slot_buffers[id];
+ 	PageTable::PageRange pages {};
+ 	EXIT_IF(!PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
+-	for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+-		if constexpr (insert) {
+-			m_page_table[page] = id;
+-		} else {
+-			m_page_table[page] = {};
+-		}
+-	}
+ 	const auto size_pages = pages.last_exclusive - pages.first;
+ 	if constexpr (insert) {
+ 		const auto [it, inserted] = m_buffers.emplace(buffer.CpuAddress(), id);
+ 		(void)it;
+ 		EXIT_IF(!inserted);
+-		m_total_used_memory += buffer.Size();
++		m_total_used_memory += buffer.Capacity();
+ 		buffer.lru_id   = m_lru_cache.Insert(id, m_gc_tick);
+ 		buffer.lru_tick = m_gc_tick;
+-		std::vector<vk::DeviceAddress> addresses;
+-		addresses.reserve(size_pages);
+-		for (uint64_t i = 0; i < size_pages; ++i) {
+-			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
+-		}
+-		EnsureBdaTableResident(pages.first, size_pages);
+-		WriteDataBuffer(m_bda_pagetable_buffer, pages.first * sizeof(vk::DeviceAddress),
+-		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
++		RegisterPages(id, buffer.CpuAddress(), buffer.Size());
+ 	} else {
++		for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
++			m_page_table[page] = {};
++		}
+ 		const auto found = m_buffers.find(buffer.CpuAddress());
+ 		EXIT_IF(found == m_buffers.end() || found->second != id);
+ 		m_buffers.erase(found);
+@@ -1239,8 +1244,8 @@ void BufferCache::ChangeRegister(BufferId id) {
+ 		// usage, which can be below the buffers' own bytes (allocations outside the device-local
+ 		// heaps when VRAM runs short), so it saturates. Without it the counter is the buffers'
+ 		// own bytes and must not underflow.
+-		EXIT_IF(buffer.Size() > m_total_used_memory && !m_graphics.CanReportMemoryUsage());
+-		m_total_used_memory -= std::min(m_total_used_memory, buffer.Size());
++		EXIT_IF(buffer.Capacity() > m_total_used_memory && !m_graphics.CanReportMemoryUsage());
++		m_total_used_memory -= std::min(m_total_used_memory, buffer.Capacity());
+ 		m_lru_cache.Free(buffer.lru_id);
+ 		m_bda_pagetable_buffer.Fill(pages.first * sizeof(vk::DeviceAddress),
+ 		                            size_pages * sizeof(vk::DeviceAddress), 0);
+@@ -3106,20 +3111,53 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
+ }
+ 
+ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
++	const CpGaps::Scope create_gap(CpGaps::Cat::BufferCreate);
+ 	EXIT_IF(m_scheduler.Current().IsInvalid());
+ 	const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::CreateBuffer);
++	// Read the clock only in a diagnostic run. A single slow allocation can dominate a flip.
++	const auto stamp = [] { return CpGaps::Enabled() ? HangTrace::NowNs() : uint64_t {0}; };
++	const auto start_ns = stamp();
+ 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
+ 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
+ 	size               = end - vaddr;
+ 	const auto overlap = ResolveOverlaps(vaddr, size);
++	const auto resolved_ns = stamp();
+ 
++	const auto new_size = overlap.end - overlap.begin;
++	uint64_t reserve = 0;
++	static const bool grow_in_place = [] {
++		const auto* value = std::getenv("KYTY_BUFFER_GROWTH_RESERVE");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	if (grow_in_place && overlap.first != overlap.last && std::next(overlap.first) == overlap.last) {
++		const auto old_id = overlap.first->second;
++		auto& old = m_slot_buffers[old_id];
++		const auto old_size = old.Size();
++		if (overlap.begin == old.CpuAddress() && new_size > old_size) {
++			// Only the newly requested pages acquire a guest owner. Spare device bytes have
++			// no page table entries, no contents to preserve and no guest addressability.
++			if (new_size <= old.Capacity()) {
++				InvalidateBdaSynchronization();
++				old.ExtendGuestSize(new_size);
++				TouchBuffer(old);
++				RegisterPages(old_id, overlap.begin + old_size, new_size - old_size);
++				return old_id;
++			}
++			// A small append to an already large range is expensive to relocate repeatedly.
++			// Limit the headroom per buffer and retry the exact size first under pressure.
++			if (old_size >= 32 * MiB && new_size <= 512 * MiB && new_size - old_size <= old_size / 4) {
++				reserve = Common::AlignDown(std::min<uint64_t>(old_size / 8, 16 * MiB), CACHING_PAGESIZE);
++			}
++		}
++	}
+ 	const auto id = m_slot_buffers.insert(
+ 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
+-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin);
++	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, new_size, false, false, false, reserve);
+ 	const auto& buffer = m_slot_buffers[id];
+ 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
+ 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
+ 	                     overlap.end - overlap.begin);
++	const auto allocated_ns = stamp();
+ 	const bool joined = overlap.first != overlap.last;
+ 	for (auto it = overlap.first; it != overlap.last;) {
+ 		const auto old_id = (it++)->second;
+@@ -3129,7 +3167,19 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+ 		// The joined contents (including GPU-dirty bytes) are copied by this recording.
+ 		NoteBufferContentWrite(overlap.begin, overlap.end - overlap.begin);
+ 	}
++	const auto joined_ns = stamp();
+ 	Register(id);
++	if (start_ns != 0) {
++		const auto finish_ns = stamp();
++		if (finish_ns - start_ns >= 1'000'000) {
++			std::printf("BufferCreateSlow tick=%" PRIu64 " guest=%" PRIx64 " request=%" PRIu64
++			            " allocated=%" PRIu64 " joined=%d resolve_us=%" PRIu64 " alloc_us=%" PRIu64
++			            " join_us=%" PRIu64 " register_us=%" PRIu64 "\n",
++			            uint64_t(m_scheduler.CurrentTick()), vaddr, size, overlap.end - overlap.begin,
++			            int(joined), (resolved_ns - start_ns) / 1000, (allocated_ns - resolved_ns) / 1000,
++			            (joined_ns - allocated_ns) / 1000, (finish_ns - joined_ns) / 1000);
++		}
++	}
+ 	return id;
+ }
+ 
+@@ -4700,6 +4750,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainImageStagingBuffer(uint64_t size
+ }
+ 
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
++	const CpGaps::Scope source_gap(CpGaps::Cat::ImageSource);
+ 	if (!GuestRange {vaddr, size}.Valid()) {
+ 		EXIT("BufferCache: invalid image source\n");
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index c00099b..6cc728f 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -324,6 +324,7 @@ private:
+ 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
+ 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
+ 	void                   Register(BufferId id);
++	void RegisterPages(BufferId id, uint64_t address, uint64_t bytes);
+ 	void Unregister(BufferId id);
+ 	template <bool insert>
+ 	void ChangeRegister(BufferId id);
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index f143a0f..e85a011 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -80,14 +80,16 @@ constexpr size_t WATCHES_RESERVE_CHUNK   = 0x1000;
+ 
+ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
+                uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
+-               bool transfer_shared, bool host_cached, bool sparse_residency)
++               bool transfer_shared, bool host_cached, bool sparse_residency, uint64_t growth_reserve)
+     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
+-      m_size(size) {
++      m_size(size), m_capacity(size) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	EXIT_IF(graphics.allocator == nullptr || size == 0);
+ 
+ 	vk::BufferCreateInfo buffer_info {};
+-	buffer_info.size        = size;
++	EXIT_IF(growth_reserve > UINT64_MAX - size ||
++	        (growth_reserve != 0 && (cpu_address == 0 || usage != MemoryUsage::DeviceLocal || sparse_residency)));
++	buffer_info.size        = size + growth_reserve;
+ 	buffer_info.usage       = flags;
+ 	const std::array<uint32_t, 2> families {graphics.queue_family, graphics.transfer_queue_family};
+ 	if (transfer_shared && graphics.transfer_queue != nullptr) {
+@@ -177,6 +179,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 		    &native_buffer, &m_allocation, &allocation_result));
+ 	};
+ 	auto result = create();
++	if (result != vk::Result::eSuccess && growth_reserve != 0) {
++		// Optional headroom must never force eviction, migration or an over-budget allocation.
++		buffer_info.size = size;
++		result = create();
++	}
+ 	if (result != vk::Result::eSuccess) {
+ 		// Out of budget (VRAM full: a big texture pack, a smaller card). Not fatal: release what is
+ 		// only retained for reuse and retry, then retry past the budget. Windows (WDDM) then pages
+@@ -249,6 +256,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 	}
+ 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+ 
++	m_capacity = buffer_info.size;
+ 	m_buffer = native_buffer;
+ 	if (with_bda) {
+ 		vk::BufferDeviceAddressInfo address_info {};
+@@ -281,6 +289,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 	}
+ }
+ 
++void Buffer::ExtendGuestSize(uint64_t size) {
++	EXIT_IF(m_cpu_address == 0 || m_usage != MemoryUsage::DeviceLocal || size <= Size() || size > m_capacity);
++	m_size.store(size, std::memory_order_relaxed);
++}
++
+ Buffer::~Buffer() {
+ 	if (m_vram_bytes != 0) {
+ 		VramStats::Note(static_cast<VramStats::Kind>(m_vram_kind), m_vram_device_local,
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.h b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+index 526d239..ca29bd3 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.h
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+@@ -5,6 +5,7 @@
+ #include "common/common.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <optional>
+ #include <span>
+@@ -46,12 +47,16 @@ public:
+ 	// uses, the others read as zero (KYTY_BDA_PAGETABLE_SPARSE, BufferCache).
+ 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
+ 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
+-	       bool transfer_shared = false, bool host_cached = false, bool sparse_residency = false);
++	       bool transfer_shared = false, bool host_cached = false, bool sparse_residency = false,
++	       uint64_t growth_reserve = 0);
+ 	~Buffer();
+ 	KYTY_CLASS_NO_COPY(Buffer);
+ 
++	// Capacity includes optional device-only storage past a guest cache buffer's registered tail.
++	[[nodiscard]] uint64_t Capacity() const noexcept { return m_capacity; }
++	void ExtendGuestSize(uint64_t size);
+ 	[[nodiscard]] vk::Buffer         Handle() const noexcept { return m_buffer; }
+-	[[nodiscard]] uint64_t           Size() const noexcept { return m_size; }
++	[[nodiscard]] uint64_t           Size() const noexcept { return m_size.load(std::memory_order_relaxed); }
+ 	[[nodiscard]] std::span<uint8_t> Mapped() const noexcept { return m_mapped; }
+ 	[[nodiscard]] bool               IsCoherent() const noexcept { return m_coherent; }
+ 	[[nodiscard]] bool               IsSparse() const noexcept { return m_sparse; }
+@@ -109,7 +114,8 @@ private:
+ 	vk::DeviceAddress             m_device_address = 0;
+ 	vk::Buffer                    m_buffer     = nullptr;
+ 	VmaAllocation                 m_allocation = nullptr;
+-	uint64_t                      m_size;
++	std::atomic<uint64_t>         m_size;
++	uint64_t                      m_capacity;
+ 	bool                          m_coherent = false;
+ 	bool                          m_sparse   = false;
+ 	std::span<uint8_t>            m_mapped;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index f3f91a0..217c448 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -4123,6 +4123,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
+ }
+ 
+ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup* record) {
++	const CpGaps::Scope lookup_gap(CpGaps::Cat::ImageLookup);
+ 	KYTY_PROFILER_DETAIL_FUNCTION();
+ 	if (record != nullptr) {
+ 		*record = {};
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index c95a678..18d2bf8 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -350,12 +350,7 @@ static uint64_t PendingRefreshIntervalNs() {
+ 
+ void CommandScheduler::PopOperations(bool wait_for_priority) {
+ 	if (Common::RendererBatchEnabled()) {
+-		uint64_t first_tick = 0;
+-		{
+-			std::lock_guard lock(m_operation_mutex);
+-			if (m_pending_operations.empty()) return;
+-			first_tick = m_pending_operations.front().tick;
+-		}
++		const auto first_tick = m_pending_front_tick.load(std::memory_order_acquire);
+ 		// A callback on the recording tick cannot have completed. Known completed
+ 		// ticks need no driver query; explicit waits and allocation paths still refresh.
+ 		if (first_tick >= CurrentTick()) return;
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
+index 08eae43..cb0c056 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
+@@ -59,7 +59,8 @@ const char* CatName(Cat cat) noexcept {
+ 	    "eventwrite",  "writedata",   "dma",       "wait",       "flip",         "otherop",
+ 	    "resolver",    "starved",     "service",   "slice",      "flush",        "gc",
+ 	    "gpuwait.drain", "gpuwait.occlusion", "gpuwait.other", "recorder", "submitwait",
+-	    "texupload",   "protect",     "fault",     "idle",       "blocked"};
++	    "texupload",   "protect",     "fault",     "idle",       "blocked",
++	    "image.create", "image.lookup", "image.source", "buffer.create"};
+ 	static_assert(sizeof(names) / sizeof(names[0]) == CatCount, "one name per category");
+ 	const auto index = static_cast<size_t>(cat);
+ 	return index < CatCount ? names[index] : "?";
+@@ -231,7 +232,7 @@ void NoteFrame() {
+ 	static const uint64_t interval_ns = [] {
+ 		const auto* value = std::getenv("KYTY_CP_GAP_STATS_INTERVAL_MS");
+ 		const auto  ms    = value != nullptr ? std::strtoull(value, nullptr, 10) : 10000ull;
+-		return std::clamp<uint64_t>(ms, 250, 600000) * 1'000'000ull;
++		return std::clamp<uint64_t>(ms, 1, 600000) * 1'000'000ull;
+ 	}();
+ 	if (now_ns - report.start_ns >= interval_ns) {
+ 		Print(*state, report, now_ns, Tsc());
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.h b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.h
+index a761344..466bc8e 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.h
+@@ -87,6 +87,10 @@ enum class Cat : uint8_t {
+ 	Fault,
+ 	Idle,
+ 	Blocked,
++	NativeImage,
++	ImageLookup,
++	ImageSource,
++	BufferCreate,
+ 	Count
+ };
+ 
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index 98651e2..a65a4b2 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -28,6 +28,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/renderer/renderDraw.h"
+ #include "graphics/shader/shader.h"
+ #include "graphics/shader/shaderCompiler.h"
+ #include "kernel/memory.h"
+@@ -1158,6 +1159,7 @@ struct Engine::Slot {
+ 	BindingPlan      plan;
+ 	bool             eligible        = false; // DrawReachesPrograms, decided at submission
+ 	bool             worker_prepared = false;
++	bool             omit_optional_plans = false;
+ 	// P3b diagnostics: the first draw the sequencer published after one of its stops
+ 	// (Engine::NoteStop: 1 a barrier, 2 another stop); classifies a commit wait on this slot
+ 	// (DrawPrepCommitWaitsBarrier / DrawPrepCommitWaitsStart).
+@@ -1193,7 +1195,10 @@ void HashForRepeatTrace(Engine::Slot& slot) {
+ 	}
+ 	slot.run_targets_key = 0;
+ 	slot.run_swap_key    = 0;
+-	slot.run_key = DrawRun::Enabled() ? DrawRun::StructureKey(slot.registers.context,
++	// A wrong prediction only costs the draw its optional binding plan and run key.
++	// Commit still validates its shader reads, resolves the target and checks for writes.
++	slot.omit_optional_plans = slot.prepared.ok && MightOmitDepthDraw(slot.registers.context, slot.prepared.pixel_active);
++	slot.run_key = !slot.omit_optional_plans && DrawRun::Enabled() ? DrawRun::StructureKey(slot.registers.context,
+ 	                                                          slot.registers.user_config,
+ 	                                                          slot.prepared, &slot.run_targets_key,
+ 	                                                          &slot.run_swap_key)
+@@ -1213,7 +1218,7 @@ void HashForRepeatTrace(Engine::Slot& slot) {
+ 
+ // After Prepare, on the preparing thread (KYTY_DRAW_PREP_BINDINGS): the slot's binding plan.
+ void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context) {
+-	if (slot.kind == DrawKind::Dispatch) {
++	if (slot.kind == DrawKind::Dispatch || slot.omit_optional_plans) {
+ 		return;
+ 	}
+ 	if (context.pipelines->PipelinePrefetchEnabled()) {
+diff --git a/src/graphics/host_gpu/renderer/image/tiler.cpp b/src/graphics/host_gpu/renderer/image/tiler.cpp
+index 1061efe..1733905 100644
+--- a/src/graphics/host_gpu/renderer/image/tiler.cpp
++++ b/src/graphics/host_gpu/renderer/image/tiler.cpp
+@@ -32,6 +32,7 @@
+ #include "graphics/host_gpu/memoryStats.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
++#include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/host_gpu/renderer/image/image.h"
+ #include "graphics/host_gpu/renderer/image/imageView.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+@@ -505,7 +506,7 @@ vk::Pipeline TileManager::GetPipeline(uint32_t slot) {
+ 	create.stage  = stage;
+ 	create.layout = m_pipeline_layout;
+ 	const auto result =
+-	    m_graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &m_pipelines[slot]);
++	    m_scheduler.Context().GetPipelineCache().CreateUtilityPipeline(create, &m_pipelines[slot]);
+ 	m_graphics.device.destroyShaderModule(module, nullptr);
+ 	RequireVulkanSuccess(result, "create TileManager pipeline");
+ 	return m_pipelines[slot];
+@@ -963,8 +964,7 @@ vk::Pipeline TileManager::GetImagePipeline(bool load, TileBlockFamily family,
+ 	vk::ComputePipelineCreateInfo create {};
+ 	create.stage  = stage;
+ 	create.layout = m_image_pipeline_layout;
+-	const auto result = m_graphics.device.createComputePipelines(nullptr, 1, &create, nullptr,
+-	                                                             &m_image_pipelines[slot]);
++	const auto result = m_scheduler.Context().GetPipelineCache().CreateUtilityPipeline(create, &m_image_pipelines[slot]);
+ 	m_graphics.device.destroyShaderModule(module, nullptr);
+ 	RequireVulkanSuccess(result, "create TileManager image pipeline");
+ 	return m_image_pipelines[slot];
+@@ -1294,7 +1294,7 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
+ 		create.stage  = stage;
+ 		create.layout = m_pipeline_layout;
+ 		const auto result =
+-		    m_graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &pipeline);
++		    m_scheduler.Context().GetPipelineCache().CreateUtilityPipeline(create, &pipeline);
+ 		m_graphics.device.destroyShaderModule(module, nullptr);
+ 		RequireVulkanSuccess(result, "create D16 conversion pipeline");
+ 	}
+@@ -1439,7 +1439,7 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
+ 		create.stage  = stage;
+ 		create.layout = m_pipeline_layout;
+ 		const auto result =
+-		    m_graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &m_color_transform);
++		    m_scheduler.Context().GetPipelineCache().CreateUtilityPipeline(create, &m_color_transform);
+ 		m_graphics.device.destroyShaderModule(module, nullptr);
+ 		RequireVulkanSuccess(result, "create color transform pipeline");
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 8dd0a05..ed4cf59 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -87,6 +87,13 @@
+ #include <vector>
+ #include <xxhash.h>
+ 
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
+ #if defined(_M_X64) || defined(__x86_64__)
+ #include <immintrin.h>
+ #endif
+@@ -3413,7 +3420,8 @@ struct PipelineCache::ProgramCache {
+ 	ShaderPrecompiler::Outcome ReplayWith(InputInfo& input_info, ShaderParams& params,
+ 	                                      const ShaderJournal::Source& source,
+ 	                                      const ShaderJournal::Entry& entry,
+-	                                      ShaderRecompiler::IR::ResourceSpecialization specialization) {
++	                                      ShaderRecompiler::IR::ResourceSpecialization specialization,
++	                                      uint64_t* published_identity) {
+ 		using Outcome = ShaderPrecompiler::Outcome;
+ 		constexpr auto stored = ShaderStoredInputInfoSize<InputInfo>();
+ 		if (source.input_info.size() != stored) return Outcome::Skipped;
+@@ -3433,7 +3441,10 @@ struct PipelineCache::ProgramCache {
+ 		}
+ 		if (const auto* existing = FindSource(key)) {
+ 			if (existing->skip_dispatch.load(std::memory_order_relaxed)) return Outcome::Skipped;
+-			if (FindPermutation(*existing, specialization, entry.push_data_cursor)) {
++			if (const auto* present = FindPermutation(*existing, specialization, entry.push_data_cursor)) {
++				if (published_identity != nullptr) {
++					*published_identity = g_shader_modules.IdentityOf(present->handle.module).first;
++				}
+ 				return Outcome::Present;
+ 			}
+ 		}
+@@ -3449,7 +3460,10 @@ struct PipelineCache::ProgramCache {
+ 		    CompileAndPublish(params, input_info, entry.push_data_cursor, key, runtime,
+ 		                      ShaderRecompiler::IR::ThreadEvaluationScratch(), scratch, prep,
+ 		                      attempt, true, false, true);
+-		if (!scratch.published_new) return Outcome::Skipped;
++		if (published != nullptr && published_identity != nullptr) {
++			*published_identity = g_shader_modules.IdentityOf(published->handle.module).first;
++		}
++		if (!scratch.published_new) return published != nullptr ? Outcome::Present : Outcome::Skipped;
+ 		g_compile_totals.replayed.fetch_add(1, std::memory_order_relaxed);
+ 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+ 			if (rt_prewarm && published != nullptr && (published->program.info.uses_bvh || prewarm_all_compute)) {
+@@ -3465,7 +3479,7 @@ struct PipelineCache::ProgramCache {
+ 	// same CompileAndPublish (disk cache, translation reuse, in-flight sharing with the command
+ 	// processor's own compiles), from the stored specialization instead of guest memory.
+ 	ShaderPrecompiler::Outcome ReplayEntry(const ShaderJournal::Source& source,
+-	                                       const ShaderJournal::Entry&  entry) {
++	                                       const ShaderJournal::Entry&  entry, uint64_t* published_identity) {
+ 		using Outcome = ShaderPrecompiler::Outcome;
+ 		ShaderParams params;
+ 		if (source.code.empty() || source.code.size() != source.code_size ||
+@@ -3484,15 +3498,15 @@ struct PipelineCache::ProgramCache {
+ 		switch (source.kind) {
+ 			case ShaderJournal::Kind::Vertex: {
+ 				auto info = std::make_unique<ShaderVertexInputInfo>();
+-				return ReplayWith(*info, params, source, entry, std::move(specialization));
++				return ReplayWith(*info, params, source, entry, std::move(specialization), published_identity);
+ 			}
+ 			case ShaderJournal::Kind::Pixel: {
+ 				auto info = std::make_unique<ShaderPixelInputInfo>();
+-				return ReplayWith(*info, params, source, entry, std::move(specialization));
++				return ReplayWith(*info, params, source, entry, std::move(specialization), published_identity);
+ 			}
+ 			case ShaderJournal::Kind::Compute: {
+ 				auto info = std::make_unique<ShaderComputeInputInfo>();
+-				return ReplayWith(*info, params, source, entry, std::move(specialization));
++				return ReplayWith(*info, params, source, entry, std::move(specialization), published_identity);
+ 			}
+ 		}
+ 		return Outcome::Skipped;
+@@ -4185,7 +4199,8 @@ struct PipelineCache::FastFirstState {
+ 	      retire_age_ns(FastFirstEnvU64("KYTY_PIPELINE_FAST_FIRST_RETIRE_S", 60) * 1'000'000'000ull),
+ 	      drain_ms(FastFirstEnvU64("KYTY_PIPELINE_FAST_FIRST_DRAIN_S", 5) * 1000ull),
+ 	      probe_supported(owner.m_graphics.pipeline_creation_cache_control_enabled),
+-	      probe_all(FastFirstEnvU64("KYTY_PIPELINE_FAST_FIRST_PROBE", 0) != 0),
++	      probe_all(FastFirstEnvU64("KYTY_PIPELINE_FAST_FIRST_PROBE",
++	                                owner.m_graphics.GetPhysicalDeviceProperties().vendorID == 0x1002) != 0),
+ 	      reporter([this](std::stop_token stop) { Report(stop); }) {}
+ 	FastFirstState(const FastFirstState&)            = delete;
+ 	FastFirstState& operator=(const FastFirstState&) = delete;
+@@ -4501,40 +4516,42 @@ std::atomic<uint64_t> g_pipeline_cache_instances {0};
+ } // namespace
+ 
+ struct PipelineCache::PrefetchState {
++	enum class Origin { Speculative, Required, Optional };
++	struct Totals {
++		std::atomic<uint64_t> submitted {0}, used {0}, compile_ns {0}, wait_ns {0}, max_wait_ns {0};
++	};
++	Totals prefetch_stats, optional_stats;
+ 	struct Result {
+ 		std::unique_ptr<Pipeline> pipeline;
+ 		uint64_t compile_ns = 0;
+-		// Keyed builds (the skip builder): the content identity, journaled when it is published.
++		bool optional_origin = false;
++		// Content identity for journal publication by the ordered draw.
+ 		GraphicsContent content;
+ 	};
+ 	struct Pending {
+-		std::future<Result> future;
+-		uint64_t ticket;
++		std::shared_ptr<PipelineBuildTicket<Result>> ticket;
+ 		// Set by the worker before it runs the build: a build DropPending removed never started,
+ 		// and its future only holds a broken promise (no exceptions on Linux, so check first).
+ 		std::shared_ptr<std::atomic<bool>> started;
++		bool speculative_only;
+ 	};
+-	// keyed: builds describe their content and note it in the known-pipeline list (the skip
+-	// builder, KYTY_PIPELINE_SKIP: its pipelines are published like the CP's own builds).
+-	explicit PrefetchState(PipelineCache& owner, size_t threads, size_t limit = 128, bool keyed_builds = false,
+-	                       const char* name = "Pipeline prefetch")
+-	    : cache(owner), max_pending(limit), keyed(keyed_builds), log_name(name),
++	explicit PrefetchState(PipelineCache& owner, size_t threads, size_t limit, bool discard_on_stop)
++	    : cache(owner), max_pending(limit), drop_unused(discard_on_stop),
+ 	      queue(threads, limit, Common::PlaceCurrentThreadCold) {}
+ 	~PrefetchState() {
+ 		Stop();
+ 		for (auto& [key, job]: pending) {
+ 			(void)key;
+-			if (!job.future.valid()) continue;
+ 			if (!job.started->load(std::memory_order_acquire)) continue; // dropped by Stop
+-			Result result = job.future.get();
++			Result result = job.ticket->Take(queue);
+ 			if (result.pipeline == nullptr) continue;
+ 			cache.m_graphics.device.destroyPipeline(result.pipeline->pipeline, nullptr);
+ 			ReleasePipelineLayout(cache.m_graphics, result.pipeline->pipeline_layout,
+ 			                      result.pipeline->descriptor_set_layout);
+ 		}
+-		PipelineCacheLog("{}: submitted {}, used {}, unused {}; worker compile {} ms, "
+-		                 "CP wait {} ms (worst {} ms)", log_name, submitted.load(), used.load(), pending.size(),
+-		                 compile_ns.load() / 1000000, wait_ns.load() / 1000000, max_wait_ns.load() / 1000000);
++		PipelineCacheLog("Graphics pipeline builds: submitted {}, used {}, unused {}; {} speculative builds claimed",
++		                 prefetch_stats.submitted.load() + optional_stats.submitted.load(),
++		                 prefetch_stats.used.load() + optional_stats.used.load(), pending.size(), adopted.load());
+ 	}
+ 	void Stop() {
+ 		{
+@@ -4542,24 +4559,36 @@ struct PipelineCache::PrefetchState {
+ 			stopped = true;
+ 		}
+ 		// The skip builder's queue can hold hundreds of builds no draw waits for: drop them.
+-		if (keyed) (void)queue.DropPending();
++		if (drop_unused) (void)queue.DropPending();
+ 		queue.Stop();
+ 	}
+-	// True when this call queued the build.
+-	bool Request(const GraphicsPipelineKey& key, const ShaderVertexInputInfo& vertex,
+-	             const ShaderPixelInputInfo* pixel, const GraphicsPrograms& programs) {
++	// Leave capacity for demand builds when speculative work runs ahead.
++	void Request(const GraphicsPipelineKey& key, const ShaderVertexInputInfo& vertex,
++	             const ShaderPixelInputInfo* pixel, const GraphicsPrograms& programs, Origin origin) {
++		const bool speculative = origin == Origin::Speculative;
++		const bool optional = origin == Origin::Optional;
+ 		std::lock_guard lock(mutex);
+-		if (stopped || pending.size() >= max_pending || pending.contains(key)) return false;
++		const auto limit = speculative ? std::min<size_t>(128, max_pending) : max_pending;
++		if (stopped) return;
++		if (auto job = pending.find(key); job != pending.end()) {
++			if (!speculative && job->second.speculative_only) {
++				job->second.speculative_only = false;
++				adopted.fetch_add(1, std::memory_order_relaxed);
++			}
++			return;
++		}
++		if (pending.size() >= limit) return;
+ 		// Interface/resource arrays are copied. Compiled program metadata and shader modules
+ 		// are immutable and owned by ProgramCache until after Stop has joined every task.
+ 		auto task = std::make_shared<std::packaged_task<Result()>>(
+ 		    [this, key, vertex, pixel_copy = pixel != nullptr ? std::optional(*pixel) : std::nullopt,
+-		     programs] {
++		     programs, optional] {
+ 			    Profiler::SetThreadName("PipelineCompiler");
+ 			    Result result {std::make_unique<Pipeline>()};
++			    result.optional_origin = optional;
+ 			    const auto begin = CompileClockNs();
+ 			    GraphicsPipelineCreateHook keyed_hook;
+-			    if (keyed && (cache.m_known != nullptr || cache.m_journal != nullptr)) {
++			    if (cache.m_known != nullptr || cache.m_journal != nullptr) {
+ 				    keyed_hook = [&](const vk::GraphicsPipelineCreateInfo& info,
+ 				                     std::span<const uint32_t> layout_signature, vk::Pipeline* pipeline) {
+ 					    result.content    = DescribeGraphicsPipeline(info, layout_signature);
+@@ -4575,7 +4604,7 @@ struct PipelineCache::PrefetchState {
+ 			                           key.static_params, cache.m_driver_cache,
+ 			                           keyed_hook ? &keyed_hook : nullptr);
+ 			    result.compile_ns = CompileClockNs() - begin;
+-			    compile_ns.fetch_add(result.compile_ns, std::memory_order_relaxed);
++			    Stats(optional).compile_ns.fetch_add(result.compile_ns, std::memory_order_relaxed);
+ 			    g_compile_totals.gfx_pipelines.fetch_add(1, std::memory_order_relaxed);
+ 			    g_compile_totals.gfx_pipeline_ns.fetch_add(result.compile_ns, std::memory_order_relaxed);
+ 			    HangTrace::RecordCompile({.kind = HangTrace::CompileKind::GraphicsPipeline,
+@@ -4593,33 +4622,30 @@ struct PipelineCache::PrefetchState {
+ 			    started->store(true, std::memory_order_release);
+ 			    (*task)();
+ 		    }, ticket)) {
+-			pending.emplace(key, Pending {std::move(future), ticket, std::move(started)});
++			auto result = std::make_shared<PipelineBuildTicket<Result>>(ticket, std::move(future));
++			pending.emplace(key, Pending {std::move(result), std::move(started), speculative});
+ 			pending_count.fetch_add(1, std::memory_order_relaxed);
+-			submitted.fetch_add(1, std::memory_order_relaxed);
+-			return true;
++			Stats(optional).submitted.fetch_add(1, std::memory_order_relaxed);
+ 		}
+-		return false;
++	}
++	Totals& Stats(bool optional) { return optional ? optional_stats : prefetch_stats; }
++	std::shared_ptr<PipelineBuildTicket<Result>> Find(const GraphicsPipelineKey& key) {
++		std::lock_guard lock(mutex);
++		const auto it = pending.find(key);
++		return it == pending.end() ? nullptr : it->second.ticket;
+ 	}
+ 	Result Take(const GraphicsPipelineKey& key) {
+-		std::future<Result> future;
+-		uint64_t ticket = 0;
+-		{
+-			std::lock_guard lock(mutex);
+-			auto it = pending.find(key);
+-			if (it == pending.end()) return {};
+-			if (!it->second.future.valid()) return {}; // Another required lookup owns it.
+-			future = std::move(it->second.future);
+-			ticket = it->second.ticket;
+-			// Keep the key reserved while CP waits without the pipeline-map lock. A second
+-			// speculative request cannot create a duplicate before CP publishes the result.
+-		}
+-		queue.Promote(ticket);
++		const auto ticket = Find(key);
++		if (!ticket) return {};
+ 		const auto begin = CompileClockNs();
+-		auto result = future.get(); // Always wait: writes, depth and color draws all execute.
+-		const auto elapsed = CompileClockNs() - begin;
+-		used.fetch_add(1, std::memory_order_relaxed);
+-		wait_ns.fetch_add(elapsed, std::memory_order_relaxed);
+-		AtomicMax(max_wait_ns, elapsed);
++		auto result = ticket->Take(queue);
++		if (result.pipeline) {
++			const auto elapsed = CompileClockNs() - begin;
++			auto& stats = Stats(result.optional_origin);
++			stats.used.fetch_add(1, std::memory_order_relaxed);
++			stats.wait_ns.fetch_add(elapsed, std::memory_order_relaxed);
++			AtomicMax(stats.max_wait_ns, elapsed);
++		}
+ 		return result;
+ 	}
+ 	void Complete(const GraphicsPipelineKey& key) {
+@@ -4632,32 +4658,22 @@ struct PipelineCache::PrefetchState {
+ 	// building after waiting up to wait_ns), or Ready (out holds the pipeline; the key stays
+ 	// reserved until Complete).
+ 	enum class Poll : uint8_t { Absent, Pending, Ready };
+-	Poll TryTake(const GraphicsPipelineKey& key, uint64_t wait_ns, Result& out) {
+-		std::future<Result> future;
+-		{
+-			std::lock_guard lock(mutex);
+-			auto it = pending.find(key);
+-			if (it == pending.end()) return Poll::Absent;
+-			if (!it->second.future.valid()) return Poll::Pending;
+-			if (it->second.future.wait_for(std::chrono::nanoseconds(wait_ns)) != std::future_status::ready) {
+-				return Poll::Pending;
+-			}
+-			future = std::move(it->second.future);
+-		}
+-		out = future.get();
+-		used.fetch_add(1, std::memory_order_relaxed);
++	Poll TryTake(const GraphicsPipelineKey& key, uint64_t first_wait_ns, Result& out, bool& first_draw) {
++		const auto ticket = Find(key);
++		if (!ticket) return Poll::Absent;
++		if (!ticket->TryTake(queue, first_wait_ns, out, first_draw)) return Poll::Pending;
++		Stats(out.optional_origin).used.fetch_add(1, std::memory_order_relaxed);
+ 		return Poll::Ready;
+ 	}
+ 
+ 	PipelineCache& cache;
+ 	const size_t max_pending;
+-	const bool keyed;
+-	const char* const log_name;
++	const bool drop_unused;
++	std::atomic<uint64_t> adopted {0};
+ 	std::mutex mutex;
+ 	bool stopped = false;
+ 	uint64_t next_ticket = 0;
+ 	std::unordered_map<GraphicsPipelineKey, Pending, GraphicsPipelineKeyHash> pending;
+-	std::atomic<uint64_t> submitted {0}, used {0}, compile_ns {0}, wait_ns {0}, max_wait_ns {0};
+ 	PipelineCompileQueue queue;
+ };
+ 
+@@ -5039,6 +5055,10 @@ struct PipelineCache::ListState {
+ 	std::vector<ShaderJournal::Source>   sources;    // index-aligned with the list's shaders; code empty: unusable
+ 	std::vector<ShaderJournal::Entry>    entries;    // the usable permutations (source: index into `sources`)
+ 	std::vector<uint64_t>                identities; // per list permutation: this run's identity (0: unusable)
++	// A draw may reuse an equivalent permutation (e.g. push cursors aligned to the same start).
++	// Track which module replay actually selected. The registry still validates descriptor bindings.
++	std::mutex                           alias_mutex;
++	std::unordered_map<uint64_t, uint64_t> aliases;
+ 	bool                                 prepare = false;
+ };
+ 
+@@ -5085,8 +5105,9 @@ struct PipelineCache::JournalReplay {
+ 	void Start(uint32_t thread_count, bool force_known) {
+ 		force    = force_known;
+ 		begin_ns = CompileClockNs();
+-		running  = std::max<uint32_t>(1, thread_count);
+-		for (uint32_t i = 0; i < running; i++) threads.emplace_back([this] { Worker(); });
++		const auto workers = std::max<uint32_t>(1, thread_count);
++		running = workers;
++		for (uint32_t i = 0; i < workers; i++) threads.emplace_back([this] { Worker(); });
+ 	}
+ 
+ 	// The boot level's records first, then the rest by rank (stable: first-needed order within one).
+@@ -5228,7 +5249,7 @@ struct PipelineCache::JournalReplay {
+ 			failed.fetch_add(1, std::memory_order_relaxed);
+ 			return;
+ 		}
+-		if (!force && !item.from_list && cache.IsKnownPipeline(record.key)) {
++		if (!item.from_list && CanSkip(record.key)) {
+ 			skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 			g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 			NoteReplayKey(record.key);
+@@ -5251,7 +5272,14 @@ struct PipelineCache::JournalReplay {
+ 			auto module = hashes[i] != 0 ? g_shader_modules.Pin(hashes[i]) : vk::ShaderModule {};
+ 			if (module == nullptr && (retarget || hashes[i] == 0) && i < payload.identities.size() &&
+ 			    payload.identities[i].first != 0) {
+-				module     = g_shader_modules.PinIdentity(payload.identities[i].first, payload.identities[i].second);
++				const auto [expected, bindings] = payload.identities[i];
++				auto identity = expected;
++				if (item.from_list) {
++					// All shader workers have finished before pipeline replay begins.
++					const auto& aliases = std::as_const(cache.m_list->aliases);
++					if (const auto alias = aliases.find(expected); alias != aliases.end()) identity = alias->second;
++				}
++				module     = g_shader_modules.PinIdentity(identity, bindings);
+ 				retargeted = retargeted || module != nullptr;
+ 			}
+ 			if (module == nullptr) {
+@@ -5296,7 +5324,7 @@ struct PipelineCache::JournalReplay {
+ 			// The rebuilt create info must describe the journaled pipeline exactly.
+ 			const auto check = DescribeGraphicsPipeline(snapshot->Info(), signature.subspan(0));
+ 			if (check.key != 0) NoteReplayKey(check.key);
+-			if (retargeted && check.key != 0 && !force && cache.IsKnownPipeline(check.key)) {
++			if (retargeted && check.key != 0 && CanSkip(check.key)) {
+ 				skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 				g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 				ok = true;
+@@ -5319,6 +5347,10 @@ struct PipelineCache::JournalReplay {
+ 					built.fetch_add(1, std::memory_order_relaxed);
+ 					if (item.from_list) built_list.fetch_add(1, std::memory_order_relaxed);
+ 					cache.NoteKnownPipeline(check.key);
++					if (preparing) {
++						std::scoped_lock lock(prepared_mutex);
++						prepared_keys.insert(check.key);
++					}
+ 					cache.NotePipelineCreated(ns);
+ 				}
+ 			} else {
+@@ -5331,6 +5363,16 @@ struct PipelineCache::JournalReplay {
+ 		if (!ok) failed.fetch_add(1, std::memory_order_relaxed);
+ 	}
+ 
++	// A persisted key means this driver once built the pipeline. Vulkan can omit compiled
++	// state from the blob it returns. During explicit preparation, exercise each actual
++	// create info against the loaded blob and coalesce local/list duplicates after success.
++	bool CanSkip(uint64_t key) {
++		if (force) return false;
++		if (!preparing) return cache.IsKnownPipeline(key);
++		std::scoped_lock lock(prepared_mutex);
++		return prepared_keys.contains(key);
++	}
++
+ 	struct BuildContext {
+ 		PipelineCache*                        cache    = nullptr;
+ 		const vk::GraphicsPipelineCreateInfo* info     = nullptr;
+@@ -5373,6 +5415,9 @@ struct PipelineCache::JournalReplay {
+ 	const bool                   verify;
+ 	const bool                   strict;
+ 	bool                         force        = false;
++	bool                         preparing    = false;
++	std::mutex                   prepared_mutex;
++	std::unordered_set<uint64_t> prepared_keys;
+ 	bool                         low_priority = true;
+ 	// Coverage bookkeeping (KYTY_PIPELINE_LIST or _VERIFY): every key the replay computed and every key
+ 	// the game created.
+@@ -5539,6 +5584,7 @@ void PipelineCache::InitializePipelineJournal() {
+ 		return;
+ 	}
+ 	replay.low_priority = !prepare;
++	replay.preparing    = prepare;
+ 	replay.report_ns    = prepare ? 5'000'000'000ull : 10'000'000'000ull;
+ 	// With a pipeline list (a first start builds hundreds at once) 8: a cold spring_punch_sky_aztec
+ 	// stalled 5.5 s on 8 threads, 10.3 s on 4 (the level needs ~290 pipelines in its first 20 s).
+@@ -5861,20 +5907,20 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 			                                                : "off");
+ 		}
+ 	}
+-	if ((g_pipeline_prefetch.On() || EnvU64("KYTY_PIPELINE_PREFETCH_POOL", 0) != 0) && m_library == nullptr &&
+-	    m_fast_first == nullptr) {
+-		const auto threads = std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREFETCH_THREADS", 2), 1, 4);
+-		m_prefetch = std::make_unique<PrefetchState>(*this, threads);
+-		PipelineCacheLog("Pipeline prefetch: {} compile workers; draws always wait for their exact pipeline", threads);
+-	}
+-	if (EnvU64("KYTY_PIPELINE_SKIP", 0) != 0 && m_library == nullptr) {
+-		const auto threads = std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_THREADS", 3), 1, 8);
+-		m_skip_wait_ns     = std::min<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_WAIT_US", 2000), 1000000) * 1000ull;
+-		m_skip = std::make_unique<PrefetchState>(*this, threads, 1024, true, "Pipeline skip");
+-		PipelineCacheLog("Pipeline skip: {} background builders; draws that only change the picture wait "
+-		                 "{} us for a new pipeline, then are skipped until it is built "
+-		                 "(KYTY_PIPELINE_SKIP_THREADS, KYTY_PIPELINE_SKIP_WAIT_US)",
+-		                 threads, m_skip_wait_ns / 1000);
++	const bool prefetch = (g_pipeline_prefetch.On() || EnvU64("KYTY_PIPELINE_PREFETCH_POOL", 0) != 0) &&
++	                      m_library == nullptr && m_fast_first == nullptr;
++	const bool skip = EnvU64("KYTY_PIPELINE_SKIP", 0) != 0 && m_library == nullptr;
++	if (prefetch || skip) {
++		const auto threads = skip ? std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_THREADS", 3), 1, 8)
++		                          : std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREFETCH_THREADS", 2), 1, 4);
++		m_graphics_builds = std::make_unique<PrefetchState>(*this, threads, skip ? 1024 : 128, skip);
++		if (prefetch) m_prefetch = m_graphics_builds.get();
++		if (skip) {
++			m_skip = m_graphics_builds.get();
++			m_skip_wait_ns = std::min<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_WAIT_US", 2000), 1000000) * 1000ull;
++		}
++		PipelineCacheLog("Graphics pipeline builds: {} workers, prefetch {}, optional draw skip {}, wait {} us",
++		                 threads, prefetch, skip, m_skip_wait_ns / 1000);
+ 	}
+ 	if (EnvU64("KYTY_PIPELINE_STATS", 0) != 0) m_stats_reporter = std::make_unique<StatsReporter>(*this);
+ 	if (EnvU64("KYTY_PIPELINE_LIST_PREPARE", 0) != 0 && !PipelineCacheFileTitleId().empty()) RunListPrepare();
+@@ -5886,9 +5932,8 @@ PipelineCache::~PipelineCache() {
+ 	StopShaderPrecompile();
+ 	if (m_rt != nullptr) m_rt->Shutdown();
+ 	m_program_cache->StopBackgroundChecks();
+-	if (m_prefetch != nullptr) m_prefetch->Stop();
++	if (m_graphics_builds != nullptr) m_graphics_builds->Stop();
+ 	if (m_skip != nullptr) {
+-		m_skip->Stop();
+ 		const auto skip = GetSkipTotals();
+ 		PipelineCacheLog("Pipeline skip: {} draws skipped; {} pipelines built in the background ({} ms), {} "
+ 		                 "published, {} of them within the wait; {} lookups found the queue full",
+@@ -5906,8 +5951,9 @@ PipelineCache::~PipelineCache() {
+ 		                 stats.invalidated);
+ 	}
+ 	Save();
+-	m_prefetch.reset(); // Unused speculative pipelines before layouts and program modules.
+-	m_skip.reset();
++	m_prefetch = nullptr;
++	m_skip = nullptr;
++	m_graphics_builds.reset(); // Unused pipelines before layouts and program modules.
+ 	auto destroy = [this](const auto& pipelines) {
+ 		for (const auto& [key, pipeline]: pipelines) {
+ 			(void)key;
+@@ -6145,7 +6191,7 @@ struct PipelineCache::DriverCacheSaver {
+ 	uint64_t retry_after_ns = 0;
+ 	bool     oversized      = false;
+ 	// While a save runs vkGetPipelineCacheData; pipelines created meanwhile are counted as overlaps.
+-	std::atomic<bool> serializing {false};
++	std::atomic<uint64_t> snapshot_epoch {0}; // odd while serialization is active
+ 	std::jthread      thread; // Last: stopped before the members it uses are destroyed.
+ };
+ 
+@@ -6154,11 +6200,20 @@ void PipelineCache::NotePipelineCreated(uint64_t create_ns) {
+ 		return;
+ 	}
+ 	m_saver->NoteCreated();
+-	if (m_saver->serializing.load(std::memory_order_relaxed)) {
++	if ((m_saver->snapshot_epoch.load(std::memory_order_relaxed) & 1u) != 0) {
+ 		HangTrace::RecordPipelineCacheSaveOverlap(create_ns);
+ 	}
+ }
+ 
++vk::Result PipelineCache::CreateUtilityPipeline(const vk::ComputePipelineCreateInfo& info, vk::Pipeline* pipeline) {
++	const auto begin = CompileClockNs();
++	const auto result = m_graphics.device.createComputePipelines(m_driver_cache, 1, &info, nullptr, pipeline);
++	if (result == vk::Result::eSuccess) {
++		NotePipelineCreated(CompileClockNs() - begin);
++	}
++	return result;
++}
++
+ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 	HangWatchdog::Scope snapshot(
+ 	    "pipeline-cache-snapshot",
+@@ -6176,7 +6231,7 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 	std::vector<uint8_t> payload;
+ 	size_t               size   = 0;
+ 	vk::Result           result = vk::Result::eIncomplete;
+-	if (m_saver != nullptr) m_saver->serializing.store(true, std::memory_order_relaxed);
++	if (m_saver != nullptr) m_saver->snapshot_epoch.fetch_add(1, std::memory_order_relaxed);
+ 	// The known-pipeline list written after this save names only pipelines created before it.
+ 	if (m_known != nullptr) m_known->Seal();
+ 	for (uint32_t attempt = 0; attempt < 3 && result == vk::Result::eIncomplete; attempt++) {
+@@ -6192,7 +6247,7 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 		size   = payload.size();
+ 		result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, payload.data());
+ 	}
+-	if (m_saver != nullptr) m_saver->serializing.store(false, std::memory_order_relaxed);
++	if (m_saver != nullptr) m_saver->snapshot_epoch.fetch_add(1, std::memory_order_relaxed);
+ 	const auto serialized = CompileClockNs();
+ 	const char* kind      = periodic ? "periodic" : "exit";
+ 	if (result != vk::Result::eSuccess || size == 0 ||
+@@ -6267,8 +6322,7 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ void PipelineCache::Save() {
+ 	StopBackgroundPipelines();
+ 	StopShaderPrecompile();
+-	if (m_prefetch != nullptr) m_prefetch->Stop();
+-	if (m_skip != nullptr) m_skip->Stop();
++	if (m_graphics_builds != nullptr) m_graphics_builds->Stop();
+ 	if (m_program_disk != nullptr) {
+ 		// Pending background checks are dropped; a check never outlives the disk cache.
+ 		m_program_cache->StopBackgroundChecks();
+@@ -6407,8 +6461,26 @@ void PipelineCache::InitializeShaderPrecompile() {
+ 	replay.on_finished = [this] { m_shader_journal->ReleaseLoaded(); };
+ 	m_shader_precompiler = std::make_unique<ShaderPrecompiler>(
+ 	    *m_shader_journal, std::move(replay),
+-	    [this](const ShaderJournal::Source& source, const ShaderJournal::Entry& entry) {
+-		    return m_program_cache->ReplayEntry(source, entry);
++	    [this, seed_journal = prepare && precompile](const ShaderJournal::Source& source,
++	                                                const ShaderJournal::Entry& entry) {
++		    uint64_t published_identity = 0;
++		    const auto outcome = m_program_cache->ReplayEntry(source, entry, m_list != nullptr ? &published_identity : nullptr);
++		    if (published_identity != 0) {
++			    const auto expected = PermutationIdentity(source, entry);
++			    if (expected != published_identity) {
++				    std::scoped_lock lock(m_list->alias_mutex);
++				    m_list->aliases.emplace(expected, published_identity);
++				    m_list->aliases.emplace(expected ^ PlainModuleIdentitySalt, published_identity ^ PlainModuleIdentitySalt);
++			    }
++		    }
++		    // The offline build runs in a separate process. Keep the validated inputs
++		    // so normal play can publish these modules before the first draw needs them.
++		    // Record deduplicates entries against previous preparation and gameplay.
++		    using Outcome = ShaderPrecompiler::Outcome;
++		    if (seed_journal && (outcome == Outcome::Compiled || outcome == Outcome::Present)) {
++			    m_shader_journal->Record(source, entry.push_data_cursor, entry.specialization);
++		    }
++		    return outcome;
+ 	    });
+ 	if (EnvU64("KYTY_SHADER_PRECOMPILE_WAIT", 0) != 0) {
+ 		// Start-up waits for the replay (the best case of precompiling: tests, measurements).
+@@ -7343,8 +7415,8 @@ void PipelineCache::NotePlannedPipeline(const RenderDepthInfo&      depth,
+ 
+ PipelineCache::PrefetchTotals PipelineCache::GetPrefetchTotals() const {
+ 	if (m_prefetch == nullptr) return {};
+-	return {m_prefetch->submitted.load(), m_prefetch->used.load(), m_prefetch->compile_ns.load(),
+-	        m_prefetch->wait_ns.load(), m_prefetch->max_wait_ns.load(),
++	return {m_prefetch->prefetch_stats.submitted.load(), m_prefetch->prefetch_stats.used.load(), m_prefetch->prefetch_stats.compile_ns.load(),
++	        m_prefetch->prefetch_stats.wait_ns.load(), m_prefetch->prefetch_stats.max_wait_ns.load(),
+ 	        m_program_cache->speculative_programs.load()};
+ }
+ 
+@@ -7375,7 +7447,7 @@ void PipelineCache::PrefetchGraphicsPipeline(const PipelineTargets& targets, con
+ 	if (!BuildGraphicsPipelineKey(targets, ctx, user_config, vertex_info, pixel_info, topology,
+ 	    primitive_restart_enable, programs, false, key) || !m_mutex.TryLock()) return;
+ 	// Recheck under the map lock: CP creation cannot race a speculative request into a second job.
+-	if (!m_graphics_pipelines.contains(key)) m_prefetch->Request(key, vertex_info, pixel_info, programs);
++	if (!m_graphics_pipelines.contains(key)) m_prefetch->Request(key, vertex_info, pixel_info, programs, PrefetchState::Origin::Speculative);
+ 	m_mutex.Unlock();
+ }
+ 
+@@ -7426,12 +7498,12 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
+ 
+ PipelineCache::SkipTotals PipelineCache::GetSkipTotals() const {
+ 	if (m_skip == nullptr) return {};
+-	return {.requested = m_skip->submitted.load(std::memory_order_relaxed),
+-	        .published = m_skip->used.load(std::memory_order_relaxed),
++	return {.requested = m_skip->optional_stats.submitted.load(std::memory_order_relaxed),
++	        .published = m_skip->optional_stats.used.load(std::memory_order_relaxed),
+ 	        .skipped_draws = m_skip_draws.load(std::memory_order_relaxed),
+ 	        .ready_in_wait = m_skip_ready_in_wait.load(std::memory_order_relaxed),
+ 	        .not_queued = m_skip_not_queued.load(std::memory_order_relaxed),
+-	        .compile_ns = m_skip->compile_ns.load(std::memory_order_relaxed)};
++	        .compile_ns = m_skip->optional_stats.compile_ns.load(std::memory_order_relaxed)};
+ }
+ 
+ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+@@ -7514,6 +7586,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 		return &pipeline;
+ 	};
+ 
++	const auto snapshot_epoch = m_stats_reporter && m_saver ? m_saver->snapshot_epoch.load(std::memory_order_relaxed) : 0;
+ 	PrefetchState::Result ready;
+ 	PrefetchState*        ready_from = nullptr;
+ 	uint64_t wait_begin = 0;
+@@ -7523,15 +7596,15 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	// (a driver-cache hit is usually done by then). A full queue falls back to building it here.
+ 	if (skippable && vertex_info.size() == 1 && topology != vk::PrimitiveTopology::ePatchList &&
+ 	    !graphics_debug_dump_enabled()) {
+-		bool queued = false;
++		bool first_draw = false;
+ 		{
+ 			Common::LockGuard lock(m_mutex);
+ 			if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
+ 				return remember(*iter->second);
+ 			}
+-			queued = m_skip->Request(key, vs_input_info, ps_input_info, programs);
++			m_skip->Request(key, vs_input_info, ps_input_info, programs, PrefetchState::Origin::Optional);
+ 		}
+-		const auto poll = m_skip->TryTake(key, queued ? m_skip_wait_ns : 0, ready);
++		const auto poll = m_skip->TryTake(key, m_skip_wait_ns, ready, first_draw);
+ 		// Totals at most every 2 s while skips or skip builds happen (the exit report may not run).
+ 		const auto report = [this] {
+ 			static uint64_t last_ns = 0;
+@@ -7540,9 +7613,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 			last_ns         = now;
+ 			const auto skip = GetSkipTotals();
+ 			PipelineCacheLog("Pipeline skip: {} draws skipped so far; {} pipelines queued ({} ms building), {} "
+-			                 "published ({} within the wait); {} lookups found the queue full",
++			                 "published ({} within the wait); {} lookups found the queue full; {} speculative builds claimed",
+ 			                 skip.skipped_draws, skip.requested, skip.compile_ns / 1000000, skip.published,
+-			                 skip.ready_in_wait, skip.not_queued);
++			                 skip.ready_in_wait, skip.not_queued, m_skip->adopted.load(std::memory_order_relaxed));
+ 		};
+ 		if (poll == PrefetchState::Poll::Pending) {
+ 			if (m_skip_draws.fetch_add(1, std::memory_order_relaxed) == 0) {
+@@ -7555,9 +7628,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 			return nullptr;
+ 		}
+ 		if (poll == PrefetchState::Poll::Ready) {
+-			ready_from = m_skip.get();
++			ready_from = m_skip;
+ 			wait_begin = CompileClockNs();
+-			if (queued) m_skip_ready_in_wait.fetch_add(1, std::memory_order_relaxed);
++			if (first_draw && ready.optional_origin) m_skip_ready_in_wait.fetch_add(1, std::memory_order_relaxed);
+ 			report();
+ 		} else {
+ 			m_skip_not_queued.fetch_add(1, std::memory_order_relaxed);
+@@ -7565,7 +7638,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	}
+ 	// A draw that cannot be skipped waits for a build the skip builder already has for its key
+ 	// (moved to the front of its queue) instead of building the pipeline a second time.
+-	if (!skippable && ready_from == nullptr && m_skip != nullptr &&
++	if (!skippable && ready_from == nullptr && m_skip != nullptr && m_prefetch == nullptr &&
+ 	    m_skip->pending_count.load(std::memory_order_relaxed) != 0) {
+ 		{
+ 			Common::LockGuard lock(m_mutex);
+@@ -7576,7 +7649,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 		wait_begin = CompileClockNs();
+ 		ready      = m_skip->Take(key);
+ 		if (ready.pipeline != nullptr) {
+-			ready_from = m_skip.get();
++			ready_from = m_skip;
+ 		} else {
+ 			wait_begin = 0;
+ 		}
+@@ -7590,11 +7663,11 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 			}
+ 			// Reserve the key before releasing the map. Other preparation threads may submit
+ 			// independent keys while this draw waits, allowing compiles to overlap each other.
+-			if (PipelinePrefetchEnabled()) m_prefetch->Request(key, vs_input_info, ps_input_info, programs);
++			if (PipelinePrefetchEnabled()) m_prefetch->Request(key, vs_input_info, ps_input_info, programs, PrefetchState::Origin::Required);
+ 		}
+ 		wait_begin = CompileClockNs();
+ 		ready = m_prefetch->Take(key);
+-		if (ready.pipeline != nullptr) ready_from = m_prefetch.get();
++		if (ready.pipeline != nullptr) ready_from = m_prefetch;
+ 	}
+ 	Common::LockGuard lock(m_mutex);
+ 	if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
+@@ -7698,6 +7771,15 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	}
+ 
+ 	const auto create_ns = CompileClockNs() - create_begin;
++	if (m_stats_reporter && create_ns >= 12'000'000) {
++		const bool snapshot = m_saver && ((snapshot_epoch & 1u) != 0 ||
++		    snapshot_epoch != m_saver->snapshot_epoch.load(std::memory_order_relaxed));
++		const char* recipe = !m_journal_replay || content.key == 0 ? "unknown" :
++		    (m_journal_replay->loaded_keys.contains(content.key) ? "present" : "absent");
++		PipelineCacheLog("Slow graphics pipeline: key={:016x} VS={:016x} PS={:016x} CP={:.2f} ms "
++		                 "worker={:.2f} ms startup journal={} cache snapshot during lookup={}", content.key,
++		                 vs_hash, ps_hash, create_ns / 1e6, ready.compile_ns / 1e6, recipe, snapshot);
++	}
+ 	PipelineDiagnostics::Ids guest {};
+ 	for (size_t i = 0; i < vertex_info.size() && i < 3; ++i) {
+ 		guest[i] = vertex_info[i].stage.program->shader_hash;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 949057d..76ed8ed 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -337,6 +337,8 @@ public:
+ 	[[nodiscard]] static ProgramTotals Totals();
+ 	// The persistent program cache; null when KYTY_PROGRAM_CACHE is off.
+ 	[[nodiscard]] ProgramDiskCache* GetProgramDiskCache() const { return m_program_disk.get(); }
++	// Native texture conversion shaders share the device's persistent pipeline cache.
++	vk::Result CreateUtilityPipeline(const vk::ComputePipelineCreateInfo& info, vk::Pipeline* pipeline);
+ 	// Returns once the checks KYTY_PROGRAM_CACHE_VERIFY=background has queued are done (tests).
+ 	void WaitProgramChecks();
+ 	// Returns once the shader precompile replay (KYTY_SHADER_PRECOMPILE, shaderPrecompile.h) has
+@@ -447,9 +449,11 @@ private:
+ 	// (KYTY_PIPELINE_FAST_FIRST, pipelineFastFirst.h); null when off.
+ 	std::unique_ptr<FastFirstState> m_fast_first;
+ 	struct PrefetchState;
+-	std::unique_ptr<PrefetchState> m_prefetch;
+-	// KYTY_PIPELINE_SKIP: the background builder of skipped draws' pipelines (a keyed PrefetchState).
+-	std::unique_ptr<PrefetchState> m_skip;
++	// One pending table per device. A required lookup and a speculative request for the
++	// same key must consume the same native build. The two modes can be enabled separately.
++	std::unique_ptr<PrefetchState> m_graphics_builds;
++	PrefetchState*                 m_prefetch = nullptr;
++	PrefetchState*                 m_skip = nullptr;
+ 	uint64_t                       m_skip_wait_ns = 0;
+ 	std::atomic<uint64_t>          m_skip_draws {0}, m_skip_ready_in_wait {0}, m_skip_not_queued {0};
+ 	Pipeline* GetGraphicsPipelineImpl(std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h
+index 32f7c36..57654cc 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h
+@@ -2,12 +2,14 @@
+ 
+ #include <condition_variable>
+ #include <cstddef>
+-#include <cstdint>
++#include <chrono>
+ #include <cstdint>
+ #include <deque>
+ #include <functional>
++#include <future>
+ #include <mutex>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -99,4 +101,36 @@ private:
+ 	std::vector<std::thread> m_threads;
+ };
+ 
++// One result per in-flight key. A draw can wait without holding the registry lock used by
++// preparation workers for unrelated keys. Publication stays with the ordered renderer.
++template <typename Result>
++class PipelineBuildTicket {
++public:
++	PipelineBuildTicket(uint64_t id, std::future<Result> future): m_id(id), m_future(std::move(future)) {}
++
++	Result Take(PipelineCompileQueue& queue) {
++		std::lock_guard lock(m_mutex);
++		if (!m_future.valid()) return {};
++		queue.Promote(m_id);
++		return m_future.get();
++	}
++
++	bool TryTake(PipelineCompileQueue& queue, uint64_t first_wait_ns, Result& output, bool& first_draw) {
++		std::lock_guard lock(m_mutex);
++		first_draw = !std::exchange(m_polled, true);
++		if (!m_future.valid()) return false;
++		if (first_draw) queue.Promote(m_id);
++		const auto budget = std::chrono::nanoseconds(first_draw ? first_wait_ns : 0);
++		if (m_future.wait_for(budget) != std::future_status::ready) return false;
++		output = m_future.get();
++		return true;
++	}
++
++private:
++	uint64_t            m_id;
++	std::future<Result> m_future;
++	std::mutex          m_mutex;
++	bool                m_polled = false;
++};
++
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+index 1f4fbe7..009a466 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+@@ -29,11 +29,12 @@ namespace Libs::Graphics {
+ // plus running optimized compiles (beyond it a new pipeline is built optimized, synchronously, as
+ // without the switch); KYTY_PIPELINE_FAST_FIRST_RETIRE_S (default 60, 0 = until exit) how long a
+ // replaced pipeline handle stays alive for command buffers that may still use it;
+-// KYTY_PIPELINE_FAST_FIRST_PROBE (default 0: a new pipeline is probed in the driver cache only when
++// KYTY_PIPELINE_FAST_FIRST_PROBE (default 1 on AMD, 0 elsewhere): at 0 a pipeline is probed only when
+ // its key is known to be there, KYTY_PIPELINE_KNOWN / KYTY_PIPELINE_JOURNAL, and otherwise built
+ // fast and optimized later; 1 first probes every pipeline, which NVIDIA's own on-disk cache can
+ // answer for pipelines this process never compiled, and a cold Sky Garden run then waited 1.38 s on
+-// pipeline creation instead of 0.31 s);
++// pipeline creation instead of 0.31 s. On Radeon a cache hit also avoids building an unoptimized
++// variant on the critical path and then compiling the same pipeline a second time on a worker.
+ // KYTY_PIPELINE_FAST_FIRST_DRAIN_S (default 5) how long exit waits for queued optimized compiles
+ // so the saved driver cache holds them.
+ 
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 464d9fe..94f3274 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -2345,6 +2345,65 @@ static bool DrawRunProgramEligible(const ShaderRecompiler::IR::CompiledShaderInf
+ 	return true;
+ }
+ 
++bool DepthDrawHasNoOutput(const RenderDepthInfo& depth,
++                          const ShaderRecompiler::IR::CompiledShaderInfo* vertex,
++                          const ShaderPixelInputInfo* pixel) {
++	if (depth.desc.view_info.format == vk::Format::eUndefined || depth.depth_clear_enable ||
++	    depth.stencil_clear_enable || depth.AttachmentWriteAspects() || vertex == nullptr ||
++	    vertex->stage != ShaderType::Vertex) {
++		return false;
++	}
++	const auto pure = [](const ShaderRecompiler::IR::CompiledShaderInfo& program) {
++		using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
++		return DrawRunProgramEligible(program) &&
++		       std::none_of(program.bindings.descriptors.begin(), program.bindings.descriptors.end(),
++		                    [](const auto& descriptor) { return descriptor.kind == Kind::MipStats; });
++	};
++	return pure(*vertex) && (pixel == nullptr ||
++	       (pixel->stage.program != nullptr && pixel->stage.program->stage == ShaderType::Pixel &&
++	        pure(*pixel->stage.program)));
++}
++
++static bool SyntheticDepthElisionEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_READONLY_DEPTH_DRAW_ELISION");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	return enabled && !OcclusionCounter::Enabled();
++}
++
++bool MightOmitDepthDraw(const HW::Context& ctx, bool pixel_active) {
++	static const bool prepare = [] {
++		const auto* value = std::getenv("KYTY_READONLY_DEPTH_DRAW_PREP");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	if (!prepare || !SyntheticDepthElisionEnabled() || (pixel_active && ctx.GetRenderTargetMask() != 0)) {
++		return false;
++	}
++	const auto& dc = ctx.GetDepthControl();
++	const auto& rc = ctx.GetRenderControl();
++	const auto& z  = ctx.GetDepthRenderTarget();
++	return z.z_read_base_addr != 0 && dc.z_enable && (!dc.z_write_enable || z.depth_view.depth_write_disable) &&
++	       (!dc.stencil_enable || z.depth_view.stencil_write_disable) &&
++	       !rc.depth_clear_enable && !rc.stencil_clear_enable && !rc.copy_depth_to_color && !rc.copy_stencil_to_color;
++}
++
++// Synthetic occlusion dumps publish their guest result independently of rasterization.
++static bool ReadOnlyDepthDraw(RenderContext& context, const DrawRenderState& state,
++                              std::span<const ShaderVertexInputInfo> vertex_stages) {
++	const auto& depth = state.depth_info;
++	if (!SyntheticDepthElisionEnabled() || state.color_count != 0 || !depth.image_id ||
++	    vertex_stages.size() != 1 ||
++	    !DepthDrawHasNoOutput(depth, vertex_stages.front().stage.program,
++	                          state.ps_active ? &state.ps_input_info : nullptr)) {
++		return false;
++	}
++	// Target acquisition can consume a lazy HTile clear even if the draw itself cannot write.
++	const auto& metadata = depth.desc.info.metadata;
++	return !(metadata.kind == ImageMetadataKind::Htile &&
++	         context.GetTextureCache().IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer));
++}
++
+ // KYTY_PIPELINE_SKIP: whether a draw may be skipped while the driver builds its new pipeline
+ // because the picture is all it changes: no stage writes guest memory or images (DrawRunProgramEligible),
+ // no guest occlusion query counts its samples, it clears no depth or stencil, it is no mesh draw,
+@@ -3921,6 +3980,19 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	}
+ 	const auto vertex_stages =
+ 	    std::span {state.vertex_info.data(), state.programs.VertexStageCount()};
++	// Direct draws only. The copy path above has already handled depth-to-color resolve.
++	if (emit.indirect == nullptr && ReadOnlyDepthDraw(m_context, state, vertex_stages)) {
++		// No command was recorded. A subsequent draw must establish its own targets/bindings.
++		m_run_active = false;
++		m_run.valid = false;
++		if (CpGaps::Enabled()) {
++			static thread_local uint64_t omitted = 0;
++			if ((++omitted % 65536) == 1) {
++				std::printf("Read-only depth draws omitted: %" PRIu64 "\n", omitted);
++			}
++		}
++		return;
++	}
+ 	// CommitStats: image transitions recorded while this draw is committed.
+ 	const auto stats_transitions = CommitStats::Enabled() ? Image::RecordedTransitions() : uint64_t {0};
+ 	if (m_context.GetPipelineCache().PipelinePrefetchEnabled() &&
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.h b/src/graphics/host_gpu/renderer/renderDraw.h
+index f147083..c997c66 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.h
++++ b/src/graphics/host_gpu/renderer/renderDraw.h
+@@ -13,6 +13,18 @@ class Context;
+ } // namespace HW
+ 
+ struct ShaderVertexInputInfo;
++struct ShaderPixelInputInfo;
++struct RenderDepthInfo;
++namespace ShaderRecompiler::IR { struct CompiledShaderInfo; }
++
++// Only a hint for optional worker planning. Ordered target and shader checks decide elision.
++[[nodiscard]] bool MightOmitDepthDraw(const HW::Context& ctx, bool pixel_active);
++
++// Whether the attached depth/stencil and both shader stages are read-only. The caller also
++// checks colour targets, real occlusion queries, pending HTile clears and the draw type.
++[[nodiscard]] bool DepthDrawHasNoOutput(const RenderDepthInfo& depth,
++                                        const ShaderRecompiler::IR::CompiledShaderInfo* vertex,
++                                        const ShaderPixelInputInfo* pixel);
+ 
+ [[nodiscard]] std::pair<int32_t, uint32_t>
+ ResolveDrawOffsets(uint32_t index_offset, const ShaderVertexInputInfo& vs_input_info);
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index 95c37ec..9d80933 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -20,6 +20,7 @@
+ #include "common/logging/log.h"
+ #include "common/profiler.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/renderer/dlss.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
+@@ -927,6 +928,7 @@ uint64_t GraphicContext::GetTotalMemoryBudget(uint64_t* usage_out) const {
+ }
+ 
+ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
++	const CpGaps::Scope image_gap(CpGaps::Cat::NativeImage);
+ 	KYTY_PROFILER_FUNCTION();
+ 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
+ 
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index e365ce3..38637f8 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -571,6 +571,10 @@ void Swapchain::Create() {
+ 	// Freeze reports depend on it (RTX 50 PCs froze in Mailbox, not in Fifo).
+ 	LOGF("Swapchain: %ux%u, %zu images, present mode %s\n", m_extent.width, m_extent.height,
+ 	     m_images.size(), vk::to_string(create_info.presentMode).c_str());
++	if (std::getenv("KYTY_GPU_HOST_MODULE") != nullptr) {
++		std::printf("Kyty presentation: %ux%u, %s\n", m_extent.width, m_extent.height,
++		            vk::to_string(create_info.presentMode).c_str());
++	}
+ 
+ 	m_image_views.resize(m_images.size());
+ 	for (size_t i = 0; i < m_images.size(); i++) {
+@@ -763,6 +767,9 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
+ 	              static_cast<VkSemaphore>(m_image_acquired[m_frame_index]), VK_NULL_HANDLE, &m_image_index))
+ 	        : m_window.graphic_ctx.device.acquireNextImageKHR(
+ 	              m_handle, timeout, m_image_acquired[m_frame_index], nullptr, &m_image_index);
++	if (result == vk::Result::eErrorDeviceLost) {
++		DumpDeviceLossDiagnostics(m_window.graphic_ctx, scheduler.CurrentTick());
++	}
+ 	if (SwapchainAcquire::ImageUnavailable(static_cast<VkResult>(result), timeout)) {
+ 		const auto now = std::chrono::steady_clock::now();
+ 		if (now >= m_next_acquire_timeout_log) {
+@@ -1335,6 +1342,9 @@ Swapchain::Status Swapchain::Present() {
+ 		                                                   &static_cast<const VkPresentInfoKHR&>(present)));
+ 	}
+ 	LowLatency::EndPresent(static_cast<VkSwapchainKHR>(m_handle), latency_id);
++	if (result == vk::Result::eErrorDeviceLost) {
++		DumpDeviceLossDiagnostics(m_window.graphic_ctx);
++	}
+ 	switch (result) {
+ 		case vk::Result::eSuccess: break;
+ 		case vk::Result::eSuboptimalKHR:
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index d704acd..974598c 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -210,6 +210,31 @@ static void RefitAfterFullscreen(SDL_Window* window) {
+ 	}
+ }
+ 
++static bool SetHybridFullscreen(SDL_Window* window, bool fullscreen) {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	const auto* exclusive = std::getenv("KYTY_GPU_EXCLUSIVE_FULLSCREEN");
++	if (fullscreen && exclusive != nullptr && std::strcmp(exclusive, "1") == 0 &&
++	    std::getenv("KYTY_GPU_WIDTH") != nullptr && std::getenv("KYTY_GPU_HEIGHT") != nullptr) {
++		const int width = static_cast<int>(Config::GetScreenWidth());
++		const int height = static_cast<int>(Config::GetScreenHeight());
++		const auto display = WindowDisplay(window);
++		const auto* desktop = SDL_GetDesktopDisplayMode(display);
++		SDL_DisplayMode mode {};
++		const SDL_DisplayMode* selected = nullptr;
++		if (desktop != nullptr && (desktop->w != width || desktop->h != height) &&
++		    SDL_GetClosestFullscreenDisplayMode(display, width, height, desktop->refresh_rate, false, &mode) &&
++		    mode.w == width && mode.h == height) {
++			selected = &mode;
++		}
++		if (!SDL_SetWindowFullscreenMode(window, selected)) {
++			LOGF("Fullscreen mode selection failed: %s\n", SDL_GetError());
++			SDL_SetWindowFullscreenMode(window, nullptr);
++		}
++	}
++#endif
++	return SDL_SetWindowFullscreen(window, fullscreen);
++}
++
+ static void ToggleDesktopFullscreen() {
+ 	if (g_window == nullptr || g_window->window == nullptr) {
+ 		return;
+@@ -217,7 +242,7 @@ static void ToggleDesktopFullscreen() {
+ 
+ 	const auto flags = static_cast<uint32_t>(SDL_GetWindowFlags(g_window->window));
+ 	const bool fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0u;
+-	if (!SDL_SetWindowFullscreen(g_window->window, !fullscreen)) {
++	if (!SetHybridFullscreen(g_window->window, !fullscreen)) {
+ 		LOGF("Toggle fullscreen failed: %s\n", SDL_GetError());
+ 	}
+ }
+@@ -1075,7 +1100,7 @@ static void WindowCreate(WindowContext& context) {
+ 
+ 	FitWindowToDisplay(context.window, window_width, window_height);
+ 	if (start_fullscreen) {
+-		if (!SDL_SetWindowFullscreen(context.window, true)) {
++		if (!SetHybridFullscreen(context.window, true)) {
+ 			LOGF("Start fullscreen failed: %s\n", SDL_GetError());
+ 		}
+ 		SDL_SyncWindow(context.window);
+diff --git a/src/kernel/memoryAddressSpace.inc b/src/kernel/memoryAddressSpace.inc
+index af26021..de2258b 100644
+--- a/src/kernel/memoryAddressSpace.inc
++++ b/src/kernel/memoryAddressSpace.inc
+@@ -424,7 +424,7 @@ public:
+ 			}
+ 		}
+ 		*locked = true;
+-		MapReadLock lock(m_mutex);
++		std::shared_lock lock(m_mutex);
+ 		MapEntry entry {};
+ 		if (!FindContainingUnlocked(vaddr, 1, &entry)) {
+ 			return false;
+@@ -517,7 +517,7 @@ public:
+ 				return m_backing_base + entry->backing_offset + (vaddr - entry->vaddr);
+ 			}
+ 		}
+-		MapReadLock lock(m_mutex);
++		std::shared_lock lock(m_mutex);
+ 		MapEntry entry {};
+ 		if (!FindContainingUnlocked(vaddr, 1, &entry) || size > entry.size - (vaddr - entry.vaddr)) {
+ 			return nullptr;
+@@ -792,7 +792,7 @@ public:
+ 			return false;
+ 		}
+ 
+-		MapReadLock     lock(m_mutex);
++		std::shared_lock lock(m_mutex);
+ 		const auto      end     = vaddr + size;
+ 		auto            current = vaddr;
+ 
+@@ -812,33 +812,6 @@ public:
+ 	}
+ 
+ private:
+-	// Backing reads share m_mutex (upstream 7e011fa56) unless KYTY_RENDERER_BATCH=1, whose
+-	// m_map_hints FindContainingUnlocked updates in place: a reader that looks mappings up through
+-	// it then holds m_mutex exclusively, as before. Readers of m_maps alone always share it.
+-	class MapReadLock {
+-	public:
+-		explicit MapReadLock(std::shared_mutex& mutex)
+-		    : m_mutex(mutex), m_exclusive(Common::RendererBatchEnabled()) {
+-			if (m_exclusive) {
+-				m_mutex.lock();
+-			} else {
+-				m_mutex.lock_shared();
+-			}
+-		}
+-		~MapReadLock() {
+-			if (m_exclusive) {
+-				m_mutex.unlock();
+-			} else {
+-				m_mutex.unlock_shared();
+-			}
+-		}
+-		KYTY_CLASS_NO_COPY(MapReadLock);
+-
+-	private:
+-		std::shared_mutex& m_mutex;
+-		bool               m_exclusive;
+-	};
+-
+ 	enum class TransferKind { Read, Write };
+ 
+ 	// Starts at 1 so zero-initialized GuestBackingMappingCache entries never match.
+@@ -895,6 +868,10 @@ private:
+ 		};
+ 		auto& cache = t_backing_mapping_cache;
+ 		if (MapRegionEpochEnabled()) {
++			// A single region tag cannot validate a speculative read spanning two regions.
++			if ((vaddr >> RegionEpochBits) != ((vaddr + size - 1) >> RegionEpochBits)) {
++				return nullptr;
++			}
+ 			const auto& entry = cache.direct[(vaddr >> 18u) % cache.direct.size()];
+ 			return covers(entry) ? &entry : nullptr;
+ 		}
+@@ -932,7 +909,7 @@ private:
+ 		}
+ 
+ 		std::optional<std::lock_guard<std::shared_mutex>> write_lock;
+-		std::optional<MapReadLock>                        read_lock;
++		std::optional<std::shared_lock<std::shared_mutex>> read_lock;
+ 		if (kind == TransferKind::Write) {
+ 			write_lock.emplace(m_mutex);
+ 		} else {
+@@ -1037,17 +1014,6 @@ private:
+ 		if (size == 0 || UINT64_MAX - vaddr < size) {
+ 			return false;
+ 		}
+-		if (Common::RendererBatchEnabled()) {
+-			// These are mapping records, never cached guest bytes. Both lookup and
+-			// transfer remain under m_mutex; every map mutation clears the hints.
+-			for (const auto& hint: m_map_hints) {
+-				if (hint.size != 0 && vaddr >= hint.vaddr &&
+-				    vaddr - hint.vaddr < hint.size && size <= hint.size - (vaddr - hint.vaddr)) {
+-					*out = hint;
+-					return true;
+-				}
+-			}
+-		}
+ 
+ 		auto next = m_maps.upper_bound(vaddr);
+ 		if (next == m_maps.begin()) {
+@@ -1056,9 +1022,6 @@ private:
+ 		const auto& entry = std::prev(next)->second;
+ 		if (vaddr + size <= entry.vaddr + entry.size) {
+ 			*out = entry;
+-			if (Common::RendererBatchEnabled()) {
+-				m_map_hints[m_next_map_hint++ % m_map_hints.size()] = entry;
+-			}
+ 			return true;
+ 		}
+ 
+@@ -1068,8 +1031,12 @@ private:
+ 	// Called under m_mutex before every m_maps mutation. The generation bump also retires all
+ 	// per-thread GuestBackingMappingCache entries, which are read without m_mutex.
+ 	void InvalidateMapHints() {
+-		m_map_hints = {};
+ 		s_map_generation.fetch_add(1, std::memory_order_seq_cst);
++		if (MapRegionEpochEnabled()) {
++			for (uint64_t region = 0; region < RegionEpochCount; ++region) {
++				s_region_epochs[region].fetch_add(1, std::memory_order_seq_cst);
++			}
++		}
+ 	}
+ 	// The same for a change of the mappings in [vaddr, vaddr + size) only (every mapping the change
+ 	// adds, removes or replaces lies inside it): with KYTY_MAP_REGION_EPOCH the records of other
+@@ -1079,7 +1046,6 @@ private:
+ 			InvalidateMapHints();
+ 			return;
+ 		}
+-		m_map_hints     = {};
+ 		const auto last = (vaddr + size - 1) >> RegionEpochBits;
+ 		if (last >= RegionEpochCount) {
+ 			s_map_generation.fetch_add(1, std::memory_order_seq_cst);
+@@ -1216,8 +1182,6 @@ private:
+ 	uint64_t                     m_size         = 0;
+ 	std::shared_mutex            m_mutex;
+ 	std::map<uint64_t, MapEntry> m_maps;
+-	mutable std::array<MapEntry, 4> m_map_hints {};
+-	mutable size_t m_next_map_hint = 0;
+ };
+ 
+ class GuestAddressSpace {
+diff --git a/tests/PipelineCompileQueueTests.cpp b/tests/PipelineCompileQueueTests.cpp
+index 4972f96..37a0304 100644
+--- a/tests/PipelineCompileQueueTests.cpp
++++ b/tests/PipelineCompileQueueTests.cpp
+@@ -38,6 +38,43 @@ int main() {
+ 	priority.Stop();
+ 	if (order != std::vector<int> {3, 1, 2}) return 8;
+ 
++	// A speculative result becomes urgent on its first optional draw. The required draw
++	// later publishes that same result without submitting a second build.
++	std::promise<void> blocked, resume;
++	auto resume_work = resume.get_future().share();
++	PipelineCompileQueue shared(1, 4);
++	shared.Submit([&] { blocked.set_value(); resume_work.wait(); });
++	blocked.get_future().wait();
++	std::vector<int> scheduled;
++	std::promise<int> compiled;
++	Libs::Graphics::PipelineBuildTicket<int> waiting(12, compiled.get_future());
++	shared.Submit([&] { scheduled.push_back(1); }, 11);
++	shared.Submit([&] { scheduled.push_back(2); compiled.set_value(42); }, 12);
++	bool first = false;
++	int output = 0;
++	const bool premature = waiting.TryTake(shared, 0, output, first);
++	const bool first_poll = first;
++	const bool second_ready = waiting.TryTake(shared, 0, output, first);
++	resume.set_value();
++	shared.Stop();
++	if (premature || !first_poll || second_ready || first || scheduled != std::vector<int>{2, 1}) return 9;
++	if (waiting.Take(shared) != 42 || waiting.Take(shared) != 0) return 10;
++	std::promise<int> ready_result;
++	ready_result.set_value(7);
++	Libs::Graphics::PipelineBuildTicket<int> available(13, ready_result.get_future());
++	if (!available.TryTake(shared, 0, output, first) || output != 7 || !first) return 11;
++	if (available.TryTake(shared, 0, output, first) || first || available.Take(shared) != 0) return 12;
++	std::promise<int> raced_result;
++	raced_result.set_value(19);
++	Libs::Graphics::PipelineBuildTicket<int> raced(14, raced_result.get_future());
++	std::barrier consume(2);
++	auto required = std::async(std::launch::async, [&] { consume.arrive_and_wait(); return raced.Take(shared); });
++	consume.arrive_and_wait();
++	output = 0;
++	const bool published = raced.TryTake(shared, 0, output, first);
++	if ((published ? output : 0) + required.get() != 19 || raced.Take(shared) != 0) return 13;
++	std::puts("Pipeline result: first-draw priority, single publication and required adoption passed");
++
+ 	// Shutdown drains queued work, including an exception published through packaged_task.
+ 	std::atomic<int> drained {0};
+ 	auto failure = std::make_shared<std::packaged_task<void()>>([] { throw std::runtime_error("driver failure"); });
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 9d76de3..b327bf7 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -2936,7 +2936,8 @@ std::vector<u32> MakePassthroughVertexSpirv(bool layered, float clip_w = 1.0f) {
+ 
+ class VulkanHarness {
+ public:
+-  VulkanHarness() { Init(); }
++  enum class Features { Full, BufferTests };
++  explicit VulkanHarness(Features features = Features::Full) { Init(features); }
+   ~VulkanHarness() { Destroy(); }
+ 
+   VulkanHarness(const VulkanHarness &) = delete;
+@@ -11536,7 +11537,7 @@ public:
+     constexpr uintptr_t base = 0x0000000207b00000ull;
+     constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+     constexpr std::array<uint64_t, 3> page_counts{2, 521, 525};
+-    constexpr uint64_t result_entries = page_counts[0] + page_counts[1] + page_counts[2];
++    constexpr uint64_t result_entries = page_counts[0] + page_counts[1] + page_counts[2] + 7;
+     EnsureRuntimeContext();
+     const auto context_owner = MakeRenderContext();
+     auto &context = *context_owner;
+@@ -11574,6 +11575,46 @@ public:
+                   (pages == page_counts.front() || scheduler.CurrentTick() > previous_tick),
+               "BDA registration failed to replace its owner or wait for staging-ring reuse");
+     }
++    // A cached guest buffer can expand to the right while another guest resource owns
++    // addresses inside its unused native capacity. Check the real GPU table and copies.
++    constexpr auto stream = base + 64 * 1024 * 1024;
++    constexpr uint64_t length = 32 * 1024 * 1024;
++    const auto initial = cache.FindBuffer(stream, length);
++    cache.GetBuffer(initial).Fill(0, 8, 0x12345678);
++    const auto extended = cache.FindBuffer(stream + length - page, 2 * page);
++    const auto capacity = cache.GetBuffer(extended).Capacity();
++    const auto neighbour = cache.FindBuffer(stream + length + 3 * page, page);
++    cache.GetBuffer(neighbour).Fill(0, 8, 0xabcdef01);
++    const auto appended = cache.FindBuffer(stream + length, 2 * page);
++    const auto &active = cache.GetBuffer(appended);
++    const auto &other = cache.GetBuffer(neighbour);
++    Require(name, "append and neighbouring ownership",
++            active.Size() == length + 2 * page && !active.IsInBounds(stream + length + 2 * page, 1) &&
++                !BufferCacheTestAccess::PageOwner(cache, stream + length + 2 * page) &&
++                BufferCacheTestAccess::PageOwner(cache, stream + length + 3 * page) == neighbour,
++            "a guest page acquired a speculative or incorrect owner");
++    // The exact-size fallback also works on devices that refuse optional headroom.
++    if (capacity >= length + 2 * page) {
++      Require(name, "stable buffer identity", appended == extended, "append replaced the native buffer");
++    }
++    const auto snapshot = [&](vk::Buffer source, uint64_t offset, uint64_t value) {
++      const vk::BufferCopy copy{offset, expected.size() * sizeof(uint64_t), sizeof(uint64_t)};
++      scheduler.Current().Handle().copyBuffer(source, readback.buffer, 1, &copy);
++      expected.push_back(value);
++    };
++    const auto entry = [&](uint64_t guest, uint64_t value) {
++      snapshot(table.Handle(), (guest / page) * sizeof(uint64_t), value);
++    };
++    entry(stream + length - page, active.BufferDeviceAddress() + length - page);
++    entry(stream + length, active.BufferDeviceAddress() + length);
++    entry(stream + length + page, active.BufferDeviceAddress() + length + page);
++    entry(stream + length + 2 * page, 0);
++    entry(stream + length + 3 * page, other.BufferDeviceAddress());
++    const auto joined = cache.FindBuffer(stream, length + 4 * page);
++    Require(name, "join across neighbouring ownership", joined != appended && joined != neighbour,
++            "multi-owner overlap reused a single owner's allocation");
++    snapshot(cache.GetBuffer(joined).Handle(), 0, 0x1234567812345678ull);
++    snapshot(cache.GetBuffer(joined).Handle(), length + 3 * page, 0xabcdef01abcdef01ull);
+     vk::BufferMemoryBarrier barrier{};
+     barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+     barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+@@ -31985,7 +32026,7 @@ private:
+       m_runtime_context.transfer_queue_family = m_transfer_family;
+       m_runtime_context.transfer_queue = m_transfer_queue;
+     }
+-    m_runtime_context.attachment_feedback_loop_enabled = true;
++    m_runtime_context.attachment_feedback_loop_enabled = m_dynamic_feedback;
+     m_runtime_context.provoking_vertex_last_enabled = true;
+     // The harness device requires and enables both (production rasterization features).
+     m_runtime_context.color_write_enable_enabled = true;
+@@ -32028,7 +32069,7 @@ private:
+     m_renderer = std::make_unique<RenderContext>(m_runtime_context);
+   }
+ 
+-  void Init() {
++  void Init(Features features) {
+     static vk::detail::DynamicLoader loader;
+     const auto get_instance_proc_addr =
+         loader.getProcAddress<PFN_vkGetInstanceProcAddr>(
+@@ -32275,12 +32316,13 @@ private:
+             "image view minimum LOD is not supported");
+     Require("VulkanHarness", "graphics", available_features12.shaderOutputLayer == true,
+             "vertex layer output is not supported");
++    m_dynamic_feedback = available_feedback_dynamic.attachmentFeedbackLoopDynamicState;
+     Require("VulkanHarness", "graphics", available_features.fillModeNonSolid &&
+                 available_features.tessellationShader && available_features.depthBounds &&
+                 available_depth_clip.depthClipEnable && available_clip_control.depthClipControl &&
+                 available_color_write.colorWriteEnable &&
+                 available_feedback_layout.attachmentFeedbackLoopLayout &&
+-                available_feedback_dynamic.attachmentFeedbackLoopDynamicState &&
++                (m_dynamic_feedback || features == Features::BufferTests) &&
+                 available_provoking_vertex.provokingVertexLast,
+             "production rasterization features are not supported");
+ 
+@@ -32363,9 +32405,10 @@ private:
+     feedback_layout.attachmentFeedbackLoopLayout = true;
+     vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dynamic{};
+     feedback_dynamic.pNext = &feedback_layout;
+-    feedback_dynamic.attachmentFeedbackLoopDynamicState = true;
++    feedback_dynamic.attachmentFeedbackLoopDynamicState = m_dynamic_feedback;
+     vk::PhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex{};
+-    provoking_vertex.pNext = &feedback_dynamic;
++    provoking_vertex.pNext = m_dynamic_feedback ? static_cast<void *>(&feedback_dynamic)
++                                               : static_cast<void *>(&feedback_layout);
+     provoking_vertex.provokingVertexLast = available_provoking_vertex.provokingVertexLast;
+     vk::PhysicalDeviceImageViewMinLodFeaturesEXT min_lod{};
+     min_lod.pNext = &provoking_vertex;
+@@ -32433,11 +32476,13 @@ private:
+         VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+         VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
+         VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME,
+-        VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME,
+         VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
+         VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
+         VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
+         VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME};
++    if (m_dynamic_feedback) {
++      device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
++    }
+     if (robustness2_supported) {
+       device_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+     }
+@@ -32854,6 +32899,7 @@ private:
+ 
+   vk::Instance m_instance = nullptr;
+   vk::DebugUtilsMessengerEXT m_messenger = nullptr; // KYTY_TEST_VULKAN_VALIDATION
++  bool m_dynamic_feedback = false;
+   vk::PhysicalDevice m_physical_device = nullptr;
+   vk::Device m_device = nullptr;
+   vk::Queue m_queue = nullptr;
+@@ -57848,6 +57894,90 @@ void CheckCpSeqOps(RenderContext &renderer) {
+ #include "ShaderParallelCompileTests.inc"
+ 
+ } // namespace
++static void CheckDepthPlanningHint(bool enabled) {
++  constexpr const char *name = "DepthPlanningHint";
++  HW::Context ctx{};
++  auto target = ctx.GetDepthRenderTarget();
++  target.z_read_base_addr = 0x10000;
++  ctx.SetDepthRenderTarget(target);
++  HW::DepthControl dc{};
++  dc.z_enable = true;
++  ctx.SetDepthControl(dc);
++  Require(name, "read-only depth", MightOmitDepthDraw(ctx, false) == enabled, "incorrect planning mode");
++  ctx.SetRenderTargetMask(0xf);
++  Require(name, "color shader", !MightOmitDepthDraw(ctx, true), "predicted read-only for a color draw");
++  ctx.SetRenderTargetMask(0);
++  dc.z_write_enable = true;
++  ctx.SetDepthControl(dc);
++  Require(name, "depth write", !MightOmitDepthDraw(ctx, false), "predicted read-only for a depth write");
++  dc.z_write_enable = false;
++  dc.stencil_enable = true;
++  ctx.SetDepthControl(dc);
++  Require(name, "stencil", !MightOmitDepthDraw(ctx, false), "predicted read-only for a stencil draw");
++  dc.stencil_enable = false;
++  ctx.SetDepthControl(dc);
++  auto control = ctx.GetRenderControl();
++  control.depth_clear_enable = true;
++  ctx.SetRenderControl(control);
++  Require(name, "clear", !MightOmitDepthDraw(ctx, false), "predicted read-only for a clear");
++  control.depth_clear_enable = false;
++  control.copy_depth_to_color = true;
++  ctx.SetRenderControl(control);
++  Require(name, "resolve", !MightOmitDepthDraw(ctx, false), "predicted read-only for a resolve");
++  std::printf("[host]    %-32s ok\n", name);
++}
++
++static void CheckReadOnlyDepthDraw() {
++  using namespace ShaderRecompiler::IR;
++  constexpr const char *name = "ReadOnlyDepthDraw";
++  RenderDepthInfo depth{};
++  depth.desc.view_info.format = vk::Format::eD32SfloatS8Uint;
++  CompiledShaderInfo vs{}, ps{};
++  vs.stage = ShaderType::Vertex;
++  ps.stage = ShaderType::Pixel;
++  ShaderPixelInputInfo pixel{};
++  pixel.stage.program = &ps;
++  const auto eligible = [&] { return DepthDrawHasNoOutput(depth, &vs, &pixel); };
++  Require(name, "read-only draw", eligible() && DepthDrawHasNoOutput(depth, &vs, nullptr),
++          "read-only geometry was retained");
++  depth.depth_write_enable = true;
++  Require(name, "depth write", !eligible(), "depth writes were discarded");
++  depth.depth_write_enable = false;
++  depth.load_clear_aspects = vk::ImageAspectFlagBits::eDepth;
++  Require(name, "load clear", !eligible(), "a pending depth load-op clear was discarded");
++  depth.load_clear_aspects = {};
++  depth.stencil_clear_enable = true;
++  Require(name, "stencil clear", !eligible(), "a stencil clear was discarded");
++  depth.stencil_clear_enable = false;
++  depth.stencil_test_enable = true;
++  depth.stencil_front.writeMask = 0xff;
++  depth.stencil_front.compareOp = vk::CompareOp::eAlways;
++  depth.stencil_front.passOp = vk::StencilOp::eReplace;
++  Require(name, "stencil write", !eligible(), "stencil writes were discarded");
++  depth.stencil_test_enable = false;
++  vs.stage = ShaderType::Mesh;
++  Require(name, "mesh", !eligible(), "mesh shader accepted as a vertex shader");
++  vs.stage = ShaderType::Vertex;
++  vs.has_address_writes = true;
++  Require(name, "vertex stores", !eligible(), "address writes were discarded");
++  vs.has_address_writes = false;
++  ps.info.images.emplace_back().written = true;
++  Require(name, "pixel stores", !eligible(), "storage image writes were discarded");
++  ps.info.images.clear();
++  vs.info.buffers.emplace_back().atomic = true;
++  Require(name, "atomics", !eligible(), "buffer atomics were discarded");
++  vs.info.buffers.clear();
++  for (auto kind : {DescriptorBindingKind::Gds, DescriptorBindingKind::FaultBuffer,
++                    DescriptorBindingKind::MipStats}) {
++    vs.bindings.descriptors.push_back({kind, {}});
++    Require(name, "non-attachment output", !eligible(), "side effects were discarded");
++    vs.bindings.descriptors.clear();
++  }
++  pixel.stage.program = nullptr;
++  Require(name, "missing shader", !eligible(), "unresolved pixel stage accepted");
++  std::printf("[host]    %-32s ok\n", name);
++}
++
+ } // namespace Libs::Graphics
+ 
+ int main(int argc, char **argv) {
+@@ -58960,8 +59090,17 @@ int main(int argc, char **argv) {
+     CheckDepthTargetFootprints();
+     return 0;
+   }
++  if (argc == 3 && std::strcmp(argv[1], "--depth-planning-hint-only") == 0) {
++    if (std::strcmp(argv[2], "enabled") != 0 && std::strcmp(argv[2], "disabled") != 0) return 2;
++    CheckDepthPlanningHint(std::strcmp(argv[2], "enabled") == 0);
++    return 0;
++  }
++  if (argc == 2 && std::strcmp(argv[1], "--read-only-depth-draw-only") == 0) {
++    CheckReadOnlyDepthDraw();
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
+-    VulkanHarness vulkan;
++    VulkanHarness vulkan(VulkanHarness::Features::BufferTests);
+     vulkan.CheckBdaPageTableUploads();
+     return 0;
+   }
+@@ -59522,6 +59661,7 @@ int main(int argc, char **argv) {
+   CheckDepthStableLayoutRules();
+   vulkan.CheckDepthLayoutStable();
+   vulkan.CheckUploadDma();
++  CheckReadOnlyDepthDraw();
+   vulkan.CheckBdaPageTableUploads();
+   vulkan.CheckUnifiedTextureCacheFlow();
+   vulkan.CheckBgra16Readback();
+diff --git a/tools/pipeline-list/kytyPipelineList.cpp b/tools/pipeline-list/kytyPipelineList.cpp
+index 5811a4f..94f1d90 100644
+--- a/tools/pipeline-list/kytyPipelineList.cpp
++++ b/tools/pipeline-list/kytyPipelineList.cpp
+@@ -6,6 +6,8 @@
+ //       or more recording runs) into a list. Shaders are located in the game executable; the list
+ //       keeps their offsets and hashes, never their code.
+ //   merge --out <list> <list>...        Union of lists of the same title, version and input layout.
++//       With --game <app0 dir> [--exe <executable>], verify every input shader against that game.
++//       This also accepts its local title/version alongside the first list's shared cache title.
+ //   info <list>                         Header, counts, levels, section sizes.
+ //   check <list> --game <app0 dir> [--exe <executable>]
+ //       Resolves the list against a game copy, as the emulator does at start-up.
+@@ -221,6 +223,9 @@ bool Load(const std::string& path, PipelineList::File& file) {
+ 	return true;
+ }
+ 
++PipelineList::Resolved ResolveAgainst(const Arguments& args, const PipelineList::File& file, std::vector<uint8_t>& image,
++                                      PipelineList::ResolveStats& stats);
++
+ int Merge(const Arguments& args) {
+ 	if (args.out.empty() || args.inputs.empty()) {
+ 		std::fprintf(stderr, "merge needs --out and input lists\n");
+@@ -229,15 +234,32 @@ int Merge(const Arguments& args) {
+ 	std::unique_ptr<PipelineList::Builder> builder;
+ 	PipelineList::Info                     info;
+ 	PipelineList::ExportStats              stats;
++	std::string target_title, target_version;
++	if (!args.game.empty() && !ReadParam(args.game, target_title, target_version)) {
++		std::fprintf(stderr, "cannot identify the game in %s\n", args.game.c_str());
++		return 2;
++	}
+ 	for (const auto& input: args.inputs) {
+ 		PipelineList::File file;
+ 		if (!Load(input, file)) return 2;
++		if (!args.game.empty()) {
++			PipelineList::ResolveStats resolved {};
++			std::vector<uint8_t> image;
++			(void)ResolveAgainst(args, file, image, resolved);
++			if (image.empty() || file.shaders.empty() || resolved.resolved != file.shaders.size()) {
++				std::fprintf(stderr, "%s: only %llu/%zu shaders match the target executable\n", input.c_str(),
++				             static_cast<unsigned long long>(resolved.resolved), file.shaders.size());
++				return 2;
++			}
++		}
+ 		if (builder == nullptr) {
+ 			info              = file.info;
++			if (!args.game.empty()) info.app_version = target_version;
+ 			info.producer     = args.producer;
+ 			info.created_unix = NowUnix();
+ 			builder           = std::make_unique<PipelineList::Builder>(info);
+-		} else if (file.info.title_id != info.title_id || file.info.app_version != info.app_version ||
++		} else if ((file.info.title_id != info.title_id && file.info.title_id != target_title) ||
++		           (args.game.empty() && file.info.app_version != info.app_version) ||
+ 		           file.info.input_info_sizes != info.input_info_sizes) {
+ 			std::fprintf(stderr, "%s is for another title, version or input layout\n", input.c_str());
+ 			return 2;
+@@ -302,8 +324,12 @@ int Check(const Arguments& args) {
+ 	if (!Load(args.inputs[0], file)) return 2;
+ 	std::string title, version;
+ 	if (!ReadParam(args.game, title, version)) return 2;
+-	std::printf("list for %s %s; game %s %s%s\n", file.info.title_id.c_str(), file.info.app_version.c_str(), title.c_str(),
+-	            version.c_str(), title == file.info.title_id && version == file.info.app_version ? "" : ": MISMATCH (ignored at run time)");
++	std::printf("list for %s %s; game %s %s\n", file.info.title_id.c_str(), file.info.app_version.c_str(), title.c_str(),
++	            version.c_str());
++	if (title != file.info.title_id) {
++		std::printf("This title requires the runtime cache alias ASTROHYBRID_CACHE_TITLE_ID=%s.\n", file.info.title_id.c_str());
++	}
++	if (version != file.info.app_version) std::puts("Cross-version replay requires KYTY_PIPELINE_LIST_CROSS=1.");
+ 	std::vector<uint8_t>       image;
+ 	PipelineList::ResolveStats stats;
+ 	const auto                 resolved = ResolveAgainst(args, file, image, stats);
+-- 
+2.55.0.windows.5
+
