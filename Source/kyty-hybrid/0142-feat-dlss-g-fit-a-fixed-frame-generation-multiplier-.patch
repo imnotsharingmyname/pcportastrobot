@@ -1,0 +1,535 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] feat(dlss-g): fit a fixed frame generation multiplier to the
+ display's refresh rate
+
+With a fixed multiplier and no frame rate target, DLSS-G's output can exceed the
+display's refresh rate. The screen shows one frame per refresh, so the presents
+queue up and hold the game back unevenly (120 Hz, FG 3x, a scene the game renders
+at 52 FPS: 40 FPS with a 45-50 ms frame every 5-6).
+
+- ASTROHYBRID_DLSSG_DISPLAY_FIT (default 1): one generated frame less while the
+  screen is full and the game is held back (probed: the frame comes back if the
+  game does not speed up), back up when the game's rate leaves room.
+- ASTROHYBRID_DLSSG_DISPLAY_CAP (default 1): while frames are generated, a Reflex
+  frame limit on the frames shown just under the refresh rate
+  (refresh - refresh^2/3600), so a full screen paces the game evenly.
+
+Neither changes anything under a frame rate target, a Reflex limit of the
+user's own (ASTROHYBRID_DLSSG_FPS_CAP) or a game frame rate limit
+(ASTROHYBRID_FPS_LIMIT, Ctrl+F2).
+
+Measured (Sky Garden landing, 3440x1440 at 120 Hz, DLSS Quality, FG 3x, last
+60 s): render 39.98 -> 51.97 FPS, 1% low 17.70 -> 40.96.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/graphics/host_gpu/renderer/frameGen.cpp   | 148 ++++++++++++++++--
+ src/graphics/host_gpu/renderer/frameGen.h     |   9 ++
+ .../host_gpu/renderer/frameGenPolicy.h        | 110 +++++++++++++
+ .../presentation/window/vulkanWindow.cpp      |   1 +
+ tests/FrameGenPolicyTests.cpp                 |  92 +++++++++++
+ 5 files changed, 350 insertions(+), 10 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
+index b5941da..f87eebb 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.cpp
++++ b/src/graphics/host_gpu/renderer/frameGen.cpp
+@@ -4,6 +4,7 @@
+ #include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/upscalerPaths.h"
+ #include "graphics/host_gpu/renderer/upscalerCamera.h"
++#include "graphics/presentation/videoOut.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -59,6 +60,7 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 	return nullptr;
+ }
+ void OnDeviceReady() {}
++void SetWindow(void*) {}
+ bool Loaded() {
+ 	return false;
+ }
+@@ -210,6 +212,17 @@ struct State {
+ 	uint32_t              honoured_max = 5;
+ 	double                game_fps = 0.0;
+ 	uint32_t              switches = 0;
++	// ASTROHYBRID_DLSSG_DISPLAY_FIT (frameGenPolicy.h): fixed multiplier, no target. The window's
++	// display refresh rate is read on the present thread (every 2 s; 0 = unknown).
++	bool                       display_fit = true;
++	FrameGenPolicy::DisplayFit fit;
++	std::atomic<HWND>          window {nullptr};
++	double                     refresh_hz = 0.0;
++	int64_t                    refresh_ns = 0;
++	uint32_t                   fit_changes = 0;
++	// ASTROHYBRID_DLSSG_DISPLAY_CAP: the Reflex frame limit last given for it (0 = none).
++	bool                       display_cap = true;
++	uint32_t                   cap_us = 0;
+ };
+ 
+ State& Get() {
+@@ -316,6 +329,11 @@ void Summary(sl::Result state_result, const sl::DLSSGState& state) {
+ 	            static_cast<unsigned long long>(tags), static_cast<unsigned long long>(tag_failures),
+ 	            static_cast<unsigned long long>(sleeps), s.camera_valid ? "yes" : "no",
+ 	            s.frames_generated + 1, reported_fps, s.switches);
++	if (s.display_fit || s.display_cap) {
++		std::printf("DLSS-G 10s: display fit %ux of %ux, display %.0f Hz, %u changes, screen limit %.1f FPS\n", s.fit.current + 1,
++		            s.fit.requested + 1, s.refresh_hz, s.fit_changes, s.cap_us != 0 ? 1e6 / s.cap_us : 0.0);
++		s.fit_changes = 0;
++	}
+ 	if (s.require_inputs) {
+ 		std::scoped_lock lock(s.options_mutex);
+ 		std::printf("DLSS-G 10s: %llu presents without their frame's inputs (DLSS-G off for them), %llu on/off switches\n",
+@@ -398,6 +416,12 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_MAX_FRAMES"); value != nullptr) {
+ 		s.max_frames = static_cast<uint32_t>(std::clamp(std::atoi(value), 1, 5));
+ 	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_DISPLAY_FIT"); value != nullptr && value[0] != '\0') {
++		s.display_fit = std::strcmp(value, "0") != 0;
++	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_DISPLAY_CAP"); value != nullptr && value[0] != '\0') {
++		s.display_cap = std::strcmp(value, "0") != 0;
++	}
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_REQUIRE_TAGS"); value != nullptr && value[0] != '\0') {
+ 		s.require_inputs = std::strcmp(value, "0") != 0;
+ 	}
+@@ -478,6 +502,21 @@ void OnDeviceReady() {
+ 		std::printf("DLSS-G: adaptive multiplier, at least %u FPS on screen, up to %ux\n", s.target_fps,
+ 		            s.max_frames + 1);
+ 	}
++	// A fixed multiplier only (a target has its own adaptive multiplier); a user's own limit
++	// (ASTROHYBRID_DLSSG_FPS_CAP) wins over the display cap.
++	s.display_cap         = s.display_cap && s.target_fps == 0 && s.reflex_fps_cap == 0;
++	s.display_fit         = s.display_fit && s.target_fps == 0 && s.frames_generated > 1;
++	s.fit.requested       = s.frames_generated;
++	s.fit.current         = s.frames_generated;
++	if (s.display_fit) {
++		std::printf("DLSS-G: %ux fitted to the display's refresh rate: fewer generated frames while the screen "
++		            "is full and the game is held back (ASTROHYBRID_DLSSG_DISPLAY_FIT=0: fixed)\n",
++		            s.frames_generated + 1);
++	}
++	if (s.display_cap) {
++		std::printf("DLSS-G: while frames are generated, the frames shown are limited to just under the display's "
++		            "refresh rate (ASTROHYBRID_DLSSG_DISPLAY_CAP=0: no limit)\n");
++	}
+ 	ApplyOptions();
+ 	s.active.store(true, std::memory_order_release);
+ 	if (s.require_inputs) {
+@@ -486,6 +525,10 @@ void OnDeviceReady() {
+ 	}
+ }
+ 
++void SetWindow(void* hwnd) {
++	Get().window.store(static_cast<HWND>(hwnd), std::memory_order_release);
++}
++
+ bool Loaded() {
+ 	return Get().api.gipa != nullptr;
+ }
+@@ -516,26 +559,30 @@ void RenderSubmitted(uint64_t frame) {
+ }
+ 
+ namespace {
+-// ASTROHYBRID_DLSSG_TARGET: the smallest multiplier that keeps the screen at or above the target for
+-// the game's measured frame rate (half-second windows); up after one short window, down only after
+-// four windows (2 s) in which the lower multiplier would have been enough, and never above the
+-// highest request the runtime has been seen to honour (the ceiling below).
+-void Adapt() {
+-	auto&      s   = Get();
+-	const auto now = NowNs();
++// The game's frame rate over half-second windows of presents; true when a window ended.
++bool MeasureWindow(State& s, int64_t now) {
+ 	s.window_presents++;
+ 	if (s.window_ns == 0) {
+ 		s.window_ns = now;
+-		return;
++		return false;
+ 	}
+ 	const auto elapsed = now - s.window_ns;
+ 	if (elapsed < 500'000'000LL) {
+-		return;
++		return false;
+ 	}
+ 	s.game_fps        = static_cast<double>(s.window_presents) * 1e9 / static_cast<double>(elapsed);
+ 	s.window_ns       = now;
+ 	s.window_presents = 0;
+-	if (s.game_fps < 1.0) {
++	return true;
++}
++
++// ASTROHYBRID_DLSSG_TARGET: the smallest multiplier that keeps the screen at or above the target for
++// the game's measured frame rate (half-second windows); up after one short window, down only after
++// four windows (2 s) in which the lower multiplier would have been enough, and never above the
++// highest request the runtime has been seen to honour (the ceiling below).
++void Adapt() {
++	auto& s = Get();
++	if (!MeasureWindow(s, NowNs()) || s.game_fps < 1.0) {
+ 		return;
+ 	}
+ 	// The runtime decides how many frames it actually generates. Dynamic multi-frame generation
+@@ -583,6 +630,85 @@ void Adapt() {
+ 		s.lower_windows = 0;
+ 	}
+ }
++
++// The refresh rate of the display showing the window (current mode; 0 = unknown).
++double DisplayRefreshHz(HWND window) {
++	if (window == nullptr) {
++		return 0.0;
++	}
++	MONITORINFOEXW info {};
++	info.cbSize = sizeof(info);
++	if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info)) {
++		return 0.0;
++	}
++	DEVMODEW mode {};
++	mode.dmSize = sizeof(mode);
++	if (!EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) || mode.dmDisplayFrequency <= 1) {
++		return 0.0;
++	}
++	return static_cast<double>(mode.dmDisplayFrequency);
++}
++
++// The game's own frame rate limit (ASTROHYBRID_FPS_LIMIT, then Ctrl+F2, which also cycles to "No limit").
++bool GameFrameLimited() {
++	const char* limit = VideoOut::FrameLimitLabel();
++	return limit != nullptr && std::strcmp(limit, "No limit") != 0;
++}
++
++// ASTROHYBRID_DLSSG_DISPLAY_FIT: present thread, after the runtime state of each game present.
++void FitDisplay() {
++	auto&      s   = Get();
++	const auto now = NowNs();
++	if (!MeasureWindow(s, now)) {
++		return;
++	}
++	if (s.refresh_ns == 0 || now - s.refresh_ns >= 2'000'000'000LL) {
++		const double refresh = DisplayRefreshHz(s.window.load(std::memory_order_acquire));
++		if (refresh != s.refresh_hz) {
++			std::printf("DLSS-G: display refresh rate %.0f Hz\n", refresh);
++			std::fflush(stdout);
++		}
++		s.refresh_hz = refresh;
++		s.refresh_ns = now;
++	}
++	// Only while frames are generated (not while the window is unfocused or between tagged frames), and
++	// never against a frame rate limit the user set for the game.
++	const double ratio   = s.shown_ratio.load(std::memory_order_relaxed);
++	const double shown   = s.game_fps * ratio;
++	const bool   limited = GameFrameLimited();
++	const auto   change  = !s.display_fit ? FrameGenPolicy::DisplayFitChange::None
++	                       : limited      ? FrameGenPolicy::RestoreDisplayFit(s.fit)
++	                                      : FrameGenPolicy::StepDisplayFit(s.fit, s.game_fps, shown,
++	                                                                       ratio >= 1.5 ? s.refresh_hz : 0.0);
++	if (s.display_cap) {
++		// Only while frames are generated: without them the game's own rate is not limited.
++		const uint32_t cap_us = ratio >= 1.5 && !limited ? FrameGenPolicy::DisplayCapUs(s.refresh_hz) : 0;
++		if (cap_us != s.cap_us) {
++			sl::ReflexOptions reflex {};
++			reflex.mode         = s.reflex_boost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
++			reflex.frameLimitUs = cap_us;
++			const auto result   = s.api.reflex_set_options(reflex);
++			std::printf("DLSS-G: display cap: %.1f FPS on screen (%ux, %.0f Hz; 0 = none) -> %d\n",
++			            cap_us != 0 ? 1e6 / cap_us : 0.0, s.fit.current + 1, s.refresh_hz, static_cast<int>(result));
++			std::fflush(stdout);
++			s.cap_us = cap_us;
++		}
++	}
++	if (change == FrameGenPolicy::DisplayFitChange::None) {
++		return;
++	}
++	const char* what = change == FrameGenPolicy::DisplayFitChange::Down ? "screen full, trying"
++	                   : limited                                         ? "game frame rate limit, back to"
++	                   : change == FrameGenPolicy::DisplayFitChange::Up  ? "room under the refresh rate, back to"
++	                                                                     : "the game did not speed up, back to";
++	std::printf("DLSS-G: display fit: %s %ux (game %.1f FPS, %.0f shown/s, display %.0f Hz)\n", what,
++	            s.fit.current + 1, s.game_fps, shown, s.refresh_hz);
++	std::fflush(stdout);
++	s.frames_generated = s.fit.current;
++	s.switches++;
++	s.fit_changes++;
++	ApplyOptions();
++}
+ } // namespace
+ 
+ void PresentStart(uint64_t frame, bool gpu_flip) {
+@@ -647,6 +773,8 @@ void PresentEnd(uint64_t frame) {
+ 		}
+ 		if (s.target_fps != 0) {
+ 			Adapt();
++		} else if (s.display_fit || s.display_cap) {
++			FitDisplay();
+ 		}
+ 		Summary(state_result, state);
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/frameGen.h b/src/graphics/host_gpu/renderer/frameGen.h
+index 643ec48..27bae97 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.h
++++ b/src/graphics/host_gpu/renderer/frameGen.h
+@@ -39,6 +39,13 @@
+ // of GPU flips whose depth, motion vectors and constants were set for that frame; loading screens,
+ // CPU flips and repeated presents pass through with DLSS-G off (resources retained), so Streamline
+ // never presents a frame without its constants ("missing common constants").
++// ASTROHYBRID_DLSSG_DISPLAY_FIT (default 1; 0 = fixed): with a fixed multiplier, no target and no game
++// frame rate limit (ASTROHYBRID_FPS_LIMIT, Ctrl+F2), one generated frame less while the screen is full
++// at the display's refresh rate and the game is held back by it, and back up when the game's rate
++// leaves room (frameGenPolicy.h, StepDisplayFit).
++// ASTROHYBRID_DLSSG_DISPLAY_CAP (default 1; 0 = off; a fixed multiplier and no ASTROHYBRID_DLSSG_FPS_CAP):
++// while frames are generated and the game has no frame rate limit, a Reflex frame limit (which DLSS-G
++// applies to the frames shown) just under the refresh rate (frameGenPolicy.h, DisplayCapUs).
+ // One "DLSS-G 10s:" console line every 10 s with the runtime's status and frames presented.
+ namespace Libs::Graphics::FrameGen {
+ 
+@@ -51,6 +58,8 @@ namespace Libs::Graphics::FrameGen {
+ [[nodiscard]] bool Loaded();
+ // After the device: Reflex, DLSS-G options and the runtime state.
+ void OnDeviceReady();
++// The window's handle (HWND), from the surface created through Streamline: its display's refresh rate.
++void SetWindow(void* hwnd);
+ [[nodiscard]] bool Active();
+ // Frames on screen per game frame, averaged over recent presents (1 when generation is off or
+ // paused, e.g. the window lost focus); for the performance overlay. Any thread.
+diff --git a/src/graphics/host_gpu/renderer/frameGenPolicy.h b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+index a10145f..058b590 100644
+--- a/src/graphics/host_gpu/renderer/frameGenPolicy.h
++++ b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+@@ -133,6 +133,116 @@ struct PresentGate {
+ 	return (packed & 1u) != 0;
+ }
+ 
++// ASTROHYBRID_DLSSG_DISPLAY_FIT (default 1; 0 = off): a fixed multiplier without a frame rate target
++// or limit (the launcher's "no lock") whose output does not fit in the display's refresh rate. The screen shows
++// at most one frame per refresh, so DLSS-G's presents queue up and hold the game back to refresh /
++// multiplier, unevenly: a few frames at the game's own pace, then one that waits a whole extra frame
++// (measured: 120 Hz, FG 3x, a scene the game renders at 52 FPS -> 40 FPS with 45-50 ms frames).
++// Every half second (game frames per second, frames shown per second, refresh rate):
++//  - the screen full (shown >= 95% of the refresh) for 1 s at more than 2x: one generated frame less,
++//    then a probe: if the game does not speed up by 5% in the next second it was not held back (its
++//    own rate just fills the screen), so the frame comes back and the fit waits 10 s, or until the
++//    game's rate moves by 15%, before trying again;
++//  - one more generated frame (up to the configured number) once the game's rate leaves room for it
++//    under 90% of the refresh rate for 2 s.
++struct DisplayFit {
++	uint32_t requested    = 1; // generated frames per game frame, as configured
++	uint32_t current      = 1;
++	uint32_t full_windows = 0;
++	uint32_t room_windows = 0;
++	bool     probing      = false;
++	uint32_t probe_windows = 0;
++	double   probe_fps     = 0.0; // the game's rate before the probe
++	uint32_t hold_windows  = 0;
++	double   hold_fps      = 0.0;
++};
++
++enum class DisplayFitChange { None, Down, Up, Back };
++
++[[nodiscard]] inline DisplayFitChange StepDisplayFit(DisplayFit& fit, double game_fps, double shown_fps,
++                                                     double refresh_hz) noexcept {
++	constexpr double   kFull        = 0.95;
++	constexpr double   kRoom        = 0.90;
++	constexpr double   kSpeedUp     = 1.05;
++	constexpr double   kMoved       = 0.15;
++	constexpr uint32_t kFullWindows = 2;
++	constexpr uint32_t kRoomWindows = 4;
++	constexpr uint32_t kProbe       = 2;
++	constexpr uint32_t kHold        = 20;
++	if (refresh_hz < 24.0 || game_fps < 1.0) {
++		fit.full_windows = fit.room_windows = 0;
++		return DisplayFitChange::None;
++	}
++	if (fit.probing) {
++		// The window right after the change still has frames from before it: judge the second one.
++		if (++fit.probe_windows < kProbe) {
++			return DisplayFitChange::None;
++		}
++		fit.probing = false;
++		if (game_fps >= fit.probe_fps * kSpeedUp) {
++			return DisplayFitChange::None;
++		}
++		fit.current++;
++		fit.hold_windows = kHold;
++		fit.hold_fps     = fit.probe_fps;
++		return DisplayFitChange::Back;
++	}
++	if (fit.hold_windows > 0) {
++		if (std::abs(game_fps - fit.hold_fps) > kMoved * fit.hold_fps) {
++			fit.hold_windows = 0;
++		} else {
++			fit.hold_windows--;
++		}
++	}
++	if (fit.current > 1 && fit.hold_windows == 0 && shown_fps >= kFull * refresh_hz) {
++		fit.room_windows = 0;
++		if (++fit.full_windows < kFullWindows) {
++			return DisplayFitChange::None;
++		}
++		fit.full_windows  = 0;
++		fit.current--;
++		fit.probing       = true;
++		fit.probe_windows = 0;
++		fit.probe_fps     = game_fps;
++		return DisplayFitChange::Down;
++	}
++	fit.full_windows = 0;
++	if (fit.current < fit.requested && game_fps * static_cast<double>(fit.current + 2) <= kRoom * refresh_hz) {
++		if (++fit.room_windows < kRoomWindows) {
++			return DisplayFitChange::None;
++		}
++		fit.room_windows = 0;
++		fit.current++;
++		return DisplayFitChange::Up;
++	}
++	fit.room_windows = 0;
++	return DisplayFitChange::None;
++}
++
++// A frame rate limit of the user's own (ASTROHYBRID_FPS_LIMIT, Ctrl+F2) sets the game's rate: the
++// configured multiplier, nothing fitted (DisplayFitChange::Up when a lowered multiplier comes back).
++[[nodiscard]] inline DisplayFitChange RestoreDisplayFit(DisplayFit& fit) noexcept {
++	const bool lowered = fit.current != fit.requested;
++	fit                = DisplayFit {fit.requested, fit.requested};
++	return lowered ? DisplayFitChange::Up : DisplayFitChange::None;
++}
++
++// ASTROHYBRID_DLSSG_DISPLAY_CAP (default 1; 0 = off; fixed multiplier, no ASTROHYBRID_DLSSG_FPS_CAP):
++// with no game frame rate limit (ASTROHYBRID_FPS_LIMIT, Ctrl+F2): ReflexOptions::frameLimitUs that keeps
++// DLSS-G's output just under the refresh rate, so a screen that
++// is full anyway paces the game evenly instead of holding a frame back now and then. With DLSS-G the
++// Reflex limit applies to the frames shown, generated ones included (measured: a 38.7 FPS limit at 3x
++// showed 38.7 frames per second for a game at 12.9). NVIDIA's Reflex limit for VRR displays:
++// refresh - refresh^2 / 3600 (116 FPS at 120 Hz, 138 at 144 Hz, 224 at 240 Hz). 0 (no limit) for an
++// unknown refresh rate.
++[[nodiscard]] inline uint32_t DisplayCapUs(double refresh_hz) noexcept {
++	if (refresh_hz < 24.0) {
++		return 0;
++	}
++	const double output = refresh_hz - refresh_hz * refresh_hz / 3600.0;
++	return static_cast<uint32_t>(std::llround(1'000'000.0 / output));
++}
++
+ // Converts an optional user FPS cap (ASTROHYBRID_DLSSG_FPS_CAP) into ReflexOptions::frameLimitUs.
+ // Returns 0 (disabled) for cap <= 0, clamped to [10, 1000] FPS otherwise.
+ [[nodiscard]] inline uint32_t ReflexFrameLimitUsFromFps(int fps_cap) noexcept {
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 4542a7b..95842fe 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -2033,6 +2033,7 @@ static bool CreateWindowSurface(SDL_Window* sdl_window, vk::Instance instance, V
+ 		return false;
+ 	}
+ 	const auto result = create(static_cast<VkInstance>(instance), &info, nullptr, out);
++	FrameGen::SetWindow(info.hwnd);
+ 	std::printf("DLSS-G: window surface created through Streamline -> %d\n", static_cast<int>(result));
+ 	return result == VK_SUCCESS;
+ }
+diff --git a/tests/FrameGenPolicyTests.cpp b/tests/FrameGenPolicyTests.cpp
+index 0b49e1f..8a004e1 100644
+--- a/tests/FrameGenPolicyTests.cpp
++++ b/tests/FrameGenPolicyTests.cpp
+@@ -109,6 +109,93 @@ void TestHistoryAndPacking() {
+ 	Require(PresentFrameOf(PackPresentFrame(0, false)) == 0, "no frame stays zero");
+ }
+ 
++// Half-second windows of the measured case: 120 Hz, FG 3x holds a 52 FPS game to 40.
++void TestDisplayFitLowersAHeldBackMultiplier() {
++	DisplayFit fit;
++	fit.requested = fit.current = 2;
++	Require(StepDisplayFit(fit, 40.0, 120.0, 120.0) == DisplayFitChange::None, "one full window is not enough");
++	Require(StepDisplayFit(fit, 40.0, 120.0, 120.0) == DisplayFitChange::Down && fit.current == 1,
++	        "a second full window lowers the multiplier");
++	Require(StepDisplayFit(fit, 46.0, 92.0, 120.0) == DisplayFitChange::None, "the window after the change is skipped");
++	Require(StepDisplayFit(fit, 52.0, 104.0, 120.0) == DisplayFitChange::None && fit.current == 1,
++	        "the game sped up: the lower multiplier stays");
++	for (int i = 0; i < 40; i++) {
++		Require(StepDisplayFit(fit, 52.0, 104.0, 120.0) == DisplayFitChange::None, "52 x 3 does not fit in 120 Hz");
++	}
++	// A heavier scene: 34 x 3 = 102 <= 108 for 2 s -> back to 3x, which no longer fills the screen.
++	for (int i = 0; i < 3; i++) {
++		Require(StepDisplayFit(fit, 34.0, 68.0, 120.0) == DisplayFitChange::None, "room needs 2 s");
++	}
++	Require(StepDisplayFit(fit, 34.0, 68.0, 120.0) == DisplayFitChange::Up && fit.current == 2, "room raises it");
++	Require(StepDisplayFit(fit, 34.0, 102.0, 120.0) == DisplayFitChange::None, "102 < 114 is not full");
++	Require(fit.current <= fit.requested, "never above the configured multiplier");
++}
++
++void TestDisplayFitProbeGivesTheFrameBack() {
++	// The game's own rate fills the screen (38 x 3 = 114): lowering does not speed it up.
++	DisplayFit fit;
++	fit.requested = fit.current = 2;
++	(void)StepDisplayFit(fit, 38.0, 114.0, 120.0);
++	Require(StepDisplayFit(fit, 38.0, 114.0, 120.0) == DisplayFitChange::Down, "full screen lowers it");
++	(void)StepDisplayFit(fit, 38.0, 76.0, 120.0);
++	Require(StepDisplayFit(fit, 38.5, 77.0, 120.0) == DisplayFitChange::Back && fit.current == 2,
++	        "no speed-up: the frame comes back");
++	for (int i = 0; i < 19; i++) {
++		Require(StepDisplayFit(fit, 38.0, 114.0, 120.0) == DisplayFitChange::None, "held for 10 s");
++	}
++	(void)StepDisplayFit(fit, 38.0, 114.0, 120.0);
++	Require(StepDisplayFit(fit, 38.0, 114.0, 120.0) == DisplayFitChange::Down, "after the hold it probes again");
++	// A hold ends early when the game's rate moves.
++	DisplayFit moved;
++	moved.requested = moved.current = 2;
++	(void)StepDisplayFit(moved, 38.0, 114.0, 120.0);
++	(void)StepDisplayFit(moved, 38.0, 114.0, 120.0);
++	(void)StepDisplayFit(moved, 38.0, 76.0, 120.0);
++	Require(StepDisplayFit(moved, 38.0, 76.0, 120.0) == DisplayFitChange::Back, "back");
++	(void)StepDisplayFit(moved, 45.0, 120.0, 120.0);
++	Require(StepDisplayFit(moved, 45.0, 120.0, 120.0) == DisplayFitChange::Down, "a faster game ends the hold");
++}
++
++void TestDisplayFitLeavesFittingOutputAlone() {
++	// 240 Hz, FG 3x, 52 FPS: 156 shown fits; 2x never goes lower; unknown refresh does nothing.
++	DisplayFit fit;
++	fit.requested = fit.current = 2;
++	for (int i = 0; i < 20; i++) {
++		Require(StepDisplayFit(fit, 52.0, 156.0, 240.0) == DisplayFitChange::None && fit.current == 2, "fits at 240 Hz");
++	}
++	DisplayFit two;
++	two.requested = two.current = 1;
++	for (int i = 0; i < 20; i++) {
++		Require(StepDisplayFit(two, 70.0, 120.0, 120.0) == DisplayFitChange::None && two.current == 1, "2x is the floor");
++	}
++	DisplayFit unknown;
++	unknown.requested = unknown.current = 2;
++	for (int i = 0; i < 20; i++) {
++		Require(StepDisplayFit(unknown, 40.0, 120.0, 0.0) == DisplayFitChange::None, "unknown refresh");
++	}
++}
++
++void TestDisplayFitRestoredUnderAGameLimit() {
++	// FG 3x lowered to 2x, then the user sets a game frame rate limit: back to 3x, fitting state cleared.
++	DisplayFit fit;
++	fit.requested = 2;
++	fit.current   = 1;
++	fit.probing   = true;
++	fit.hold_windows = 5;
++	Require(RestoreDisplayFit(fit) == DisplayFitChange::Up && fit.current == 2, "limit restores the multiplier");
++	Require(!fit.probing && fit.hold_windows == 0 && fit.requested == 2, "limit clears the fit");
++	Require(RestoreDisplayFit(fit) == DisplayFitChange::None && fit.current == 2, "already at the multiplier");
++}
++
++void TestDisplayCap() {
++	Require(DisplayCapUs(0.0) == 0, "unknown refresh: no limit");
++	Require(DisplayCapUs(120.0) == 8621, "120 Hz: 116 FPS on screen");
++	Require(DisplayCapUs(144.0) == 7234, "144 Hz: 138.24 FPS on screen");
++	Require(DisplayCapUs(240.0) == 4464, "240 Hz: 224 FPS on screen");
++	// The capped output still counts as a full screen for the fit (116 >= 95% of 120).
++	Require(1e6 / DisplayCapUs(120.0) >= 0.95 * 120.0, "capped output is full");
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -118,6 +205,11 @@ int main() {
+ 	TestTaggedFramesMatchThePresentedFrame();
+ 	TestPresentGate();
+ 	TestHistoryAndPacking();
++	TestDisplayFitLowersAHeldBackMultiplier();
++	TestDisplayFitProbeGivesTheFrameBack();
++	TestDisplayFitLeavesFittingOutputAlone();
++	TestDisplayFitRestoredUnderAGameLimit();
++	TestDisplayCap();
+ 	std::printf("FrameGenPolicyTests: all passed\n");
+ 	return 0;
+ }
