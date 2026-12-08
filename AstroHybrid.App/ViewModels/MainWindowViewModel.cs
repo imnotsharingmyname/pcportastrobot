@@ -81,7 +81,7 @@ namespace AstroHybrid.App.ViewModels
             _updateService.StatusChanged += msg => StatusMessage = msg;
 
             NavigateCommand = new RelayCommand<LauncherPage>(page => CurrentPage = page);
-            LaunchGameCommand = new RelayCommand(async () => await LaunchGameAsync(), () => !IsLaunching);
+            LaunchGameCommand = new RelayCommand(async () => await LaunchGameAsync(), () => !IsLaunching && !IsBuildChangeActive);
             ApplyBestSettingsCommand = new RelayCommand(ApplyBestSettings);
             OpenSupportCommand = new RelayCommand(() => OpenLink(SupportUrl));
             OpenContributeCommand = new RelayCommand(() => OpenLink(ContributeUrl));
@@ -380,14 +380,16 @@ namespace AstroHybrid.App.ViewModels
 
         private async Task LaunchGameAsync()
         {
+            if (IsLaunching || IsBuildChangeActive)
+            {
+                StatusMessage = "Finish changing builds and restart the launcher before playing";
+                return;
+            }
             if (InstallationState?.IsInstalled != true)
             {
                 MessageBox.Show("Please complete the setup first.", "AstroHybrid", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-
-            if (!await EnsureGameLinkAsync())
-                return;
 
             IsLaunching = true;
             StatusMessage = "Launching Astro Bot...";
@@ -397,6 +399,8 @@ namespace AstroHybrid.App.ViewModels
 
             try
             {
+                if (!await EnsureGameLinkAsync())
+                    return;
                 // Determine which launcher to use based on settings
                 int exitCode;
                 if (Settings.FrameGenMode != 0)
@@ -788,6 +792,12 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // Update service event handlers
+        internal static bool BuildChangeBlocksLaunch(UpdateState state) =>
+            state.IsDownloading || state.IsInstalling || state.IsReadyToRestart;
+
+        private bool IsBuildChangeActive => _releaseOperation || BuildChangeBlocksLaunch(UpdateState) ||
+            _updateService?.HasPendingUpdate == true;
+
         private void OnUpdateStateChanged(UpdateState state)
         {
             UpdateState = state;
@@ -818,6 +828,7 @@ namespace AstroHybrid.App.ViewModels
             OnPropertyChanged(nameof(IsUpdateReady));
             (DownloadUpdateCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (RestartToUpdateCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (LaunchGameCommand as RelayCommand)?.RaiseCanExecuteChanged();
         }
 
         private async Task CheckForUpdatesAsync(bool forceCheck = false)
@@ -841,24 +852,28 @@ namespace AstroHybrid.App.ViewModels
             if (updateInfo == null) return;
             ShowUpdateNotification = true;
 
-            // Download the update
-            var downloadSuccess = await _updateService.DownloadUpdateAsync(updateInfo);
-            if (!downloadSuccess)
+            _releaseOperation = true;
+            try
             {
-                return;
-            }
+                // Download the update
+                var downloadSuccess = await _updateService.DownloadUpdateAsync(updateInfo);
+                if (!downloadSuccess)
+                {
+                    return;
+                }
 
-            // Install the update
-            var installSuccess = await _updateService.InstallUpdateAsync(updateInfo);
-            if (installSuccess)
-            {
-                // The banner now shows "Restart launcher" (RestartToUpdateAsync finishes the update).
-                // Clear ignored version since we updated
-                var settings = _settingsManager.Load();
-                settings.IgnoredUpdateVersion = null;
-                _settingsManager.Save(settings);
-
+                // Install the update
+                var installSuccess = await _updateService.InstallUpdateAsync(updateInfo);
+                if (installSuccess)
+                {
+                    // The banner now shows "Restart launcher" (RestartToUpdateAsync finishes the update).
+                    // Clear ignored version since we updated
+                    var settings = _settingsManager.Load();
+                    settings.IgnoredUpdateVersion = null;
+                    _settingsManager.Save(settings);
+                }
             }
+            finally { _releaseOperation = false; }
         }
 
         public ObservableCollection<UpdateInfo> ReleaseHistory { get; } = new();

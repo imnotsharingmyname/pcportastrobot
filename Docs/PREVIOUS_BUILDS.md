@@ -13,6 +13,9 @@ the existing updater and requires a launcher restart. Build changes are blocked
 while another installation is active. RecompLauncher-managed installations
 continue to use RecompLauncher for build replacement.
 
+On Windows, starting the game is also blocked while a package downloads or
+stages, and until a prepared build is applied by restarting the launcher.
+
 This changes the launcher/runtime, not the player's original dump. Existing game
 and save files are retained. Downloads are checked against published size and a
 SHA-256 digest when GitHub supplies one. The history query paginates the GitHub

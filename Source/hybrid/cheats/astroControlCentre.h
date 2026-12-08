@@ -22,6 +22,7 @@ struct Model {
     bool audio_master=false,audio_game=false;
     bool microphone=false,microphone_input=false;
     bool physics_available=false;
+    bool speaker_available=false,rumble_available=false,triggers_available=false;
     int Position() const { for (int i=0;i<kPages;++i) if (order[i]==page) return i; return 0; }
     bool Visible(Page p) const {
 #if !defined(_WIN32)
@@ -43,7 +44,7 @@ struct Model {
             page = row == 1 ? Page::Performance : Page::Controller;
             panel = true; row = 0; return Action::None;
         case Page::Cheats: return Action::Cheats;
-        case Page::Controller: return row == 0 ? Action::Speaker : row == 1 ? Action::Vibration : row == 2 ? Action::Triggers : Action::MouseSensitivity;
+        case Page::Controller: return row == 0 ? (speaker_available?Action::Speaker:Action::None) : row == 1 ? (rumble_available?Action::Vibration:Action::None) : row == 2 ? (triggers_available?Action::Triggers:Action::None) : Action::MouseSensitivity;
         case Page::Performance: return row == 0 ? Action::Fps : row == 1 ? Action::Details : row == 2 ? Action::FrameLimit : physics_available ? Action::PhysicsStep : Action::None;
         case Page::Display: return Action::Fullscreen;
         case Page::Sound:
@@ -112,6 +113,18 @@ struct Model {
 };
 
 struct Layout { float scale, width, left, dock_y, card_y, card_height; };
+// Keep the focused activity visible when accessibility scaling makes the strip wider than the screen.
+// The strip deliberately continues beyond the safe area, like a horizontal console carousel.
+inline float ActivityScrollTarget(float viewport, float scale, const std::array<float,4>& focus, int selected) {
+    if (selected < 0 || selected >= 4 || viewport <= 0.0f || scale <= 0.0f) return 0.0f;
+    float cursor=0.0f,left=0.0f,right=0.0f;
+    for(int i=0;i<4;++i) {
+        const float width=(240.0f+54.0f*std::clamp(focus[i],0.0f,1.0f))*scale;
+        if(i==selected){left=cursor;right=cursor+width;}
+        cursor+=width+(i<3?10.0f*scale:0.0f);
+    }
+    return std::clamp(right-viewport,0.0f,std::max(0.0f,std::min(left,cursor-viewport)));
+}
 inline Layout ComputeLayout(float width, float height) {
     const float scale = std::clamp(std::min(width / 1280.0f, height / 720.0f), 0.5f, 3.0f);
     const float content = std::min(width - 106.6667f * scale, 1200.0f * scale);
@@ -126,4 +139,5 @@ Action Draw(bool closing = false);
 // Supplied by the existing overlay texture owner; never owns or destroys a GPU resource.
 void SetArtwork(const ImTextureRef& texture);
 void SetFont(ImFont* font);
+void DeactivateAudio();
 } // namespace astro::cheats::centre

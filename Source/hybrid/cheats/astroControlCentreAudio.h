@@ -235,6 +235,7 @@ class SystemAudio {
         std::lock_guard lock(mutex);snapshot=next;
     }
 #endif
+    const std::atomic<bool>* forced_closed=nullptr;
     std::jthread thread; // Last data member: worker joins before the state it uses is destroyed.
     void Run(std::stop_token stop) {
 #if defined(_WIN32)
@@ -251,6 +252,7 @@ class SystemAudio {
             else wake.wait(lock,[&]{return stop.stop_requested()||revision.load()!=seen;});
             seen=revision.load();lock.unlock();
             if(stop.stop_requested())break;
+            if(forced_closed && forced_closed->load(std::memory_order_acquire))active.store(0,std::memory_order_release);
             const int mode=active.load(std::memory_order_acquire);
 #if defined(_WIN32)
             if(mode!=2 && microphone.client){microphone.Close();std::lock_guard guard(mutex);snapshot.mic_monitoring=false;snapshot.mic_peak=0;}
@@ -273,7 +275,7 @@ class SystemAudio {
 #endif
     }
 public:
-    SystemAudio():thread([this](std::stop_token stop){Run(stop);}){}
+    explicit SystemAudio(const std::atomic<bool>* closed=nullptr):forced_closed(closed),thread([this](std::stop_token stop){Run(stop);}){}
     ~SystemAudio(){thread.request_stop();revision.fetch_add(1);wake.notify_one();}
     void Active(int value){if(active.exchange(value)!=value){revision.fetch_add(1);wake.notify_one();}}
     AudioSnapshot Read(){std::lock_guard lock(mutex);return snapshot;}

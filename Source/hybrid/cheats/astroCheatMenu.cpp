@@ -374,6 +374,7 @@ const char* NavigationPrompt() {
 void ForceClose(const char* reason) {
     std::lock_guard lock(g_mutex);
     if (!g_life.ForceClose()) return;
+    centre::DeactivateAudio();
     g_held.Clear();
     g_events.clear();
     PublishState();

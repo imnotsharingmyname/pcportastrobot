@@ -20,6 +20,8 @@ int main() {
     Require(m.Navigate(menu::Command::Confirm)==centre::Action::Quit,"explicit quit confirmation failed");
     Require(m.Navigate(menu::Command::Close)==centre::Action::None && !m.panel,"back did not return to dock");
     m.Open(); m.Navigate(menu::Command::Right); m.Navigate(menu::Command::Confirm);
+    Require(m.Navigate(menu::Command::Confirm)==centre::Action::None,"unsupported controller speaker was actionable");
+    m.speaker_available=m.rumble_available=m.triggers_available=true;
     Require(m.Navigate(menu::Command::Right)==centre::Action::Speaker,"speaker not routed");
     m.Navigate(menu::Command::Down);
     Require(m.Navigate(menu::Command::Confirm)==centre::Action::Vibration,"vibration not routed");
@@ -65,7 +67,17 @@ int main() {
         Require(l.left>=0 && l.left+l.width<=size[0],"horizontal layout outside display");
         Require(l.card_y>=0 && l.card_y+l.card_height+96*l.scale<=size[1],"vertical layout outside display");
         Require(l.width/6>75*l.scale,"dock labels overlap");
+        for(const int percent:{85,100,125})for(int selected=0;selected<4;++selected) {
+            std::array<float,4> focus{};focus[selected]=1.0f;
+            const float scale=l.scale*percent/100.0f;
+            const float offset=centre::ActivityScrollTarget(l.width,scale,focus,selected);
+            float left=0.0f;
+            for(int i=0;i<selected;++i)left+=(240.0f+54.0f*focus[i]+10.0f)*scale;
+            const float right=left+(240.0f+54.0f*focus[selected])*scale;
+            Require(left-offset>=-.01f && right-offset<=l.width+.01f,"scaled activity focus outside safe area");
+        }
     }
+    Require(centre::ActivityScrollTarget(0,1,{1,0,0,0},0)==0,"empty activity viewport invalid");
     menu::Lifecycle life;
     life.Open(); life.RequestClose();
     Require(!life.Step(true,0.0),"held confirmation leaked into game");

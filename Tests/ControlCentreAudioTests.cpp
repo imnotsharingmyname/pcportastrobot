@@ -25,7 +25,8 @@ int main() {
     SDL_PutAudioStreamData(stream,silence.data(),sizeof(silence));SDL_ResumeAudioStreamDevice(stream);
     int result=0;
     {
-        SystemAudio audio;audio.Active(true);
+        std::atomic<bool> forced_closed {false};
+        SystemAudio audio(&forced_closed);audio.Active(true);
         if(!Wait(audio,[](auto state){return state.ready && state.master_available && state.game_available;})) {
             std::puts("SKIP: Core Audio endpoint or own-process session unavailable");result=77;
         } else {
@@ -50,7 +51,7 @@ int main() {
                     if(!Wait(audio,[&](auto state){return state.input_index==input.input_index;})){std::puts("FAIL: microphone selection restore timed out");result=1;}
                 }
             } else std::puts("Microphone endpoint unavailable: controls will be disabled");
-            audio.Active(0);
+            forced_closed.store(true);
             if(!Wait(audio,[](auto state){return !state.mic_monitoring;})){std::puts("FAIL: microphone monitoring did not stop");result=1;}
             std::puts("Local microphone monitoring stopped when its panel closed; input volume and mute were not changed");
         }

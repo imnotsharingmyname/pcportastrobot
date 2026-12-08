@@ -24,7 +24,9 @@ Model model;
 float animation = 0.0f;
 ImTextureRef artwork;
 ImFont* centre_font = nullptr;
-float card_focus[4] = {1,0,0,0};
+std::array<float,4> card_focus {1,0,0,0};
+std::array<float,kPages> dock_focus {};
+float activity_scroll=0.0f;
 const auto session_start = std::chrono::steady_clock::now();
 constexpr const char* titles[] = {"Home", "Accessories", "Performance", "Cheats", "Display", "Preferences", "Power", "Sound", "Microphone"};
 constexpr ImU32 white = IM_COL32(240, 245, 255, 255);
@@ -67,6 +69,7 @@ public:
     void Play(bool confirm) {select.store(confirm,std::memory_order_relaxed);sequence.fetch_add(1,std::memory_order_release);sequence.notify_one();}
 };
 std::unique_ptr<NavigationAudio> audio;
+std::atomic<bool> audio_forced_closed {false};
 std::unique_ptr<SystemAudio> system_audio;
 bool preferences_loaded=false;
 
@@ -120,11 +123,16 @@ const char* ControllerStatus() {
     const int id = Libs::Controller::GetActiveControllerId();
     if (id == previous && now < next) return text;
     previous = id; next = now+1.0;
+    model.speaker_available=false;model.rumble_available=false;model.triggers_available=false;
     if (id <= 0 || id == Libs::Controller::HOST_INPUT_CONTROLLER_ID) {
         std::snprintf(text,sizeof(text),"Keyboard / mouse"); return text;
     }
     SDL_Gamepad* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
     if (pad == nullptr) { std::snprintf(text,sizeof(text),"Keyboard / mouse"); return text; }
+    const bool dualsense=SDL_GetGamepadType(pad)==SDL_GAMEPAD_TYPE_PS5;
+    model.speaker_available=dualsense;
+    model.triggers_available=dualsense;
+    model.rumble_available=dualsense || SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad),SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN,false);
     int percent = -1;
     const auto power = SDL_GetGamepadPowerInfo(pad,&percent);
     const auto connected = SDL_GetGamepadConnectionState(pad);
@@ -192,7 +200,8 @@ void Icon(ImDrawList* draw, ImVec2 at, int icon, float s, ImU32 color) {
 
 
 void Open() {
-    LoadPreferences();model.Open();animation=0.0f;
+    audio_forced_closed.store(false,std::memory_order_release);
+    LoadPreferences();model.Open();animation=0.0f;activity_scroll=0.0f;
     // Developer-only captures enter real panels without injecting desktop/controller input.
     const char* diagnostic=std::getenv("ASTROHYBRID_CONTROL_CENTRE_START_OPEN");
     const char* page=std::getenv("ASTROHYBRID_CONTROL_CENTRE_START_PAGE");
@@ -205,6 +214,7 @@ void Open() {
 }
 void SetArtwork(const ImTextureRef& texture) { artwork=texture; }
 void SetFont(ImFont* font) { centre_font=font;if(!font){audio.reset();system_audio.reset();} }
+void DeactivateAudio() { audio_forced_closed.store(true,std::memory_order_release); }
 Action Navigate(menu::Command command) {
     const bool preferences_changed=model.customizing || (model.panel && model.page==Page::Preferences);
     auto action=model.Navigate(command);
@@ -235,7 +245,7 @@ Action Draw(bool closing) {
     auto* draw=ImGui::GetWindowDrawList(); const int first_vertex=draw->VtxBuffer.Size;
     Action action=Action::None;
     const bool audio_panel=model.panel && !closing && (model.page==Page::Sound || model.page==Page::Microphone);
-    if(audio_panel && SDL_WasInit(SDL_INIT_VIDEO) && !system_audio)system_audio=std::make_unique<SystemAudio>();
+    if(audio_panel && SDL_WasInit(SDL_INIT_VIDEO) && !system_audio)system_audio=std::make_unique<SystemAudio>(&audio_forced_closed);
     if(system_audio)system_audio->Active(audio_panel?(model.page==Page::Microphone?2:1):0);
     static std::time_t previous_clock=0;
     static char time[48]{},date[64]{};
@@ -258,10 +268,14 @@ Action Draw(bool closing) {
         constexpr const char* names[]={"Resume game","Performance","Gameplay cheats","Controller"};
         constexpr const char* notes[]={"Continue your adventure","Frame times and hardware","Available gameplay options","Connection and controls"};
         const float bottom=io.DisplaySize.y-123*s+slide;
-        float x=l.left;
+        const float blend=model.reduced_motion?1.0f:1.0f-std::exp(-15.0f*std::min(io.DeltaTime,.05f));
+        for(int i=0;i<4;++i)card_focus[i]+=(static_cast<float>(model.page==Page::Resume && model.row==i)-card_focus[i])*blend;
+        const float target=ActivityScrollTarget(l.width,s,card_focus,model.row);
+        activity_scroll+=(target-activity_scroll)*blend;
+        ImGui::PushClipRect({l.left-4*s,0},{l.left+l.width+4*s,io.DisplaySize.y},true);
+        float x=l.left-activity_scroll;
         for(int i=0;i<4;++i) {
             const bool selected=(model.page==Page::Resume && model.row==i);
-            card_focus[i]+=(static_cast<float>(selected)-card_focus[i])*(model.reduced_motion?1.0f:std::min(1.0f,io.DeltaTime*15.0f));
             const float focus=card_focus[i],w=(240+54*focus)*s,h=(266+90*focus)*s;
             const ImVec2 a{x,bottom-h},b{x+w,bottom};
             draw->AddRectFilled({a.x-2*s,a.y+6*s},{b.x+2*s,b.y+6*s},IM_COL32(0,0,0,65),13*s);
@@ -297,6 +311,7 @@ Action Draw(bool closing) {
             }
             ImGui::PopID(); x+=w+10*s;
         }
+        ImGui::PopClipRect();
         ImGui::PushFont(centre_font,13*s);
         char hint[128]{};
         std::snprintf(hint,sizeof(hint),"%s    %s    Options / Tab: customize",model.panel?"Down  Control centre":"Up  Activities",menu::NavigationPrompt());
@@ -319,7 +334,8 @@ Action Draw(bool closing) {
         if(model.page==Page::Controller) {
             ImGui::PushFont(centre_font,12*s);draw->AddText({x+22*s,y+51*s},muted,ControllerStatus());ImGui::PopFont();
             labels[0]="Speaker volume";labels[1]="Vibration";labels[2]="Adaptive triggers";labels[3]="Mouse sensitivity";rows=4;
-            for(int i=0;i<3;++i) {std::snprintf(numbers[i],sizeof(numbers[i]),"%.0f%%",Libs::Controller::GetSettingScale(static_cast<Libs::Controller::Setting>(i))*100);values[i]=numbers[i];}
+            const bool supported[]={model.speaker_available,model.rumble_available,model.triggers_available};
+            for(int i=0;i<3;++i) {std::snprintf(numbers[i],sizeof(numbers[i]),"%.0f%%",Libs::Controller::GetSettingScale(static_cast<Libs::Controller::Setting>(i))*100);values[i]=supported[i]?numbers[i]:"Unavailable";}
             std::snprintf(numbers[3],sizeof(numbers[3]),"%.1fx",Libs::Graphics::HostInputMouseSensitivity());values[3]=numbers[3];
         } else if(model.page==Page::Performance) {
             labels[0]="FPS counter";labels[1]="Detailed monitoring";labels[2]="Frame limit";labels[3]="Physics step";rows=4;
@@ -359,7 +375,7 @@ Action Draw(bool closing) {
         for(int i=0;i<rows;++i) {
             const float top=y+82*s+i*61*s;
             ImGui::SetCursorScreenPos({x+5*s,top});ImGui::PushID(i);
-            const bool available=model.page==Page::Sound?(i%2==0?sound.master_available:sound.game_available):model.page==Page::Microphone?(i==0?sound.input_count>0:sound.mic_available):model.page==Page::Performance && i==3?model.physics_available:true;
+            const bool available=model.page==Page::Sound?(i%2==0?sound.master_available:sound.game_available):model.page==Page::Microphone?(i==0?sound.input_count>0:sound.mic_available):model.page==Page::Controller?(i==0?model.speaker_available:i==1?model.rumble_available:i==2?model.triggers_available:true):model.page==Page::Performance && i==3?model.physics_available:true;
             ImGui::BeginDisabled(!available);
             const bool click=ImGui::InvisibleButton("row",{w-10*s,56*s});
             const bool dragging=ImGui::IsItemActive() && io.MouseDown[0];
@@ -371,7 +387,13 @@ Action Draw(bool closing) {
             ImGui::PushFont(centre_font,21*s);
             draw->AddText({x+24*s,top+16*s},available?white:muted,labels[i]);
             ImGui::PopFont();
-            if(values[i]) {ImGui::PushFont(centre_font,17*s);draw->AddText({x+w-24*s-ImGui::CalcTextSize(values[i]).x,top+18*s},muted,values[i]);ImGui::PopFont();}
+            const bool toggle=available && values[i] && (std::strcmp(values[i],"On")==0 || std::strcmp(values[i],"Off")==0);
+            if(toggle) {
+                const bool on=std::strcmp(values[i],"On")==0;
+                const float right=x+w-24*s,cy=top+29*s;
+                draw->AddRectFilled({right-42*s,cy-11*s},{right,cy+11*s},on?IM_COL32(224,229,238,255):IM_COL32(74,79,89,255),11*s);
+                draw->AddCircleFilled({right-(on?11:31)*s,cy},8*s,on?IM_COL32(34,39,48,255):IM_COL32(174,181,194,255));
+            } else if(values[i]) {ImGui::PushFont(centre_font,17*s);draw->AddText({x+w-24*s-ImGui::CalcTextSize(values[i]).x,top+18*s},muted,values[i]);ImGui::PopFont();}
             const bool slider=available && ((model.page==Page::Sound && i<2) || (model.page==Page::Microphone && i==1));
             if(slider) {
                 const float left=x+255*s,right=x+w-85*s,value=model.page==Page::Microphone?sound.mic_volume:i==0?sound.master:sound.game;
@@ -400,8 +422,10 @@ Action Draw(bool closing) {
         const float x=dock_left+dock_position++*slot;const bool selected=model.page==page;
         ImGui::SetCursorScreenPos({x,dock_y});ImGui::PushID(100+i);
         const bool click=ImGui::InvisibleButton("dock",{slot,60*s});
-        if(selected&&!model.panel)draw->AddCircleFilled({x+slot*.5f,dock_y+23*s},24*s,IM_COL32(255,255,255,22));
-        Icon(draw,{x+slot*.5f,dock_y+23*s},i,s,selected?white:IM_COL32(160,164,174,190));
+        dock_focus[i]+=(static_cast<float>(selected)-dock_focus[i])*(model.reduced_motion?1.0f:1.0f-std::exp(-18.0f*std::min(io.DeltaTime,.05f)));
+        const float focus=dock_focus[i];
+        if(!model.panel && focus>.001f)draw->AddCircleFilled({x+slot*.5f,dock_y+23*s},(22+2*focus)*s,IM_COL32(255,255,255,static_cast<int>(22*focus)));
+        Icon(draw,{x+slot*.5f,dock_y+23*s},i,s,IM_COL32(static_cast<int>(160+80*focus),static_cast<int>(164+81*focus),static_cast<int>(174+81*focus),static_cast<int>(190+65*focus)));
         if(model.customizing && (model.hidden&(1u<<i)))draw->AddLine({x+18*s,dock_y+10*s},{x+54*s,dock_y+36*s},muted,2*s);
         if(selected) {ImGui::PushFont(centre_font,11*s);draw->AddText({x+(slot-ImGui::CalcTextSize(titles[i]).x)*.5f,dock_y+45*s},white,titles[i]);ImGui::PopFont();}
         if(click){model.page=page;model.panel=false;model.row=0;action=model.Navigate(menu::Command::Confirm);}

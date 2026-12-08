@@ -1,9 +1,10 @@
 // A parameter tree laid out like the game's: group nodes with a child list, 0x40-byte float nodes
-// whose limits live where a group keeps its list, and 0x28-byte bool nodes. `Mem` only has to
+// whose limits live where a group keeps its list, 0x28-byte bool nodes and enum nodes. `Mem` only has to
 // give a writable pointer for an address.
 #pragma once
 
 #include "hybrid/cheats/astro_cheats.h"
+#include "hybrid/cheats/astro_hooks.h"
 #include "hybrid/cheats/astro_param_tree.h"
 
 #include <cstdint>
@@ -63,15 +64,29 @@ void MakeBool(Mem& mem, const NodeSpec& node, bool value) {
     Put<uint8_t>(mem, node.address + kParamBoolValue, value ? 1 : 0);
 }
 
+// The value at +0x28 and the default at +0x2c; the enumerator list follows.
+template <typename Mem>
+void MakeEnum(Mem& mem, const NodeSpec& node, int32_t value) {
+    PutHeader(mem, node);
+    Put<int32_t>(mem, node.address + kParamValue, value);
+    Put<int32_t>(mem, node.address + 0x2c, value);
+}
+
 struct TreeAddresses {
     uintptr_t hero = 0, move = 0, speed = 0, speed_base = 0, speed_max = 0;
     uintptr_t jump = 0, jump_min = 0, jump_max = 0, jump_max_speed_y = 0;
     uintptr_t hover = 0, continuous = 0, duration = 0;
     uintptr_t debug = 0, invincible = 0;
+    uintptr_t second_jump = 0, second_jump_type = 0, second_jump_once = 0;
+    uintptr_t double_jump = 0, double_jump_velocity = 0;
 };
 
-// Hero{Move{Speed{BaseSpeed, MaxSpeed}}, Jump{HeightMin, HeightMax, MaxSpeedY}, Debug{Invincible}}
-// and Hover{Continuous, MaxDuration}. The Continuous bool node ends exactly at `end`.
+// The game's tuned VelocityY; the constructor default is 3.0.
+inline constexpr float kDoubleJumpVelocity = 3.6f;
+
+// Hero{Move{Speed{BaseSpeed, MaxSpeed}}, Jump{HeightMin, HeightMax, MaxSpeedY}, Debug{Invincible}},
+// Hover{Continuous, MaxDuration}, SecondJump{Type, OnlyOnce} and DoubleJump{VelocityY}.
+// The Continuous bool node ends exactly at `end`.
 template <typename Mem>
 TreeAddresses BuildGameTree(Mem& mem, uintptr_t base, uintptr_t end) {
     TreeAddresses t;
@@ -107,6 +122,18 @@ TreeAddresses BuildGameTree(Mem& mem, uintptr_t base, uintptr_t end) {
     MakeGroup(mem, {t.hover, kHoverHash, ParamKind::Group}, t.continuous, t.duration);
     MakeBool(mem, {t.continuous, kContinuousHash, ParamKind::Bool, t.hover, t.duration}, false);
     MakeFloat(mem, {t.duration, kMaxDurationHash, ParamKind::Float, t.hover, 0}, 1.5f);
+
+    t.second_jump = base + 0x800;
+    t.second_jump_type = base + 0x880;
+    t.second_jump_once = base + 0x900;
+    MakeGroup(mem, {t.second_jump, kSecondJumpHash, ParamKind::Group}, t.second_jump_type, t.second_jump_once);
+    MakeEnum(mem, {t.second_jump_type, kTypeHash, ParamKind::Enum, t.second_jump, t.second_jump_once}, 1);
+    MakeBool(mem, {t.second_jump_once, kOnlyOnceHash, ParamKind::Bool, t.second_jump, 0}, true);
+
+    t.double_jump = base + 0x980;
+    t.double_jump_velocity = base + 0xa00;
+    MakeGroup(mem, {t.double_jump, kDoubleJumpHash, ParamKind::Group}, t.double_jump_velocity, t.double_jump_velocity);
+    MakeFloat(mem, {t.double_jump_velocity, kVelocityYHash, ParamKind::Float, t.double_jump, 0}, kDoubleJumpVelocity);
     return t;
 }
 
