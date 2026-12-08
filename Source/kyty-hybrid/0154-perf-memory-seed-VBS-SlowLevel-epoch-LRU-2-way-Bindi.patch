@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(memory): seed VBS SlowLevel, epoch-LRU 2-way
+ BindingMemo, skip redundant buffer LRU touches
+
+---
+ src/graphics/host_gpu/faultCost.cpp           | 18 +++++++++++-
+ .../renderer/cache/bindingMemoPolicy.h        | 23 +++++++++++++++
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 23 ++++++++-------
+ .../host_gpu/renderer/cache/bufferCache.h     | 10 ++++---
+ tests/BindingMemoPolicyTests.cpp              | 28 +++++++++++++++++++
+ 5 files changed, 87 insertions(+), 15 deletions(-)
+
+diff --git a/src/graphics/host_gpu/faultCost.cpp b/src/graphics/host_gpu/faultCost.cpp
+index 0d95ca1..135e513 100644
+--- a/src/graphics/host_gpu/faultCost.cpp
++++ b/src/graphics/host_gpu/faultCost.cpp
+@@ -152,6 +152,9 @@ std::atomic<double> g_live_tighten_fixed_us {-1.0};
+ // SlowLevel(): the tracker runs on the command processor thread (and once at startup, before it).
+ SlowLevelTracker g_slow_tracker;
+ std::atomic<int> g_slow_level {0};
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++bool g_vbs_or_hvci_running = false;
++#endif
+ 
+ Benchmark g_benchmark;
+ Benchmark g_benchmark_uffd; // Linux with KYTY_UFFD_WP: the write-protection actually in use
+@@ -537,6 +540,8 @@ void LogPlatform() {
+ 			ci_options     = info.options;
+ 		}
+ 	}
++	// Active HVCI (0x400) or VBS secure kernel (0x2000) routes VirtualProtect through the hypervisor.
++	g_vbs_or_hvci_running = ci_valid && (ci_options & (0x400u | 0x2000u)) != 0;
+ 	const auto vbs_config =
+ 	    ReadRegistryDword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", L"EnableVirtualizationBasedSecurity", 0xffffffffu);
+ 	const auto hvci_config = ReadRegistryDword(
+@@ -976,7 +981,18 @@ void RunStartupBenchmark() {
+ 		            b.unprotect_call_us, b.unprotect_page_us, b.clock_ns, frame_ms, spent);
+ 		g_slow_tracker.Seed(b.protect_call_us, b.fault_us);
+ 		const char* why = "startup benchmark";
+-#if defined(__linux__)
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++		// KYTY_VBS_SLOW_SEED (startup, default on; =0 disables): Windows VBS/HVCI convoys
++		// contended VirtualProtect calls through the hypervisor even when the uncontended startup
++		// benchmark looks fast, stalling write-fault tracking at 256 KiB for minutes. Seed level 1
++		// (512 KiB fault-ahead) from startup; KYTY_FAULT_AHEAD_ADAPT still overrides live.
++		const auto* vbs_seed_env = std::getenv("KYTY_VBS_SLOW_SEED");
++		const bool  vbs_seed_on  = vbs_seed_env == nullptr || !(vbs_seed_env[0] == '0' && vbs_seed_env[1] == '\0');
++		if (g_vbs_or_hvci_running && vbs_seed_on && g_slow_tracker.Level() < 1) {
++			g_slow_tracker.Raise(1);
++			why = "Windows VBS/HVCI";
++		}
++#elif defined(__linux__)
+ 		if (!Common::UffdWriteWatch::Enabled()) {
+ 			// mprotect convoys on the mmap lock (SlowLevel in faultCost.h).
+ 			g_slow_tracker.Raise(2);
+diff --git a/src/graphics/host_gpu/renderer/cache/bindingMemoPolicy.h b/src/graphics/host_gpu/renderer/cache/bindingMemoPolicy.h
+index 0b54c69..337df9a 100644
+--- a/src/graphics/host_gpu/renderer/cache/bindingMemoPolicy.h
++++ b/src/graphics/host_gpu/renderer/cache/bindingMemoPolicy.h
+@@ -28,6 +28,29 @@ template <typename Entry, typename Kind>
+ 	return preferred;
+ }
+ 
++// Same 2-way lookup, but when both slots in the pair are occupied by other keys,
++// evict the entry from the older SyncEpoch rather than always thrashing `preferred`.
++template <typename Entry, typename Kind>
++[[nodiscard]] constexpr std::size_t SelectSlotByEpoch(const Entry* entries, std::size_t preferred,
++                                                      uint64_t vaddr, uint64_t size, Kind empty) noexcept {
++	const auto matches = [vaddr, size, empty](const Entry& entry) {
++		return entry.kind != empty && entry.vaddr == vaddr && entry.size == size;
++	};
++	const auto& first = entries[preferred];
++	if (matches(first)) {
++		return preferred;
++	}
++	const auto  second_index = preferred ^ std::size_t {1};
++	const auto& second       = entries[second_index];
++	if (matches(second) || (first.kind != empty && second.kind == empty)) {
++		return second_index;
++	}
++	if (first.kind != empty && second.kind != empty && second.epoch < first.epoch) {
++		return second_index;
++	}
++	return preferred;
++}
++
+ } // namespace Libs::Graphics::BindingMemoPolicy
+ 
+ #endif
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index f7ffd0f..1893f12 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -117,8 +117,8 @@ int64_t ParseOnVerifyExit(const char* value) {
+ 	}
+ 	return std::strcmp(value, "exit") == 0 ? 3 : 1;
+ }
+-// KYTY_BINDING_MEMO_TOUCH (BufferCache::BindingMemo).
+-Live::Switch g_binding_memo_touch("KYTY_BINDING_MEMO_TOUCH", Live::ParseDefaultOff);
++// KYTY_BINDING_MEMO_TOUCH (BufferCache::BindingMemo, live, default on; =0 disables).
++Live::Switch g_binding_memo_touch("KYTY_BINDING_MEMO_TOUCH", Live::ParseDefaultOn);
+ // KYTY_BINDING_LEAN_MISS (BufferCache::TryLeanReadMiss): 0 (default) off, 1 on, verify (2), exit (3).
+ Live::Switch g_binding_lean_miss("KYTY_BINDING_LEAN_MISS", ParseOnVerifyExit);
+ // KYTY_BUF_MEMO_FAST (live, default on; =0 off): skip hot-tier slot lookup when disabled, check
+@@ -324,8 +324,7 @@ std::atomic<uint64_t> g_readback_flush_side_copies {0};
+ // calls) still drain: nothing faults again after them.
+ Live::Switch g_readback_side_writes("KYTY_READBACK_SIDE_WRITES", Live::ParseDefaultOn);
+ // Learn GPU-owned pages that guest jobs repeatedly write, as well as pages they read.
+-// Default on (matches upstream Astro Bot preset); KYTY_READBACK_EAGER_WRITES=0 disables.
+-Live::Switch g_readback_eager_writes("KYTY_READBACK_EAGER_WRITES", Live::ParseDefaultOn);
++Live::Switch g_readback_eager_writes("KYTY_READBACK_EAGER_WRITES", Live::ParseDefaultOff);
+ std::atomic<uint64_t> g_readback_side_writes_copies {0};
+ 
+ // KYTY_READ_FAULT_PUBLISHED (live, default off; =1 on, =verify): a guest thread's read fault on a
+@@ -857,7 +856,7 @@ bool EagerReadbackEnabled() {
+ EagerReadbackPages::Limits EagerReadbackLimits() {
+ 	EagerReadbackPages::Limits limits;
+ 	limits.capacity =
+-	    static_cast<uint32_t>(std::min<uint64_t>(ParseEnvU64("KYTY_READBACK_EAGER_PAGES", 256), 256));
++	    static_cast<uint32_t>(std::min<uint64_t>(ParseEnvU64("KYTY_READBACK_EAGER_PAGES", 64), 256));
+ 	limits.idle_frames = static_cast<uint32_t>(
+ 	    std::clamp<uint64_t>(ParseEnvU64("KYTY_READBACK_EAGER_IDLE_FRAMES", 600), 1, 1000000));
+ 	limits.frame_budget = static_cast<uint32_t>(
+@@ -1275,7 +1274,7 @@ static bool BufferLruSkipEnabled() {
+ 	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+ 	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
+ 		const auto* value = std::getenv("KYTY_BUFFER_LRU_SKIP");
+-		return value != nullptr && std::strcmp(value, "1") == 0;
++		return value == nullptr || !(value[0] == '0' && value[1] == '\0');
+ 	}));
+ 	return enabled;
+ }
+@@ -1573,10 +1572,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 	// keeps only with incremental BDA synchronization.
+ 	m_bda_epoch_verify = m_bda_epoch_skip && m_bda_incremental_sync ? BdaEpochVerifyMode() : 0;
+ 	if (SyncEpoch::Enabled() && BindingEpochMemoEnabled()) {
+-		const bool large      = CpCommit::Enabled(CpCommit::Part::BindSlots);
+-		m_binding_memo_shift  = large ? 49u : 53u;
+-		m_binding_memo        = std::make_unique<BindingMemo[]>(large ? BindingMemoSlotsLarge
+-		                                                              : BindingMemoSlots);
++		const bool large   = CpCommit::Enabled(CpCommit::Part::BindSlots);
++		const bool xlarge  = large && ParseEnvU64("KYTY_BUF_MEMO_XLARGE", 0) != 0;
++		const size_t slots = xlarge ? BindingMemoSlotsXLarge : (large ? BindingMemoSlotsLarge : BindingMemoSlots);
++		m_binding_memo_shift  = xlarge ? 47u : (large ? 49u : 53u);
++		m_binding_memo        = std::make_unique<BindingMemo[]>(slots);
+ 		m_binding_memo_verify = BindingEpochMemoVerifyMode();
+ 		m_binding_memo_cross  = BindingMemoCrossEpochEnabled();
+ 		// KYTY_BINDING_MEMO_TWO_WAY=1 (startup, default on per cpDefaults.h; 0 turns it off): keep a
+@@ -3961,6 +3961,9 @@ void BufferCache::RecordWrittenEpoch(WrittenEpochMemo& slot, uint64_t vaddr, uin
+ }
+ 
+ void BufferCache::PrintWrittenEpochSummary() {
++	if (CommitEpochFastPathMode() < 2 && !MemTrackStats::Enabled()) {
++		return;
++	}
+ 	auto&      totals = m_written_epoch_totals;
+ 	const auto now    = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index dab1d9b..1cb2d8a 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -534,8 +534,10 @@ private:
+ 	static_assert(sizeof(BindingMemo) == 64);
+ 	static constexpr uint64_t BindingMemoMaxSize = uint64_t {1} << 32u;
+ 	static constexpr size_t BindingMemoSlots = 2048;
+-	// KYTY_CP_COMMIT=bindslots: 32,768 slots, indexed by the hash's top 15 bits (11 above).
+-	static constexpr size_t BindingMemoSlotsLarge = 32768;
++	// KYTY_CP_COMMIT=bindslots: 32,768 slots (2 MiB, shift 49; fits L2 STLB), or 131,072 slots
++	// (8 MiB, shift 47) when opted in via KYTY_BUF_MEMO_XLARGE=1 (default off).
++	static constexpr size_t BindingMemoSlotsLarge  = 32768;
++	static constexpr size_t BindingMemoSlotsXLarge = 131072;
+ 	static uint64_t BindingMemoHash(uint64_t vaddr, uint64_t size) noexcept {
+ 		return (vaddr >> 4u) * 0x9e3779b97f4a7c15ull ^ size * 0xc2b2ae3d27d4eb4full;
+ 	}
+@@ -543,8 +545,8 @@ private:
+ 		const auto hash      = BindingMemoHash(vaddr, size);
+ 		const auto preferred = static_cast<size_t>(hash >> m_binding_memo_shift);
+ 		const auto slot      = m_binding_memo_two_way
+-		                           ? BindingMemoPolicy::SelectSlot(m_binding_memo.get(), preferred, vaddr,
+-		                                                          size, BindingMemoKind::Empty)
++		                           ? BindingMemoPolicy::SelectSlotByEpoch(m_binding_memo.get(), preferred, vaddr,
++		                                                                  size, BindingMemoKind::Empty)
+ 		                           : preferred;
+ 		return m_binding_memo[slot];
+ 	}
+diff --git a/tests/BindingMemoPolicyTests.cpp b/tests/BindingMemoPolicyTests.cpp
+index e1890be..dca1611 100644
+--- a/tests/BindingMemoPolicyTests.cpp
++++ b/tests/BindingMemoPolicyTests.cpp
+@@ -39,6 +39,34 @@ constexpr bool UpdatePair() {
+ }
+ static_assert(UpdatePair());
+ 
++struct EpochEntry {
++	uint64_t vaddr = 0;
++	uint32_t size  = 0;
++	Kind     kind  = Kind::Empty;
++	uint64_t epoch = 0;
++};
++
++constexpr bool EvictOlderEpoch() {
++	using Libs::Graphics::BindingMemoPolicy::SelectSlotByEpoch;
++	std::array entries {
++	    EpochEntry {0x1000, 64, Kind::Cached, 10},
++	    EpochEntry {0x2000, 64, Kind::Cached, 5},
++	};
++	// Miss on slot 0 should evict slot 1 (older epoch 5 < 10) instead of thrashing slot 0.
++	if (SelectSlotByEpoch(entries.data(), 0, 0x3000, 64, Kind::Empty) != 1) {
++		return false;
++	}
++	// Equal epoch falls back to preferred slot 0.
++	entries[1].epoch = 10;
++	if (SelectSlotByEpoch(entries.data(), 0, 0x3000, 64, Kind::Empty) != 0) {
++		return false;
++	}
++	// Exact hit still wins regardless of epoch.
++	entries[1].epoch = 1;
++	return SelectSlotByEpoch(entries.data(), 0, 0x2000, 64, Kind::Empty) == 1;
++}
++static_assert(EvictOlderEpoch());
++
+ } // namespace
+ 
+ int main() { return 0; }
