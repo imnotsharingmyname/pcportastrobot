@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] build(pgo): write instrumented profiles from kyty_gpu.dll too
+
+An instrumented build (KYTY_PGO_GENERATE) wrote its profile only from
+kyty_emulator: main() started the periodic dump thread, and the profile
+runtime writes nothing when the harness ends the process with
+TerminateProcess. kyty_gpu.dll runs inside AstroBot.exe, so a training
+run of the game itself produced no profile.
+
+The dump thread moves to common/pgoDump.h, unchanged. main() and the
+bridge's ApiInit both start it; it starts once. Builds without
+KYTY_PGO_GENERATE compile nothing new.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/common/pgoDump.h         | 78 ++++++++++++++++++++++++++++++++++++
+ src/hybrid/kytyGpuBridge.cpp |  4 ++
+ src/main.cpp                 | 62 +---------------------------
+ 3 files changed, 84 insertions(+), 60 deletions(-)
+ create mode 100644 src/common/pgoDump.h
+
+diff --git a/src/common/pgoDump.h b/src/common/pgoDump.h
+new file mode 100644
+index 0000000..e69b69f
+--- /dev/null
++++ b/src/common/pgoDump.h
+@@ -0,0 +1,78 @@
++#ifndef COMMON_PGODUMP_H_
++#define COMMON_PGODUMP_H_
++
++// Periodic profile dumps of an instrumented build (CMake KYTY_PGO_GENERATE; empty otherwise).
++// The compiler-rt profile runtime writes its counters only at a normal exit, but the timing harness
++// stops the emulator, and the host process of kyty_gpu.dll, with TerminateProcess. With
++// KYTY_PGO_FILE=<file.profraw>, a thread writes them every KYTY_PGO_DUMP_SECONDS (default 20) to
++// <file>.tmp and renames that over <file>, so the file always holds the last complete dump.
++// kyty_emulator starts it from main(); kyty_gpu.dll from the bridge's ApiInit (each module has its
++// own counters and runtime).
++
++#if defined(KYTY_PGO_GENERATE)
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <string>
++#include <system_error>
++#include <thread>
++#if defined(_WIN32)
++#include <process.h>
++#else
++#include <unistd.h>
++#endif
++
++extern "C" void __llvm_profile_set_filename(const char*);
++extern "C" int  __llvm_profile_write_file(void);
++
++namespace Common {
++
++inline void StartPgoDumps() {
++	static std::atomic<bool> started {false};
++	if (started.exchange(true)) {
++		return;
++	}
++	const char* file = std::getenv("KYTY_PGO_FILE");
++	if (file == nullptr || *file == '\0') {
++		::printf("PGO: instrumented build without KYTY_PGO_FILE: no profile is written\n");
++		return;
++	}
++	const char* seconds_text = std::getenv("KYTY_PGO_DUMP_SECONDS");
++	const int   seconds =
++	    (seconds_text != nullptr && std::atoi(seconds_text) > 0) ? std::atoi(seconds_text) : 20;
++	// "%p" in the name becomes the process id, so repeated launches (a player's own training
++	// sessions) each keep their own profile instead of overwriting the previous one.
++	std::string name = file;
++	if (const auto at = name.find("%p"); at != std::string::npos) {
++#if defined(_WIN32)
++		name.replace(at, 2, std::to_string(_getpid()));
++#else
++		name.replace(at, 2, std::to_string(getpid()));
++#endif
++	}
++	static const std::string target = name;
++	static const std::string temp   = target + ".tmp";
++	::printf("PGO: writing the profile to %s every %d s\n", target.c_str(), seconds);
++	std::thread([seconds]() {
++		for (uint32_t dump = 1;; dump++) {
++			std::this_thread::sleep_for(std::chrono::seconds(seconds));
++			__llvm_profile_set_filename(temp.c_str());
++			const int       written = __llvm_profile_write_file();
++			std::error_code error;
++			if (written == 0) {
++				std::filesystem::rename(temp, target, error);
++			}
++			::printf("PGO: dump %u %s\n", dump,
++			         written != 0 ? "failed to write" : (error ? "failed to rename" : "written"));
++			::fflush(stdout);
++		}
++	}).detach();
++}
++
++} // namespace Common
++#endif
++
++#endif /* COMMON_PGODUMP_H_ */
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index e5ccc6d..b69c764 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -24,6 +24,7 @@
+ #include "graphics/host_gpu/faultCost.h"
+ #include "graphics/host_gpu/pageManager.h"
+ #include "common/logging/log.h"
++#include "common/pgoDump.h"
+ #include "common/profiler.h"
+ #include "common/subsystems.h"
+ #include "common/threads.h"
+@@ -537,6 +538,9 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
+ 		return KYTY_GPU_E_UNKNOWN_NID;
+ 	}
+ 	g_state.store(State::Initialized);
++#if defined(KYTY_PGO_GENERATE)
++	Common::StartPgoDumps(); // instrumented DLL: its own counters (common/pgoDump.h)
++#endif
+ 	Log(0, "init: %u graphics NIDs bound (Kyty %s)", g_row_count, KYTY_GIT_VERSION);
+ 	return KYTY_GPU_OK;
+ }
+diff --git a/src/main.cpp b/src/main.cpp
+index 39a6cae..5dc86ca 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -32,69 +32,11 @@
+ #include <windows.h>
+ #endif
+ 
+-#if defined(KYTY_PGO_GENERATE)
+-#include <chrono>
+-#include <cstdlib>
+-#include <filesystem>
+-#include <string>
+-#include <system_error>
+-#include <thread>
+-#if defined(_WIN32)
+-#include <process.h>
+-#else
+-#include <unistd.h>
+-#endif
+-
+-// compiler-rt profile runtime (instrumented builds, CMake KYTY_PGO_GENERATE).
+-extern "C" void __llvm_profile_set_filename(const char*);
+-extern "C" int  __llvm_profile_write_file(void);
+-#endif
++#include "common/pgoDump.h"
+ 
+ using namespace Common;
+ using namespace Emulator;
+ 
+-#if defined(KYTY_PGO_GENERATE)
+-// The profile runtime writes its counters only at a normal exit, but the timing harness stops the
+-// emulator with TerminateProcess. With KYTY_PGO_FILE=<file.profraw>, a thread writes them every
+-// KYTY_PGO_DUMP_SECONDS (default 20) to <file>.tmp and renames that over <file>, so the file always
+-// holds the last complete dump.
+-static void StartPgoDumps() {
+-	const char* file = std::getenv("KYTY_PGO_FILE");
+-	if (file == nullptr || *file == '\0') {
+-		::printf("PGO: instrumented build without KYTY_PGO_FILE: no profile is written\n");
+-		return;
+-	}
+-	const char* seconds_text = std::getenv("KYTY_PGO_DUMP_SECONDS");
+-	const int   seconds      = (seconds_text != nullptr && std::atoi(seconds_text) > 0) ? std::atoi(seconds_text) : 20;
+-	// "%p" in the name becomes the process id, so repeated launches (a player's own training
+-	// sessions) each keep their own profile instead of overwriting the previous one.
+-	std::string name = file;
+-	if (const auto at = name.find("%p"); at != std::string::npos) {
+-#if defined(_WIN32)
+-		name.replace(at, 2, std::to_string(_getpid()));
+-#else
+-		name.replace(at, 2, std::to_string(getpid()));
+-#endif
+-	}
+-	static const std::string target = name;
+-	static const std::string temp   = target + ".tmp";
+-	::printf("PGO: writing the profile to %s every %d s\n", target.c_str(), seconds);
+-	std::thread([seconds]() {
+-		for (uint32_t dump = 1;; dump++) {
+-			std::this_thread::sleep_for(std::chrono::seconds(seconds));
+-			__llvm_profile_set_filename(temp.c_str());
+-			const int       written = __llvm_profile_write_file();
+-			std::error_code error;
+-			if (written == 0) {
+-				std::filesystem::rename(temp, target, error);
+-			}
+-			::printf("PGO: dump %u %s\n", dump, written != 0 ? "failed to write" : (error ? "failed to rename" : "written"));
+-			::fflush(stdout);
+-		}
+-	}).detach();
+-}
+-#endif
+-
+ static std::string GetBuildString() {
+ 	Date date = Date::FromMacros(std::string(__DATE__));
+ 
+@@ -756,7 +698,7 @@ static int Main(int argc, char* argv[]) {
+ 	InitializeThreads();
+ #if defined(KYTY_PGO_GENERATE)
+ 	// After the address-space reservations: the thread's stack must not land in the guest range.
+-	StartPgoDumps();
++	Common::StartPgoDumps();
+ #endif
+ 
+ 	RunOptions options;
