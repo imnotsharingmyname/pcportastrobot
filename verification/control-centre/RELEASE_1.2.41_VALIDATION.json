@@ -1,0 +1,28 @@
+{
+  "windows_managed_tests": 250,
+  "linux_gui_regression_run": 48430185051,
+  "linux_native_donor_run": 48248160200,
+  "linux_native_unchanged_files": 373,
+  "native_code_changed_since_140": false,
+  "native_full_host_soak_seconds": 616.62,
+  "native_soak_fps": 30.705974656351163,
+  "code_321_confirmed_fixed": false,
+  "assets": [
+    {
+      "name": "AstroBotPC-AstroHybrid-1.2.41-Windows-x64.zip",
+      "bytes": 313577755,
+      "sha256": "e399cd1ea0ac90d558f68d857d03e6fff16eb9c2adbb992c41c094b0574b7348"
+    },
+    {
+      "name": "AstroBotPC-AstroHybrid-1.2.41-Linux-x64.tar.gz",
+      "bytes": 147885443,
+      "sha256": "557b793adec52f551080f2a656b161d542743ffbd74d5c483e27ac1af9efb727"
+    }
+  ],
+  "linux_native_hashes": {
+    "Build/anyps5-hybrid/core/libs/libs/libc.prx": "ccc65e2965ebda0ab680ea646f3b74aa2671cc445461f7ef5c0c0c461761d8da",
+    "Build/anyps5-hybrid/core/libs/libs/libkernel.prx": "1e91b73ec2cd441552db926203d7cf700205f78087cfed54ad256dd392d14a05",
+    "Build/anyps5-hybrid/core/libs/libs/libScePad.prx": "47a76a117ac0ca3d6cc2b8e00e70dcde46f03155aa2bd03f982e7484be325661",
+    "Build/kyty-gpu/kyty_gpu.so": "3b38945047befea48a902fd4f970626fbc9f1e04f9ce2953b25ce98cf108fb46"
+  }
+}

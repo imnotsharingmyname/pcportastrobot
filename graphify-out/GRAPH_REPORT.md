@@ -1,18 +1,18 @@
 # Graph Report - AstroBot-PC-Port  (2026-12-09)
 
 ## Corpus Check
-- 304 files · ~275,911 words
+- 304 files · ~275,930 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 293 file(s) not represented in the graph (top: .patch 254, .axaml 14, (none) 5)
 - WARNING: 293 of 608 files seen (48%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 5496 nodes · 11233 edges · 320 communities (249 shown, 71 thin omitted)
+- 5496 nodes · 11234 edges · 320 communities (249 shown, 71 thin omitted)
 - Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 857 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `0a9fe68f`
+- Built from commit: `36313110`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -137,7 +137,7 @@
 - AstroHybrid.App/packages.lock.json
 - .NETFramework,Version=v4.8
 - TrophyPreviewWindow
-- env
+- with
 - AudioSnapshot
 - ShaderPrepWindow
 - ImageLayout
@@ -290,7 +290,7 @@
 - HardwareDetector.ResolutionExceedsDisplay
 - MainWindowViewModel.ResolveAutoGraphics
 - PageTemplateSelector.Convert
-- with
+- env
 - source_hybrid_cheats_astrocheatruntime
 - 1.2.39 maintenance validation
 - Section
@@ -299,7 +299,7 @@
 - ProbeQueryWorkingSetEx
 - ProgramHeaders
 - CheatCatalog.IsSupported
-- build-gui
+- package-linux-x64
 - ProbeVirtualQuery
 - TestMath
 - WriteResult
@@ -793,9 +793,9 @@ Nodes (13): .NETFramework,Version=v4.8, contentHash, resolved, type, Microsoft.N
 Cohesion: 0.21
 Nodes (3): TrophyPreviewWindow, TrophyNoticeTimeline, TrophySoundPlayer
 
-### Community 121 - "env"
-Cohesion: 0.16
-Nodes (20): steps, steps, steps, ASTROHYBRID_PACKAGE_VERSION, CC, CXX, GH_TOKEN, TAG (+12 more)
+### Community 121 - "with"
+Cohesion: 0.18
+Nodes (19): steps, steps, steps, regression-tests, steps, runs-on, steps, timeout-minutes (+11 more)
 
 ### Community 122 - "AudioSnapshot"
 Cohesion: 0.11
@@ -1122,8 +1122,8 @@ Cohesion: 0.17
 Nodes (11): UserControl, InverseBooleanToVisibilityConverter, Label, Status, GameBuild, Help, IsAvailable, Labels (+3 more)
 
 ### Community 213 - "jobs"
-Cohesion: 0.17
-Nodes (12): if, runs-on, timeout-minutes, if, runs-on, timeout-minutes, jobs, build-anyps5 (+4 more)
+Cohesion: 0.15
+Nodes (13): if, runs-on, timeout-minutes, if, runs-on, timeout-minutes, if, runs-on (+5 more)
 
 ### Community 215 - "System Requirements"
 Cohesion: 0.50
@@ -1297,9 +1297,9 @@ Nodes (5): FrameGenIndex, GpuIndex, ResolutionIndex, Ultrawide, UpscaleIndex
 Cohesion: 0.23
 Nodes (4): AdvancedSettingsView, CheatsSettingsView, GraphicsSettingsView, HomeView
 
-### Community 295 - "with"
+### Community 295 - "env"
 Cohesion: 0.29
-Nodes (7): with, dotnet-version, fetch-depth, if-no-files-found, name, path, retention-days
+Nodes (7): ASTROHYBRID_PACKAGE_VERSION, CC, CXX, GH_TOKEN, TAG, VER, env
 
 ### Community 296 - "source_hybrid_cheats_astrocheatruntime"
 Cohesion: 0.29
@@ -1325,9 +1325,9 @@ Nodes (3): Manager, bytes, counter
 Cohesion: 0.40
 Nodes (4): ProgramHeaders, bias, count, table
 
-### Community 304 - "build-gui"
+### Community 304 - "package-linux-x64"
 Cohesion: 0.50
-Nodes (4): if, runs-on, timeout-minutes, build-gui
+Nodes (4): package-linux-x64, needs, runs-on, timeout-minutes
 
 ### Community 306 - "TestMath"
 Cohesion: 0.83
@@ -1342,23 +1342,23 @@ Cohesion: 0.50
 Nodes (3): Bluetooth motion gate, Overlay capture inspection, Remaining issue review — 9 December 2026
 
 ## Knowledge Gaps
-- **1568 isolated node(s):** `net8.0`, `Avalonia (11.3.23)`, `Avalonia.Desktop (11.3.23)`, `Avalonia.Themes.Fluent (11.3.23)`, `Avalonia.Fonts.Inter (11.3.23)` (+1563 more)
+- **1568 isolated node(s):** `active`, `base`, `AppDescription`, `AppName`, `Culture` (+1563 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 2456 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **71 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `TrophiesViewModel` connect `TrophiesViewModel` to `ControllerPrompts`, `TrophiesView`, `MainWindowViewModel`, `system`, `RelayCommand`, `TrophyItem`, `CheatsSettingsViewModel`, `UserControl`, `TrophyRow`, `DateTime`, `TrophyGrade`?**
-  _High betweenness centrality (0.103) - this node is a cross-community bridge._
+- **Why does `AppSettings` connect `AppSettings` to `TrophyLoader.Load`, `GraphicsView`, `ControllerPrompts`, `App.OnStartup`, `WindowSizeTests`, `MainWindowViewModel`, `system`, `InstallationManager`, `DateTime`, `InlineData`, `CheatRowViewModel`, `KeyBindingRow`, `TrophyNotificationOptions.Environment`, `RumbleSetting`, `LauncherService.BuildEnvironmentVariables`?**
+  _High betweenness centrality (0.089) - this node is a cross-community bridge._
 - **Are the 12 inferred relationships involving `AppSettings` (e.g. with `SettingsManager.Load()` and `MainWindowViewModel.RestoreGraphicsDefaults()`) actually correct?**
   _`AppSettings` has 12 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `net8.0`, `Avalonia (11.3.23)`, `Avalonia.Desktop (11.3.23)` to the rest of the system?**
+- **What connects `active`, `base`, `AppDescription` to the rest of the system?**
   _1568 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `CultureInfo` be split into smaller, more focused modules?**
   _Cohesion score 0.051131354687040845 - nodes in this community are weakly interconnected._
 - **Why does `MainWindowViewModel` connect `MainWindowViewModel` to `GameSetup.DeleteTree`, `AppSettings`, `GraphicsSettingsViewModel`, `TrophiesViewModel`, `Task`, `HomeView`, `RelayCommand`, `MainWindowViewModel.OnPropertyChanged`, `LauncherService.BuildEnvironmentVariables`, `UpdateService`, `LauncherPage`, `MainWindowViewModel.ResolveAutoGraphics`, `Window`, `GameValidator`, `ControllerSettingsViewModel`, `InlineData`, `KeyBindingRow`, `InstallationManager`, `HomeViewModel`, `CheatsSettingsViewModel`, `InstallationViewModel`, `system`, `TrophyItem`, `HardwareDetector`, `App.OnStartup`?**
-  _High betweenness centrality (0.102) - this node is a cross-community bridge._
+  _High betweenness centrality (0.080) - this node is a cross-community bridge._
 - **Are the 2 inferred relationships involving `MainWindowViewModel` (e.g. with `App.ShowMainWindow()` and `Window`) actually correct?**
   _`MainWindowViewModel` has 2 INFERRED edges - model-reasoned connections that need verification._
 - **Should `astroCheatRuntime.cpp` be split into smaller, more focused modules?**
