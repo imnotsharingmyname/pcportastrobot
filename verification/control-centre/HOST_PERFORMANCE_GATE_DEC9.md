@@ -65,3 +65,13 @@ DLSS-G emitted a Streamline advisory that slDLSSGGetState must be synchronized w
 The tested PRXs match the private Windows release staging inputs: libc 5607efe944c1ae7255b1662ad43d4e3d55395d356bf1258d33a918409c6b922b, libkernel 5a3fb4bb73ba38dd42534c4a3dbca07f2abea3f18788cbcda16c4ec5815c5234 and libScePad 9403d2ad06b59668f1f5e5b500d39b2df8edc856926f875ba2374bf5700a3b41. Structured smoke results, upscaler execution logs and FG counters are in OVERLAY_UPSCALER_SMOKE_DEC9.json; captures and full logs remain in local review/dec9/quiet-full-host-overlay-* evidence folders.
 
 No runtime source was changed during this follow-up. Windows/Linux compile and focused-test results above remain applicable. No stable release, new PR merge or issue closure was performed on the basis of these short smoke tests.
+
+## Longer native soak and prerelease decision
+
+A full-host stationary Sky Garden run completed 616.62 seconds after level start, 633 seconds after launch. The final 600 seconds contained 18,424 native frames: 30.706 native FPS, mean 32.567 ms, p99 54.070 ms, slowest 1% 17.190 FPS, worst 84.551 ms. Frame generation and upscalers were off at 2560x1440 and game speed 1. The monitor read timing data once after the test, avoiding repeated whole-file parsing during the run.
+
+No ErrorDeviceLost, ErrorOutOfDeviceMemory or fatal-error marker was found in the captured runtime logs. Available RAM remained at least 13.43 GiB; game RSS was 11,605.6 MiB at the first steady sample and 11,417.22 MiB at the last. The final GPU sample reported 6,729 MiB used. This is not a traversal, level-transition, frame-generation or affected-user hardware reproduction. Passing the 591-second point does not verify that issue #518 or all code-321 crashes are fixed.
+
+SOAK_NATIVE_DEC9.json records the timings, binary hashes and local evidence path. RELEASE_1.2.40_ASSETS.json records final verified archive hashes. Runtime source is unchanged from the successful Linux CI code state; subsequent committed changes are verification documents only. The Windows archive hash also matches the earlier CRC/dependency/provenance validation.
+
+Decision: publish 1.2.40 as a prerelease with explicit known limitations and keep the prior stable release available. This is not stable-release clearance or a claim that all maintenance tasks, PRs, controllers and crash reports are resolved.
