@@ -93,7 +93,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
 
         UltrawideBox.IsEnabled = ultrawideAvailable;
         UltrawideNote.Text = ultrawideAvailable
-            ? "Renders at the 21:9 aspect; 16:9 users keep the original framing."
+            ? "Experimental: new bugs, crashes and visual problems are still being found and fixed. If something looks wrong or the game crashes, turn ultrawide off. Renders at the 21:9 aspect; 16:9 users keep the original framing."
             : "The 21:9 patch is not in this runtime; re-run setup to build it.";
 
         var fsr4Ready = _backend.Fsr4ProviderReady;
