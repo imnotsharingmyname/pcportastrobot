@@ -36,9 +36,17 @@ jobs:
           dotnet run --project Tests/AstroHybrid.LinuxUpdater.Tests -c Release
           dotnet run --project Tests/AstroHybrid.LinuxWatchdog.Tests -c Release
           python3 -m unittest discover -s Tests -p 'test_linux*.py'
-      - name: Compile launcher UI when running launcher-only validation
+      - name: Publish launcher UI when running launcher-only validation
         if: ${{ inputs.tests_only }}
-        run: dotnet build AstroHybrid.App.Avalonia/AstroHybrid.App.Avalonia.csproj -c Release
+        env:
+          ASTROHYBRID_PACKAGE_VERSION: ${{ inputs.version }}
+        run: bash Tools/linux/publish-gui.sh
+      - name: Upload validated launcher-only build
+        if: ${{ inputs.tests_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: astrohybrid-gui-linux-x64-incremental
+          path: dist/astrohybrid-gui/
 
   build-anyps5:
     if: ${{ !inputs.tests_only }}
