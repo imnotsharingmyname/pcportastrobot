@@ -4,7 +4,7 @@ Date: Tue, 1 Dec 2026 00:00:00 -0300
 Subject: [PATCH] feat(hybrid): optional gameplay cheats and an F10 menu
 
 Add the cheat runtime and the F10 menu to the hybrid renderer. The runtime reads the
-Hero and Hover parameter blocks and the coin counter of PPSA21567
+Hero, Hover, SecondJump and Coin parameter blocks and the coin counter of PPSA21567
 01.019.000, gates every value on the verified build mask, applies changes on the game
 thread, and never patches executable code. It is unavailable on builds it cannot verify. The menu uses the existing ImGui context and
 Vulkan backend; F10 opens it even when the FPS overlay is off.
@@ -14,23 +14,27 @@ Vulkan backend; F10 opens it even when the FPS overlay is off.
  .../presentation/window/hostInput.cpp         |   31 +-
  src/graphics/presentation/window/hostInput.h  |    1 +
  src/graphics/presentation/window/window.cpp   |  103 +-
- src/hybrid/cheats/astroCheatMenu.cpp          |  532 +++++++
+ src/hybrid/cheats/astroCheatMenu.cpp          |  536 ++++
  src/hybrid/cheats/astroCheatMenu.h            |   23 +
- src/hybrid/cheats/astroCheatRuntime.cpp       | 1370 +++++++++++++++++
- src/hybrid/cheats/astroCheatRuntime.h         |   49 +
- src/hybrid/cheats/astro_cheat_menu_logic.h    |  413 +++++
- src/hybrid/cheats/astro_cheats.h              |  481 ++++++
- src/hybrid/cheats/astro_param_tree.h          |  243 +++
- src/hybrid/kytyGpuBridge.cpp                  |   21 +
+ src/hybrid/cheats/astroCheatRuntime.cpp       | 2175 +++++++++++++++++
+ src/hybrid/cheats/astroCheatRuntime.h         |   59 +
+ src/hybrid/cheats/astro_cheat_menu_logic.h    |  413 ++++
+ src/hybrid/cheats/astro_cheats.h              |  611 +++++
+ src/hybrid/cheats/astro_detour.h              |  677 +++++
+ src/hybrid/cheats/astro_hooks.h               |  509 ++++
+ src/hybrid/cheats/astro_param_tree.h          |  243 ++
+ src/hybrid/kytyGpuBridge.cpp                  |   22 +
  src/hybrid/kytyGpuNids.inc                    |    6 +-
  tools/hybrid/build_kyty_gpu.py                |    5 +-
- 15 files changed, 3281 insertions(+), 13 deletions(-)
+ 17 files changed, 5417 insertions(+), 13 deletions(-)
  create mode 100644 src/hybrid/cheats/astroCheatMenu.cpp
  create mode 100644 src/hybrid/cheats/astroCheatMenu.h
  create mode 100644 src/hybrid/cheats/astroCheatRuntime.cpp
  create mode 100644 src/hybrid/cheats/astroCheatRuntime.h
  create mode 100644 src/hybrid/cheats/astro_cheat_menu_logic.h
  create mode 100644 src/hybrid/cheats/astro_cheats.h
+ create mode 100644 src/hybrid/cheats/astro_detour.h
+ create mode 100644 src/hybrid/cheats/astro_hooks.h
  create mode 100644 src/hybrid/cheats/astro_param_tree.h
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -345,10 +349,10 @@ index 7ab531e4..5ec3b09c 100644
  				timer.Pause();
 diff --git a/src/hybrid/cheats/astroCheatMenu.cpp b/src/hybrid/cheats/astroCheatMenu.cpp
 new file mode 100644
-index 00000000..9ad41743
+index 00000000..d3c83c79
 --- /dev/null
 +++ b/src/hybrid/cheats/astroCheatMenu.cpp
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,536 @@
 +#include "hybrid/cheats/astroCheatMenu.h"
 +
 +#include "hybrid/cheats/astro_cheat_menu_logic.h"
@@ -868,9 +872,13 @@ index 00000000..9ad41743
 +        const bool ps_symbols = font != nullptr && font->IsGlyphInFont(0x00D7) && font->IsGlyphInFont(0x25CB);
 +        ImGui::TextColored(dim, "Up/Down select   Left/Right change");
 +        ImGui::TextColored(dim, "%s", PromptLine(ps_symbols));
-+        if (supported != (uint32_t{1} << kCheatCount) - 1u) {
-+            char status[192] = {};
-+            runtime::StatusLine(status, sizeof(status));
++        if (supported != kAllCheats) {
++            char status[320] = {};
++            if (hovered_row >= 0 && !RowUsable(static_cast<size_t>(hovered_row), supported)) {
++                runtime::CheatStatusLine(CheatAtRow(static_cast<size_t>(hovered_row)), status, sizeof(status));
++            } else {
++                runtime::StatusLine(status, sizeof(status));
++            }
 +            if (status[0] != '\0') ImGui::TextWrapped("%s", status);
 +        }
 +    }
@@ -912,11 +920,13 @@ index 00000000..954dc90e
 +} // namespace astro::cheats::menu
 diff --git a/src/hybrid/cheats/astroCheatRuntime.cpp b/src/hybrid/cheats/astroCheatRuntime.cpp
 new file mode 100644
-index 00000000..3622f825
+index 00000000..2a3ad0ae
 --- /dev/null
 +++ b/src/hybrid/cheats/astroCheatRuntime.cpp
-@@ -0,0 +1,1370 @@
+@@ -0,0 +1,2175 @@
 +#include "astroCheatRuntime.h"
++#include "astro_detour.h"
++#include "astro_hooks.h"
 +#include "astro_param_tree.h"
 +
 +#include <algorithm>
@@ -936,9 +946,12 @@ index 00000000..3622f825
 +#include <windows.h>
 +#include <psapi.h>
 +#elif defined(__linux__)
++#include <cerrno>
 +#include <dlfcn.h>
 +#include <link.h>
++#include <sys/auxv.h>
 +#include <sys/types.h>
++#include <sys/uio.h>
 +#include <unistd.h>
 +#else
 +#define ASTRO_CHEATS_UNSUPPORTED_PLATFORM
@@ -977,6 +990,18 @@ index 00000000..3622f825
 +int64_t NowMs(Clock::time_point now) {
 +    return std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
 +}
++
++constexpr size_t kMaxImageSections = 96;
++
++// The executable's sections (PE) or PT_LOAD segments (ELF), as RVAs from the image base.
++struct ImageLayout {
++    uint32_t size_of_image = 0;
++    size_t count = 0;
++    bool amdstub = false;
++    std::array<cheats::ImageSection, kMaxImageSections> sections{};
++};
++
++std::atomic<uintptr_t> g_image_override{0};
 +
 +#if defined(_WIN32)
 +
@@ -1092,21 +1117,12 @@ index 00000000..3622f825
 +    return true;
 +}
 +
-+std::atomic<uintptr_t> g_image_override{0};
++void ExpireMemoryCache(Clock::time_point) {}
 +
 +uintptr_t ModuleBase() {
 +    const uintptr_t forced = g_image_override.load(std::memory_order_relaxed);
 +    return forced != 0 ? forced : reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
 +}
-+
-+constexpr size_t kMaxImageSections = 96;
-+
-+struct ImageLayout {
-+    uint32_t size_of_image = 0;
-+    size_t count = 0;
-+    bool amdstub = false;
-+    std::array<cheats::ImageSection, kMaxImageSections> sections{};
-+};
 +
 +// nullptr when read; "unreadable" is retried, any other answer is final for this image.
 +const char* ReadImageLayout(uintptr_t base, ImageLayout* layout) {
@@ -1133,6 +1149,10 @@ index 00000000..3622f825
 +        if (std::memcmp(headers[i].Name, ".amdstub", 8) == 0) layout->amdstub = true;
 +    }
 +    return nullptr;
++}
++
++const char* ConversionText(const ImageLayout& layout) {
++    return layout.amdstub ? "Intel conversion (.amdstub)" : "no Intel conversion (no .amdstub)";
 +}
 +
 +void ExecutableName(char* out, size_t size) {
@@ -1173,6 +1193,7 @@ index 00000000..3622f825
 +
 +std::mutex g_maps_mutex;
 +std::vector<MapRange> g_maps;
++std::atomic<bool> g_vm_read{true};
 +
 +void RefreshMaps() {
 +    Count(g_counters.memory_queries);
@@ -1211,27 +1232,46 @@ index 00000000..3622f825
 +    return false;
 +}
 +
++bool CachedRange(uintptr_t address, size_t size, bool writable) {
++    if (RangeHas(address, size, writable)) return true;
++    RefreshMaps();
++    return RangeHas(address, size, writable);
++}
++
++// The map cache only says where memory was; process_vm_readv says it is there now, failing with EFAULT
++// instead of faulting on a page that is gone.
++bool ProbeRead(uintptr_t address, void* destination, size_t size) {
++    if (size == 0) return false;
++    if (g_vm_read.load(std::memory_order_relaxed)) {
++        iovec local{destination, size};
++        iovec remote{reinterpret_cast<void*>(address), size};
++        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size)) return true;
++        if (errno != ENOSYS && errno != EPERM) return false;
++        g_vm_read.store(false, std::memory_order_relaxed);
++    }
++    if (!CachedRange(address, size, false)) return false;
++    std::memcpy(destination, reinterpret_cast<const void*>(address), size);
++    return true;
++}
++
 +bool MemoryReadable(void*, uintptr_t address, size_t size) {
 +    Count(g_counters.guest_reads);
-+    if (!RangeHas(address, size, false)) {
-+        RefreshMaps();
-+        return RangeHas(address, size, false);
++    std::array<uint8_t, 256> scratch;
++    for (size_t done = 0; done < size;) {
++        const size_t chunk = std::min(size - done, scratch.size());
++        if (!ProbeRead(address + done, scratch.data(), chunk)) return false;
++        done += chunk;
 +    }
-+    return true;
++    return size != 0;
 +}
 +
 +bool MemoryWritable(void*, uintptr_t address, size_t size) {
-+    if (!RangeHas(address, size, true)) {
-+        RefreshMaps();
-+        return RangeHas(address, size, true);
-+    }
-+    return true;
++    return CachedRange(address, size, true) && MemoryReadable(nullptr, address, size);
 +}
 +
 +bool MemoryRead(void*, uintptr_t address, void* destination, size_t size) {
-+    if (!MemoryReadable(nullptr, address, size)) return false;
-+    std::memcpy(destination, reinterpret_cast<const void*>(address), size);
-+    return true;
++    Count(g_counters.guest_reads);
++    return ProbeRead(address, destination, size);
 +}
 +
 +bool MemoryWrite(void*, uintptr_t address, const void* source, size_t size) {
@@ -1240,38 +1280,144 @@ index 00000000..3622f825
 +    return true;
 +}
 +
-+#endif
++// Protection changes are rare; dropping the map cache this often, and only while a tick has work,
++// bounds how stale a write permission can get.
++constexpr auto kMapsLifetime = std::chrono::milliseconds(600);
 +
-+#if !defined(_WIN32)
++void ExpireMemoryCache(Clock::time_point now) {
++    static Clock::time_point expires{};
++    if (now < expires) return;
++    expires = now + kMapsLifetime;
++    std::lock_guard lock(g_maps_mutex);
++    g_maps.clear();
++}
 +
-+struct ImageLayout {
-+    uint32_t size_of_image = 0;
++// The relinked executable is ET_EXEC without relocations: its guest code segment, the first executable
++// PT_LOAD, is mapped 0x10000 above the image base the RVAs count from, exactly as in the PE.
++constexpr uintptr_t kGuestCodeRva = 0x10000;
++
++struct ProgramHeaders {
++    const ElfW(Phdr)* table = nullptr;
 +    size_t count = 0;
-+    bool amdstub = false;
-+    std::array<cheats::ImageSection, 1> sections{};
++    uintptr_t bias = 0;
 +};
 +
-+// The ELF addresses of the parameter globals are not verified, so no base is ever offered.
-+uintptr_t ModuleBase() { return 0; }
-+const char* ReadImageLayout(uintptr_t, ImageLayout*) { return "unsupported platform"; }
-+void ExecutableName(char* out, size_t size) { std::snprintf(out, size, "%s", "unknown"); }
++// The main program's headers from the auxiliary vector; in tests, an ELF header at the forced base.
++const char* LoadProgramHeaders(uintptr_t forced, ProgramHeaders* out) {
++    if (forced != 0) {
++        ElfW(Ehdr) header{};
++        if (!MemoryRead(nullptr, forced, &header, sizeof(header))) return "unreadable";
++        if (std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 || header.e_ident[EI_CLASS] != ELFCLASS64 ||
++            header.e_machine != EM_X86_64 || header.e_phentsize != sizeof(ElfW(Phdr))) {
++            return "not an x86-64 ELF image";
++        }
++        out->table = reinterpret_cast<const ElfW(Phdr)*>(forced + header.e_phoff);
++        out->count = header.e_phnum;
++        out->bias = 0;
++    } else {
++        out->table = reinterpret_cast<const ElfW(Phdr)*>(getauxval(AT_PHDR));
++        out->count = getauxval(AT_PHNUM);
++        if (out->table == nullptr || out->count == 0) return "no program headers";
++        bool found = false;
++        for (size_t i = 0; i < out->count && !found; ++i) {
++            if (out->table[i].p_type != PT_PHDR) continue;
++            out->bias = reinterpret_cast<uintptr_t>(out->table) - out->table[i].p_vaddr;
++            found = true;
++        }
++        if (!found) return "no PT_PHDR";
++    }
++    if (out->count == 0 || out->count > kMaxImageSections) return "unexpected segment count";
++    if (!MemoryReadable(nullptr, reinterpret_cast<uintptr_t>(out->table), out->count * sizeof(ElfW(Phdr)))) return "unreadable";
++    return nullptr;
++}
 +
-+#endif
++uintptr_t MainImageBase() {
++    ProgramHeaders headers;
++    if (LoadProgramHeaders(0, &headers) != nullptr) return 0;
++    uintptr_t code = 0;
++    for (size_t i = 0; i < headers.count; ++i) {
++        const ElfW(Phdr)& segment = headers.table[i];
++        if (segment.p_type != PT_LOAD || (segment.p_flags & PF_X) == 0) continue;
++        const uintptr_t start = segment.p_vaddr + headers.bias;
++        if (code == 0 || start < code) code = start;
++    }
++    if (code < 2 * kGuestCodeRva || (code & (kGuestCodeRva - 1)) != 0) return 0;
++    return code - kGuestCodeRva;
++}
 +
-+#if defined(__linux__)
++uintptr_t ModuleBase() {
++    const uintptr_t forced = g_image_override.load(std::memory_order_relaxed);
++    if (forced != 0) return forced;
++    static std::atomic<uintptr_t> main_base{0};
++    uintptr_t base = main_base.load(std::memory_order_relaxed);
++    if (base == 0) {
++        base = MainImageBase();
++        main_base.store(base, std::memory_order_relaxed);
++    }
++    return base;
++}
++
++const char* ReadImageLayout(uintptr_t base, ImageLayout* layout) {
++    const uintptr_t forced = g_image_override.load(std::memory_order_relaxed);
++    ProgramHeaders headers;
++    if (const char* problem = LoadProgramHeaders(forced == base ? forced : 0, &headers)) return problem;
++    uint64_t end = 0;
++    layout->count = 0;
++    for (size_t i = 0; i < headers.count; ++i) {
++        const ElfW(Phdr)& segment = headers.table[i];
++        if (segment.p_type != PT_LOAD || segment.p_memsz == 0) continue;
++        const uint64_t start = segment.p_vaddr + headers.bias;
++        if (start < base || start + segment.p_memsz - base > UINT32_MAX) return "a segment lies outside the image";
++        const uint32_t flags = ((segment.p_flags & PF_X) != 0 ? cheats::kSectionExecute : 0u) |
++                               ((segment.p_flags & PF_R) != 0 ? cheats::kSectionRead : 0u) |
++                               ((segment.p_flags & PF_W) != 0 ? cheats::kSectionWrite : 0u);
++        layout->sections[layout->count++] = {static_cast<uint32_t>(start - base), static_cast<uint32_t>(segment.p_memsz), flags};
++        end = std::max<uint64_t>(end, start + segment.p_memsz - base);
++    }
++    if (layout->count == 0) return "no loadable segment";
++    layout->size_of_image = static_cast<uint32_t>(end);
++    return nullptr;
++}
++
++const char* ConversionText(const ImageLayout&) {
++    return "ELF segments";
++}
++
++void ExecutableName(char* out, size_t size) {
++    char path[512] = {};
++    const ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
++    const char* name = path;
++    for (ssize_t i = 0; i < length; ++i) {
++        if (path[i] == '/') name = path + i + 1;
++    }
++    const char* text = length <= 0 ? "unknown" : name;
++    size_t used = 0;
++    for (; size != 0 && used + 1 < size && text[used] != '\0'; ++used) out[used] = text[used];
++    if (size != 0) out[used] = '\0';
++}
 +
 +uint32_t CurrentThreadId() { return static_cast<uint32_t>(gettid()); }
-+bool ThreadAlive(uint32_t) { return true; }
 +
-+#elif !defined(_WIN32)
++bool ThreadAlive(uint32_t id) {
++    char path[48] = {};
++    std::snprintf(path, sizeof(path), "/proc/self/task/%u", id);
++    return access(path, F_OK) == 0;
++}
++
++#else
 +
 +struct QueryCacheScope {
 +    QueryCacheScope() {}
 +};
++uintptr_t ModuleBase() { return 0; }
++const char* ReadImageLayout(uintptr_t, ImageLayout*) { return "unsupported platform"; }
++const char* ConversionText(const ImageLayout&) { return ""; }
++void ExecutableName(char* out, size_t size) { std::snprintf(out, size, "%s", "unknown"); }
 +bool MemoryReadable(void*, uintptr_t, size_t) { return false; }
 +bool MemoryWritable(void*, uintptr_t, size_t) { return false; }
 +bool MemoryRead(void*, uintptr_t, void*, size_t) { return false; }
 +bool MemoryWrite(void*, uintptr_t, const void*, size_t) { return false; }
++void ExpireMemoryCache(Clock::time_point) {}
 +uint32_t CurrentThreadId() { return 1; }
 +bool ThreadAlive(uint32_t) { return true; }
 +
@@ -1294,11 +1440,14 @@ index 00000000..3622f825
 +constexpr uint32_t kParamCheats =
 +    cheats::Bit(Cheat::JumpHeight) | cheats::Bit(Cheat::InfiniteGlide) | cheats::Bit(Cheat::InfiniteHealth) |
 +    cheats::Bit(Cheat::MovementSpeed);
-+constexpr uint32_t kAllCheats = (uint32_t{1} << kCheatCount) - 1u;
++// The cheats that need the parameter tree or a gameplay block; the coin counter is followed on its own.
++constexpr uint32_t kTreeCheats =
++    kParamCheats | cheats::Bit(Cheat::InfiniteAirJumps) | cheats::Bit(Cheat::NoClip) | cheats::Bit(Cheat::CoinMagnet);
 +
 +// What the next game tick must do. Producers set event bits with fetch_or and the tick takes them with
 +// fetch_and, so a request made while a tick runs is kept for the next one. kWorkUpkeep is a level only
-+// the tick sets, while a cheat is chosen or a written value still needs its restore.
++// the tick sets, while a cheat is chosen or something written (a value, a detour, a moved coin) still
++// needs to be put back.
 +enum : uint32_t {
 +    kWorkStart = 1u << 0,
 +    kWorkApply = 1u << 1,
@@ -1312,7 +1461,8 @@ index 00000000..3622f825
 +// Read by every guest submit; zero means there is nothing to do.
 +std::atomic<uint32_t> g_work{kWorkStart};
 +
-+// One tweakable value of the game's parameter tree and what is known about it.
++// One tweakable value of the game's parameter tree and what is known about it: a float, or a bool
++// handled as an int.
 +struct ParamSlot {
 +    const char* name = "";
 +    ParamKind kind = ParamKind::Float;
@@ -1321,15 +1471,19 @@ index 00000000..3622f825
 +    uintptr_t address = 0;
 +    float original_float = 0.0f;
 +    float written_float = 0.0f;
-+    int32_t original_bool = 0;
-+    int32_t written_bool = 0;
++    int32_t original_int = 0;
++    int32_t written_int = 0;
 +    bool captured = false;
 +    bool applied = false;
 +
 +    bool IsFloat() const { return kind == ParamKind::Float; }
 +
-+    bool ReadValue(uintptr_t at, float* number, int32_t* flag) const {
-+        return IsFloat() ? cheats::ReadParamFloat(g_memory, at, number) : cheats::ReadParamBool(g_memory, at, flag);
++    bool ReadInt(uintptr_t at, int32_t* value) const { return cheats::ReadParamBool(g_memory, at, value); }
++
++    bool WriteInt(uintptr_t at, int32_t value) const { return cheats::WriteParamBool(g_memory, at, value); }
++
++    bool ReadValue(uintptr_t at, float* number, int32_t* integer) const {
++        return IsFloat() ? cheats::ReadParamFloat(g_memory, at, number) : ReadInt(at, integer);
 +    }
 +
 +    bool PlausibleFloat(float value) const { return std::isfinite(value) && value > 0.0f && value <= 1.0e6f; }
@@ -1357,8 +1511,7 @@ index 00000000..3622f825
 +                }
 +            } else {
 +                int32_t value = 0;
-+                if (cheats::ReadParamBool(g_memory, address, &value) && value == written_bool &&
-+                    cheats::WriteParamBool(g_memory, address, original_bool)) {
++                if (ReadInt(address, &value) && value == written_int && WriteInt(address, original_int)) {
 +                    Count(g_counters.guest_writes);
 +                }
 +            }
@@ -1395,16 +1548,16 @@ index 00000000..3622f825
 +            applied = false;
 +        }
 +        float number = 0.0f;
-+        int32_t flag = 0;
-+        if (!ReadValue(address, &number, &flag) || (IsFloat() && !PlausibleFloat(number))) {
++        int32_t integer = 0;
++        if (!ReadValue(address, &number, &integer) || (IsFloat() && !PlausibleFloat(number))) {
 +            captured = false;
 +            applied = false;
 +            return false;
 +        }
 +        if (IsFloat()) {
 +            if (!captured || (applied && number != written_float)) original_float = number;
-+        } else if (!captured || (applied && flag != written_bool)) {
-+            original_bool = flag;
++        } else if (!captured || (applied && integer != written_int)) {
++            original_int = integer;
 +        }
 +        captured = true;
 +        return true;
@@ -1429,21 +1582,20 @@ index 00000000..3622f825
 +        }
 +    }
 +
-+    void ApplyBool(int32_t value) {
++    void ApplyInt(int32_t value) {
 +        if (!captured || !StillAt()) return;
-+        float unused = 0.0f;
 +        int32_t current = 0;
-+        if (!ReadValue(address, &unused, &current)) {
++        if (!ReadInt(address, &current)) {
 +            applied = false;
 +            return;
 +        }
-+        if (applied && current != written_bool) original_bool = current;
++        if (applied && current != written_int) original_int = current;
 +        if (current == value) {
-+            written_bool = value;
++            written_int = value;
 +            applied = true;
-+        } else if (cheats::WriteParamBool(g_memory, address, value)) {
++        } else if (WriteInt(address, value)) {
 +            Count(g_counters.guest_writes);
-+            written_bool = value;
++            written_int = value;
 +            applied = true;
 +        }
 +    }
@@ -1481,6 +1633,8 @@ index 00000000..3622f825
 +    Gate gate = Gate::NotEvaluated;
 +    Clock::time_point gate_retry_at{};
 +    uintptr_t image_base = 0;
++    const cheats::BuildProfile* image_request = nullptr;
++    const cheats::BuildProfile* profile = nullptr;
 +    ImageState image = ImageState::Unknown;
 +    const char* image_problem = nullptr;
 +    Clock::time_point image_retry_at{};
@@ -1495,7 +1649,7 @@ index 00000000..3622f825
 +    Clock::time_point menu_refresh_at{};
 +
 +    std::atomic<uint8_t> availability{static_cast<uint8_t>(cheats::Availability::NotStarted)};
-+    char detail[160] = {};
++    char detail[384] = {};
 +    uint32_t logged_mask = 0;
 +
 +    RootState hero{"Hero", cheats::kHeroHash};
@@ -1503,6 +1657,8 @@ index 00000000..3622f825
 +    RootState speed{"Speed", cheats::kSpeedHash};
 +    RootState jump{"Jump", cheats::kJumpHash};
 +    RootState hover{"Hover", cheats::kHoverHash};
++    RootState second_jump{"SecondJump", cheats::kSecondJumpHash};
++    RootState double_jump{"DoubleJump", cheats::kDoubleJumpHash};
 +
 +    ParamSlot speed_base{"speed_base", ParamKind::Float, cheats::kBaseSpeedHash};
 +    ParamSlot speed_max{"speed_max", ParamKind::Float, cheats::kMaxSpeedHash};
@@ -1512,6 +1668,20 @@ index 00000000..3622f825
 +    ParamSlot hover_duration{"hover_duration", ParamKind::Float, cheats::kMaxDurationHash};
 +    ParamSlot hover_continuous{"hover_continuous", ParamKind::Bool, cheats::kContinuousHash};
 +    ParamSlot invincible{"invincible", ParamKind::Bool, cheats::kInvincibleHash};
++    ParamSlot second_jump_once{"second_jump_once", ParamKind::Bool, cheats::kOnlyOnceHash};
++    ParamSlot double_jump_velocity{"double_jump_velocity", ParamKind::Float, cheats::kVelocityYHash};
++
++    // Detours: the verified features, their stubs, the jump each site gets and the sites now written.
++    bool hooks_verified = false;
++    uint32_t hook_features = 0;
++    uint32_t hooks_in = 0;
++    uint8_t* stubs = nullptr;
++    std::array<detour::Detour, cheats::kHookCount> detours{};
++    std::array<bool, cheats::kHookCount> hook_ready{};
++    std::array<bool, cheats::kHookCount> hook_failed{};
++    std::array<cheats::HookProblem, cheats::kHookFeatureCount> hook_problem{};
++    uint32_t stub_attempts = 0;
++    uint64_t stub_retry_tick = 0;
 +
 +    uintptr_t coin_counter = 0;
 +    int previous_total = 0;
@@ -1524,9 +1694,10 @@ index 00000000..3622f825
 +    return data;
 +}
 +
-+std::array<ParamSlot*, 8> AllSlots(RuntimeData& data) {
++std::array<ParamSlot*, 10> AllSlots(RuntimeData& data) {
 +    return {&data.speed_base, &data.speed_max, &data.jump_min, &data.jump_max, &data.jump_max_speed_y,
-+            &data.hover_duration, &data.hover_continuous, &data.invincible};
++            &data.hover_duration, &data.hover_continuous, &data.invincible, &data.second_jump_once,
++            &data.double_jump_velocity};
 +}
 +
 +struct CheatSlots {
@@ -1540,7 +1711,10 @@ index 00000000..3622f825
 +    case Cheat::InfiniteGlide: return {{&data.hover_duration, &data.hover_continuous}, 2};
 +    case Cheat::InfiniteHealth: return {{&data.invincible}, 1};
 +    case Cheat::MovementSpeed: return {{&data.speed_base, &data.speed_max}, 2};
-+    case Cheat::CoinMultiplier: break;
++    case Cheat::InfiniteAirJumps: return {{&data.second_jump_once, &data.double_jump_velocity}, 2};
++    case Cheat::CoinMultiplier:
++    case Cheat::NoClip:
++    case Cheat::CoinMagnet: break;
 +    }
 +    return {};
 +}
@@ -1612,29 +1786,204 @@ index 00000000..3622f825
 +    return std::getenv(Info(cheat).environment);
 +}
 +
++// What the detour handlers share with the runtime. Handlers run on the game's own threads inside the
++// code they detour, so they only touch registers and memory that code is about to use itself.
++struct HookShared {
++    std::atomic<uintptr_t> image{0};
++    std::atomic<uintptr_t> image_end{0};
++    std::atomic<const cheats::CoinLayout*> coin{nullptr};
++    std::atomic<bool> air_on{false};
++    std::atomic<bool> no_clip_on{false};
++    std::atomic<bool> magnet_on{false};
++    std::atomic<uint32_t> magnet_pending{0};
++    std::atomic<uint64_t> tick{0};
++
++    cheats::SpinLock air_lock;
++    cheats::AirJumpTracker air;
++    uintptr_t pending_ctrl = 0;
++    int32_t pending_type = 0;
++
++    cheats::SpinLock magnet_lock;
++    cheats::MagnetTable magnet;
++};
++
++HookShared g_hooks;
++constexpr cheats::MagnetTuning kMagnetTuning{};
++
++// A coin left alone this many ticks (about two seconds) was collected, unloaded or culled.
++constexpr uint64_t kMagnetForgetTicks = 200;
++
++int64_t NowMs() {
++    return NowMs(Clock::now());
++}
++
++template <typename T>
++T Load(uintptr_t address) {
++    return *reinterpret_cast<const volatile T*>(address);
++}
++
++cheats::Vec4 LoadVec4(uintptr_t address) {
++    cheats::Vec4 value;
++    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
++    return value;
++}
++
++// cmp byte [r15+0x73d], 0 in the second-jump dispatcher (r15 hero, rbx controller, r14b "needs a press").
++// A held button hands over to the hover by clearing r14b, as the callers that need no press do.
++ASTRO_SYSV int AirJumpGateHandler(detour::Context* context, detour::Vector*) {
++    if (!g_hooks.air_on.load(std::memory_order_relaxed)) return 0;
++    const uintptr_t hero = context->r15;
++    const bool pressed = Load<uint8_t>(hero + cheats::kHeroJumpPressed) != 0;
++    const bool held = Load<uint8_t>(hero + cheats::kHeroJumpHeld) != 0;
++    const int64_t now = NowMs();
++    std::lock_guard lock(g_hooks.air_lock);
++    const cheats::AirJumpAction action =
++        g_hooks.air.Decide(hero, pressed, held, now, cheats::kAirJumpHoverAfterMs);
++    g_hooks.pending_ctrl = action == cheats::AirJumpAction::None ? 0 : context->rbx;
++    g_hooks.pending_type = action == cheats::AirJumpAction::DoubleJump ? cheats::kSecondJumpDoubleJump
++                         : action == cheats::AirJumpAction::Hover    ? cheats::kSecondJumpHover
++                                                                     : 0;
++    if (action == cheats::AirJumpAction::Hover) {
++        context->r14 &= ~uint64_t{0xff};
++    }
++    return 0;
++}
++
++// call SecondJump.Type() in the same dispatcher: the gate's decision replaces the parameter's answer.
++ASTRO_SYSV int AirJumpTypeHandler(detour::Context* context, detour::Vector*) {
++    if (!g_hooks.air_on.load(std::memory_order_relaxed)) return 0;
++    int32_t type = 0;
++    uintptr_t ctrl = 0;
++    {
++        std::lock_guard lock(g_hooks.air_lock);
++        type = g_hooks.pending_type;
++        ctrl = g_hooks.pending_ctrl;
++        g_hooks.pending_type = 0;
++        g_hooks.pending_ctrl = 0;
++    }
++    if (type == 0 || ctrl != context->rbx) return 0;
++    context->rax = static_cast<uint32_t>(type);
++    return 1;
++}
++
++// vsubps xmm0, xmm0, [rbp-0x140] in the hero's collision step: xmm0 and [r15] hold the velocity after the
++// resolver, [rbp-0x140] the one it was given. While No Clip is on the horizontal part stays what the player
++// asked for and the vertical part stays the resolver's, so floors, slopes and gravity are the game's.
++ASTRO_SYSV int NoClipCollisionHandler(detour::Context* context, detour::Vector* vectors) {
++    if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) return 0;
++    const uintptr_t velocity_at = context->r15;
++    if (velocity_at < 0x10000) return 0;
++    const cheats::Vec4 before = LoadVec4(context->rbp - cheats::kHeroCollisionRequested);
++    const cheats::Vec4 after = LoadVec4(velocity_at);
++    const cheats::Vec4 held{vectors[0].f[0], vectors[0].f[1], vectors[0].f[2], vectors[0].f[3]};
++    if (!cheats::Finite(before) || !cheats::Finite(after) || std::memcmp(&held, &after, sizeof(held)) != 0) return 0;
++    const cheats::NoClipStep step = cheats::NoClipResolve(before, after);
++    if (!step.lateral_ignored) return 0;
++    *reinterpret_cast<cheats::Vec4*>(velocity_at) = step.velocity;
++    vectors[0].f[0] = step.velocity.x;
++    vectors[0].f[2] = step.velocity.z;
++    return 0;
++}
++
++// vsubps xmm0, xmm0, [rbp-0x60] in PriCoin::CheckPlayerGot (rbx coin, xmm0 hero position). The coin is
++// moved through its own SetPosition and the frame copy follows, so the reach test right after sees it.
++ASTRO_SYSV int CoinMagnetHandler(detour::Context* context, detour::Vector* vectors) {
++    const bool on = g_hooks.magnet_on.load(std::memory_order_relaxed);
++    if (!on && g_hooks.magnet_pending.load(std::memory_order_relaxed) == 0) return 0;
++    const uintptr_t image = g_hooks.image.load(std::memory_order_relaxed);
++    const uintptr_t image_end = g_hooks.image_end.load(std::memory_order_relaxed);
++    const cheats::CoinLayout* layout = g_hooks.coin.load(std::memory_order_relaxed);
++    if (layout == nullptr) return 0;
++    const uintptr_t coin = context->rbx;
++    const uintptr_t vtable = Load<uintptr_t>(coin);
++    if (vtable < image || vtable + layout->check_player_got_slot + 8 > image_end ||
++        Load<uintptr_t>(vtable + layout->get_position_slot) != image + layout->get_position_rva ||
++        Load<uintptr_t>(vtable + layout->set_position_slot) != image + layout->set_position_rva ||
++        Load<uintptr_t>(vtable + layout->check_player_got_slot) != image + layout->check_player_got_rva) {
++        return 0;
++    }
++    auto* frame_position = reinterpret_cast<cheats::Vec4*>(context->rbp - cheats::kCoinPositionFrame);
++    const float reach_sq = Load<float>(context->rbp - cheats::kCoinReachFrame);
++    const cheats::Vec4 hero{vectors[0].f[0], vectors[0].f[1], vectors[0].f[2], vectors[0].f[3]};
++    const cheats::Vec4 position = *frame_position;
++    cheats::Vec4 target{};
++    cheats::MagnetResult result = cheats::MagnetResult::None;
++    {
++        std::lock_guard lock(g_hooks.magnet_lock);
++        result = g_hooks.magnet.Step(coin, vtable, position, hero, reach_sq, on, g_hooks.tick.load(std::memory_order_relaxed),
++                                     kMagnetTuning, &target);
++        g_hooks.magnet_pending.store(static_cast<uint32_t>(g_hooks.magnet.Count()), std::memory_order_relaxed);
++    }
++    if (result == cheats::MagnetResult::None) return 0;
++    alignas(16) const cheats::Vec4 placed = target;
++    using SetPosition = void(ASTRO_SYSV*)(uintptr_t self, const cheats::Vec4* position);
++    reinterpret_cast<SetPosition>(image + layout->set_position_rva)(coin, &placed);
++    *frame_position = placed;
++    return 0;
++}
++
++constexpr std::array<detour::Handler, cheats::kHookCount> kHookHandlers = {
++    AirJumpGateHandler, AirJumpTypeHandler, NoClipCollisionHandler, CoinMagnetHandler};
++
 +struct ImageVerdict {
 +    ImageState state;  // Unknown: memory could not be read yet, try again later
 +    const char* reason;
 +    const char* item;
++    const cheats::BuildProfile* profile = nullptr;
++    const char* category = nullptr;  // "invalid memory layout" for code or globals in the wrong place
 +};
 +
-+// The exact code that publishes the globals must be present; anything else is another build.
-+ImageVerdict VerifyImage(uintptr_t base, ImageLayout& layout) {
-+    if (const char* problem = ReadImageLayout(base, &layout)) {
-+        const bool retry = std::string_view(problem) == "unreadable";
-+        return {retry ? ImageState::Unknown : ImageState::Rejected, "PE headers", problem};
++#if defined(_WIN32)
++constexpr char kImageHeaders[] = "image verification failed: PE headers";
++#else
++constexpr char kImageHeaders[] = "image verification failed: ELF program headers";
++#endif
++
++void DescribeVerdict(const ImageVerdict& verdict, char* out, size_t size) {
++    if (verdict.category != nullptr) {
++        std::snprintf(out, size, "%s: %s (%s)", verdict.category, verdict.reason, verdict.item);
++    } else {
++        std::snprintf(out, size, "%s (%s)", verdict.reason, verdict.item);
 +    }
++}
++
++// The exact code that publishes the globals must be present; anything else is another build.
++ImageVerdict VerifyProfile(uintptr_t base, const ImageLayout& layout, const cheats::BuildProfile& profile) {
 +    const cheats::ImageProblem placement = cheats::ImageLayoutProblem(
-+        std::span<const cheats::ImageSection>(layout.sections.data(), layout.count), layout.size_of_image);
-+    if (placement.reason != nullptr) return {ImageState::Rejected, placement.reason, placement.item};
-+    for (const cheats::ImageBytes& check : cheats::kImageChecks) {
++        std::span<const cheats::ImageSection>(layout.sections.data(), layout.count), layout.size_of_image, profile.image_checks);
++    if (placement.reason != nullptr) {
++        if (std::string_view(placement.reason) == "no section table") return {ImageState::Rejected, kImageHeaders, placement.reason};
++        return {ImageState::Rejected, placement.reason, placement.item, &profile, "invalid memory layout"};
++    }
++    for (const cheats::ImageBytes& check : profile.image_checks) {
 +        const size_t length = cheats::CheckLength(check);
 +        std::array<uint8_t, 96> code{};
-+        if (length > code.size()) return {ImageState::Rejected, "signature too long", check.name};
-+        if (!MemoryRead(nullptr, base + check.rva, code.data(), length)) return {ImageState::Unknown, "signature unreadable", check.name};
-+        if (!cheats::ImageBytesMatch(check, code.data(), length)) return {ImageState::Rejected, "signature mismatch", check.name};
++        if (length > code.size()) return {ImageState::Rejected, "signature too long", check.name, &profile};
++        if (!MemoryRead(nullptr, base + check.rva, code.data(), length)) {
++            return {ImageState::Unknown, "signature unreadable", check.name, &profile};
++        }
++        if (!cheats::ImageBytesMatch(check, code.data(), length)) return {ImageState::Rejected, "signature mismatch", check.name, &profile};
 +    }
-+    return {ImageState::Verified, nullptr, ""};
++    return {ImageState::Verified, nullptr, "", &profile};
++}
++
++// The build the launcher named is the only one tried; without a name, the image picks its own profile.
++ImageVerdict VerifyImage(uintptr_t base, ImageLayout& layout, const cheats::BuildProfile* request) {
++    if (const char* problem = ReadImageLayout(base, &layout)) {
++        const bool retry = std::string_view(problem) == "unreadable";
++        return {retry ? ImageState::Unknown : ImageState::Rejected, kImageHeaders, problem};
++    }
++    if (request != nullptr) return VerifyProfile(base, layout, *request);
++    ImageVerdict first{ImageState::Rejected, "signature mismatch", "no profile"};
++    const ImageVerdict* unreadable = nullptr;
++    std::array<ImageVerdict, std::size(cheats::kProfiles)> verdicts{};
++    for (size_t i = 0; i < verdicts.size(); ++i) {
++        verdicts[i] = VerifyProfile(base, layout, cheats::kProfiles[i]);
++        if (verdicts[i].state == ImageState::Verified) return verdicts[i];
++        if (verdicts[i].state == ImageState::Unknown && unreadable == nullptr) unreadable = &verdicts[i];
++        if (i == 0) first = verdicts[i];
++    }
++    return unreadable != nullptr ? *unreadable : first;
 +}
 +
 +void SetAvailability(cheats::Availability availability, const char* detail) {
@@ -1650,33 +1999,328 @@ index 00000000..3622f825
 +                 detail[0] != '\0' ? ": " : "", detail, mask);
 +}
 +
-+const char* ConversionText(const ImageLayout& layout) {
-+    return layout.amdstub ? "Intel conversion (.amdstub)" : "no Intel conversion (no .amdstub)";
++bool HookCheckMatches(uintptr_t base, const ImageLayout& layout, const cheats::ImageBytes& check) {
++    const std::span<const cheats::ImageSection> sections(layout.sections.data(), layout.count);
++    const size_t length = cheats::CheckLength(check);
++    const cheats::ImageSection* code = cheats::SectionHolding(sections, check.rva, length, layout.size_of_image);
++    if (code == nullptr || (code->characteristics & (cheats::kSectionExecute | cheats::kSectionRead)) !=
++                               (cheats::kSectionExecute | cheats::kSectionRead)) {
++        return false;
++    }
++    if (check.global_rva != 0) {
++        const cheats::ImageSection* global = cheats::SectionHolding(sections, check.global_rva, sizeof(uint64_t), layout.size_of_image);
++        if (global == nullptr || (global->characteristics & (cheats::kSectionRead | cheats::kSectionWrite)) !=
++                                     (cheats::kSectionRead | cheats::kSectionWrite) ||
++            (global->characteristics & cheats::kSectionExecute) != 0) {
++            return false;
++        }
++    }
++    std::array<uint8_t, 96> bytes{};
++    return length <= bytes.size() && MemoryRead(nullptr, base + check.rva, bytes.data(), length) &&
++           cheats::ImageBytesMatch(check, bytes.data(), length);
 +}
 +
-+bool ImageVerified(uintptr_t base, Clock::time_point now) {
-+    RuntimeData& data = Data();
-+    if (base == data.image_base && data.image != ImageState::Unknown) {
-+        return data.image == ImageState::Verified;
++constexpr size_t kStubBlockBytes = cheats::kHookCount * detour::kStubSize;
++// A failed stub allocation is tried again a few times, seconds apart, never per frame.
++constexpr uint32_t kStubAttempts = 5;
++constexpr uint64_t kStubRetryTicks = 300;
++
++using ArenaQuery = bool (*)(uintptr_t address, uintptr_t* start, uintptr_t* end);
++std::atomic<HostDonate> g_host_donate{nullptr};
++std::atomic<void*> g_host_user{nullptr};
++std::atomic<ArenaQuery> g_arena_query{nullptr};
++
++detour::HostArena CurrentHostArena() {
++    detour::HostArena arena;
++    arena.donate = g_host_donate.load(std::memory_order_acquire);
++    arena.user = g_host_user.load(std::memory_order_acquire);
++    arena.next_used = g_arena_query.load(std::memory_order_acquire);
++#if defined(_WIN32)
++    if (arena.next_used == nullptr) {
++        if (HMODULE libc = GetModuleHandleA("libc.prx")) {
++            arena.next_used = reinterpret_cast<ArenaQuery>(reinterpret_cast<void*>(GetProcAddress(libc, "GuestArenaNextUsed_nid_no_patch")));
++        }
 +    }
-+    if (base == data.image_base && now < data.image_retry_at) return false;
-+    data.image_base = base;
++#elif defined(__linux__)
++    // libc.prx exports it with C linkage; it is loaded with the executable that needs it.
++    if (arena.next_used == nullptr) {
++        arena.next_used = reinterpret_cast<ArenaQuery>(dlsym(RTLD_DEFAULT, "GuestArenaNextUsed_nid_no_patch"));
++    }
++#endif
++    return arena;
++}
++
++const cheats::BuildProfile& Profile(const RuntimeData& data) {
++    return data.profile != nullptr ? *data.profile : cheats::kProfiles[0];
++}
++
++detour::NearWindow StubWindow(const cheats::BuildProfile& profile, uintptr_t base) {
++    uintptr_t first = UINTPTR_MAX;
++    uintptr_t last = 0;
++    for (const cheats::HookSite& hook : profile.sites) {
++        first = std::min<uintptr_t>(first, base + hook.site.rva);
++        last = std::max<uintptr_t>(last, base + hook.site.rva + hook.site.length);
++    }
++    return detour::ReachWindow(first, last, detour::kGranularity);
++}
++
++void WithdrawSites(RuntimeData& data, uint32_t* features, cheats::HookProblem problem, const char* why) {
++    for (const cheats::HookSite& hook : Profile(data).sites) {
++        const uint32_t bit = cheats::FeatureBit(hook.feature);
++        if ((*features & bit) == 0) continue;
++        *features &= ~bit;
++        data.hook_problem[static_cast<size_t>(hook.feature)] = problem;
++        std::fprintf(stderr, "Cheats: %s withdrawn: %s (%s)\n", cheats::FeatureName(hook.feature),
++                     cheats::HookProblemText(problem), why);
++    }
++}
++
++bool AllocateStubsLocked(RuntimeData& data, uintptr_t base, uintptr_t image_end, uint32_t* features) {
++    if (data.stubs != nullptr) return true;
++    ++data.stub_attempts;
++    const detour::HostArena arena = CurrentHostArena();
++    detour::AllocationReport report;
++    const detour::NearWindow window = StubWindow(Profile(data), base);
++    data.stubs = detour::AllocateNear(window, image_end, kStubBlockBytes, &arena, &report);
++    std::fprintf(stderr,
++                 "Cheats: stub block attempt %u: window 0x%llx-0x%llx, %zu bytes, free regions %u, arena %s (donate %d, "
++                 "query %d), arena candidates %u -> %s at 0x%llx%s%s (error %lu)\n",
++                 data.stub_attempts, static_cast<unsigned long long>(window.low), static_cast<unsigned long long>(window.high),
++                 report.bytes, report.free_regions, report.arena ? "usable" : "missing", arena.donate != nullptr,
++                 arena.next_used != nullptr, report.arena_candidates, report.source,
++                 static_cast<unsigned long long>(report.address), report.failure != nullptr ? ": " : "",
++                 report.failure != nullptr ? report.failure : "", report.error);
++    if (data.stubs != nullptr) return true;
++    data.stub_retry_tick = data.tick + kStubRetryTicks;
++    char why[160] = {};
++    std::snprintf(why, sizeof(why), "%s, error %lu, attempt %u of %u", report.failure, report.error, data.stub_attempts,
++                  kStubAttempts);
++    WithdrawSites(data, features, cheats::HookProblem::Allocation, why);
++    return false;
++}
++
++// Each detour cheat is offered only if every window of game code it relies on is the analysed one and
++// its stubs are built within reach; a failure withdraws that cheat alone.
++void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
++    RuntimeData& data = Data();
++    data.hook_features = 0;
++    data.hook_ready.fill(false);
++    data.hook_failed.fill(false);
++    data.hook_problem.fill(cheats::HookProblem::None);
++    data.detours = {};
++    const cheats::BuildProfile& profile = Profile(data);
++    uint32_t features = (uint32_t{1} << cheats::kHookFeatureCount) - 1u;
++    for (const cheats::HookCheck& check : profile.hook_checks) {
++        if (HookCheckMatches(base, layout, check.bytes)) continue;
++        if ((features & cheats::FeatureBit(check.feature)) != 0) {
++            std::fprintf(stderr, "Cheats: %s withdrawn: signature mismatch (%s)\n", cheats::FeatureName(check.feature),
++                         check.bytes.name);
++            data.hook_problem[static_cast<size_t>(check.feature)] = cheats::HookProblem::Signature;
++        }
++        features &= ~cheats::FeatureBit(check.feature);
++    }
++    bool any_site = false;
++    for (const cheats::HookSite& hook : profile.sites) any_site |= (features & cheats::FeatureBit(hook.feature)) != 0;
++    if (any_site) AllocateStubsLocked(data, base, base + layout.size_of_image, &features);
++    uint8_t* image = reinterpret_cast<uint8_t*>(base);
++    for (size_t i = 0; i < cheats::kHookCount; ++i) {
++        const cheats::HookSite& hook = profile.sites[i];
++        if ((features & cheats::FeatureBit(hook.feature)) == 0) continue;
++        uint8_t* stub = data.stubs + i * detour::kStubSize;
++        const size_t size = detour::BuildStub(stub, detour::kStubSize, image, hook.site, kHookHandlers[i]);
++        const bool prepared = size != 0 && detour::Prepare(&data.detours[i], image, hook.site, stub);
++        const int state = prepared ? detour::State(data.detours[i]) : -1;
++        if (!prepared || state != 0) {
++            data.hook_problem[static_cast<size_t>(hook.feature)] =
++                state == -1 && prepared ? cheats::HookProblem::Installation : cheats::HookProblem::Generation;
++            std::fprintf(stderr, "Cheats: %s withdrawn: %s for the %s site (%s)\n", cheats::FeatureName(hook.feature),
++                         cheats::HookProblemText(data.hook_problem[static_cast<size_t>(hook.feature)]), hook.name,
++                         size == 0 ? "the stub does not fit or a jump is out of rel32 reach"
++                         : !prepared ? "the site crosses an aligned block or the stub is out of reach"
++                                     : "the site holds unexpected bytes");
++            features &= ~cheats::FeatureBit(hook.feature);
++        }
++    }
++    unsigned long seal_error = 0;
++    if (data.stubs != nullptr && any_site && !detour::SealStubs(data.stubs, detour::kGranularity, &seal_error)) {
++        char why[64] = {};
++        std::snprintf(why, sizeof(why), "protection error %lu", seal_error);
++        WithdrawSites(data, &features, cheats::HookProblem::Protection, why);
++    }
++    for (size_t i = 0; i < cheats::kHookCount; ++i) {
++        data.hook_ready[i] = (features & cheats::FeatureBit(profile.sites[i].feature)) != 0;
++    }
++    data.hook_features = features;
++    g_hooks.image.store(base, std::memory_order_relaxed);
++    g_hooks.image_end.store(base + layout.size_of_image, std::memory_order_relaxed);
++    g_hooks.coin.store(&profile.coin, std::memory_order_relaxed);
++    char names[128] = {};
++    size_t used = 0;
++    for (uint32_t f = 0; f < cheats::kHookFeatureCount; ++f) {
++        if ((features & (uint32_t{1} << f)) == 0 || used >= sizeof(names)) continue;
++        used += static_cast<size_t>(std::snprintf(names + used, sizeof(names) - used, "%s%s", used != 0 ? ", " : "",
++                                                  cheats::FeatureName(static_cast<cheats::HookFeature>(f))));
++    }
++    std::fprintf(stderr, "Cheats: detour code verified for %s (%zu signatures)\n", used != 0 ? names : "nothing",
++                 profile.hook_checks.size());
++}
++
++bool HookReady(const RuntimeData& data, cheats::HookFeature feature) {
++    if ((data.hook_features & cheats::FeatureBit(feature)) == 0) return false;
++    for (size_t i = 0; i < cheats::kHookCount; ++i) {
++        if (Profile(data).sites[i].feature == feature && (!data.hook_ready[i] || data.hook_failed[i])) return false;
++    }
++    return true;
++}
++
++Cheat CheatOfFeature(cheats::HookFeature feature) {
++    switch (feature) {
++    case cheats::HookFeature::NoClip: return Cheat::NoClip;
++    case cheats::HookFeature::CoinMagnet: return Cheat::CoinMagnet;
++    case cheats::HookFeature::AirJumps:
++    case cheats::HookFeature::AirJumpHeight: break;
++    }
++    return Cheat::InfiniteAirJumps;
++}
++
++// Installs or removes one detour; a site holding bytes nobody here wrote is left alone for good.
++// True when the site ends in the asked state.
++bool SetHook(RuntimeData& data, cheats::HookId id, bool on) {
++    const size_t i = static_cast<size_t>(id);
++    const uint32_t bit = uint32_t{1} << i;
++    if (!data.hook_ready[i] || data.hook_failed[i]) return !on;
++    const int state = detour::State(data.detours[i]);
++    unsigned long error = 0;
++    const detour::WriteResult result = state == (on ? 1 : 0) ? detour::WriteResult::Done
++                                       : state < 0            ? detour::WriteResult::Mismatch
++                                                              : detour::Write(data.detours[i], on, &error);
++    if (result == detour::WriteResult::Done) {
++        data.hooks_in = on ? data.hooks_in | bit : data.hooks_in & ~bit;
++        return true;
++    }
++    const cheats::HookSite& hook = Profile(data).sites[i];
++    data.hooks_in &= ~bit;
++    data.hook_failed[i] = true;
++    data.hook_problem[static_cast<size_t>(hook.feature)] = cheats::HookProblem::Installation;
++    std::fprintf(stderr, "Cheats: the %s detour could not be %s (%s, error %lu); its cheat is withdrawn\n", hook.name,
++                 on ? "installed" : "removed", result == detour::WriteResult::Protect ? "page protection" : "unexpected bytes",
++                 error);
++    return false;
++}
++
++// Every site of a feature goes in, or none stays in: a site that fails takes the ones already written
++// back out and withdraws the cheat in the same tick, so no site ever runs without its partners. The
++// caller turns the handlers on only after this succeeds.
++bool FeatureHooksOn(RuntimeData& data, cheats::HookFeature feature, Cheat cheat) {
++    const cheats::BuildProfile& profile = Profile(data);
++    bool installed = true;
++    for (size_t i = 0; i < cheats::kHookCount && installed; ++i) {
++        if (profile.sites[i].feature == feature) installed = SetHook(data, static_cast<cheats::HookId>(i), true);
++    }
++    if (installed) return true;
++    for (size_t i = 0; i < cheats::kHookCount; ++i) {
++        if (profile.sites[i].feature == feature) SetHook(data, static_cast<cheats::HookId>(i), false);
++    }
++    data.supported.fetch_and(~cheats::Bit(cheat), std::memory_order_relaxed);
++    data.hook_problem[static_cast<size_t>(feature)] = cheats::HookProblem::Installation;
++    return false;
++}
++
++void ClearAirJumps() {
++    std::lock_guard lock(g_hooks.air_lock);
++    g_hooks.air = {};
++    g_hooks.pending_ctrl = 0;
++    g_hooks.pending_type = 0;
++}
++
++void ClearMagnet() {
++    std::lock_guard lock(g_hooks.magnet_lock);
++    g_hooks.magnet.Clear();
++    g_hooks.magnet_pending.store(0, std::memory_order_relaxed);
++}
++
++// Every flag off first, so a thread already inside a stub passes straight through, then every site back.
++void HooksOffLocked(RuntimeData& data) {
++    g_hooks.air_on.store(false, std::memory_order_relaxed);
++    g_hooks.no_clip_on.store(false, std::memory_order_relaxed);
++    g_hooks.magnet_on.store(false, std::memory_order_relaxed);
++    for (size_t i = 0; i < cheats::kHookCount; ++i) SetHook(data, static_cast<cheats::HookId>(i), false);
++    ClearMagnet();
++    ClearAirJumps();
++}
++
++// Stub allocation that failed is tried again on a later discovery; nothing is installed meanwhile.
++void RetryStubsLocked(RuntimeData& data, uintptr_t base) {
++    if (data.stubs != nullptr || data.stub_attempts == 0 || data.stub_attempts >= kStubAttempts ||
++        data.tick < data.stub_retry_tick) {
++        return;
++    }
++    bool waiting = false;
++    for (const cheats::HookProblem problem : data.hook_problem) waiting |= problem == cheats::HookProblem::Allocation;
++    if (!waiting) return;
 +    ImageLayout layout;
-+    const ImageVerdict verdict = VerifyImage(base, layout);
++    if (ReadImageLayout(base, &layout) != nullptr) return;
++    VerifyHooksLocked(base, layout);
++}
++
++// The detour code is checked and its stubs placed on the first discovery, not at start-up, so a session
++// with every cheat Off never reserves or reads anything for them.
++void EnsureHooksLocked(RuntimeData& data, uintptr_t base) {
++    if (data.hooks_verified) {
++        RetryStubsLocked(data, base);
++        return;
++    }
++    ImageLayout layout;
++    if (ReadImageLayout(base, &layout) != nullptr) return;
++    VerifyHooksLocked(base, layout);
++    data.hooks_verified = true;
++}
++
++// Another image: the previous one's detours come out before they are forgotten.
++void ForgetImageLocked(RuntimeData& data, uintptr_t base, const cheats::BuildProfile* request) {
++    HooksOffLocked(data);
++    data.hooks_verified = false;
++    data.hook_features = 0;
++    data.hooks_in = 0;
++    data.hook_ready.fill(false);
++    data.detours = {};
++    data.stubs = nullptr;
++    data.stub_attempts = 0;
++    data.stub_retry_tick = 0;
++    data.hook_problem.fill(cheats::HookProblem::None);
++    data.image_base = base;
++    data.image_request = request;
++    data.profile = nullptr;
++    data.image = ImageState::Unknown;
++    data.image_retry_at = {};
++    g_hooks.coin.store(nullptr, std::memory_order_relaxed);
++}
++
++bool ImageVerified(uintptr_t base, const cheats::BuildProfile* request, Clock::time_point now) {
++    RuntimeData& data = Data();
++    const bool same = base == data.image_base && request == data.image_request;
++    if (same && data.image != ImageState::Unknown) return data.image == ImageState::Verified;
++    if (same && now < data.image_retry_at) return false;
++    ForgetImageLocked(data, base, request);
++    ImageLayout layout;
++    const ImageVerdict verdict = VerifyImage(base, layout, request);
 +    data.image = verdict.state;
 +    char name[64] = {};
 +    ExecutableName(name, sizeof(name));
 +    if (verdict.state == ImageState::Verified) {
-+        std::fprintf(stderr, "Cheats: executable %s verified: SizeOfImage 0x%x, %zu sections, %s, %zu signatures\n", name,
-+                     layout.size_of_image, layout.count, ConversionText(layout), std::size(cheats::kImageChecks));
++        data.profile = verdict.profile;
++        std::fprintf(stderr, "Cheats: executable %s verified as %.*s %.*s: image size 0x%x, %zu sections, %s, %zu signatures\n",
++                     name, static_cast<int>(data.profile->title.size()), data.profile->title.data(),
++                     static_cast<int>(data.profile->version_prefix.size()), data.profile->version_prefix.data(),
++                     layout.size_of_image, layout.count, ConversionText(layout), data.profile->image_checks.size());
 +        data.image_problem = nullptr;
 +        return true;
 +    }
 +    data.image_retry_at = now + kRetryFirst;
 +    char detail[sizeof(data.detail)] = {};
-+    std::snprintf(detail, sizeof(detail), "%s (%s)", verdict.reason, verdict.item);
++    DescribeVerdict(verdict, detail, sizeof(detail));
 +    if (data.image_problem != verdict.item) {
-+        std::fprintf(stderr, "Cheats: executable %s %s: %s, SizeOfImage 0x%x, %zu sections, %s\n", name,
++        std::fprintf(stderr, "Cheats: executable %s %s: %s, image size 0x%x, %zu sections, %s\n", name,
 +                     verdict.state == ImageState::Unknown ? "not readable yet" : "rejected", detail,
 +                     layout.size_of_image, layout.count, ConversionText(layout));
 +        data.image_problem = verdict.item;
@@ -1703,7 +2347,7 @@ index 00000000..3622f825
 +// on each use instead of being treated as a root of the parameter tree.
 +void ProbeCoinCounter(uintptr_t base) {
 +    RuntimeData& data = Data();
-+    const uintptr_t manager = Global(base, cheats::kGameManagerRva);
++    const uintptr_t manager = Global(base, Profile(data).globals.game_manager);
 +    uintptr_t counter = 0;
 +    if (manager == 0 || !ReadU64(manager + kCoinCounterOffset, &counter) || counter == 0) {
 +        LoseCoinCounter(data);
@@ -1724,16 +2368,21 @@ index 00000000..3622f825
 +    data.coin_found.store(true, std::memory_order_relaxed);
 +}
 +
-+bool EnvBuildUnsupported() {
++// The build the launcher named: false when it named one without a profile. `profile` stays nullptr
++// when it named none, so the image is matched against every profile.
++bool EnvBuild(const cheats::BuildProfile** profile) {
++    *profile = nullptr;
 +    const char* title = std::getenv("ASTROHYBRID_GAME_TITLE_ID");
 +    const char* version = std::getenv("ASTROHYBRID_GAME_VERSION");
 +    if (title == nullptr || version == nullptr || title[0] == '\0' || version[0] == '\0') {
-+        return false;
++        return true;
 +    }
-+    return cheats::SupportedForBuild(title, version) == 0;
++    *profile = cheats::SupportedForBuild(title, version) != 0 ? cheats::ProfileFor(title, version) : nullptr;
++    return *profile != nullptr;
 +}
 +
 +void ClearRoots(RuntimeData& data) {
++    HooksOffLocked(data);
 +    for (ParamSlot* slot : AllSlots(data)) {
 +        slot->Restore();
 +        slot->Forget();
@@ -1744,10 +2393,23 @@ index 00000000..3622f825
 +    data.tree_checked = false;
 +}
 +
-+uint32_t ResolvedMask(RuntimeData& data);
++uint32_t ResolvedMask(const RuntimeData& data) {
++    uint32_t mask = 0;
++    if (data.speed_base.captured && data.speed_max.captured) mask |= cheats::Bit(Cheat::MovementSpeed);
++    if (data.jump_min.captured && data.jump_max.captured) mask |= cheats::Bit(Cheat::JumpHeight);
++    if (data.hover_duration.captured) mask |= cheats::Bit(Cheat::InfiniteGlide);
++    if (data.invincible.captured) mask |= cheats::Bit(Cheat::InfiniteHealth);
++    if (data.coin_found.load(std::memory_order_relaxed)) mask |= cheats::Bit(Cheat::CoinMultiplier);
++    if (data.second_jump_once.captured && HookReady(data, cheats::HookFeature::AirJumps)) {
++        mask |= cheats::Bit(Cheat::InfiniteAirJumps);
++    }
++    if (data.hero.Ok() && HookReady(data, cheats::HookFeature::NoClip)) mask |= cheats::Bit(Cheat::NoClip);
++    if (data.hero.Ok() && HookReady(data, cheats::HookFeature::CoinMagnet)) mask |= cheats::Bit(Cheat::CoinMagnet);
++    return mask & cheats::kAllCheats;
++}
 +
-+// Names what is not usable yet, e.g. "Hero not built, Invincibility value not found".
-+void DescribeTree(RuntimeData& data, char* out, size_t size) {
++// Names what is not usable yet, e.g. "Hero not built, coin counter missing, no clip signature verification failed".
++void DescribeTree(const RuntimeData& data, char* out, size_t size) {
 +    size_t used = 0;
 +    out[0] = '\0';
 +    const auto add = [&](const char* first, const char* second) {
@@ -1755,28 +2417,23 @@ index 00000000..3622f825
 +        used += static_cast<size_t>(std::snprintf(out + used, size - used, "%s%s %s", used != 0 ? ", " : "", first, second));
 +    };
 +    bool roots_ok = true;
-+    for (const RootState* root : {&data.hero, &data.move, &data.speed, &data.jump, &data.hover}) {
++    for (const RootState* root : {&data.hero, &data.move, &data.speed, &data.jump, &data.hover, &data.second_jump}) {
 +        if (root->Ok()) continue;
 +        roots_ok = false;
 +        add(root->name, root->problem);
 +    }
 +    if (!data.coin_found.load(std::memory_order_relaxed)) add("coin counter", "missing");
-+    if (!roots_ok) return;
-+    const uint32_t mask = ResolvedMask(data);
-+    for (size_t i = 0; i < kCheatCount; ++i) {
-+        const Cheat cheat = static_cast<Cheat>(i);
-+        if ((kParamCheats & Bit(cheat)) != 0 && (mask & Bit(cheat)) == 0) add(Info(cheat).label, "value not found");
++    if (roots_ok) {
++        const uint32_t mask = ResolvedMask(data);
++        for (size_t i = 0; i < kCheatCount; ++i) {
++            const Cheat cheat = static_cast<Cheat>(i);
++            if ((kParamCheats & Bit(cheat)) != 0 && (mask & Bit(cheat)) == 0) add(Info(cheat).label, "value not found");
++        }
 +    }
-+}
-+
-+uint32_t ResolvedMask(RuntimeData& data) {
-+    uint32_t mask = 0;
-+    if (data.speed_base.captured && data.speed_max.captured) mask |= cheats::Bit(Cheat::MovementSpeed);
-+    if (data.jump_min.captured && data.jump_max.captured) mask |= cheats::Bit(Cheat::JumpHeight);
-+    if (data.hover_duration.captured) mask |= cheats::Bit(Cheat::InfiniteGlide);
-+    if (data.invincible.captured) mask |= cheats::Bit(Cheat::InfiniteHealth);
-+    if (data.coin_found.load(std::memory_order_relaxed)) mask |= cheats::Bit(Cheat::CoinMultiplier);
-+    return mask;
++    for (uint32_t f = 0; f < cheats::kHookFeatureCount; ++f) {
++        if (data.hook_problem[f] == cheats::HookProblem::None) continue;
++        add(cheats::FeatureName(static_cast<cheats::HookFeature>(f)), cheats::HookProblemText(data.hook_problem[f]));
++    }
 +}
 +
 +void PublishLocked(RuntimeData& data, bool force) {
@@ -1784,20 +2441,29 @@ index 00000000..3622f825
 +    if (!force && mask == data.supported.load(std::memory_order_relaxed)) return;
 +    data.supported.store(mask, std::memory_order_relaxed);
 +    char tree[sizeof(data.detail)] = {};
-+    if (mask != kAllCheats) DescribeTree(data, tree, sizeof(tree));
++    if (mask != cheats::kAllCheats) DescribeTree(data, tree, sizeof(tree));
 +    SetAvailability(cheats::AvailabilityFor(mask), tree);
 +}
 +
 +Gate EvaluateGateLocked(Clock::time_point now, bool discovering) {
 +    RuntimeData& data = Data();
++#if defined(ASTRO_CHEATS_UNSUPPORTED_PLATFORM)
++    (void) now;
++    (void) discovering;
++    ClearRoots(data);
++    SetAvailability(cheats::Availability::UnsupportedPlatform, "");
++    return Gate::Closed;
++#else
 +    const uintptr_t base = ModuleBase();
-+    // Only the Windows PE produced by the relinker is verified; the Linux ELF layout is not.
 +    if (base == 0) {
++        if (data.image_base != 0) ForgetImageLocked(data, 0, nullptr);
 +        ClearRoots(data);
-+        SetAvailability(cheats::Availability::UnsupportedPlatform, "");
++        SetAvailability(cheats::Availability::ExecutableRejected,
++                        "invalid memory layout: the executable has no guest code segment above an image base");
 +        return Gate::Closed;
 +    }
-+    if (EnvBuildUnsupported()) {
++    const cheats::BuildProfile* request = nullptr;
++    if (!EnvBuild(&request)) {
 +        ClearRoots(data);
 +        char build[64] = {};
 +        std::snprintf(build, sizeof(build), "%s %s", std::getenv("ASTROHYBRID_GAME_TITLE_ID"),
@@ -1805,7 +2471,7 @@ index 00000000..3622f825
 +        SetAvailability(cheats::Availability::UnsupportedBuild, build);
 +        return Gate::Closed;
 +    }
-+    if (!ImageVerified(base, now)) {
++    if (!ImageVerified(base, request, now)) {
 +        ClearRoots(data);
 +        return data.image == ImageState::Unknown ? Gate::Retry : Gate::Closed;
 +    }
@@ -1818,17 +2484,20 @@ index 00000000..3622f825
 +        SetAvailability(cheats::Availability::NotChecked, "idle until a cheat is on or F10 opens");
 +    }
 +    return Gate::Open;
++#endif
 +}
 +
 +// Walks the whole tree, so it runs only when a root moves or a slot is still missing, never on a timer.
 +void DiscoverLocked(uintptr_t base) {
 +    RuntimeData& data = Data();
 +    Count(g_counters.discoveries);
-+    ProbeRoot(data.hero, Global(base, cheats::kHeroRva), true);
-+    ProbeRoot(data.move, Global(base, cheats::kHeroMoveRva), true);
-+    ProbeRoot(data.speed, Global(base, cheats::kHeroSpeedRva), true);
-+    ProbeRoot(data.jump, Global(base, cheats::kHeroJumpRva), true);
-+    ProbeRoot(data.hover, Global(base, cheats::kHoverRva), true);
++    EnsureHooksLocked(data, base);
++    const cheats::BuildGlobals& globals = Profile(data).globals;
++    ProbeRoot(data.hero, Global(base, globals.hero), true);
++    ProbeRoot(data.move, Global(base, globals.move), true);
++    ProbeRoot(data.speed, Global(base, globals.speed), true);
++    ProbeRoot(data.jump, Global(base, globals.jump), true);
++    ProbeRoot(data.hover, Global(base, globals.hover), true);
 +    const uintptr_t hero = data.hero.Ok() ? data.hero.address : 0;
 +    const uintptr_t move = data.move.Ok() ? data.move.address : FindDirectChild(hero, cheats::kMoveHash);
 +    const uintptr_t speed = data.speed.Ok() ? data.speed.address : FindDirectChild(move, cheats::kSpeedHash);
@@ -1847,6 +2516,14 @@ index 00000000..3622f825
 +    const uintptr_t invincible = hero != 0 ? FindNested(hero, cheats::kDebugHash, cheats::kInvincibleHash) : 0;
 +    data.invincible.Refresh(invincible);
 +
++    ProbeRoot(data.second_jump, Global(base, globals.second_jump), true);
++    const uintptr_t second_jump = data.second_jump.Ok() ? data.second_jump.address : 0;
++    data.second_jump_once.Refresh(FindDirectChild(second_jump, cheats::kOnlyOnceHash));
++    // DoubleJump is read only when its own code is verified; without it air jumps keep the native height.
++    const bool air_height = HookReady(data, cheats::HookFeature::AirJumpHeight);
++    ProbeRoot(data.double_jump, air_height ? Global(base, Profile(data).double_jump) : 0, true);
++    data.double_jump_velocity.Refresh(data.double_jump.Ok() ? FindDirectChild(data.double_jump.address, cheats::kVelocityYHash) : 0);
++
 +    ProbeCoinCounter(base);
 +    data.tree_checked = true;
 +    data.tree_stale = false;
@@ -1855,13 +2532,18 @@ index 00000000..3622f825
 +
 +// True while every root the slots were resolved from is the one the game still holds. These globals are
 +// function-local statics of the game, so they change only when a block is built or torn down.
-+bool RootsCurrent(uintptr_t base) {
++bool RootsCurrent(uintptr_t base, uint32_t wanted) {
 +    const RuntimeData& data = Data();
-+    return Global(base, cheats::kHeroRva) == data.hero.address &&
-+           Global(base, cheats::kHeroMoveRva) == data.move.address &&
-+           Global(base, cheats::kHeroSpeedRva) == data.speed.address &&
-+           Global(base, cheats::kHeroJumpRva) == data.jump.address &&
-+           Global(base, cheats::kHoverRva) == data.hover.address;
++    const cheats::BuildGlobals& globals = Profile(data).globals;
++    if (Global(base, globals.hero) != data.hero.address || Global(base, globals.move) != data.move.address ||
++        Global(base, globals.speed) != data.speed.address || Global(base, globals.jump) != data.jump.address ||
++        Global(base, globals.hover) != data.hover.address) {
++        return false;
++    }
++    if ((wanted & Bit(Cheat::InfiniteAirJumps)) == 0) return true;
++    return Global(base, globals.second_jump) == data.second_jump.address &&
++           (!HookReady(data, cheats::HookFeature::AirJumpHeight) ||
++            Global(base, Profile(data).double_jump) == data.double_jump.address);
 +}
 +
 +int EffectiveValue(Cheat cheat) {
@@ -1880,7 +2562,7 @@ index 00000000..3622f825
 +    return mask;
 +}
 +
-+// The cheats with a value the game still holds from us, which must be put back.
++// The cheats that still have something in the game to put back: a written value, a detour, a moved coin.
 +uint32_t AppliedMask(RuntimeData& data) {
 +    uint32_t mask = 0;
 +    for (size_t i = 0; i < kCheatCount; ++i) {
@@ -1889,6 +2571,10 @@ index 00000000..3622f825
 +            if (group.slots[s]->applied) mask |= Bit(static_cast<Cheat>(i));
 +        }
 +    }
++    for (size_t i = 0; i < cheats::kHookCount; ++i) {
++        if ((data.hooks_in & (uint32_t{1} << i)) != 0) mask |= Bit(CheatOfFeature(Profile(data).sites[i].feature));
++    }
++    if (g_hooks.magnet_pending.load(std::memory_order_relaxed) != 0) mask |= Bit(Cheat::CoinMagnet);
 +    return mask;
 +}
 +
@@ -1897,6 +2583,56 @@ index 00000000..3622f825
 +        slot.ApplyFloat(slot.original_float * scale);
 +    } else {
 +        slot.Restore();
++    }
++}
++
++// The game's own second-jump dispatcher: OnlyOnce off re-arms it in the air, and the detours pick the
++// native double jump for each new press and the native hover while the button stays held.
++void ApplyAirJumpsLocked(RuntimeData& data) {
++    const int jump = EffectiveValue(Cheat::JumpHeight);
++    const bool air = EffectiveValue(Cheat::InfiniteAirJumps) != 0 && data.second_jump_once.captured &&
++                     FeatureHooksOn(data, cheats::HookFeature::AirJumps, Cheat::InfiniteAirJumps);
++    if (air) {
++        data.second_jump_once.ApplyInt(0);
++        g_hooks.air_on.store(true, std::memory_order_relaxed);
++    } else {
++        if (g_hooks.air_on.exchange(false, std::memory_order_relaxed)) ClearAirJumps();
++        SetHook(data, cheats::HookId::AirJumpGate, false);
++        SetHook(data, cheats::HookId::AirJumpType, false);
++        data.second_jump_once.Restore();
++    }
++    // Jump Height reaches the air jumps through the double jump's own launch speed; other powers keep theirs.
++    ApplyScaled(data.double_jump_velocity, air && jump != 0, jump == 0 ? 1.0f : cheats::JumpVelocityScale(jump));
++}
++
++// The detour is in the game's code only while No Clip is on. The flag goes on after the site is in
++// and off before it comes out, so a thread already inside the stub passes straight through.
++void ApplyNoClipLocked(RuntimeData& data) {
++    if (EffectiveValue(Cheat::NoClip) != 0 && FeatureHooksOn(data, cheats::HookFeature::NoClip, Cheat::NoClip)) {
++        g_hooks.no_clip_on.store(true, std::memory_order_relaxed);
++    } else {
++        g_hooks.no_clip_on.store(false, std::memory_order_relaxed);
++        SetHook(data, cheats::HookId::NoClipCollision, false);
++    }
++}
++
++// Coins moved while the magnet was on go back the next time the game checks them; the detour stays
++// until every one of them is back or forgotten.
++void ApplyMagnetLocked(RuntimeData& data) {
++    const bool magnet = EffectiveValue(Cheat::CoinMagnet) != 0;
++    uint32_t pending = 0;
++    {
++        std::lock_guard lock(g_hooks.magnet_lock);
++        g_hooks.magnet.Purge(g_hooks.tick.load(std::memory_order_relaxed), kMagnetForgetTicks);
++        pending = static_cast<uint32_t>(g_hooks.magnet.Count());
++        g_hooks.magnet_pending.store(pending, std::memory_order_relaxed);
++    }
++    if ((magnet || pending != 0) && FeatureHooksOn(data, cheats::HookFeature::CoinMagnet, Cheat::CoinMagnet)) {
++        g_hooks.magnet_on.store(magnet, std::memory_order_relaxed);
++    } else {
++        g_hooks.magnet_on.store(false, std::memory_order_relaxed);
++        SetHook(data, cheats::HookId::CoinMagnet, false);
++        if (pending != 0) ClearMagnet();
 +    }
 +}
 +
@@ -1931,7 +2667,7 @@ index 00000000..3622f825
 +    if ((wanted & Bit(Cheat::InfiniteGlide)) != 0) {
 +        if (EffectiveValue(Cheat::InfiniteGlide) != 0) {
 +            data.hover_duration.ApplyFloat(kInfiniteHoverSeconds);
-+            data.hover_continuous.ApplyBool(1);
++            data.hover_continuous.ApplyInt(1);
 +        } else {
 +            data.hover_duration.Restore();
 +            data.hover_continuous.Restore();
@@ -1939,11 +2675,14 @@ index 00000000..3622f825
 +    }
 +    if ((wanted & Bit(Cheat::InfiniteHealth)) != 0) {
 +        if (EffectiveValue(Cheat::InfiniteHealth) != 0) {
-+            data.invincible.ApplyBool(1);
++            data.invincible.ApplyInt(1);
 +        } else {
 +            data.invincible.Restore();
 +        }
 +    }
++    if ((wanted & Bit(Cheat::InfiniteAirJumps)) != 0) ApplyAirJumpsLocked(data);
++    if ((wanted & Bit(Cheat::NoClip)) != 0) ApplyNoClipLocked(data);
++    if ((wanted & Bit(Cheat::CoinMagnet)) != 0) ApplyMagnetLocked(data);
 +}
 +
 +// Re-reads the identity of every resolved slot for the menu, without walking the tree.
@@ -1988,6 +2727,7 @@ index 00000000..3622f825
 +
 +void RestoreLocked() {
 +    RuntimeData& data = Data();
++    HooksOffLocked(data);
 +    for (ParamSlot* slot : AllSlots(data)) slot->Restore();
 +    data.previous_valid = false;
 +    data.supported.store(0, std::memory_order_relaxed);
@@ -2026,6 +2766,45 @@ index 00000000..3622f825
 +    return true;
 +}
 +
++// Why one cheat is not offered; nullptr when it is.
++const char* CheatReasonLocked(const RuntimeData& data, Cheat cheat) {
++    if ((data.supported.load(std::memory_order_relaxed) & Bit(cheat)) != 0) return nullptr;
++    const auto availability = static_cast<cheats::Availability>(data.availability.load(std::memory_order_relaxed));
++    if (availability != cheats::Availability::Partial && availability != cheats::Availability::TreeNotReady &&
++        availability != cheats::Availability::Ready) {
++        return cheats::AvailabilityName(availability);
++    }
++    cheats::HookFeature feature{};
++    if (cheats::HookFeatureOf(cheat, &feature) && data.hook_problem[static_cast<size_t>(feature)] != cheats::HookProblem::None) {
++        return cheats::HookProblemText(data.hook_problem[static_cast<size_t>(feature)]);
++    }
++    if (cheat == Cheat::CoinMultiplier) return "unavailable in the current game state";
++    return "parameter tree not ready";
++}
++
++// "Unavailable: Infinite Air Jumps, No Clip (stub allocation failed); Jump Height (parameter tree not ready)."
++void GroupedReasonsLocked(const RuntimeData& data, char* out, size_t size) {
++    std::array<const char*, kCheatCount> reasons{};
++    for (size_t row = 0; row < kCheatCount; ++row) reasons[row] = CheatReasonLocked(data, CheatAtRow(row));
++    size_t used = static_cast<size_t>(std::snprintf(out, size, "Unavailable:"));
++    std::array<bool, kCheatCount> done{};
++    bool first_group = true;
++    for (size_t row = 0; row < kCheatCount && used < size; ++row) {
++        if (reasons[row] == nullptr || done[row]) continue;
++        bool first = true;
++        for (size_t other = row; other < kCheatCount && used < size; ++other) {
++            if (reasons[other] == nullptr || done[other] || std::strcmp(reasons[other], reasons[row]) != 0) continue;
++            done[other] = true;
++            used += static_cast<size_t>(std::snprintf(out + used, size - used, "%s%s", first ? (first_group ? " " : "; ") : ", ",
++                                                      Info(CheatAtRow(other)).label));
++            first = false;
++        }
++        if (used < size) used += static_cast<size_t>(std::snprintf(out + used, size - used, " (%s)", reasons[row]));
++        first_group = false;
++    }
++    if (used < size) std::snprintf(out + used, size - used, ".");
++}
++
 +void SetUpkeep(bool on) {
 +    if (on) {
 +        g_work.fetch_or(kWorkUpkeep, std::memory_order_release);
@@ -2043,6 +2822,7 @@ index 00000000..3622f825
 +    InitializeLocked();
 +    Count(g_counters.ticks);
 +    if (++data.tick == 1) std::fprintf(stderr, "Cheats: first game tick on thread %u\n", data.game_thread.load(std::memory_order_relaxed));
++    g_hooks.tick.store(data.tick, std::memory_order_relaxed);
 +    if ((events & kWorkStop) != 0) {
 +        data.stopped = true;
 +        RestoreLocked();
@@ -2075,18 +2855,19 @@ index 00000000..3622f825
 +        SetUpkeep(false);
 +        return;
 +    }
++    ExpireMemoryCache(now);
 +
 +    const uintptr_t base = data.tree_base;
-+    const uint32_t params = (requested & kParamCheats) | applied;
-+    const uint32_t missing = (requested & kParamCheats) & ~ResolvedMask(data);
-+    const bool apply_due = params != 0 && ((events & kWorkApply) != 0 || evaluate || now >= data.apply_at);
++    const uint32_t work = (requested & kTreeCheats) | applied;
++    const uint32_t missing = (requested & kTreeCheats) & ~ResolvedMask(data);
++    const bool apply_due = work != 0 && ((events & kWorkApply) != 0 || evaluate || now >= data.apply_at);
 +    const char* reason = nullptr;
 +    if (!data.tree_checked) {
 +        reason = "first check";
-+    } else if ((menu_refresh || apply_due) && !RootsCurrent(base)) {
++    } else if ((menu_refresh || apply_due) && !RootsCurrent(base, menu_refresh ? cheats::kAllCheats : work)) {
 +        reason = "root changed";
 +        data.discover_backoff = kRetryFirst;
-+    } else if (menu_refresh && (data.tree_stale || (ResolvedMask(data) & kParamCheats) != kParamCheats)) {
++    } else if (menu_refresh && (data.tree_stale || (ResolvedMask(data) & kTreeCheats) != kTreeCheats)) {
 +        reason = "menu";
 +    } else if ((data.tree_stale || missing != 0) && apply_due && now >= data.discover_at) {
 +        reason = "retry";
@@ -2095,14 +2876,14 @@ index 00000000..3622f825
 +    }
 +    if (reason != nullptr) {
 +        DiscoverLocked(base);
-+        if (((requested & kParamCheats) & ~ResolvedMask(data)) == 0) data.discover_backoff = kRetryFirst;
++        if (((requested & kTreeCheats) & ~ResolvedMask(data)) == 0) data.discover_backoff = kRetryFirst;
 +    } else if (menu_refresh) {
 +        ValidateLocked();
 +    }
 +
-+    if (params != 0 && (apply_due || reason != nullptr)) {
++    if (work != 0 && (apply_due || reason != nullptr)) {
 +        data.apply_at = now + kApplyInterval;
-+        ApplyLocked(params);
++        ApplyLocked(work);
 +    }
 +    if (menu_refresh || (requested & Bit(Cheat::CoinMultiplier)) != 0) {
 +        if (reason == nullptr) ProbeCoinCounter(base);
@@ -2140,14 +2921,19 @@ index 00000000..3622f825
 +}
 +
 +void UseImageForTesting(uintptr_t base) {
-+#if defined(_WIN32)
 +    g_image_override.store(base, std::memory_order_relaxed);
-+#else
-+    (void) base;
-+#endif
 +    RuntimeData& data = Data();
 +    std::lock_guard lock(data.mutex);
 +    g_work.fetch_or(kWorkEvaluate, std::memory_order_release);
++}
++
++void UseHostArena(HostDonate donate, void* user) {
++    g_host_user.store(user, std::memory_order_release);
++    g_host_donate.store(donate, std::memory_order_release);
++}
++
++void UseArenaQueryForTesting(bool (*next_used)(uintptr_t address, uintptr_t* start, uintptr_t* end)) {
++    g_arena_query.store(next_used, std::memory_order_release);
 +}
 +
 +// Runs on the guest threads that submit GPU work, several times per frame. With no work pending it is
@@ -2215,11 +3001,32 @@ index 00000000..3622f825
 +    return static_cast<cheats::Availability>(Data().availability.load(std::memory_order_relaxed));
 +}
 +
++// The status lines are asked every frame by the presenter: while a tick holds the lock, the previous
++// answer is shown again.
++void CheatStatusLine(Cheat cheat, char* out, size_t size) {
++    if (size == 0) return;
++    RuntimeData& data = Data();
++    thread_local std::array<char, 192> previous{};
++    thread_local Cheat previous_cheat = Cheat::JumpHeight;
++    std::unique_lock lock(data.mutex, std::try_to_lock);
++    if (!lock.owns_lock()) {
++        std::snprintf(out, size, "%s", previous_cheat == cheat ? previous.data() : "");
++        return;
++    }
++    const char* reason = CheatReasonLocked(data, cheat);
++    if (reason == nullptr) {
++        out[0] = '\0';
++    } else {
++        std::snprintf(out, size, "%s: %s.", Info(cheat).label, reason);
++    }
++    previous_cheat = cheat;
++    std::snprintf(previous.data(), previous.size(), "%s", out);
++}
++
 +void StatusLine(char* out, size_t size) {
 +    if (size == 0) return;
 +    RuntimeData& data = Data();
-+    // Asked every frame by the presenter: while a tick holds the lock, the previous line is shown again.
-+    thread_local std::array<char, 192> previous{};
++    thread_local std::array<char, 320> previous{};
 +    std::unique_lock lock(data.mutex, std::try_to_lock);
 +    if (!lock.owns_lock()) {
 +        std::snprintf(out, size, "%s", previous.data());
@@ -2228,14 +3035,14 @@ index 00000000..3622f825
 +    const char* detail = data.detail;
 +    switch (Status()) {
 +    case cheats::Availability::Ready:
-+        out[0] = '\0';
++        std::snprintf(out, size, "Every cheat is available.");
 +        break;
 +    case cheats::Availability::NotChecked:
 +        std::snprintf(out, size, "Checking which cheats this level offers...");
 +        break;
 +    case cheats::Availability::TreeNotReady:
 +    case cheats::Availability::Partial:
-+        std::snprintf(out, size, "Parameter tree not ready: the remaining cheats unlock in a level.");
++        GroupedReasonsLocked(data, out, size);
 +        break;
 +    case cheats::Availability::UnsupportedBuild:
 +        std::snprintf(out, size, "Unsupported game build (%s). Cheats stay Off.", detail);
@@ -2244,7 +3051,7 @@ index 00000000..3622f825
 +        std::snprintf(out, size, "Executable verification failed: %s. Cheats stay Off.", detail);
 +        break;
 +    case cheats::Availability::UnsupportedPlatform:
-+        std::snprintf(out, size, "Unsupported platform: cheats are verified only for the Windows executable.");
++        std::snprintf(out, size, "Unsupported platform: cheats run only in the Windows and Linux executables.");
 +        break;
 +    case cheats::Availability::NotStarted:
 +        std::snprintf(out, size, "Runtime initialization failed: the game has not ticked the cheat runtime yet.");
@@ -2258,6 +3065,12 @@ index 00000000..3622f825
 +
 +bool CoinCounterFound() {
 +    return Data().coin_found.load(std::memory_order_relaxed);
++}
++
++uint32_t HookFeatures() {
++    RuntimeData& data = Data();
++    std::lock_guard lock(data.mutex);
++    return data.hook_features;
 +}
 +
 +uint32_t GameThread() {
@@ -2288,10 +3101,10 @@ index 00000000..3622f825
 +} // namespace astro::cheats::runtime
 diff --git a/src/hybrid/cheats/astroCheatRuntime.h b/src/hybrid/cheats/astroCheatRuntime.h
 new file mode 100644
-index 00000000..d3b2168c
+index 00000000..9cfdc195
 --- /dev/null
 +++ b/src/hybrid/cheats/astroCheatRuntime.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,59 @@
 +// The cheat state shared by the F10 menu and the runtime readers. The saved values come from
 +// the launcher environment; F10 changes are session-only.
 +#pragma once
@@ -2305,6 +3118,12 @@ index 00000000..d3b2168c
 +void Initialize();
 +// Headless tests point the runtime at a synthetic image instead of the process executable.
 +void UseImageForTesting(uintptr_t base);
++// The host's donate_guest_range callback; detour stubs need it when the host arena holds every range
++// near the executable.
++using HostDonate = int (*)(void* user, uint64_t size, uint64_t* base);
++void UseHostArena(HostDonate donate, void* user);
++// Headless tests stand in for AnyPS5's GuestArenaNextUsed export.
++void UseArenaQueryForTesting(bool (*next_used)(uintptr_t address, uintptr_t* start, uintptr_t* end));
 +// Called by the guest's GPU submit NIDs; one submitting thread serializes every game access.
 +// While no cheat is chosen, nothing is applied and the menu is closed, it only reads one atomic.
 +void GameThreadTick();
@@ -2320,10 +3139,14 @@ index 00000000..d3b2168c
 +uint32_t SupportedMask();
 +const char* ValueText(Cheat cheat);
 +Availability Status();
-+// What the F10 menu shows while a cheat is unavailable; empty once all five are.
++// What the F10 menu shows about the cheats that are unavailable, grouped by reason.
 +void StatusLine(char* out, size_t size);
++// Why one cheat is unavailable; empty when it is usable.
++void CheatStatusLine(Cheat cheat, char* out, size_t size);
 +
 +bool CoinCounterFound();
++// The detour features (HookFeature bits) whose code and stubs were verified for this image.
++uint32_t HookFeatures();
 +uint32_t GameThread();
 +bool Stopped();
 +
@@ -2762,10 +3585,10 @@ index 00000000..fe1f54fe
 +} // namespace astro::cheats::menu
 diff --git a/src/hybrid/cheats/astro_cheats.h b/src/hybrid/cheats/astro_cheats.h
 new file mode 100644
-index 00000000..17c110a4
+index 00000000..3b9d3c50
 --- /dev/null
 +++ b/src/hybrid/cheats/astro_cheats.h
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,611 @@
 +// The cheat registry shared by the launcher, the F10 menu, the runtime hooks and the tests.
 +// One list defines the identifiers, keys, labels, help, allowed values, defaults and build mask.
 +#pragma once
@@ -2788,8 +3611,11 @@ index 00000000..17c110a4
 +    InfiniteHealth,
 +    MovementSpeed,
 +    CoinMultiplier,
++    InfiniteAirJumps,
++    NoClip,
++    CoinMagnet,
 +};
-+inline constexpr size_t kCheatCount = 5;
++inline constexpr size_t kCheatCount = 8;
 +
 +constexpr size_t Index(Cheat cheat) {
 +    return static_cast<size_t>(cheat);
@@ -2840,6 +3666,15 @@ index 00000000..17c110a4
 +    {Cheat::CoinMultiplier, "cheatCoinMultiplier", "Coin Multiplier",
 +     "Multiply coins gained from legitimate pickups. Existing balances, spending and saves are untouched.",
 +     kCoinChoices, "ASTROHYBRID_CHEAT_COIN_MULTIPLIER"},
++    {Cheat::InfiniteAirJumps, "cheatInfiniteAirJumps", "Infinite Air Jumps",
++     "Jump again in mid-air with every new press. Keep holding the button to hover or glide as usual.",
++     kOffOn, "ASTROHYBRID_CHEAT_INFINITE_AIR_JUMPS"},
++    {Cheat::NoClip, "cheatNoClip", "No Clip",
++     "Walk through walls, closed doors and side obstacles. Floors, slopes, gravity and jumps stay normal; Off restores the game's collision.",
++     kOffOn, "ASTROHYBRID_CHEAT_NO_CLIP"},
++    {Cheat::CoinMagnet, "cheatCoinMagnet", "Coin Magnet",
++     "Nearby coins fly to Astro and are collected by the game's own pickup. Each coin still counts once.",
++     kOffOn, "ASTROHYBRID_CHEAT_COIN_MAGNET"},
 +};
 +static_assert(std::size(kCheats) == kCheatCount);
 +
@@ -2858,6 +3693,9 @@ index 00000000..17c110a4
 +    Cheat::JumpHeight,
 +    Cheat::MovementSpeed,
 +    Cheat::CoinMultiplier,
++    Cheat::InfiniteAirJumps,
++    Cheat::NoClip,
++    Cheat::CoinMagnet,
 +};
 +
 +constexpr Cheat CheatAtRow(size_t row) {
@@ -2985,11 +3823,12 @@ index 00000000..17c110a4
 +    uint32_t mask;
 +};
 +
-+// PPSA21567 01.019.000 is the build with verified parameter blocks and the coin counter.
-+// PPSA21564 01.007.000 is recognised but not verified; its cheats stay Off.
++inline constexpr uint32_t kAllCheats = (uint32_t{1} << kCheatCount) - 1u;
++
++// Each build has its own verified profile (astro_hooks.h); any other build keeps every cheat Off.
 +inline constexpr BuildSupport kBuilds[] = {
-+    {"PPSA21567", "01.019", (uint32_t{1} << kCheatCount) - 1u},
-+    {"PPSA21564", "01.007", 0u},
++    {"PPSA21567", "01.019", kAllCheats},
++    {"PPSA21564", "01.007", kAllCheats},
 +};
 +
 +constexpr uint32_t SupportedForBuild(std::string_view title, std::string_view version) {
@@ -3062,9 +3901,16 @@ index 00000000..17c110a4
 +inline constexpr uint32_t kContinuousHash = ParamHash("Continuous");
 +inline constexpr uint32_t kDebugHash = ParamHash("Debug");
 +inline constexpr uint32_t kInvincibleHash = ParamHash("Invincible");
++inline constexpr uint32_t kSecondJumpHash = ParamHash("SecondJump");
++inline constexpr uint32_t kTypeHash = ParamHash("Type");
++inline constexpr uint32_t kOnlyOnceHash = ParamHash("OnlyOnce");
 +
-+// Code of PPSA21567 01.019.000 (PE image base 0x3f0000) that must be present before any global
-+// is read: the stores/loads of the parameter roots, the coin counter access and the param getter.
++// HeroSecondJumpType: kNone, kHover, kDoubleJump, kFlipJump.
++inline constexpr int32_t kSecondJumpDoubleJump = 2;
++
++// Code that must be present before any global is read: the stores/loads of the parameter roots, the
++// coin counter access and the param getter. RVAs are from the image base (0x3f0000), which is the same
++// on the relinked PE and ELF: the guest code segment starts 0x10000 above it on both.
 +struct ImageBytes {
 +    const char* name;
 +    uint32_t rva;
@@ -3102,12 +3948,37 @@ index 00000000..17c110a4
 +inline constexpr uint8_t kGameFnv1a[] = {0xb8, 0xc5, 0x9d, 0x1c, 0x81, 0x48, 0x85, 0xf6, 0x74, 0x1a, 0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00, 0x0f, 0xb6, 0x14, 0x0f, 0x48, 0xff, 0xc1, 0x31, 0xc2, 0x69, 0xc2, 0x93, 0x01, 0x00, 0x01, 0x48, 0x39, 0xce, 0x75, 0xec, 0xc3};
 +inline constexpr uint8_t kNodeIdAndHash[] = {0x89, 0x43, 0x18, 0xe8, 0xde, 0x0d, 0xd8, 0xff, 0x89, 0x43, 0x1c, 0x5b, 0x41, 0x5c};
 +inline constexpr uint8_t kNodeKindStore[] = {0x88, 0x4f, 0x22, 0x44, 0x88, 0x47, 0x23, 0xc6, 0x47, 0x24, 0x00, 0x80};
++inline constexpr uint8_t kLeaMember50[] = {0x4c, 0x8d, 0x73, 0x50};
++inline constexpr uint8_t kEnumNodeKind[] = {0xb9, 0x05, 0x00, 0x00, 0x00, 0x41, 0xb8, 0x08, 0x00, 0x00, 0x00};
++inline constexpr uint8_t kSecondJumpTypeGetter[] = {0x48, 0x8b, 0x05, 0xfc, 0x36, 0x16, 0x09, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kEnumValueLoad[] = {0x8b, 0x43, 0x28};
++inline constexpr uint8_t kSecondJumpOnlyOnceGetter[] = {0x48, 0x8b, 0x05, 0x2c, 0x1a, 0xdd, 0x0a, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
++// if (OnlyOnce() && used) return; ... used = 1; switch (Type()) { 3 flip, 2 double jump, 1 hover }
++inline constexpr uint8_t kSecondJumpOnceGate[] = {
++    0xe8, 0x99, 0x20, 0x39, 0xfe, 0x84, 0xc0, 0x74, 0x26, 0x80, 0xbb, 0x58, 0x01, 0x00, 0x00, 0x00, 0x74, 0x1d};
++inline constexpr uint8_t kSecondJumpTypeSwitch[] = {
++    0xc6, 0x83, 0x58, 0x01, 0x00, 0x00, 0x01, 0xe8, 0x7a, 0x03, 0x00, 0x00, 0x41, 0x89, 0xc6, 0xe8,
++    0x92, 0x01, 0x00, 0x00, 0x84, 0xc0, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x44, 0xc6, 0x83,
++    0xf8, 0x03, 0x74, 0x2e, 0x83, 0xf8, 0x02, 0x74, 0x33, 0x83, 0xf8, 0x01, 0x75, 0x9c};
++inline constexpr uint8_t kDoubleJumpStateId[] = {0x41, 0xc7, 0x44, 0x24, 0x7c, 0x25, 0x00, 0x00, 0x00};
 +inline constexpr uint32_t kHeroRva = 0x0f2a8488u;
 +inline constexpr uint32_t kHeroMoveRva = 0x0f2a85e8u;
 +inline constexpr uint32_t kHeroSpeedRva = 0x0f2a8628u;
 +inline constexpr uint32_t kHeroJumpRva = 0x0f2a8828u;
 +inline constexpr uint32_t kHoverRva = 0x0f2a8918u;
 +inline constexpr uint32_t kGameManagerRva = 0x0f363078u;
++inline constexpr uint32_t kSecondJumpRva = 0x0f2a8908u;
++
++// The globals a build publishes its parameter roots and game manager in.
++struct BuildGlobals {
++    uint32_t hero;
++    uint32_t move;
++    uint32_t speed;
++    uint32_t jump;
++    uint32_t hover;
++    uint32_t game_manager;
++    uint32_t second_jump;
++};
 +
 +inline constexpr ImageBytes kImageChecks[] = {
 +    {"Hero global store", 0x01d14e26u, kStoreRbx, kHeroRva},
@@ -3142,7 +4013,87 @@ index 00000000..17c110a4
 +    {"Jump.HeightMax getter", 0x044964e5u, kJumpHeightMaxGetter, 0},
 +    {"Jump.MaxSpeedY getter", 0x06189685u, kJumpMaxSpeedYGetter, 0},
 +    {"IsInvincible slot chain", 0x04d4fbf4u, kInvincibleChain, 0},
++    {"SecondJump global store", 0x01d23479u, kStoreR14, kSecondJumpRva},
++    {"SecondJump.Type member", 0x01d48554u, kLeaMember50, 0},
++    {"SecondJump.Type enum node", 0x01d48a4au, kEnumNodeKind, 0},
++    {"SecondJump.OnlyOnce member", 0x01d48716u, kStoreMember60, 0},
++    {"SecondJump.OnlyOnce bool node", 0x01d486eeu, kBoolNodeKind, 0},
++    {"SecondJump.Type getter", 0x06145205u, kSecondJumpTypeGetter, 0},
++    {"Enum value at +0x28", 0x06145251u, kEnumValueLoad, 0},
++    {"SecondJump.OnlyOnce getter", 0x044d6ed5u, kSecondJumpOnlyOnceGetter, 0},
++    {"Second jump OnlyOnce gate", 0x06144e22u, kSecondJumpOnceGate, 0},
++    {"Second jump type switch", 0x06144e6au, kSecondJumpTypeSwitch, 0},
++    {"DoubleJump state id", 0x06145744u, kDoubleJumpStateId, 0},
 +};
++
++inline constexpr BuildGlobals kGlobals21567{kHeroRva, kHeroMoveRva, kHeroSpeedRva, kHeroJumpRva,
++                                            kHoverRva, kGameManagerRva, kSecondJumpRva};
++
++// PPSA21564 01.007.000: the same code and object layouts, compiled at other addresses. Only the
++// windows whose bytes differ (call and RIP displacements, vtable slots, struct offsets) are its own.
++inline constexpr uint8_t kNodeIdAndHash21564[] = {0x89, 0x43, 0x18, 0xe8, 0x5e, 0x10, 0xd8, 0xff, 0x89, 0x43, 0x1c, 0x5b, 0x41, 0x5c};
++inline constexpr uint8_t kHoverDurationGetter21564[] = {0x48, 0x8b, 0x05, 0xf4, 0x87, 0xa0, 0x08, 0x48, 0x8b, 0x40, 0x70};
++inline constexpr uint8_t kHoverContinuousGetter21564[] = {0x48, 0x8b, 0x05, 0x04, 0x87, 0xa0, 0x08, 0x48, 0x8b, 0x40, 0x50};
++inline constexpr uint8_t kSpeedBaseGetter21564[] = {0x48, 0x8b, 0x05, 0x74, 0xc9, 0x85, 0x0a, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kSpeedMaxGetter21564[] = {0x48, 0x8b, 0x05, 0x64, 0xd0, 0xab, 0x08, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kJumpHeightMinGetter21564[] = {0x48, 0x8b, 0x05, 0x64, 0xcf, 0x75, 0x0a, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kJumpHeightMaxGetter21564[] = {0x48, 0x8b, 0x05, 0x74, 0xce, 0x75, 0x0a, 0x48, 0x8b, 0x40, 0x70, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kJumpMaxSpeedYGetter21564[] = {0x48, 0x8b, 0x05, 0x94, 0xa2, 0xa2, 0x08, 0x48, 0x8b, 0x80, 0x80, 0x00, 0x00, 0x00, 0xf6};
++inline constexpr uint8_t kInvincibleChain21564[] = {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00, 0x48, 0x8b, 0x80, 0xa0, 0x02, 0x00, 0x00, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kSecondJumpTypeGetter21564[] = {0x48, 0x8b, 0x05, 0x24, 0xe5, 0xa6, 0x08, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kSecondJumpOnlyOnceGetter21564[] = {0x48, 0x8b, 0x05, 0xd4, 0xc6, 0x71, 0x0a, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kSecondJumpOnceGate21564[] = {
++    0xe8, 0x19, 0x22, 0x35, 0xfe, 0x84, 0xc0, 0x74, 0x26, 0x80, 0xbb, 0x58, 0x01, 0x00, 0x00, 0x00, 0x74, 0x1d};
++
++inline constexpr BuildGlobals kGlobals21564{0x0ebe0030u, 0x0ebe0260u, 0x0ebe02a0u, 0x0ebe04a0u,
++                                            0x0ebe0570u, 0x0ec8a1c8u, 0x0ebe0560u};
++
++inline constexpr ImageBytes kImageChecks21564[] = {
++    {"Hero global store", 0x02114449u, kStoreRbx, kGlobals21564.hero},
++    {"Hero Move global store", 0x02123146u, kStoreR14, kGlobals21564.move},
++    {"Hero Speed global store", 0x02133bd0u, kStoreR14, kGlobals21564.speed},
++    {"Hero Jump global store", 0x02123187u, kStoreR14, kGlobals21564.jump},
++    {"Hover global store", 0x04616631u, kStoreR14, kGlobals21564.hover},
++    {"GameManager global load", 0x05d3ccecu, kLoadRax, kGlobals21564.game_manager},
++    {"CoinCounter manager offset", 0x05d3ccf3u, kCoinCounterLoad, 0},
++    {"CoinCounter StoreCoins", 0x05988ed0u, kStoreCoins, 0},
++    {"Param getter", 0x0663f033u, kParamGetter, 0},
++    {"Game hash is FNV-1a 32", 0x00010140u, kGameFnv1a, 0},
++    {"Node id at +0x18, hash at +0x1c", 0x0028f0dau, kNodeIdAndHash21564, 0},
++    {"Node kind at +0x22", 0x0028efafu, kNodeKindStore, 0},
++    {"Speed.BaseSpeed member", 0x0213555au, kStoreMember50, 0},
++    {"Speed.MaxSpeed member", 0x021355d9u, kStoreMember60, 0},
++    {"Jump.HeightMin member", 0x02142739u, kStoreMember60, 0},
++    {"Jump.HeightMax member", 0x021427b4u, kStoreMember70, 0},
++    {"Jump.MaxSpeedY member", 0x0214282fu, kStoreMember80, 0},
++    {"Hover.Continuous member", 0x0214734au, kStoreMember50, 0},
++    {"Hover.MaxDuration member", 0x02147440u, kStoreMember70, 0},
++    {"Debug.Invincible member", 0x02124962u, kStoreMember78, 0},
++    {"Speed.BaseSpeed float node", 0x02135523u, kFloatNodeKind, 0},
++    {"Jump.HeightMin float node", 0x02142702u, kFloatNodeKind, 0},
++    {"Hover.Continuous bool node", 0x02147322u, kBoolNodeKind, 0},
++    {"Debug.Invincible bool node", 0x02124945u, kBoolNodeKind, 0},
++    {"Hover.MaxDuration getter", 0x061d7d75u, kHoverDurationGetter21564, 0},
++    {"Hover.Continuous getter", 0x061d7e65u, kHoverContinuousGetter21564, 0},
++    {"Speed.BaseSpeed getter", 0x04383925u, kSpeedBaseGetter21564, 0},
++    {"Speed.MaxSpeed getter", 0x06123235u, kSpeedMaxGetter21564, 0},
++    {"Jump.HeightMin getter", 0x04483535u, kJumpHeightMinGetter21564, 0},
++    {"Jump.HeightMax getter", 0x04483625u, kJumpHeightMaxGetter21564, 0},
++    {"Jump.MaxSpeedY getter", 0x061b6205u, kJumpMaxSpeedYGetter21564, 0},
++    {"IsInvincible slot chain", 0x04d5e584u, kInvincibleChain21564, 0},
++    {"SecondJump global store", 0x02123209u, kStoreR14, kGlobals21564.second_jump},
++    {"SecondJump.Type member", 0x021469e4u, kLeaMember50, 0},
++    {"SecondJump.Type enum node", 0x02146edau, kEnumNodeKind, 0},
++    {"SecondJump.OnlyOnce member", 0x02146ba6u, kStoreMember60, 0},
++    {"SecondJump.OnlyOnce bool node", 0x02146b7eu, kBoolNodeKind, 0},
++    {"SecondJump.Type getter", 0x06172035u, kSecondJumpTypeGetter21564, 0},
++    {"Enum value at +0x28", 0x06172081u, kEnumValueLoad, 0},
++    {"SecondJump.OnlyOnce getter", 0x044c3e85u, kSecondJumpOnlyOnceGetter21564, 0},
++    {"Second jump OnlyOnce gate", 0x06171c52u, kSecondJumpOnceGate21564, 0},
++    {"Second jump type switch", 0x06171c9au, kSecondJumpTypeSwitch, 0},
++    {"DoubleJump state id", 0x06172574u, kDoubleJumpStateId, 0},
++};
++static_assert(std::size(kImageChecks21564) == std::size(kImageChecks));
 +
 +// Checks one entry against image bytes; `code` holds at least bytes.size() (7 for a global).
 +constexpr bool ImageBytesMatch(const ImageBytes& check, const uint8_t* code, size_t size) {
@@ -3190,9 +4141,11 @@ index 00000000..17c110a4
 +// The relinker appends its own sections after the game's, and adds .amdstub only when it converts
 +// AMD-only instructions for Intel CPUs, so SizeOfImage depends on the CPU that ran setup. The game's
 +// code and globals keep their RVAs; what must hold is that each sits in a section with its protection.
-+constexpr ImageProblem ImageLayoutProblem(std::span<const ImageSection> sections, uint32_t size_of_image) {
++// On Linux the sections are the executable's PT_LOAD segments.
++constexpr ImageProblem ImageLayoutProblem(std::span<const ImageSection> sections, uint32_t size_of_image,
++                                          std::span<const ImageBytes> checks = kImageChecks) {
 +    if (sections.empty()) return {"no section table", ""};
-+    for (const ImageBytes& check : kImageChecks) {
++    for (const ImageBytes& check : checks) {
 +        const ImageSection* code = SectionHolding(sections, check.rva, CheckLength(check), size_of_image);
 +        if (code == nullptr || (code->characteristics & (kSectionExecute | kSectionRead)) != (kSectionExecute | kSectionRead)) {
 +            return {"code outside an executable section", check.name};
@@ -3237,19 +4190,1217 @@ index 00000000..17c110a4
 +
 +constexpr Availability AvailabilityFor(uint32_t mask) {
 +    if (mask == 0) return Availability::TreeNotReady;
-+    return mask == (uint32_t{1} << kCheatCount) - 1u ? Availability::Ready : Availability::Partial;
++    return mask == kAllCheats ? Availability::Ready : Availability::Partial;
 +}
 +
-+inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/6";
++inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/7";
 +inline constexpr char kMenuTitle[] = "CHEATS";
 +inline constexpr char kMenuNote[] = "Not saved to the launcher";
 +inline constexpr char kMenuHelp[] = "Changes apply only to this session. F10 closes.";
 +inline constexpr char kUnavailable[] = "Unavailable";
 +
 +} // namespace astro::cheats
+diff --git a/src/hybrid/cheats/astro_detour.h b/src/hybrid/cheats/astro_detour.h
+new file mode 100644
+index 00000000..54650dfb
+--- /dev/null
++++ b/src/hybrid/cheats/astro_detour.h
+@@ -0,0 +1,677 @@
++// One-instruction detours. A site is one game instruction inside one aligned 16-byte block; while
++// its cheat needs it, the instruction becomes a jump to a stub, and the original bytes come back
++// afterwards. Each change is one locked 16-byte compare-and-swap, so a thread running the game's
++// code sees either the original instruction or the jump, never a mix.
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#else
++#include <cerrno>
++#include <cstdio>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#include <vector>
++#endif
++
++// The game's code is SysV even on Windows; the stub calls its handler the same way.
++#define ASTRO_SYSV __attribute__((sysv_abi))
++
++namespace astro::cheats::detour {
++
++inline constexpr size_t kAtomicBlock = 16;
++inline constexpr size_t kStubSize = 512;
++
++struct Site {
++    uint32_t rva = 0;
++    uint8_t length = 0;          // bytes the jump replaces: exactly the instruction
++    int8_t rip_displacement = -1;  // offset of a rel32 operand to move with the copy, -1 for none
++    uint8_t relative_branch = 0;   // a call/jmp rel32 whose displacement starts at byte 1
++    std::array<uint8_t, kAtomicBlock> original{};
++};
++
++// What a stub saves before it calls its handler, lowest address first. The handler may change any
++// register; `skip` comes from its return value: nonzero skips the original instruction.
++struct Context {
++    uint64_t r15, r14, r13, r12, r11, r10, r9, r8, rdi, rsi, rbp, rbx, rdx, rcx, rax, rflags, skip;
++};
++
++// One saved ymm register; f[0..3] is the xmm part.
++struct Vector {
++    float f[8];
++};
++
++using Handler = int(ASTRO_SYSV*)(Context* context, Vector* vectors);
++
++namespace internal {
++
++struct Emit {
++    uint8_t* at;
++    uint8_t* end;
++
++    void Bytes(const uint8_t* data, size_t size) {
++        if (at != nullptr && static_cast<size_t>(end - at) >= size) {
++            std::memcpy(at, data, size);
++            at += size;
++        } else {
++            at = nullptr;
++        }
++    }
++
++    template <typename... T>
++    void Op(T... values) {
++        const uint8_t data[] = {static_cast<uint8_t>(values)...};
++        Bytes(data, sizeof(data));
++    }
++
++    void U32(uint32_t value) {
++        const uint8_t data[4] = {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8),
++                                 static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 24)};
++        Bytes(data, 4);
++    }
++};
++
++inline bool Rel32(const uint8_t* from_end, const uint8_t* to, int32_t* out) {
++    const int64_t distance = static_cast<int64_t>(reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(from_end));
++    if (distance < INT32_MIN || distance > INT32_MAX) return false;
++    *out = static_cast<int32_t>(distance);
++    return true;
++}
++
++inline bool Jmp(Emit& e, const uint8_t* target) {
++    int32_t distance = 0;
++    if (e.at == nullptr || !Rel32(e.at + 5, target, &distance)) return false;
++    e.Op(0xe9);
++    e.U32(static_cast<uint32_t>(distance));
++    return e.at != nullptr;
++}
++
++// vmovdqu [rsp + i*32], ymm_i (or the load): the handler may clobber every vector register.
++inline void Vectors(Emit& e, bool load) {
++    for (int i = 0; i < 16; ++i) {
++        e.Op(0xc5, i < 8 ? 0xfe : 0x7e, load ? 0x6f : 0x7f, 0x84 | ((i & 7) << 3), 0x24);
++        e.U32(static_cast<uint32_t>(i * 32));
++    }
++}
++
++} // namespace internal
++
++// Writes the stub of `site` at `stub`, reached by a rel32 jump from the site and jumping back the same
++// way. Returns its size, or 0 when `capacity` is too small or either jump is out of rel32 reach.
++inline size_t BuildStub(uint8_t* stub, size_t capacity, const uint8_t* image, const Site& site, Handler handler) {
++    using internal::Emit;
++    if (stub == nullptr || image == nullptr || handler == nullptr || site.length < 5 || site.length > kAtomicBlock) return 0;
++    Emit e{stub, stub + capacity};
++    const uint8_t* back = image + site.rva + site.length;
++    e.Op(0x48, 0x8d, 0x64, 0x24, 0x80);  // lea rsp, [rsp - 0x80]: the red zone stays untouched
++    e.Op(0x6a, 0x00);                    // push 0: skip
++    e.Op(0x9c);                          // pushfq
++    e.Op(0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x41, 0x54, 0x41,
++         0x55, 0x41, 0x56, 0x41, 0x57);
++    e.Op(0x48, 0x89, 0xe3);                          // mov rbx, rsp
++    e.Op(0x48, 0x83, 0xe4, 0xe0);                    // and rsp, -32
++    e.Op(0x48, 0x81, 0xec, 0x00, 0x02, 0x00, 0x00);  // sub rsp, 0x200
++    internal::Vectors(e, false);
++    e.Op(0x48, 0x89, 0xdf);  // mov rdi, rbx
++    e.Op(0x48, 0x89, 0xe6);  // mov rsi, rsp
++    e.Op(0xff, 0x15);        // call [rip + slot]
++    uint8_t* slot_disp = e.at;
++    e.U32(0);
++    e.Op(0x88, 0x83);  // mov [rbx + skip], al
++    e.U32(static_cast<uint32_t>(offsetof(Context, skip)));
++    internal::Vectors(e, true);
++    e.Op(0x48, 0x89, 0xdc);        // mov rsp, rbx
++    e.Op(0x80, 0xbc, 0x24);        // cmp byte [rsp + skip], 0
++    e.U32(static_cast<uint32_t>(offsetof(Context, skip)));
++    e.Op(0x00);
++    e.Op(0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e,
++         0x5d, 0x5b, 0x5a, 0x59, 0x58);
++    e.Op(0x0f, 0x85);  // jne skipped: pop leaves the flags of the cmp
++    uint8_t* skip_disp = e.at;
++    e.U32(0);
++    e.Op(0x9d);                                            // popfq
++    e.Op(0x48, 0x8d, 0xa4, 0x24, 0x88, 0x00, 0x00, 0x00);  // lea rsp, [rsp + 0x88]
++    uint8_t* copy = e.at;
++    e.Bytes(site.original.data(), site.length);
++    if (e.at == nullptr) return 0;
++    if (site.rip_displacement >= 0 || site.relative_branch != 0) {
++        const unsigned at = site.relative_branch != 0 ? 1u : static_cast<unsigned>(site.rip_displacement);
++        if (at + 4 > site.length) return 0;
++        int32_t old = 0;
++        std::memcpy(&old, copy + at, 4);
++        const int64_t moved = static_cast<int64_t>(old) +
++                              (reinterpret_cast<intptr_t>(image + site.rva) - reinterpret_cast<intptr_t>(copy));
++        if (moved < INT32_MIN || moved > INT32_MAX) return 0;
++        const int32_t value = static_cast<int32_t>(moved);
++        std::memcpy(copy + at, &value, 4);
++    }
++    if (!internal::Jmp(e, back)) return 0;
++    uint8_t* skipped = e.at;
++    e.Op(0x9d);
++    e.Op(0x48, 0x8d, 0xa4, 0x24, 0x88, 0x00, 0x00, 0x00);
++    if (!internal::Jmp(e, back)) return 0;
++    while (e.at != nullptr && (reinterpret_cast<uintptr_t>(e.at) & 7u) != 0) e.Op(0xcc);
++    uint8_t* slot = e.at;
++    e.Bytes(reinterpret_cast<const uint8_t*>(&handler), sizeof(handler));
++    if (e.at == nullptr) return 0;
++    int32_t distance = 0;
++    if (!internal::Rel32(skip_disp + 4, skipped, &distance)) return 0;
++    std::memcpy(skip_disp, &distance, 4);
++    if (!internal::Rel32(slot_disp + 4, slot, &distance)) return 0;
++    std::memcpy(slot_disp, &distance, 4);
++    return static_cast<size_t>(e.at - stub);
++}
++
++struct Detour {
++    uint8_t* at = nullptr;
++    uint8_t length = 0;
++    std::array<uint8_t, kAtomicBlock> original{};
++    std::array<uint8_t, kAtomicBlock> patched{};
++};
++
++// The jump the site gets while installed. False when the site crosses an aligned block or the stub
++// is out of reach.
++inline bool Prepare(Detour* detour, uint8_t* image, const Site& site, const uint8_t* stub) {
++    if (detour == nullptr || image == nullptr || stub == nullptr || site.length < 5 || site.length > kAtomicBlock) return false;
++    uint8_t* at = image + site.rva;
++    if (reinterpret_cast<uintptr_t>(at) % kAtomicBlock + site.length > kAtomicBlock) return false;
++    int32_t distance = 0;
++    if (!internal::Rel32(at + 5, stub, &distance)) return false;
++    *detour = Detour{};
++    detour->at = at;
++    detour->length = site.length;
++    std::memcpy(detour->original.data(), site.original.data(), site.length);
++    detour->patched[0] = 0xe9;
++    std::memcpy(detour->patched.data() + 1, &distance, 4);
++    for (size_t i = 5; i < site.length; ++i) detour->patched[i] = 0xcc;
++    return true;
++}
++
++namespace internal {
++
++inline std::mutex& WriteLock() {
++    static std::mutex lock;
++    return lock;
++}
++
++inline unsigned long LastError() {
++#if defined(_WIN32)
++    return GetLastError();
++#else
++    return static_cast<unsigned long>(errno);
++#endif
++}
++
++#if !defined(_WIN32)
++
++// One line of /proc/self/maps.
++struct Mapping {
++    uintptr_t begin = 0;
++    uintptr_t end = 0;
++    int prot = 0;
++    bool private_anonymous = false;
++};
++
++struct Maps {
++    std::vector<Mapping> list;
++
++    bool Load() {
++        list.clear();
++        FILE* file = std::fopen("/proc/self/maps", "r");
++        if (file == nullptr) return false;
++        char line[512];
++        bool line_start = true;
++        while (std::fgets(line, sizeof(line), file) != nullptr) {
++            const bool whole = std::strchr(line, '\n') != nullptr;
++            if (line_start) {
++                unsigned long long begin = 0, end = 0, offset = 0, inode = 0;
++                char perms[8] = {};
++                char device[16] = {};
++                int path_at = 0;
++                if (std::sscanf(line, "%llx-%llx %7s %llx %15s %llu %n", &begin, &end, perms, &offset, device, &inode,
++                                &path_at) >= 6 && end > begin) {
++                    Mapping mapping;
++                    mapping.begin = static_cast<uintptr_t>(begin);
++                    mapping.end = static_cast<uintptr_t>(end);
++                    mapping.prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
++                                   (perms[2] == 'x' ? PROT_EXEC : 0);
++                    const char* path = path_at > 0 ? line + path_at : "";
++                    mapping.private_anonymous = perms[3] == 'p' && inode == 0 &&
++                                                (path[0] == '\0' || path[0] == '\n' || std::strncmp(path, "[anon:", 6) == 0);
++                    list.push_back(mapping);
++                }
++            }
++            line_start = whole;
++        }
++        std::fclose(file);
++        return true;
++    }
++
++    const Mapping* Find(uintptr_t address) const {
++        for (const Mapping& mapping : list) {
++            if (address >= mapping.begin && address < mapping.end) return &mapping;
++        }
++        return nullptr;
++    }
++
++    // Every byte is an inaccessible private anonymous reservation (AnyPS5's arena on Linux).
++    bool Reserved(uintptr_t start, size_t bytes) const {
++        for (uintptr_t cursor = start; cursor < start + bytes;) {
++            const Mapping* mapping = Find(cursor);
++            if (mapping == nullptr || mapping->prot != 0 || !mapping->private_anonymous) return false;
++            cursor = mapping->end;
++        }
++        return true;
++    }
++};
++
++// Cross-modifying code: every other thread of the process serializes before it fetches code again.
++inline void SyncCores() {
++#if defined(SYS_membarrier)
++    constexpr int kPrivateExpeditedSyncCore = 1 << 5;
++    constexpr int kRegisterPrivateExpeditedSyncCore = 1 << 6;
++    static const bool registered = syscall(SYS_membarrier, kRegisterPrivateExpeditedSyncCore, 0, 0) == 0;
++    if (registered) syscall(SYS_membarrier, kPrivateExpeditedSyncCore, 0, 0);
++#endif
++}
++
++#endif
++
++// Opens the page of `block` for the write and puts its own protection back afterwards; other threads
++// may be running code on that page meanwhile, so it stays executable.
++inline bool Writable(void* block, bool enable, unsigned long* saved) {
++#if defined(_WIN32)
++    DWORD old = 0;
++    if (!VirtualProtect(block, kAtomicBlock, enable ? PAGE_EXECUTE_READWRITE : static_cast<DWORD>(*saved), &old)) return false;
++    if (enable) *saved = old;
++    return true;
++#else
++    const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
++    void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(block) & ~(page - 1));
++    if (enable) {
++        Maps maps;
++        const Mapping* mapping = maps.Load() ? maps.Find(reinterpret_cast<uintptr_t>(block)) : nullptr;
++        if (mapping == nullptr) {
++            errno = ENOMEM;
++            return false;
++        }
++        *saved = static_cast<unsigned long>(mapping->prot);
++        return mprotect(start, page, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
++    }
++    return mprotect(start, page, static_cast<int>(*saved)) == 0;
++#endif
++}
++
++inline bool Swap16(volatile void* block, const uint8_t* expected, const uint8_t* desired) {
++    uint64_t old_lo = 0, old_hi = 0, new_lo = 0, new_hi = 0;
++    std::memcpy(&old_lo, expected, 8);
++    std::memcpy(&old_hi, expected + 8, 8);
++    std::memcpy(&new_lo, desired, 8);
++    std::memcpy(&new_hi, desired + 8, 8);
++    unsigned char swapped = 0;
++    __asm__ __volatile__("lock cmpxchg16b %1\n\tsete %0"
++                         : "=q"(swapped), "+m"(*static_cast<volatile uint64_t(*)[2]>(block)), "+a"(old_lo), "+d"(old_hi)
++                         : "b"(new_lo), "c"(new_hi)
++                         : "memory", "cc");
++    return swapped != 0;
++}
++
++} // namespace internal
++
++// 1 installed, 0 original, -1 neither (bytes nobody here wrote).
++inline int State(const Detour& detour) {
++    if (detour.at == nullptr) return -1;
++    if (std::memcmp(detour.at, detour.patched.data(), detour.length) == 0) return 1;
++    if (std::memcmp(detour.at, detour.original.data(), detour.length) == 0) return 0;
++    return -1;
++}
++
++enum class WriteResult : uint8_t { Done, Mismatch, Protect };
++
++// Installs (or with install false restores) one detour; refused, writing nothing, unless the site
++// holds exactly the bytes of the other state.
++inline WriteResult Write(const Detour& detour, bool install, unsigned long* error = nullptr) {
++    if (detour.at == nullptr) return WriteResult::Mismatch;
++    uint8_t* block = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(detour.at) & ~uintptr_t{kAtomicBlock - 1});
++    const size_t offset = static_cast<size_t>(detour.at - block);
++    const uint8_t* from = install ? detour.original.data() : detour.patched.data();
++    const uint8_t* to = install ? detour.patched.data() : detour.original.data();
++    std::lock_guard lock(internal::WriteLock());
++    unsigned long saved = 0;
++    if (!internal::Writable(block, true, &saved)) {
++        if (error != nullptr) *error = internal::LastError();
++        return WriteResult::Protect;
++    }
++    WriteResult result = WriteResult::Mismatch;
++    alignas(16) uint8_t expected[kAtomicBlock];
++    alignas(16) uint8_t desired[kAtomicBlock];
++    std::memcpy(expected, block, sizeof(expected));
++    if (std::memcmp(expected + offset, from, detour.length) == 0) {
++        std::memcpy(desired, expected, sizeof(desired));
++        std::memcpy(desired + offset, to, detour.length);
++        if (internal::Swap16(block, expected, desired)) result = WriteResult::Done;
++    }
++    if (!internal::Writable(block, false, &saved) && error != nullptr) *error = internal::LastError();
++#if defined(_WIN32)
++    FlushInstructionCache(GetCurrentProcess(), block, kAtomicBlock);
++    // Cross-modifying code: every other core serializes before it can fetch the changed block again.
++    FlushProcessWriteBuffers();
++#else
++    internal::SyncCores();
++#endif
++    return result;
++}
++
++inline constexpr uintptr_t kGranularity = 0x10000;
++inline constexpr uintptr_t kLowestAddress = 0x10000;
++
++// Where a block of stubs may start so that every site and every byte of the block stay within rel32
++// of each other.
++struct NearWindow {
++    uintptr_t low = 0;
++    uintptr_t high = 0;
++};
++
++inline NearWindow ReachWindow(uintptr_t first_site, uintptr_t last_site_end, size_t block) {
++    constexpr uintptr_t kReach = 0x7fff0000;
++    NearWindow window;
++    window.low = last_site_end > kReach + kLowestAddress ? last_site_end - kReach : kLowestAddress;
++    window.high = first_site + kReach - block;
++    return window;
++}
++
++// The host's guest address arena (AnyPS5 GuestArena). Under AnyPS5 it reserves every free range below
++// the PS5 application limit as placeholders (PROT_NONE mappings on Linux), so no free range is left near the image; a range it
++// has not handed out can be claimed through its own donation, which keeps the guest off it for good.
++struct HostArena {
++    bool (*next_used)(uintptr_t address, uintptr_t* start, uintptr_t* end) = nullptr;
++    int (*donate)(void* user, uint64_t size, uint64_t* base) = nullptr;
++    void* user = nullptr;
++
++    bool Usable() const { return next_used != nullptr && donate != nullptr; }
++};
++
++// What one allocation attempt saw, for the log.
++struct AllocationReport {
++    NearWindow window;
++    uintptr_t address = 0;
++    size_t bytes = 0;
++    uint32_t free_regions = 0;
++    uint32_t arena_candidates = 0;
++    bool arena = false;
++    const char* source = "none";
++    const char* failure = "no free or arena range within rel32 reach";
++    unsigned long error = 0;
++};
++
++#if defined(_WIN32)
++namespace internal {
++
++inline uintptr_t AlignUp(uintptr_t value) {
++    return (value + kGranularity - 1) & ~(kGranularity - 1);
++}
++
++inline uint8_t* FreeRange(uintptr_t from, uintptr_t to, size_t bytes, AllocationReport* report) {
++    for (uintptr_t cursor = AlignUp(from); cursor < to && bytes <= to - cursor;) {
++        MEMORY_BASIC_INFORMATION info;
++        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) == 0) return nullptr;
++        const uintptr_t region_end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
++        if (info.State == MEM_FREE) ++report->free_regions;
++        if (info.State == MEM_FREE && region_end - cursor >= bytes) {
++            void* block = VirtualAlloc(reinterpret_cast<void*>(cursor), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++            if (block != nullptr) return static_cast<uint8_t*>(block);
++            report->error = GetLastError();
++        }
++        cursor = AlignUp(region_end);
++    }
++    return nullptr;
++}
++
++inline bool ReservedSpan(uintptr_t start, size_t bytes) {
++    for (uintptr_t cursor = start; cursor < start + bytes;) {
++        MEMORY_BASIC_INFORMATION info;
++        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_RESERVE ||
++            info.Type != MEM_PRIVATE) {
++            return false;
++        }
++        cursor = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
++    }
++    return true;
++}
++
++// The donated range is a placeholder of exactly these bounds. VirtualAlloc2 replaces it in place, so no
++// other allocation can take the address; the release-and-allocate fallback for a Windows without
++// VirtualAlloc2 does not have that guarantee.
++inline bool CommitPlaceholder(uintptr_t start, size_t bytes, AllocationReport* report) {
++    constexpr ULONG kReplacePlaceholder = 0x00004000;
++    using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
++    static const auto allocate2 = reinterpret_cast<VirtualAlloc2Fn>(
++        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2")));
++    void* at = reinterpret_cast<void*>(start);
++    if (allocate2 != nullptr) {
++        if (allocate2(GetCurrentProcess(), at, bytes, MEM_RESERVE | MEM_COMMIT | kReplacePlaceholder, PAGE_READWRITE, nullptr, 0) == at) {
++            return true;
++        }
++        report->error = GetLastError();
++        report->failure = "the donated placeholder could not be committed (VirtualAlloc2)";
++        return false;
++    }
++    if (VirtualFree(at, 0, MEM_RELEASE) && VirtualAlloc(at, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == at) return true;
++    report->error = GetLastError();
++    report->failure = "the donated placeholder could not be committed (VirtualAlloc)";
++    return false;
++}
++
++inline uint8_t* ArenaRange(const HostArena& arena, uintptr_t from, uintptr_t to, size_t bytes, AllocationReport* report) {
++    // A host that refuses several ranges in a row refuses them all; the caller retries later.
++    int refusals = 0;
++    for (uintptr_t cursor = AlignUp(from); cursor < to && bytes <= to - cursor;) {
++        ++report->arena_candidates;
++        uintptr_t used_start = 0, used_end = 0;
++        if (arena.next_used(cursor, &used_start, &used_end) && used_start < cursor + bytes) {
++            cursor = AlignUp(used_end > cursor ? used_end : cursor + 1);
++            continue;
++        }
++        if (!ReservedSpan(cursor, bytes)) {
++            cursor += kGranularity;
++            continue;
++        }
++        uint64_t base = cursor;
++        if (arena.donate(arena.user, bytes, &base) != 0 || base != cursor) {
++            report->failure = "the host arena refused the donation";
++            if (++refusals == 4) return nullptr;
++            cursor += kGranularity;
++            continue;
++        }
++        // The arena may have handed out an overlapping range between the query and the donation.
++        if (!arena.next_used(cursor, &used_start, &used_end) || used_start != cursor || used_end != cursor + bytes ||
++            (arena.next_used(cursor + bytes - 1, &used_start, &used_end) && used_start != cursor)) {
++            report->failure = "the arena range changed during the donation";
++            return nullptr;
++        }
++        return CommitPlaceholder(cursor, bytes, report) ? reinterpret_cast<uint8_t*>(cursor) : nullptr;
++    }
++    return nullptr;
++}
++
++} // namespace internal
++#else
++namespace internal {
++
++inline uintptr_t AlignUp(uintptr_t value) {
++    return (value + kGranularity - 1) & ~(kGranularity - 1);
++}
++
++// MAP_FIXED_NOREPLACE never takes an address something else holds; a kernel without it treats the
++// address as a hint, so any other answer is given back.
++inline uint8_t* FreeRange(uintptr_t from, uintptr_t to, size_t bytes, AllocationReport* report) {
++#ifndef MAP_FIXED_NOREPLACE
++    constexpr int MAP_FIXED_NOREPLACE = 0x100000;
++#endif
++    Maps maps;
++    if (!maps.Load()) {
++        report->error = LastError();
++        return nullptr;
++    }
++    uintptr_t gap = kLowestAddress;
++    for (size_t i = 0; i <= maps.list.size(); ++i) {
++        const uintptr_t gap_end = i < maps.list.size() ? maps.list[i].begin : to;
++        const uintptr_t start = AlignUp(gap > from ? gap : from);
++        const uintptr_t end = gap_end < to ? gap_end : to;
++        if (start < end && end - start >= kGranularity) ++report->free_regions;
++        if (start < end && end - start >= bytes) {
++            void* at = mmap(reinterpret_cast<void*>(start), bytes, PROT_READ | PROT_WRITE,
++                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++            if (at == reinterpret_cast<void*>(start)) return static_cast<uint8_t*>(at);
++            report->error = at == MAP_FAILED ? LastError() : 0;
++            if (at != MAP_FAILED) munmap(at, bytes);
++        }
++        if (i < maps.list.size() && maps.list[i].end > gap) gap = maps.list[i].end;
++        if (gap >= to) break;
++    }
++    return nullptr;
++}
++
++// On Linux the arena holds its ranges as PROT_NONE reservations and maps guest memory over them with
++// MAP_FIXED; a donation only records the range, so the reservation is turned into memory in place.
++inline uint8_t* ArenaRange(const HostArena& arena, uintptr_t from, uintptr_t to, size_t bytes, AllocationReport* report) {
++    Maps maps;
++    if (!maps.Load()) {
++        report->error = LastError();
++        return nullptr;
++    }
++    int refusals = 0;
++    for (uintptr_t cursor = AlignUp(from); cursor < to && bytes <= to - cursor;) {
++        ++report->arena_candidates;
++        uintptr_t used_start = 0, used_end = 0;
++        if (arena.next_used(cursor, &used_start, &used_end) && used_start < cursor + bytes) {
++            cursor = AlignUp(used_end > cursor ? used_end : cursor + 1);
++            continue;
++        }
++        if (!maps.Reserved(cursor, bytes)) {
++            cursor += kGranularity;
++            continue;
++        }
++        uint64_t base = cursor;
++        if (arena.donate(arena.user, bytes, &base) != 0 || base != cursor) {
++            report->failure = "the host arena refused the donation";
++            if (++refusals == 4) return nullptr;
++            cursor += kGranularity;
++            continue;
++        }
++        if (!arena.next_used(cursor, &used_start, &used_end) || used_start != cursor || used_end != cursor + bytes ||
++            (arena.next_used(cursor + bytes - 1, &used_start, &used_end) && used_start != cursor)) {
++            report->failure = "the arena range changed during the donation";
++            return nullptr;
++        }
++        if (!maps.Load() || !maps.Reserved(cursor, bytes)) {
++            report->failure = "the donated range is no longer a reservation";
++            return nullptr;
++        }
++        void* at = mmap(reinterpret_cast<void*>(cursor), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++        if (at != reinterpret_cast<void*>(cursor)) {
++            report->error = LastError();
++            report->failure = "the donated reservation could not be mapped";
++            return nullptr;
++        }
++        return static_cast<uint8_t*>(at);
++    }
++    return nullptr;
++}
++
++} // namespace internal
++#endif
++
++// A writable block for stubs inside `window`, nearest to `prefer` first: a free range, or else one the
++// host arena donates. Blocks are never freed: a thread may still be inside a stub after its detour is
++// removed.
++inline uint8_t* AllocateNear(NearWindow window, uintptr_t prefer, size_t size, const HostArena* arena,
++                             AllocationReport* report) {
++    AllocationReport ignored;
++    if (report == nullptr) report = &ignored;
++    *report = AllocationReport{};
++    report->window = window;
++    report->bytes = (size + kGranularity - 1) & ~(kGranularity - 1);
++    report->arena = arena != nullptr && arena->Usable();
++#if defined(_WIN32)
++    if (window.high <= window.low || report->bytes == 0) {
++        report->failure = "no rel32 window";
++        return nullptr;
++    }
++    if (prefer < window.low || prefer > window.high) prefer = window.low;
++    const size_t bytes = report->bytes;
++    uint8_t* block = internal::FreeRange(prefer, window.high, bytes, report);
++    if (block == nullptr) block = internal::FreeRange(window.low, prefer, bytes, report);
++    if (block != nullptr) {
++        report->source = "free range";
++    } else if (report->arena) {
++        block = internal::ArenaRange(*arena, prefer, window.high, bytes, report);
++        if (block == nullptr) block = internal::ArenaRange(*arena, window.low, prefer, bytes, report);
++        if (block != nullptr) report->source = "host arena donation";
++    }
++    if (block != nullptr) {
++        report->address = reinterpret_cast<uintptr_t>(block);
++        report->failure = nullptr;
++    }
++    return block;
++#else
++    if (window.high <= window.low || report->bytes == 0) {
++        report->failure = "no rel32 window";
++        return nullptr;
++    }
++    if (prefer < window.low || prefer > window.high) prefer = window.low;
++    const size_t bytes = report->bytes;
++    uint8_t* block = nullptr;
++    if (arena != nullptr && arena->next_used != nullptr) {
++        // The guest maps over any range its arena does not hold as used, so only a donated range is safe.
++        if (report->arena) {
++            block = internal::ArenaRange(*arena, prefer, window.high, bytes, report);
++            if (block == nullptr) block = internal::ArenaRange(*arena, window.low, prefer, bytes, report);
++            if (block != nullptr) report->source = "host arena donation";
++        } else {
++            report->failure = "the host arena accepts no donation";
++        }
++    } else {
++        block = internal::FreeRange(prefer, window.high, bytes, report);
++        if (block == nullptr) block = internal::FreeRange(window.low, prefer, bytes, report);
++        if (block != nullptr) report->source = "free range";
++    }
++    if (block != nullptr) {
++        report->address = reinterpret_cast<uintptr_t>(block);
++        report->failure = nullptr;
++    }
++    return block;
++#endif
++}
++
++// Built stubs lose write access before any site can jump to them.
++inline bool SealStubs(uint8_t* stubs, size_t size, unsigned long* error = nullptr) {
++#if defined(_WIN32)
++    DWORD old = 0;
++    if (!VirtualProtect(stubs, size, PAGE_EXECUTE_READ, &old)) {
++        if (error != nullptr) *error = GetLastError();
++        return false;
++    }
++    FlushInstructionCache(GetCurrentProcess(), stubs, size);
++    return true;
++#else
++    if (mprotect(stubs, size, PROT_READ | PROT_EXEC) != 0) {
++        if (error != nullptr) *error = internal::LastError();
++        return false;
++    }
++    internal::SyncCores();
++    return true;
++#endif
++}
++
++} // namespace astro::cheats::detour
+diff --git a/src/hybrid/cheats/astro_hooks.h b/src/hybrid/cheats/astro_hooks.h
+new file mode 100644
+index 00000000..98093bfb
+--- /dev/null
++++ b/src/hybrid/cheats/astro_hooks.h
+@@ -0,0 +1,509 @@
++// The game code the detour cheats rely on, the profile of each supported build and the decisions the
++// handlers make. RVAs are from the image base 0x3f0000; a check that fails withdraws only its own cheat.
++#pragma once
++
++#include "hybrid/cheats/astro_cheats.h"
++#include "hybrid/cheats/astro_detour.h"
++
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <iterator>
++
++namespace astro::cheats {
++
++enum class HookFeature : uint8_t { AirJumps, AirJumpHeight, NoClip, CoinMagnet };
++inline constexpr size_t kHookFeatureCount = 4;
++
++constexpr uint32_t FeatureBit(HookFeature feature) {
++    return uint32_t{1} << static_cast<uint32_t>(feature);
++}
++
++constexpr const char* FeatureName(HookFeature feature) {
++    switch (feature) {
++    case HookFeature::AirJumps: return "air jumps";
++    case HookFeature::AirJumpHeight: return "air jump height";
++    case HookFeature::NoClip: return "no clip";
++    case HookFeature::CoinMagnet: return "coin magnet";
++    }
++    return "unknown";
++}
++
++enum class HookProblem : uint8_t { None, Signature, Allocation, Generation, Protection, Installation };
++
++constexpr const char* HookProblemText(HookProblem problem) {
++    switch (problem) {
++    case HookProblem::None: return "";
++    case HookProblem::Signature: return "signature verification failed";
++    case HookProblem::Allocation: return "stub allocation failed";
++    case HookProblem::Generation: return "stub generation failed";
++    case HookProblem::Protection: return "stub protection failed";
++    case HookProblem::Installation: return "detour installation failed";
++    }
++    return "unknown";
++}
++
++// The detour feature a cheat depends on, if any.
++constexpr bool HookFeatureOf(Cheat cheat, HookFeature* feature) {
++    switch (cheat) {
++    case Cheat::InfiniteAirJumps: *feature = HookFeature::AirJumps; return true;
++    case Cheat::NoClip: *feature = HookFeature::NoClip; return true;
++    case Cheat::CoinMagnet: *feature = HookFeature::CoinMagnet; return true;
++    default: return false;
++    }
++}
++
++struct HookCheck {
++    HookFeature feature;
++    ImageBytes bytes;
++};
++
++// Hero input flags the second-jump dispatcher and the hover read: the jump press of this frame and the
++// button still being held (the hover ends when the held flag drops).
++inline constexpr uintptr_t kHeroJumpPressed = 0x73d;
++inline constexpr uintptr_t kHeroJumpHeld = 0x73e;
++// HeroSecondJumpType::kHover; kDoubleJump is kSecondJumpDoubleJump.
++inline constexpr int32_t kSecondJumpHover = 1;
++
++// PriCoin::CheckPlayerGot keeps the coin position at [rbp-0x60] and the squared reach (hero radius
++// plus coin radius) at [rbp-0x40] when it compares them with the hero position in xmm0.
++inline constexpr uintptr_t kCoinPositionFrame = 0x60;
++inline constexpr uintptr_t kCoinReachFrame = 0x40;
++
++// PriCoin's methods and their vtable slots: a coin is recognised by all three.
++struct CoinLayout {
++    uint32_t get_position_rva;
++    uint32_t set_position_rva;
++    uint32_t check_player_got_rva;
++    uint32_t get_position_slot;
++    uint32_t set_position_slot;
++    uint32_t check_player_got_slot;
++};
++
++inline constexpr CoinLayout kCoin21567{0x0033ccd0u, 0x0033ccf0u, 0x05d0e080u, 0x108, 0x110, 0x298};
++inline constexpr CoinLayout kCoin21564{0x0033c770u, 0x0033c790u, 0x05d35e30u, 0x100, 0x108, 0x288};
++
++// The velocity the hero's collision step was given sits at [rbp-0x140] until its resolver calls return.
++inline constexpr uintptr_t kHeroCollisionRequested = 0x140;
++
++inline constexpr uint32_t kDoubleJumpRva = 0x0f2a8928u;
++inline constexpr uint32_t kDoubleJumpHash = ParamHash("DoubleJump");
++inline constexpr uint32_t kVelocityYHash = ParamHash("VelocityY");
++
++inline constexpr uint8_t kAirJumpGate[] = {0x41, 0x80, 0xbf, 0x3d, 0x07, 0x00, 0x00, 0x00, 0x75, 0x05, 0x45, 0x84, 0xf6, 0x75, 0x12};
++inline constexpr uint8_t kDispatcherHero[] = {0x4c, 0x8b, 0x7f, 0x08};
++inline constexpr uint8_t kSecondJumpTypeCall[] = {0xe8, 0x7a, 0x03, 0x00, 0x00};
++inline constexpr uint8_t kHoverHeldCheck[] = {0x41, 0x80, 0xbd, 0x3e, 0x07, 0x00, 0x00, 0x00, 0x75, 0x13};
++inline constexpr uint8_t kStoreMemberR15At50[] = {0x4d, 0x89, 0x7e, 0x50};
++inline constexpr uint8_t kVelocityYGetter[] = {0x48, 0x8b, 0x05, 0x7e, 0xbf, 0xf3, 0x0a, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
++// The hero's collision step (the function at 0x060f8490) takes the velocity of this frame by pointer and
++// returns it clipped by what it hit; Y is up. Each window below is code of that path.
++inline constexpr uint8_t kHeroVelocityRead[] = {
++    0xc5, 0xf8, 0x10, 0x8b, 0x90, 0x0c, 0x00, 0x00, 0xc5, 0xfa, 0x10, 0x93, 0x94, 0x0c, 0x00, 0x00, 0x48, 0x89, 0xdf, 0xc5,
++    0xfa, 0x11, 0x85, 0x2c, 0xff, 0xff, 0xff, 0xc5, 0xf8, 0x11, 0x8d, 0x30, 0xff, 0xff, 0xff, 0xc5, 0xfa, 0x11, 0x95, 0x00,
++    0xff, 0xff, 0xff};
++inline constexpr uint8_t kHeroCollisionCall[] = {
++    0x4c, 0x8d, 0x65, 0x90, 0x48, 0x8d, 0x95, 0x30, 0xff, 0xff, 0xff, 0x48, 0x8d, 0x8d, 0x40, 0xff, 0xff, 0xff, 0x48, 0x89,
++    0xdf, 0x4c, 0x89, 0xfe, 0x48, 0xc7, 0x45, 0xb0, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x45, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x4d,
++    0x89, 0xe0, 0xe8, 0x16, 0x0a, 0x00, 0x00};
++inline constexpr uint8_t kHeroVelocityPointer[] = {
++    0x48, 0x8d, 0x83, 0x90, 0x0c, 0x00, 0x00, 0x48, 0x89, 0x85, 0x10, 0xff, 0xff, 0xff};
++inline constexpr uint8_t kHeroVelocityWriteBack[] = {
++    0xc5, 0xf8, 0x10, 0x85, 0x30, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x85, 0x10, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x9d, 0xe0, 0xfe,
++    0xff, 0xff, 0xc5, 0xf8, 0x11, 0x00, 0x48, 0x85, 0xdb, 0x74, 0x41, 0x48, 0x8d, 0x7b, 0x08};
++inline constexpr uint8_t kHeroCollisionArguments[] = {
++    0x4c, 0x89, 0x85, 0xc0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0x8d, 0xb0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0xb5, 0xb8, 0xfe, 0xff,
++    0xff, 0x49, 0x89, 0xd6, 0x48, 0x89, 0xfb};
++inline constexpr uint8_t kHeroCollisionSetup[] = {
++    0xc4, 0xc1, 0x78, 0x10, 0x06, 0x49, 0x89, 0xdc, 0x48, 0x8b, 0x9d, 0xb8, 0xfe, 0xff, 0xff, 0x4c, 0x89, 0xf1, 0x4d, 0x89,
++    0xf7, 0x4c, 0x8b, 0xb5, 0xb0, 0xfe, 0xff, 0xff, 0x48, 0x8d, 0xb5, 0xd0, 0xfe, 0xff, 0xff, 0x4c, 0x89, 0xef, 0x48, 0x89,
++    0xda, 0x4d, 0x89, 0xf0, 0xc5, 0xf8, 0x29, 0x85, 0xc0, 0xfe, 0xff, 0xff, 0xe8, 0xb4, 0xc0, 0xf4, 0xfc, 0x4c, 0x89, 0xef,
++    0x48, 0x8d, 0xb5, 0xd0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0xda, 0x4c, 0x89, 0xf9, 0x4d, 0x89, 0xf0, 0xe8, 0x9c, 0xc0, 0xf4,
++    0xfc};
++inline constexpr uint8_t kHeroCollisionResolve[] = {
++    0x4c, 0x89, 0xef, 0x48, 0x8d, 0xb5, 0xd0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0xda, 0x4c, 0x89, 0xf9, 0x4d, 0x89, 0xf0, 0xe8,
++    0x84, 0xc0, 0xf4, 0xfc, 0xc4, 0xc1, 0x78, 0x10, 0x07, 0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff, 0xc4, 0xc1, 0x78,
++    0x11, 0x84, 0x24, 0x70, 0x17, 0x00, 0x00, 0xc5, 0xf8, 0x57, 0xc0, 0xc4, 0xc1, 0x78, 0x11, 0x84, 0x24, 0x50, 0x17, 0x00,
++    0x00, 0x45, 0x0f, 0xb6, 0xb4, 0x24, 0xc4, 0x16, 0x00, 0x00};
++inline constexpr uint8_t kCoinPositionStore[] = {
++    0x48, 0x8b, 0x03, 0x48, 0x89, 0xdf, 0xff, 0x90, 0x08, 0x01, 0x00, 0x00, 0x48, 0x89, 0xd9, 0xc5, 0xf8, 0x29, 0x45, 0xa0};
++// reach^2 into [rbp-0x40], hero position from vfunc 0x2a8, then hero - coin and the strict reach test.
++inline constexpr uint8_t kCoinReachTest[] = {
++    0xc5, 0xfa, 0x58, 0x45, 0xc0, 0x49, 0x8b, 0x7f, 0x08, 0x48, 0x8b, 0x07, 0xc5, 0xfa, 0x59, 0xc0, 0xc5, 0xfa, 0x11, 0x45,
++    0xc0, 0xff, 0x90, 0xa8, 0x02, 0x00, 0x00, 0xc5, 0xf8, 0x5c, 0x45, 0xa0, 0xc5, 0xfa, 0x10, 0x55, 0xc0, 0x45, 0x31, 0xf6,
++    0xc5, 0xf8, 0x59, 0xc0, 0xc5, 0xfa, 0x16, 0xc8, 0xc5, 0xfa, 0x58, 0xc9, 0xc5, 0xf9, 0xc6, 0xc0, 0x01, 0xc5, 0xfa, 0x58,
++    0xc1, 0xc5, 0xf8, 0x2e, 0xd0, 0x0f, 0x86, 0x3c, 0xff, 0xff, 0xff};
++// SetPosition(this, const vec4*): writes this+0x170, marks it dirty and propagates through the hierarchy.
++inline constexpr uint8_t kCoinSetPosition[] = {
++    0xc6, 0x87, 0x32, 0x03, 0x00, 0x00, 0x00, 0xc5, 0xf8, 0x10, 0x06, 0x80, 0xbf, 0x2f, 0x03, 0x00, 0x00, 0x00, 0x75, 0x23,
++    0xc5, 0xf8, 0xc2, 0x8f, 0x70, 0x01, 0x00, 0x00, 0x00, 0xc5, 0xfa, 0x16, 0xd1, 0xc5, 0xf1, 0xc6, 0xd9, 0x03, 0xc5, 0xe8,
++    0x54, 0xd3, 0xc5, 0xe8, 0x54, 0xc9, 0xc5, 0xf9, 0x7e, 0xc8, 0xa8, 0x01, 0x74, 0x01, 0xc3, 0xc5, 0xf8, 0x11, 0x87, 0x70,
++    0x01, 0x00, 0x00, 0xc6, 0x87, 0x2f, 0x03, 0x00, 0x00, 0x01, 0x31, 0xf6, 0x31, 0xd2, 0xe9, 0xe1, 0x4c, 0xff, 0xff};
++inline constexpr uint8_t kCoinGetPosition[] = {
++    0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x07, 0xff, 0x90, 0xf8, 0x00, 0x00, 0x00, 0xc5, 0xf8, 0x10, 0x40, 0x30, 0x5d, 0xc3};
++
++inline constexpr HookCheck kHookChecks[] = {
++    {HookFeature::AirJumps, {"Air-jump press gate", 0x06144e13u, kAirJumpGate, 0}},
++    {HookFeature::AirJumps, {"Second jump dispatcher hero", 0x06144d8eu, kDispatcherHero, 0}},
++    {HookFeature::AirJumps, {"Second jump type call", 0x06144e71u, kSecondJumpTypeCall, 0}},
++    {HookFeature::AirJumps, {"Hover held flag", 0x061aaa4fu, kHoverHeldCheck, 0}},
++    {HookFeature::AirJumpHeight, {"DoubleJump global store", 0x01d489c0u, kStoreR14, kDoubleJumpRva}},
++    {HookFeature::AirJumpHeight, {"DoubleJump.VelocityY float node", 0x01d48967u, kFloatNodeKind, 0}},
++    {HookFeature::AirJumpHeight, {"DoubleJump.VelocityY member", 0x01d48993u, kStoreMemberR15At50, 0}},
++    {HookFeature::AirJumpHeight, {"DoubleJump.VelocityY getter", 0x0436c9a3u, kVelocityYGetter, 0}},
++    {HookFeature::NoClip, {"Hero velocity read", 0x060f71edu, kHeroVelocityRead, 0}},
++    {HookFeature::NoClip, {"Hero collision call", 0x060f7a4bu, kHeroCollisionCall, 0}},
++    {HookFeature::NoClip, {"Hero velocity pointer", 0x060f7b6fu, kHeroVelocityPointer, 0}},
++    {HookFeature::NoClip, {"Hero velocity write-back", 0x060f80ebu, kHeroVelocityWriteBack, 0}},
++    {HookFeature::NoClip, {"Hero collision arguments", 0x060f84bbu, kHeroCollisionArguments, 0}},
++    {HookFeature::NoClip, {"Hero collision setup", 0x060f8c43u, kHeroCollisionSetup, 0}},
++    {HookFeature::NoClip, {"Hero collision resolve", 0x060f8c94u, kHeroCollisionResolve, 0}},
++    {HookFeature::CoinMagnet, {"Coin position store", 0x05d0e0d5u, kCoinPositionStore, 0}},
++    {HookFeature::CoinMagnet, {"Coin reach test", 0x05d0e1ecu, kCoinReachTest, 0}},
++    {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21567.set_position_rva, kCoinSetPosition, 0}},
++    {HookFeature::CoinMagnet, {"Coin GetPosition", kCoin21567.get_position_rva, kCoinGetPosition, 0}},
++};
++
++inline constexpr uint32_t kDoubleJumpRva21564 = 0x0ebe0580u;
++inline constexpr uint8_t kVelocityYGetter21564[] = {0x48, 0x8b, 0x05, 0x36, 0x9f, 0x87, 0x0a, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kHeroVelocityRead21564[] = {
++    0xc5, 0xf8, 0x10, 0x8b, 0x80, 0x0c, 0x00, 0x00, 0xc5, 0xfa, 0x10, 0x93, 0x84, 0x0c, 0x00, 0x00, 0x48, 0x89, 0xdf, 0xc5,
++    0xfa, 0x11, 0x85, 0x2c, 0xff, 0xff, 0xff, 0xc5, 0xf8, 0x11, 0x8d, 0x30, 0xff, 0xff, 0xff, 0xc5, 0xfa, 0x11, 0x95, 0x00,
++    0xff, 0xff, 0xff};
++inline constexpr uint8_t kHeroVelocityPointer21564[] = {
++    0x48, 0x8d, 0x83, 0x80, 0x0c, 0x00, 0x00, 0x48, 0x89, 0x85, 0x10, 0xff, 0xff, 0xff};
++inline constexpr uint8_t kHeroCollisionSetup21564[] = {
++    0xc4, 0xc1, 0x78, 0x10, 0x06, 0x49, 0x89, 0xdc, 0x48, 0x8b, 0x9d, 0xb8, 0xfe, 0xff, 0xff, 0x4c, 0x89, 0xf1, 0x4d, 0x89,
++    0xf7, 0x4c, 0x8b, 0xb5, 0xb0, 0xfe, 0xff, 0xff, 0x48, 0x8d, 0xb5, 0xd0, 0xfe, 0xff, 0xff, 0x4c, 0x89, 0xef, 0x48, 0x89,
++    0xda, 0x4d, 0x89, 0xf0, 0xc5, 0xf8, 0x29, 0x85, 0xc0, 0xfe, 0xff, 0xff, 0xe8, 0x54, 0x3f, 0xec, 0xfc, 0x4c, 0x89, 0xef,
++    0x48, 0x8d, 0xb5, 0xd0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0xda, 0x4c, 0x89, 0xf9, 0x4d, 0x89, 0xf0, 0xe8, 0x3c, 0x3f, 0xec,
++    0xfc};
++inline constexpr uint8_t kHeroCollisionResolve21564[] = {
++    0x4c, 0x89, 0xef, 0x48, 0x8d, 0xb5, 0xd0, 0xfe, 0xff, 0xff, 0x48, 0x89, 0xda, 0x4c, 0x89, 0xf9, 0x4d, 0x89, 0xf0, 0xe8,
++    0x24, 0x3f, 0xec, 0xfc, 0xc4, 0xc1, 0x78, 0x10, 0x07, 0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff, 0xc4, 0xc1, 0x78,
++    0x11, 0x84, 0x24, 0x50, 0x17, 0x00, 0x00, 0xc5, 0xf8, 0x57, 0xc0, 0xc4, 0xc1, 0x78, 0x11, 0x84, 0x24, 0x30, 0x17, 0x00,
++    0x00, 0x45, 0x0f, 0xb6, 0xb4, 0x24, 0xa4, 0x16, 0x00, 0x00};
++inline constexpr uint8_t kCoinPositionStore21564[] = {
++    0x48, 0x8b, 0x03, 0x48, 0x89, 0xdf, 0xff, 0x90, 0x00, 0x01, 0x00, 0x00, 0x48, 0x89, 0xd9, 0xc5, 0xf8, 0x29, 0x45, 0xa0};
++inline constexpr uint8_t kCoinReachTest21564[] = {
++    0xc5, 0xfa, 0x58, 0x45, 0xc0, 0x49, 0x8b, 0x7f, 0x08, 0x48, 0x8b, 0x07, 0xc5, 0xfa, 0x59, 0xc0, 0xc5, 0xfa, 0x11, 0x45,
++    0xc0, 0xff, 0x90, 0x98, 0x02, 0x00, 0x00, 0xc5, 0xf8, 0x5c, 0x45, 0xa0, 0xc5, 0xfa, 0x10, 0x55, 0xc0, 0x45, 0x31, 0xf6,
++    0xc5, 0xf8, 0x59, 0xc0, 0xc5, 0xfa, 0x16, 0xc8, 0xc5, 0xfa, 0x58, 0xc9, 0xc5, 0xf9, 0xc6, 0xc0, 0x01, 0xc5, 0xfa, 0x58,
++    0xc1, 0xc5, 0xf8, 0x2e, 0xd0, 0x0f, 0x86, 0x3c, 0xff, 0xff, 0xff};
++inline constexpr uint8_t kCoinSetPosition21564[] = {
++    0xc6, 0x87, 0x32, 0x03, 0x00, 0x00, 0x00, 0xc5, 0xf8, 0x10, 0x06, 0x80, 0xbf, 0x2f, 0x03, 0x00, 0x00, 0x00, 0x75, 0x23,
++    0xc5, 0xf8, 0xc2, 0x8f, 0x70, 0x01, 0x00, 0x00, 0x00, 0xc5, 0xfa, 0x16, 0xd1, 0xc5, 0xf1, 0xc6, 0xd9, 0x03, 0xc5, 0xe8,
++    0x54, 0xd3, 0xc5, 0xe8, 0x54, 0xc9, 0xc5, 0xf9, 0x7e, 0xc8, 0xa8, 0x01, 0x74, 0x01, 0xc3, 0xc5, 0xf8, 0x11, 0x87, 0x70,
++    0x01, 0x00, 0x00, 0xc6, 0x87, 0x2f, 0x03, 0x00, 0x00, 0x01, 0x31, 0xf6, 0x31, 0xd2, 0xe9, 0xf1, 0x4c, 0xff, 0xff};
++inline constexpr uint8_t kCoinGetPosition21564[] = {
++    0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x07, 0xff, 0x90, 0xf0, 0x00, 0x00, 0x00, 0xc5, 0xf8, 0x10, 0x40, 0x30, 0x5d, 0xc3};
++
++inline constexpr HookCheck kHookChecks21564[] = {
++    {HookFeature::AirJumps, {"Air-jump press gate", 0x06171c43u, kAirJumpGate, 0}},
++    {HookFeature::AirJumps, {"Second jump dispatcher hero", 0x06171bbeu, kDispatcherHero, 0}},
++    {HookFeature::AirJumps, {"Second jump type call", 0x06171ca1u, kSecondJumpTypeCall, 0}},
++    {HookFeature::AirJumps, {"Hover held flag", 0x061d75fau, kHoverHeldCheck, 0}},
++    {HookFeature::AirJumpHeight, {"DoubleJump global store", 0x02146e50u, kStoreR14, kDoubleJumpRva21564}},
++    {HookFeature::AirJumpHeight, {"DoubleJump.VelocityY float node", 0x02146df7u, kFloatNodeKind, 0}},
++    {HookFeature::AirJumpHeight, {"DoubleJump.VelocityY member", 0x02146e23u, kStoreMemberR15At50, 0}},
++    {HookFeature::AirJumpHeight, {"DoubleJump.VelocityY getter", 0x04366643u, kVelocityYGetter21564, 0}},
++    {HookFeature::NoClip, {"Hero velocity read", 0x06126a5du, kHeroVelocityRead21564, 0}},
++    {HookFeature::NoClip, {"Hero collision call", 0x061272bbu, kHeroCollisionCall, 0}},
++    {HookFeature::NoClip, {"Hero velocity pointer", 0x061273dfu, kHeroVelocityPointer21564, 0}},
++    {HookFeature::NoClip, {"Hero velocity write-back", 0x0612795bu, kHeroVelocityWriteBack, 0}},
++    {HookFeature::NoClip, {"Hero collision arguments", 0x06127d2bu, kHeroCollisionArguments, 0}},
++    {HookFeature::NoClip, {"Hero collision setup", 0x061284b3u, kHeroCollisionSetup21564, 0}},
++    {HookFeature::NoClip, {"Hero collision resolve", 0x06128504u, kHeroCollisionResolve21564, 0}},
++    {HookFeature::CoinMagnet, {"Coin position store", 0x05d35e85u, kCoinPositionStore21564, 0}},
++    {HookFeature::CoinMagnet, {"Coin reach test", 0x05d35f9cu, kCoinReachTest21564, 0}},
++    {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21564.set_position_rva, kCoinSetPosition21564, 0}},
++    {HookFeature::CoinMagnet, {"Coin GetPosition", kCoin21564.get_position_rva, kCoinGetPosition21564, 0}},
++};
++static_assert(std::size(kHookChecks21564) == std::size(kHookChecks));
++
++enum class HookId : uint8_t { AirJumpGate, AirJumpType, NoClipCollision, CoinMagnet };
++inline constexpr size_t kHookCount = 4;
++
++struct HookSite {
++    const char* name;
++    HookFeature feature;
++    detour::Site site;
++};
++
++// Each site is one instruction of a checked window above, inside one aligned 16-byte block.
++inline constexpr HookSite kHookSites[] = {
++    {"air-jump gate", HookFeature::AirJumps, {0x06144e13u, 8, -1, 0, {0x41, 0x80, 0xbf, 0x3d, 0x07, 0x00, 0x00, 0x00}}},
++    {"air-jump type", HookFeature::AirJumps, {0x06144e71u, 5, -1, 1, {0xe8, 0x7a, 0x03, 0x00, 0x00}}},
++    {"no-clip collision", HookFeature::NoClip, {0x060f8cb1u, 8, -1, 0, {0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff}}},
++    {"coin magnet", HookFeature::CoinMagnet, {0x05d0e207u, 5, -1, 0, {0xc5, 0xf8, 0x5c, 0x45, 0xa0}}},
++};
++static_assert(std::size(kHookSites) == kHookCount);
++
++inline constexpr HookSite kHookSites21564[] = {
++    {"air-jump gate", HookFeature::AirJumps, {0x06171c43u, 8, -1, 0, {0x41, 0x80, 0xbf, 0x3d, 0x07, 0x00, 0x00, 0x00}}},
++    {"air-jump type", HookFeature::AirJumps, {0x06171ca1u, 5, -1, 1, {0xe8, 0x7a, 0x03, 0x00, 0x00}}},
++    {"no-clip collision", HookFeature::NoClip, {0x06128521u, 8, -1, 0, {0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff}}},
++    {"coin magnet", HookFeature::CoinMagnet, {0x05d35fb7u, 5, -1, 0, {0xc5, 0xf8, 0x5c, 0x45, 0xa0}}},
++};
++static_assert(std::size(kHookSites21564) == kHookCount);
++
++// Everything the runtime needs to know about one build; the cheat logic is shared.
++struct BuildProfile {
++    std::string_view title;
++    std::string_view version_prefix;
++    std::span<const ImageBytes> image_checks;
++    BuildGlobals globals;
++    uint32_t double_jump;
++    std::span<const HookCheck> hook_checks;
++    std::span<const HookSite> sites;
++    CoinLayout coin;
++};
++
++inline constexpr BuildProfile kProfiles[] = {
++    {"PPSA21567", "01.019", kImageChecks, kGlobals21567, kDoubleJumpRva, kHookChecks, kHookSites, kCoin21567},
++    {"PPSA21564", "01.007", kImageChecks21564, kGlobals21564, kDoubleJumpRva21564, kHookChecks21564, kHookSites21564,
++     kCoin21564},
++};
++
++constexpr const BuildProfile* ProfileFor(std::string_view title, std::string_view version) {
++    for (const BuildProfile& profile : kProfiles) {
++        if (title != profile.title || version.size() < profile.version_prefix.size()) continue;
++        if (version.substr(0, profile.version_prefix.size()) == profile.version_prefix) return &profile;
++    }
++    return nullptr;
++}
++
++constexpr const HookSite& Site(const BuildProfile& profile, HookId id) {
++    return profile.sites[static_cast<size_t>(id)];
++}
++
++constexpr bool SiteInsideCheck(const BuildProfile& profile, const HookSite& hook) {
++    for (const HookCheck& check : profile.hook_checks) {
++        if (check.feature != hook.feature || hook.site.rva < check.bytes.rva ||
++            hook.site.rva + hook.site.length > check.bytes.rva + check.bytes.bytes.size()) {
++            continue;
++        }
++        bool same = true;
++        for (size_t i = 0; i < hook.site.length; ++i) {
++            if (check.bytes.bytes[hook.site.rva - check.bytes.rva + i] != hook.site.original[i]) same = false;
++        }
++        if (same) return true;
++    }
++    return false;
++}
++
++// Every site is inside a verified window of its own feature and one aligned block, the sites keep their
++// order and feature, each table matches the other build's row for row, and every supported build has
++// exactly one profile with every cheat.
++constexpr bool ProfileConsistent(const BuildProfile& profile) {
++    if (profile.sites.size() != kHookCount || profile.image_checks.size() != std::size(kImageChecks) ||
++        profile.hook_checks.size() != std::size(kHookChecks)) {
++        return false;
++    }
++    for (size_t i = 0; i < kHookCount; ++i) {
++        const HookSite& hook = profile.sites[i];
++        if (hook.feature != kHookSites[i].feature || !SiteInsideCheck(profile, hook) ||
++            (hook.site.rva % detour::kAtomicBlock) + hook.site.length > detour::kAtomicBlock) {
++            return false;
++        }
++    }
++    for (size_t i = 0; i < profile.hook_checks.size(); ++i) {
++        if (profile.hook_checks[i].feature != kHookChecks[i].feature) return false;
++    }
++    return true;
++}
++
++constexpr bool ProfilesMatchBuilds() {
++    for (const BuildProfile& profile : kProfiles) {
++        if (!ProfileConsistent(profile) || SupportedForBuild(profile.title, profile.version_prefix) != kAllCheats) return false;
++    }
++    for (const BuildSupport& build : kBuilds) {
++        if (ProfileFor(build.title, build.version_prefix) == nullptr) return false;
++    }
++    return std::size(kProfiles) == std::size(kBuilds);
++}
++static_assert(ProfilesMatchBuilds());
++
++// Air jumps: a mid-air press is a double jump; holding on after it hands over to the native hover, once
++// per press. The dispatcher passes the gate on every air-state check, so this sees each frame.
++enum class AirJumpAction : uint8_t { None, DoubleJump, Hover };
++
++inline constexpr int64_t kAirJumpHoverAfterMs = 250;
++
++struct AirJumpTracker {
++    uintptr_t hero = 0;
++    int64_t press_ms = 0;
++    bool armed = false;
++    bool hovered = false;
++
++    AirJumpAction Decide(uintptr_t current_hero, bool pressed, bool held, int64_t now_ms, int64_t hover_after_ms) {
++        if (current_hero != hero) *this = AirJumpTracker{current_hero};
++        if (pressed) {
++            armed = true;
++            hovered = false;
++            press_ms = now_ms;
++            return AirJumpAction::DoubleJump;
++        }
++        if (!held) {
++            armed = false;
++            return AirJumpAction::None;
++        }
++        if (armed && !hovered && now_ms - press_ms >= hover_after_ms) {
++            hovered = true;
++            return AirJumpAction::Hover;
++        }
++        return AirJumpAction::None;
++    }
++};
++
++// Coin magnet: a coin within reach x range of the hero is moved part of the way each time the game
++// checks it, through its own SetPosition, until the game's own reach test collects it.
++struct Vec4 {
++    float x, y, z, w;
++};
++
++inline bool Finite(const Vec4& v) {
++    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
++}
++
++// No Clip: `before` is the velocity the hero's collision step was given, `after` what it returned clipped by
++// the hits. The horizontal part the player asked for is kept and the vertical part is the game's, so
++// floors, slopes, ceilings and gravity keep their own response.
++struct NoClipStep {
++    Vec4 velocity;
++    bool lateral_ignored;
++};
++
++inline constexpr float kNoClipEpsilon = 1.0e-5f;
++
++constexpr NoClipStep NoClipResolve(const Vec4& before, const Vec4& after) {
++    const auto differs = [](float a, float b) { return a - b > kNoClipEpsilon || b - a > kNoClipEpsilon; };
++    return {{before.x, after.y, before.z, after.w}, differs(after.x, before.x) || differs(after.z, before.z)};
++}
++
++struct MagnetTuning {
++    float range = 10.0f;   // x the coin's own reach
++    float pull = 0.25f;    // of the remaining distance per check
++    float min_step = 0.3f; // x reach, so the last stretch does not crawl
++};
++
++enum class MagnetResult : uint8_t { None, Moved, Restored };
++
++class MagnetTable {
++public:
++    static constexpr size_t kCapacity = 128;
++
++    // `now` counts runtime ticks. A coin the game placed somewhere else since the last move is the game's.
++    MagnetResult Step(uintptr_t coin, uintptr_t vtable, const Vec4& position, const Vec4& hero, float reach_sq, bool on,
++                      uint64_t now, const MagnetTuning& tuning, Vec4* out) {
++        Entry* entry = Find(coin);
++        if (entry != nullptr && entry->vtable != vtable) {
++            Remove(entry);
++            entry = nullptr;
++        }
++        if (!on) {
++            if (entry == nullptr) return MagnetResult::None;
++            const bool ours = Same(position, entry->last);
++            const Vec4 origin = entry->origin;
++            Remove(entry);
++            if (!ours) return MagnetResult::None;
++            *out = origin;
++            return MagnetResult::Restored;
++        }
++        if (!(reach_sq > 0.0f) || !std::isfinite(reach_sq) || !Finite(position) || !Finite(hero)) return MagnetResult::None;
++        Vec4 start = position;
++        if (entry != nullptr) {
++            entry->seen = now;
++            if (Distance2(entry->last, hero) < Distance2(position, hero)) start = entry->last;
++        }
++        const float distance2 = Distance2(start, hero);
++        const float reach = std::sqrt(reach_sq);
++        const float range = reach * tuning.range;
++        if (distance2 >= range * range) return MagnetResult::None;
++        if (distance2 < reach_sq) {
++            if (Same(start, position)) return MagnetResult::None;
++            *out = start;
++            return MagnetResult::Moved;
++        }
++        const float distance = std::sqrt(distance2);
++        const float step = std::fmax(distance * tuning.pull, reach * tuning.min_step);
++        const float left = std::fmax(distance - step, reach * 0.5f);
++        const float k = (distance - left) / distance;
++        const Vec4 moved{start.x + (hero.x - start.x) * k, start.y + (hero.y - start.y) * k,
++                         start.z + (hero.z - start.z) * k, position.w};
++        if (entry == nullptr) {
++            if (count_ == kCapacity) return MagnetResult::None;
++            entry = &entries_[count_++];
++            *entry = Entry{coin, vtable, position, moved, now};
++        }
++        entry->last = moved;
++        entry->seen = now;
++        *out = moved;
++        return MagnetResult::Moved;
++    }
++
++    // Forgets coins the game has not checked for `max_age` ticks: collected, unloaded or culled. Only the
++    // table changes; nothing is read from a coin that may be gone.
++    void Purge(uint64_t now, uint64_t max_age) {
++        for (size_t i = 0; i < count_;) {
++            if (entries_[i].seen + max_age < now) {
++                entries_[i] = entries_[--count_];
++            } else {
++                ++i;
++            }
++        }
++    }
++
++    void Clear() { count_ = 0; }
++    size_t Count() const { return count_; }
++
++private:
++    struct Entry {
++        uintptr_t coin;
++        uintptr_t vtable;
++        Vec4 origin;
++        Vec4 last;
++        uint64_t seen;
++    };
++
++    static bool Same(const Vec4& a, const Vec4& b) { return std::memcmp(&a, &b, sizeof(float) * 3) == 0; }
++    static bool Finite(const Vec4& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
++    static float Distance2(const Vec4& a, const Vec4& b) {
++        const float x = a.x - b.x;
++        const float y = a.y - b.y;
++        const float z = a.z - b.z;
++        return x * x + y * y + z * z;
++    }
++
++    Entry* Find(uintptr_t coin) {
++        for (size_t i = 0; i < count_; ++i) {
++            if (entries_[i].coin == coin) return &entries_[i];
++        }
++        return nullptr;
++    }
++
++    void Remove(Entry* entry) { *entry = entries_[--count_]; }
++
++    std::array<Entry, kCapacity> entries_{};
++    size_t count_ = 0;
++};
++
++// A short lock for state the game threads share inside handlers; holders never block or call out.
++class SpinLock {
++public:
++    void lock() {
++        while (flag_.exchange(true, std::memory_order_acquire)) {
++            while (flag_.load(std::memory_order_relaxed)) {
++            }
++        }
++    }
++    void unlock() { flag_.store(false, std::memory_order_release); }
++
++private:
++    std::atomic<bool> flag_{false};
++};
++
++} // namespace astro::cheats
 diff --git a/src/hybrid/cheats/astro_param_tree.h b/src/hybrid/cheats/astro_param_tree.h
 new file mode 100644
-index 00000000..475f4b3b
+index 00000000..6f5c6efc
 --- /dev/null
 +++ b/src/hybrid/cheats/astro_param_tree.h
 @@ -0,0 +1,243 @@
@@ -3272,7 +5423,7 @@ index 00000000..475f4b3b
 +    bool (*write)(void*, uintptr_t, const void*, size_t) = nullptr;
 +};
 +
-+enum class ParamKind : uint8_t { Group = 1, Bool = 4, Float = 8 };
++enum class ParamKind : uint8_t { Group = 1, Bool = 4, Enum = 5, Float = 8 };
 +
 +// Node layout of PPSA21567 01.019.000. Only a group owns the child list at +0x30/+0x38; a float
 +// node keeps its value, limits and step there instead, and a bool node is only 0x28 bytes long.
@@ -3497,7 +5648,7 @@ index 00000000..475f4b3b
 +
 +} // namespace astro::cheats
 diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
-index 72f9514d..d8fd6530 100644
+index 72f9514d..a70bf70b 100644
 --- a/src/hybrid/kytyGpuBridge.cpp
 +++ b/src/hybrid/kytyGpuBridge.cpp
 @@ -12,6 +12,7 @@
@@ -3533,7 +5684,15 @@ index 72f9514d..d8fd6530 100644
  	if (std::strcmp(name, "BridgeAgcDriverAddEqEvent") == 0) {
  		return reinterpret_cast<void*>(&BridgeAgcDriverAddEqEvent);
  	}
-@@ -765,6 +783,7 @@ void ClosePadAudioStreams() {
+@@ -475,6 +493,7 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
+ 	// A smaller (older) table leaves the fields it does not have null.
+ 	g_host = {};
+ 	std::memcpy(&g_host, host, std::min<size_t>(host->struct_size, sizeof(KytyGpuHostCallbacks)));
++	astro::cheats::runtime::UseHostArena(g_host.donate_guest_range, g_host.user);
+ 
+ 	Loader::SymbolDatabase symbols;
+ 	Libs::InitAgcDriver_1(&symbols);
+@@ -765,6 +784,7 @@ void ClosePadAudioStreams() {
  }
  
  void ApiShutdown() {
@@ -3541,7 +5700,7 @@ index 72f9514d..d8fd6530 100644
  	std::lock_guard lock(g_lifecycle);
  	g_shutdown_requested.store(true, std::memory_order_release);
  	ClosePadAudioStreams();
-@@ -809,6 +828,7 @@ int ApiSubmitDcb(const KytyGpuPacket* packet) {
+@@ -809,6 +829,7 @@ int ApiSubmitDcb(const KytyGpuPacket* packet) {
  	if (g_state.load() != State::Graphics) {
  		return KYTY_GPU_E_STATE;
  	}
@@ -3549,7 +5708,7 @@ index 72f9514d..d8fd6530 100644
  	return Libs::Graphics::Gen5Driver::AgcDriverSubmitDcb(
  	    reinterpret_cast<const Libs::Graphics::Gen5Driver::Packet*>(packet));
  }
-@@ -817,6 +837,7 @@ int ApiSubmitAcb(uint32_t queue, const KytyGpuPacket* packet) {
+@@ -817,6 +838,7 @@ int ApiSubmitAcb(uint32_t queue, const KytyGpuPacket* packet) {
  	if (g_state.load() != State::Graphics) {
  		return KYTY_GPU_E_STATE;
  	}

@@ -17,7 +17,7 @@ struct ParamMemory {
     bool (*write)(void*, uintptr_t, const void*, size_t) = nullptr;
 };
 
-enum class ParamKind : uint8_t { Group = 1, Bool = 4, Float = 8 };
+enum class ParamKind : uint8_t { Group = 1, Bool = 4, Enum = 5, Float = 8 };
 
 // Node layout of PPSA21567 01.019.000. Only a group owns the child list at +0x30/+0x38; a float
 // node keeps its value, limits and step there instead, and a bool node is only 0x28 bytes long.
