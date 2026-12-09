@@ -1,0 +1,63 @@
+using System;
+using System.IO;
+using System.Text.Json;
+using AstroHybrid.App.Models;
+using AstroHybrid.App.Services;
+using Xunit;
+
+namespace AstroHybrid.App.Tests
+{
+    public sealed class PresentationSettingsTests : IDisposable
+    {
+        private readonly string root = Path.Combine(Path.GetTempPath(), "astro-presentation-" + Guid.NewGuid().ToString("N"));
+
+        [Fact]
+        public void OlderSettingsPreserveRenderingDefaultsAndOverrideInheritedExperiments()
+        {
+            var settings = JsonSerializer.Deserialize<AppSettings>("{}")!;
+            var env = new LauncherService(root).BuildEnvironmentVariables(settings, null, "NVIDIA");
+            Assert.Equal("bilinear", env["ASTROHYBRID_PRESENT_FILTER"]);
+            Assert.Equal("default", env["ASTROHYBRID_DLSS_PRESET"]);
+            Assert.Equal("0", env["ASTROHYBRID_UPSCALER_VIEW_CACHE"]);
+            Assert.Equal("0", env["ASTROHYBRID_DLSSG_DISPLAY_FIT"]);
+            Assert.Equal("0", env["ASTROHYBRID_DLSSG_DISPLAY_CAP"]);
+        }
+
+        [Theory]
+        [InlineData(1, 4, "area", "K")]
+        [InlineData(2, 6, "box", "M")]
+        [InlineData(-1, 99, "bilinear", "default")]
+        public void SavedFilterAndPresetReachRendererWithSafeInvalidFallback(int filter, int preset, string expectedFilter, string expectedPreset)
+        {
+            var settings = JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(new AppSettings {
+                PresentFilter = filter, DlssPreset = preset, UpscalerViewCache = true
+            }))!;
+            settings.Sanitize();
+            var env = new LauncherService(root).BuildEnvironmentVariables(settings, null, "NVIDIA");
+            Assert.Equal(expectedFilter, env["ASTROHYBRID_PRESENT_FILTER"]);
+            Assert.Equal(expectedPreset, env["ASTROHYBRID_DLSS_PRESET"]);
+            Assert.Equal("1", env["ASTROHYBRID_UPSCALER_VIEW_CACHE"]);
+        }
+
+        [Theory]
+        [InlineData(false, "0")]
+        [InlineData(true, "1")]
+        public void ExperimentalDisplayPolicyRequiresAvailableFrameGeneration(bool runtimeAvailable, string expected)
+        {
+            if (runtimeAvailable)
+            {
+                var path = Path.Combine(root, "Build", "RunHybrid");
+                Directory.CreateDirectory(path);
+                foreach (var name in new[] { "sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll" })
+                    File.WriteAllText(Path.Combine(path, name), "");
+            }
+            var env = new LauncherService(root).BuildEnvironmentVariables(new AppSettings {
+                FrameGenMode = 3, FrameGenTarget = 0, DlssgDisplayFit = true, DlssgDisplayCap = true
+            }, null, "NVIDIA");
+            Assert.Equal(expected, env["ASTROHYBRID_DLSSG_DISPLAY_FIT"]);
+            Assert.Equal(expected, env["ASTROHYBRID_DLSSG_DISPLAY_CAP"]);
+        }
+
+        public void Dispose() { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+}

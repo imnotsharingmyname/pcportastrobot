@@ -499,6 +499,11 @@ namespace AstroHybrid.App.ViewModels
             Settings.VSync = defaults.VSync;
             Settings.Overlay = defaults.Overlay;
             Settings.DlssQuality = defaults.DlssQuality;
+            Settings.PresentFilter = defaults.PresentFilter;
+            Settings.DlssPreset = defaults.DlssPreset;
+            Settings.UpscalerViewCache = defaults.UpscalerViewCache;
+            Settings.DlssgDisplayFit = defaults.DlssgDisplayFit;
+            Settings.DlssgDisplayCap = defaults.DlssgDisplayCap;
             Settings.Gpu = -1;
             HardwareInfo.SelectGpu(-1);
             best = PickBestSettings(HardwareInfo);
@@ -741,39 +746,9 @@ namespace AstroHybrid.App.ViewModels
         // Best settings logic (ported from AstroBotLauncher.cs)
         private (int Size, bool Ultrawide, int Upscale, int FrameGen, int Target, bool LowLatency) PickBestSettings(HardwareInfo pc)
         {
-            var best = (Size: 2, Ultrawide: false, Upscale: 0, FrameGen: 0, Target: 2, LowLatency: false);
-
-            var displayAspect = pc.ScreenHeight > 0 ? (double)pc.ScreenWidth / pc.ScreenHeight : 16.0 / 9.0;
-            if (displayAspect >= 3.2)
-            {
-                best.Ultrawide = true;
-                best.Size = pc.ScreenWidth >= 5120 && pc.ScreenHeight >= 1440 ? 6
-                          : pc.ScreenWidth >= 3840 && pc.ScreenHeight >= 1080 ? 7 : 4;
-            }
-            else if (displayAspect >= 2.1)
-            {
-                best.Ultrawide = true;
-                best.Size = pc.ScreenWidth >= 5120 && pc.ScreenHeight >= 2160 ? 8
-                          : pc.ScreenWidth >= 3440 && pc.ScreenHeight >= 1440 ? 5 : 4;
-            }
-            else
-            {
-                foreach (var i in new[] { 0, 1, 2, 3, 9 })
-                {
-                    var preset = AppSettings.ResolutionPresets[i];
-                    if (preset.Width <= pc.ScreenWidth && preset.Height <= pc.ScreenHeight)
-                        best.Size = i;
-                }
-            }
-
-            // Cards with less than 11 GB of video memory run out at 4K and 5K (#155, #170: 8 GB cards at 4K
-            // ended with ErrorOutOfDeviceMemory; #161: an 8 GB laptop GPU was offered 4K). Stay at 1440p there.
-            int vramMb = pc.SelectedGpu?.VramMb ?? 0;
-            if (vramMb > 0 && vramMb < 11 * 1024)
-            {
-                if (best.Size == 9) best.Size = 3;   // 3840x2160 -> 2560x1440
-                if (best.Size == 8) best.Size = 5;   // 5120x2160 -> 3440x1440
-            }
+            int size = HardwareDetector.RecommendResolution(pc);
+            var best = (Size: size, Ultrawide: AppSettings.GetAspectRatio(size) != 16,
+                        Upscale: 0, FrameGen: 0, Target: 2, LowLatency: false);
 
             best.Upscale = HardwareDetector.RecommendUpscaler(pc, best.Size, XessRuntimeInstalled);
             best.LowLatency = pc.RtxSeries >= 20;

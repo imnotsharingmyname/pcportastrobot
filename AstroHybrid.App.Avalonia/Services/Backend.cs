@@ -44,6 +44,7 @@ public sealed class AppSettings
 
     // Graphics
     public string OverlayMode { get; set; } = "";
+    public string PresentFilter { get; set; } = "bilinear";
     public bool LowLatency { get; set; }
 
     // Controller
@@ -471,6 +472,7 @@ public sealed class Backend
             arguments.Add("off");
         }
         arguments.Add("--env");arguments.Add("ASTROHYBRID_LOW_LATENCY");arguments.Add(settings.LowLatency ? "1" : "0");
+        arguments.Add("--env");arguments.Add("ASTROHYBRID_PRESENT_FILTER");arguments.Add(PresentationOptions.Filter(settings.PresentFilter));
         if (!string.IsNullOrWhiteSpace(settings.ControllerPref) && settings.ControllerPref != "auto")
         {
             arguments.Add("--env");

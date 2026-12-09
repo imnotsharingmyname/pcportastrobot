@@ -34,6 +34,12 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("ultrawide")]
         public bool Ultrawide { get; set; } = false;
 
+        [JsonPropertyName("presentFilter")]
+        public int PresentFilter { get; set; } = 0;
+
+        [JsonIgnore]
+        public string PresentFilterMode => PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilter)];
+
         [JsonPropertyName("realspeed")]
         public bool RealSpeed { get; set; } = true;
 
@@ -82,6 +88,18 @@ namespace AstroHybrid.App.Models
         // as ASTROHYBRID_DLSS_QUALITY; the game's own dynamic resolution still picks the input size.
         [JsonPropertyName("dlssQuality")]
         public int DlssQuality { get; set; } = 0;
+
+        [JsonPropertyName("dlssPreset")]
+        public int DlssPreset { get; set; } = 0;
+
+        [JsonPropertyName("upscalerViewCache")]
+        public bool UpscalerViewCache { get; set; } = false;
+
+        [JsonPropertyName("dlssgDisplayFit")]
+        public bool DlssgDisplayFit { get; set; } = false;
+
+        [JsonPropertyName("dlssgDisplayCap")]
+        public bool DlssgDisplayCap { get; set; } = false;
 
         [JsonPropertyName("upscaleAuto")]
         public bool UpscaleAuto { get; set; } = false;
@@ -400,6 +418,8 @@ namespace AstroHybrid.App.Models
             if (FrameGenMode < 0 || FrameGenMode > 4) FrameGenMode = 0;
             if (FrameGenTarget < 0 || FrameGenTarget > 6) FrameGenTarget = 2;
             if (DlssQuality < 0 || DlssQuality > 3) DlssQuality = 0;
+            PresentFilter = PresentationOptions.FilterIndex(PresentFilter);
+            DlssPreset = PresentationOptions.PresetIndex(DlssPreset);
             CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
             CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);
             CheatInfiniteHealth = CheatCatalog.Sanitize(CheatId.InfiniteHealth, CheatInfiniteHealth);

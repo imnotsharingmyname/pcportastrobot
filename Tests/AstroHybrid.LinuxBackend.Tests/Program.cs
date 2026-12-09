@@ -6,6 +6,12 @@ using System.Threading.Tasks;
 using AstroHybrid.App.Avalonia.Services;
 using AstroHybrid.Tests;
 
+if (new AppSettings().PresentFilter != "bilinear" ||
+    AstroHybrid.App.Models.PresentationOptions.Filter("area") != "area" ||
+    AstroHybrid.App.Models.PresentationOptions.Filter("box") != "box" ||
+    AstroHybrid.App.Models.PresentationOptions.Filter("invalid") != "bilinear")
+    throw new Exception("Presentation filter did not preserve safe defaults and supported options");
+
 foreach (bool fullscreen in new[] { false, true })
 {
     var display = Backend.DisplayArguments(new AppSettings { Width = 3440, Height = 1440, Fullscreen = fullscreen });
@@ -37,7 +43,7 @@ try
     Directory.CreateDirectory(Path.Combine(backend.HybridDirectory, "libs"));
     foreach (var name in new[] { "AstroBot", "libs/kyty_gpu.so", "libs/libAstroHybridHost.prx" })
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");
-    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3, ControlCentreButton = "touchpad" };
+    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3, ControlCentreButton = "touchpad", PresentFilter = "area" };
     backend.StartGame(settings);
     if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
         throw new Exception("An unsupported game executable should report the fixed resolution mismatch");
@@ -56,6 +62,7 @@ def emit(stream, prefix):
         print(f"{prefix}{n}", file=stream, flush=True)
 
 if sys.argv[1] == "run":
+    assert sys.argv[sys.argv.index("ASTROHYBRID_PRESENT_FILTER") + 1] == "area"
     assert sys.argv[sys.argv.index("KYTY_GPU_FULLSCREEN") + 1] == "0"
     assert sys.argv[sys.argv.index("--exe") + 1] == "AstroBot-Fixed1080p"
     i = sys.argv.index("ASTROHYBRID_DS_SPEAKER_VOLUME")

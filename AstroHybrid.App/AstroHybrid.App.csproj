@@ -117,6 +117,7 @@
     </Compile>
     <Compile Include="Models\AppSettings.cs" />
     <Compile Include="Models\WindowSizeOptions.cs" />
+    <Compile Include="Models\PresentationOptions.cs" />
     <Compile Include="Models\CheatCatalog.cs" />
     <Compile Include="Models\GameInfo.cs" />
     <Compile Include="Models\HardwareInfo.cs" />

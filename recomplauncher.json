@@ -205,7 +205,7 @@
     {
       "id": "vibration",
       "label": "Vibration strength",
-      "help": "Rumble strength in percent for Xbox, Switch Pro and generic controllers (DualSense keeps its own haptics).",
+      "help": "Vibration strength in percent for controller rumble and DualSense haptics. Adaptive trigger resistance has its own setting.",
       "group": "Controls",
       "slider": { "key": "rumblepct", "min": 0, "max": 200, "step": 10, "format": "%.0f" },
       "defaults": { "rumblepct": "70" }
