@@ -42,7 +42,8 @@ git rev-parse HEAD^{tree}     # 766ea2d05fe7a907e7e649ee9db83ed83e4d4b6e
 Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clang-cl, Ninja, Vulkan SDK):
 
 1. Configure as `Tools/hybrid/build-kyty-pgo.cmd` does (Release, clang-cl, IPO on, PGO profile
-   `tools/pgo/u59-int21-1.profdata` from the int21 tag, launcher off).
+   `Tools/hybrid/pgo/kyty-wide-views-1.proftext` converted with `llvm-profdata merge`, launcher off;
+   see `Tools/hybrid/pgo/README.md`).
 2. For DLSS and frame generation, also pass `-DKYTY_NGX_SDK_DIR=<streamline>/external/ngx-sdk` and
    `-DKYTY_STREAMLINE_DIR=<streamline>`, where `<streamline>` is NVIDIA's Streamline SDK 2.14.16
    (https://github.com/NVIDIA-RTX/Streamline). Without them the DLL builds with DLSS and frame
