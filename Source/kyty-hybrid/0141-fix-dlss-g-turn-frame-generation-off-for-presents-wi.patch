@@ -1,0 +1,501 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(dlss-g): turn frame generation off for presents without
+ their frame's inputs
+
+---
+ src/graphics/host_gpu/renderer/frameGen.cpp   | 114 +++++++++++++++---
+ src/graphics/host_gpu/renderer/frameGen.h     |   7 +-
+ .../host_gpu/renderer/frameGenPolicy.h        |  74 ++++++++++++
+ src/graphics/presentation/videoOut.cpp        |   3 +-
+ .../presentation/window/lowLatency.cpp        |  14 ++-
+ src/graphics/presentation/window/lowLatency.h |   2 +-
+ tests/FrameGenPolicyTests.cpp                 |  55 +++++++++
+ 7 files changed, 242 insertions(+), 27 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
+index a55a643..b5941da 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.cpp
++++ b/src/graphics/host_gpu/renderer/frameGen.cpp
+@@ -69,7 +69,7 @@ void GuestFrameEnd(uint64_t) {}
+ void RenderSubmitted(uint64_t frame) {
+ 	Fsr::RenderSubmitted(frame);
+ }
+-void PresentStart(uint64_t frame) {
++void PresentStart(uint64_t frame, bool) {
+ 	Fsr::PresentStart(frame);
+ }
+ void PresentEnd(uint64_t frame) {
+@@ -192,6 +192,12 @@ struct State {
+ 	// All slDLSSGSetOptions / slDLSSGGetState calls are serialized under options_mutex (neither API
+ 	// is thread-safe per sl_dlss_g.h) and deferred option updates execute on the present thread.
+ 	std::mutex                       options_mutex;
++	// ASTROHYBRID_DLSSG_REQUIRE_TAGS (default 1): DLSS-G is on only for presents of tagged frames
++	// (options_enabled, mvec_width/height: what the runtime was last given; options_mutex).
++	bool                             require_inputs  = true;
++	bool                             options_enabled = true;
++	FrameGenPolicy::TaggedFrames     tagged_frames;
++	uint64_t                         untagged_presents = 0, gate_switches = 0, gate_logs = 0;
+ 	uint32_t              target_fps = 0;
+ 	uint32_t              max_frames = 3;
+ 	int64_t               window_ns = 0;
+@@ -237,15 +243,19 @@ void Marker(sl::PCLMarker marker, uint64_t frame) {
+ 	}
+ }
+ 
+-void ApplyOptionsLocked(State& s) {
++bool ApplyOptionsLocked(State& s) {
+ 	const auto         plan = FrameGenPolicy::BuildOptionsPlan(s.dynamic_res, s.frames_generated,
+ 	                                                           s.mvec_width, s.mvec_height);
+ 	sl::ViewportHandle viewport {0};
+ 	sl::DLSSGOptions   options {};
+-	options.mode                = sl::DLSSGMode::eOn;
++	options.mode                = s.options_enabled ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+ 	options.numFramesToGenerate = plan.frames_to_gen;
++	if (s.require_inputs) {
++		// Off between tagged frames without releasing DLSS-G's resources (no hitch when it resumes).
++		options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
++	}
+ 	if (plan.use_dynamic_res) {
+-		options.flags            = sl::DLSSGFlags::eDynamicResolutionEnabled;
++		options.flags            = options.flags | sl::DLSSGFlags::eDynamicResolutionEnabled;
+ 		options.dynamicResWidth  = plan.dynamic_res_w;
+ 		options.dynamicResHeight = plan.dynamic_res_h;
+ 	} else {
+@@ -253,14 +263,21 @@ void ApplyOptionsLocked(State& s) {
+ 		options.mvecDepthHeight = plan.mvec_depth_h;
+ 	}
+ 	const auto result = s.api.dlssg_set_options(viewport, options);
++	// With REQUIRE_TAGS the mode follows the presented frames: log the first switches and every
++	// failure; the 10 s summary counts the rest.
++	if (s.require_inputs && result == sl::Result::eOk && ++s.gate_logs > 8) {
++		return true;
++	}
++	const char* mode = s.options_enabled ? "on" : "off";
+ 	if (plan.use_dynamic_res) {
+-		std::printf("DLSS-G: options mode on, %u generated frame(s) per frame, dynamic res %ux%u (0=auto) -> %d\n",
+-		            plan.frames_to_gen, plan.dynamic_res_w, plan.dynamic_res_h, static_cast<int>(result));
++		std::printf("DLSS-G: options mode %s, %u generated frame(s) per frame, dynamic res %ux%u (0=auto) -> %d\n",
++		            mode, plan.frames_to_gen, plan.dynamic_res_w, plan.dynamic_res_h, static_cast<int>(result));
+ 	} else {
+-		std::printf("DLSS-G: options mode on, %u generated frame(s) per frame, mvec/depth %ux%u -> %d\n",
+-		            plan.frames_to_gen, plan.mvec_depth_w, plan.mvec_depth_h, static_cast<int>(result));
++		std::printf("DLSS-G: options mode %s, %u generated frame(s) per frame, mvec/depth %ux%u -> %d\n",
++		            mode, plan.frames_to_gen, plan.mvec_depth_w, plan.mvec_depth_h, static_cast<int>(result));
+ 	}
+ 	std::fflush(stdout);
++	return result == sl::Result::eOk;
+ }
+ 
+ void ApplyOptions() {
+@@ -299,6 +316,12 @@ void Summary(sl::Result state_result, const sl::DLSSGState& state) {
+ 	            static_cast<unsigned long long>(tags), static_cast<unsigned long long>(tag_failures),
+ 	            static_cast<unsigned long long>(sleeps), s.camera_valid ? "yes" : "no",
+ 	            s.frames_generated + 1, reported_fps, s.switches);
++	if (s.require_inputs) {
++		std::scoped_lock lock(s.options_mutex);
++		std::printf("DLSS-G 10s: %llu presents without their frame's inputs (DLSS-G off for them), %llu on/off switches\n",
++		            static_cast<unsigned long long>(s.untagged_presents), static_cast<unsigned long long>(s.gate_switches));
++		s.untagged_presents = s.gate_switches = 0;
++	}
+ 	std::fflush(stdout);
+ 	s.presents = s.presented_frames = 0;
+ }
+@@ -375,6 +398,11 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_MAX_FRAMES"); value != nullptr) {
+ 		s.max_frames = static_cast<uint32_t>(std::clamp(std::atoi(value), 1, 5));
+ 	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_REQUIRE_TAGS"); value != nullptr && value[0] != '\0') {
++		s.require_inputs = std::strcmp(value, "0") != 0;
++	}
++	// Off until the first frame with inputs: loading screens present before the game's temporal pass.
++	s.options_enabled = !s.require_inputs;
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_DYNAMIC_RES");
+ 	    value != nullptr && std::strcmp(value, "1") == 0) {
+ 		s.dynamic_res.enabled = true;
+@@ -450,8 +478,12 @@ void OnDeviceReady() {
+ 		std::printf("DLSS-G: adaptive multiplier, at least %u FPS on screen, up to %ux\n", s.target_fps,
+ 		            s.max_frames + 1);
+ 	}
+-	s.active.store(true, std::memory_order_release);
+ 	ApplyOptions();
++	s.active.store(true, std::memory_order_release);
++	if (s.require_inputs) {
++		std::printf("DLSS-G: on only for presents with their frame's inputs (ASTROHYBRID_DLSSG_REQUIRE_TAGS=0: always on)\n");
++		std::fflush(stdout);
++	}
+ }
+ 
+ bool Loaded() {
+@@ -553,14 +585,36 @@ void Adapt() {
+ }
+ } // namespace
+ 
+-void PresentStart(uint64_t frame) {
++void PresentStart(uint64_t frame, bool gpu_flip) {
+ 	if (Fsr::FrameGenActive()) {
+ 		Fsr::PresentStart(frame);
+ 		return;
+ 	}
+ 	auto& s = Get();
+-	if (s.active.load(std::memory_order_acquire) &&
+-	    s.options_dirty.exchange(false, std::memory_order_acq_rel)) {
++	if (s.require_inputs && s.active.load(std::memory_order_acquire)) {
++		// Before the present markers: DLSS-G on only if this exact frame has its constants.
++		std::scoped_lock lock(s.options_mutex);
++		const auto gate = FrameGenPolicy::DecidePresentGate(s.tagged_frames.Get(frame, gpu_flip), s.dynamic_res.enabled,
++		                                                    s.options_enabled, s.mvec_width, s.mvec_height);
++		if (gate.apply) {
++			const bool     was_enabled = s.options_enabled;
++			const uint32_t was_w = s.mvec_width, was_h = s.mvec_height;
++			s.options_enabled = gate.enable;
++			s.mvec_width      = gate.width;
++			s.mvec_height     = gate.height;
++			if (ApplyOptionsLocked(s)) {
++				s.gate_switches += gate.enable != was_enabled ? 1 : 0;
++			} else {
++				s.options_enabled = was_enabled;
++				s.mvec_width      = was_w;
++				s.mvec_height     = was_h;
++			}
++		}
++		if (!gate.enable) {
++			s.untagged_presents++;
++		}
++	} else if (s.active.load(std::memory_order_acquire) &&
++	           s.options_dirty.exchange(false, std::memory_order_acq_rel)) {
+ 		std::scoped_lock lock(s.options_mutex);
+ 		s.mvec_width  = s.pending_mvec_width;
+ 		s.mvec_height = s.pending_mvec_height;
+@@ -649,12 +703,28 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 		return false;
+ 	}
+ 	const uint64_t frame = CurrentFrame();
+-	auto*          token = Token(frame);
++	// REQUIRE_TAGS: one set of constants per frame (the first temporal pass of the frame), none
++	// without the game's camera, and the history resets after a frame that was not interpolated.
++	bool previous_frame_tagged = true;
++	if (s.require_inputs) {
++		{
++			std::scoped_lock lock(s.camera_mutex);
++			if (!s.camera_valid) {
++				return false;
++			}
++		}
++		std::scoped_lock lock(s.options_mutex);
++		if (s.tagged_frames.Has(frame)) {
++			return true;
++		}
++		previous_frame_tagged = s.tagged_frames.Has(frame - 1);
++	}
++	auto* token = Token(frame);
+ 	if (token == nullptr) {
+ 		s.tag_failures.fetch_add(1, std::memory_order_relaxed);
+ 		return false;
+ 	}
+-	if (!s.dynamic_res.enabled) {
++	if (!s.dynamic_res.enabled && !s.require_inputs) {
+ 		std::scoped_lock lock(s.options_mutex);
+ 		const uint32_t   ref_w = s.options_dirty.load(std::memory_order_relaxed) ? s.pending_mvec_width
+ 		                                                                         : s.mvec_width;
+@@ -702,8 +772,9 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 		const Mat view_projection = Multiply(s.view, s.projection);
+ 		Mat       inverse_view_projection = identity;
+ 		Invert(view_projection, inverse_view_projection);
+-		Mat clip_to_prev = identity;
+-		if (s.previous_valid) {
++		const bool history_valid = FrameGenPolicy::HistoryValid(s.previous_valid, previous_frame_tagged, s.camera_valid);
++		Mat        clip_to_prev  = identity;
++		if (history_valid) {
+ 			clip_to_prev = Multiply(inverse_view_projection, s.previous_view_projection);
+ 		}
+ 		Mat prev_to_clip = identity;
+@@ -731,7 +802,7 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 			return value != nullptr && std::strcmp(value, "0") != 0;
+ 		}();
+ 		consts.depthInverted     = depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+-		consts.reset             = s.previous_valid && s.camera_valid ? sl::Boolean::eFalse : sl::Boolean::eTrue;
++		consts.reset             = history_valid ? sl::Boolean::eFalse : sl::Boolean::eTrue;
+ 		s.previous_view_projection = view_projection;
+ 		s.previous_valid           = s.camera_valid;
+ 		s.camera_wanted            = true;
+@@ -753,10 +824,17 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 	consts.orthographicProjection    = sl::Boolean::eFalse;
+ 	consts.motionVectorsDilated      = sl::Boolean::eFalse;
+ 	consts.motionVectorsJittered     = mv_jittered ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+-	if (s.api.set_constants(consts, *token, viewport) != sl::Result::eOk) {
++	// Streamline reuses its token handles: take the frame's token again after the matrix work so a
++	// simulation or present call on another thread cannot have changed the borrowed one.
++	auto* constants_token = Token(frame);
++	if (constants_token == nullptr || s.api.set_constants(consts, *constants_token, viewport) != sl::Result::eOk) {
+ 		s.tag_failures.fetch_add(1, std::memory_order_relaxed);
+ 		return false;
+ 	}
++	if (s.require_inputs) {
++		std::scoped_lock lock(s.options_mutex);
++		s.tagged_frames.Add({frame, width, height});
++	}
+ 	s.tags.fetch_add(1, std::memory_order_relaxed);
+ 	return true;
+ }
+diff --git a/src/graphics/host_gpu/renderer/frameGen.h b/src/graphics/host_gpu/renderer/frameGen.h
+index 220a2de..643ec48 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.h
++++ b/src/graphics/host_gpu/renderer/frameGen.h
+@@ -35,6 +35,10 @@
+ // every DRS resize.
+ // ASTROHYBRID_DLSSG_REFLEX_BOOST=1 (default 0): use sl::ReflexMode::eLowLatencyWithBoost.
+ // ASTROHYBRID_DLSSG_FPS_CAP=n (default 0): optional Reflex frame rate cap via frameLimitUs.
++// ASTROHYBRID_DLSSG_REQUIRE_TAGS (default 1; 0 = always on, as before): DLSS-G is on only for presents
++// of GPU flips whose depth, motion vectors and constants were set for that frame; loading screens,
++// CPU flips and repeated presents pass through with DLSS-G off (resources retained), so Streamline
++// never presents a frame without its constants ("missing common constants").
+ // One "DLSS-G 10s:" console line every 10 s with the runtime's status and frames presented.
+ namespace Libs::Graphics::FrameGen {
+ 
+@@ -55,7 +59,8 @@ void OnDeviceReady();
+ // Frame events (frame numbers as in lowLatency.h).
+ void GuestFrameEnd(uint64_t frame);
+ void RenderSubmitted(uint64_t frame);
+-void PresentStart(uint64_t frame);
++// gpu_flip: the presented flip was reserved by the command processor (its frame numbers the tags).
++void PresentStart(uint64_t frame, bool gpu_flip);
+ void PresentEnd(uint64_t frame);
+ // The frame the command processor is working on (the next flip).
+ [[nodiscard]] uint64_t CurrentFrame();
+diff --git a/src/graphics/host_gpu/renderer/frameGenPolicy.h b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+index 5f974ea..a10145f 100644
+--- a/src/graphics/host_gpu/renderer/frameGenPolicy.h
++++ b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+@@ -59,6 +59,80 @@ struct OptionsPlan {
+ 	return next_w != 0 && next_h != 0 && (current_w != next_w || current_h != next_h);
+ }
+ 
++// ASTROHYBRID_DLSSG_REQUIRE_TAGS (default 1): a frame whose depth, motion vectors and common
++// constants were set for its own frame token. Streamline's DLSS-G looks the constants up by the
++// frame index of the PCL present markers; a present without them is logged as "missing common
++// constants" and not interpolated. The present thread turns DLSS-G off (resources retained) for
++// those presents instead (ProgrammingGuideDLSS_G §0, §6.4, §8.0).
++struct TaggedFrame {
++	uint64_t frame  = 0;
++	uint32_t width  = 0;
++	uint32_t height = 0;
++};
++
++// Frames tagged by the command processor, looked up by the presenter (which may lag it by the
++// queued flips). Only a present of a GPU flip numbered like the tags matches: CPU flips use the
++// guest frame counter and repeated presents have no frame. The caller serializes access.
++class TaggedFrames {
++public:
++	void Add(TaggedFrame frame) noexcept { m_frames[frame.frame % kSlots] = frame; }
++
++	[[nodiscard]] TaggedFrame Get(uint64_t frame, bool gpu_flip) const noexcept {
++		const auto& entry = m_frames[frame % kSlots];
++		return gpu_flip && frame != 0 && entry.frame == frame ? entry : TaggedFrame {};
++	}
++
++	[[nodiscard]] bool Has(uint64_t frame) const noexcept { return Get(frame, true).frame != 0; }
++
++private:
++	// More than the 16 flips a video-out port can queue.
++	static constexpr uint64_t kSlots = 64;
++	TaggedFrame               m_frames[kSlots] {};
++};
++
++// What the present thread does before presenting a frame: DLSS-G on only for a tagged frame, with
++// that frame's motion-vector size in fixed-resolution mode (dynamic-resolution mode passes the size
++// per frame on the tags and never changes the options for it).
++struct PresentGate {
++	bool     enable = false;
++	uint32_t width  = 0;
++	uint32_t height = 0;
++	bool     apply  = false; // slDLSSGSetOptions needed before this present
++};
++
++[[nodiscard]] inline PresentGate DecidePresentGate(const TaggedFrame& tagged, bool dynamic_res, bool enabled,
++                                                   uint32_t width, uint32_t height) noexcept {
++	PresentGate gate {};
++	gate.enable = tagged.frame != 0;
++	gate.width  = width;
++	gate.height = height;
++	if (gate.enable && !dynamic_res && tagged.width != 0 && tagged.height != 0) {
++		gate.width  = tagged.width;
++		gate.height = tagged.height;
++	}
++	gate.apply = gate.enable != enabled || gate.width != width || gate.height != height;
++	return gate;
++}
++
++// The constants of a frame reset DLSS-G's history unless the previous frame was tagged too (after
++// a loading screen, a menu or any present that was not interpolated) with a valid camera.
++[[nodiscard]] inline bool HistoryValid(bool previous_camera_valid, bool previous_frame_tagged,
++                                       bool camera_valid) noexcept {
++	return previous_camera_valid && previous_frame_tagged && camera_valid;
++}
++
++// The presented flip's frame and whether it came from the GPU (EOP) flip counter, in one word so
++// the flip thread can hand both to the present thread atomically.
++[[nodiscard]] constexpr uint64_t PackPresentFrame(uint64_t frame, bool gpu_flip) noexcept {
++	return (frame << 1u) | (gpu_flip ? 1u : 0u);
++}
++[[nodiscard]] constexpr uint64_t PresentFrameOf(uint64_t packed) noexcept {
++	return packed >> 1u;
++}
++[[nodiscard]] constexpr bool PresentFromGpuFlip(uint64_t packed) noexcept {
++	return (packed & 1u) != 0;
++}
++
+ // Converts an optional user FPS cap (ASTROHYBRID_DLSSG_FPS_CAP) into ReflexOptions::frameLimitUs.
+ // Returns 0 (disabled) for cap <= 0, clamped to [10, 1000] FPS otherwise.
+ [[nodiscard]] inline uint32_t ReflexFrameLimitUsFromFps(int fps_cap) noexcept {
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 2af15a3..090102e 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -1666,7 +1666,8 @@ bool FlipQueue::Flip(uint32_t micros) {
+ 		if (layer_count != 0) {
+ 			for (size_t i = 0; i < count; i++) {
+ 				if (requests[i].cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN) {
+-					Graphics::LowLatency::SetNextPresentFrame(requests[i].latency_frame);
++					Graphics::LowLatency::SetNextPresentFrame(
++					    requests[i].latency_frame, requests[i].source == FlipRequestSource::GpuEop);
+ 				}
+ 			}
+ 			m_presenter.Present(std::span(layers.data(), layer_count));
+diff --git a/src/graphics/presentation/window/lowLatency.cpp b/src/graphics/presentation/window/lowLatency.cpp
+index 676796a..9455a77 100644
+--- a/src/graphics/presentation/window/lowLatency.cpp
++++ b/src/graphics/presentation/window/lowLatency.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/presentation/window/lowLatency.h"
+ 
+ #include "graphics/host_gpu/renderer/frameGen.h"
++#include "graphics/host_gpu/renderer/frameGenPolicy.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/presentation/window/lowLatencyPolicy.h"
+ #include "graphics/presentation/window/latencyInterval.h"
+@@ -37,7 +38,7 @@ struct State {
+ 	std::atomic<uint64_t> flips_accounted {0};
+ 	std::atomic<uint64_t> guest_frame {0};
+ 	std::atomic<uint64_t> gpu_frame {0};
+-	// Presenter.
++	// Presenter: FrameGenPolicy::PackPresentFrame (the flip's frame and whether it is a GPU flip).
+ 	std::atomic<uint64_t> next_present_frame {0};
+ 	uint64_t              last_present_id = 0;
+ 	int64_t               report_ns       = 0;
+@@ -373,16 +374,17 @@ namespace {
+ thread_local uint64_t t_frame_gen_present = 0;
+ } // namespace
+ 
+-void SetNextPresentFrame(uint64_t frame) {
++void SetNextPresentFrame(uint64_t frame, bool gpu_flip) {
+ 	if (Counting()) {
+-		Get().next_present_frame.store(frame, std::memory_order_release);
++		Get().next_present_frame.store(FrameGenPolicy::PackPresentFrame(frame, gpu_flip), std::memory_order_release);
+ 	}
+ }
+ 
+ uint64_t BeginPresent(VkSwapchainKHR swapchain) {
+ 	if (FrameGen::Active()) {
+-		t_frame_gen_present = Get().next_present_frame.exchange(0, std::memory_order_acq_rel);
+-		FrameGen::PresentStart(t_frame_gen_present);
++		const auto packed   = Get().next_present_frame.exchange(0, std::memory_order_acq_rel);
++		t_frame_gen_present = FrameGenPolicy::PresentFrameOf(packed);
++		FrameGen::PresentStart(t_frame_gen_present, FrameGenPolicy::PresentFromGpuFlip(packed));
+ 		return 0;
+ 	}
+ 	if (!Enabled()) {
+@@ -393,7 +395,7 @@ uint64_t BeginPresent(VkSwapchainKHR swapchain) {
+ 	if (s.swapchain != swapchain) {
+ 		return 0;
+ 	}
+-	const auto candidate = s.next_present_frame.exchange(0, std::memory_order_acq_rel);
++	const auto candidate = FrameGenPolicy::PresentFrameOf(s.next_present_frame.exchange(0, std::memory_order_acq_rel));
+ 	const auto frame     = LowLatencyPolicy::ConsumePresentId(candidate, s.last_present_id);
+ 	if (frame == 0) {
+ 		return 0;
+diff --git a/src/graphics/presentation/window/lowLatency.h b/src/graphics/presentation/window/lowLatency.h
+index f52506e..275e1cf 100644
+--- a/src/graphics/presentation/window/lowLatency.h
++++ b/src/graphics/presentation/window/lowLatency.h
+@@ -56,7 +56,7 @@ void                   EndCpuFlip(uint64_t frame);
+ [[nodiscard]] uint64_t OnGpuFlipReserved();
+ 
+ // Presenter.
+-void SetNextPresentFrame(uint64_t frame);
++void SetNextPresentFrame(uint64_t frame, bool gpu_flip);
+ // Around vkQueuePresentKHR (present thread): Begin returns the present ID to chain (0: none) and
+ // marks PRESENT_START; End marks PRESENT_END and runs periodic reports (s.mutex is not held across
+ // vkQueuePresentKHR).
+diff --git a/tests/FrameGenPolicyTests.cpp b/tests/FrameGenPolicyTests.cpp
+index ff4f121..0b49e1f 100644
+--- a/tests/FrameGenPolicyTests.cpp
++++ b/tests/FrameGenPolicyTests.cpp
+@@ -57,12 +57,67 @@ void TestReflexFrameLimit() {
+ 	Require(ReflexFrameLimitUsFromFps(5000) == 1000, "fps cap clamps maximum to 1000 fps");
+ }
+ 
++void TestTaggedFramesMatchThePresentedFrame() {
++	TaggedFrames frames;
++	frames.Add({3, 1920, 1080});
++	frames.Add({4, 2560, 1440});
++	const auto older = frames.Get(3, true);
++	const auto newer = frames.Get(4, true);
++	Require(older.frame == 3 && older.width == 1920 && older.height == 1080, "queued frame keeps its own size");
++	Require(newer.frame == 4 && newer.width == 2560 && newer.height == 1440, "newest frame keeps its own size");
++	Require(frames.Get(3, false).frame == 0, "a CPU flip never matches the GPU frame tags");
++	Require(frames.Get(0, true).frame == 0, "a repeated present (no frame) never matches");
++	Require(frames.Get(5, true).frame == 0, "an untagged frame never matches");
++	Require(frames.Has(4) && !frames.Has(5), "Has reports tagged frames only");
++	frames.Add({67, 3840, 2160});
++	Require(frames.Get(3, true).frame == 0, "a wrapped slot does not satisfy an old present");
++	Require(frames.Get(67, true).height == 2160, "the wrapped slot holds the new frame");
++}
++
++void TestPresentGate() {
++	const TaggedFrame none {};
++	const TaggedFrame tagged {10, 2432, 1368};
++	// Loading screen while DLSS-G starts off: stays off, no options call.
++	auto gate = DecidePresentGate(none, false, false, 0, 0);
++	Require(!gate.enable && !gate.apply, "untagged present while off: nothing to do");
++	// First tagged frame: on with its size.
++	gate = DecidePresentGate(tagged, false, false, 0, 0);
++	Require(gate.enable && gate.apply && gate.width == 2432 && gate.height == 1368, "first tagged frame turns on");
++	// Same size again: no call.
++	gate = DecidePresentGate(tagged, false, true, 2432, 1368);
++	Require(gate.enable && !gate.apply, "steady tagged frames need no options call");
++	// DRS change in fixed mode: one call with the new size.
++	gate = DecidePresentGate({11, 1920, 1080}, false, true, 2432, 1368);
++	Require(gate.apply && gate.width == 1920 && gate.height == 1080, "fixed mode follows the frame's size");
++	// Dynamic-resolution mode never changes the options for a size.
++	gate = DecidePresentGate({11, 1920, 1080}, true, true, 0, 0);
++	Require(gate.enable && !gate.apply && gate.width == 0, "dynamic res keeps options for size changes");
++	// Untagged present while on: off, size kept for the next tagged frame.
++	gate = DecidePresentGate(none, false, true, 2432, 1368);
++	Require(!gate.enable && gate.apply && gate.width == 2432, "untagged present turns off");
++}
++
++void TestHistoryAndPacking() {
++	Require(HistoryValid(true, true, true), "continuous tagged frames keep history");
++	Require(!HistoryValid(true, false, true), "after an untagged frame the history resets");
++	Require(!HistoryValid(false, true, true), "without a previous camera the history resets");
++	Require(!HistoryValid(true, true, false), "without a camera the history resets");
++	const auto packed = PackPresentFrame(123456789ull, true);
++	Require(PresentFrameOf(packed) == 123456789ull && PresentFromGpuFlip(packed), "GPU flip round trip");
++	const auto cpu = PackPresentFrame(42, false);
++	Require(PresentFrameOf(cpu) == 42 && !PresentFromGpuFlip(cpu), "CPU flip round trip");
++	Require(PresentFrameOf(PackPresentFrame(0, false)) == 0, "no frame stays zero");
++}
++
+ } // namespace
+ 
+ int main() {
+ 	TestDynamicResOptionsPlan();
+ 	TestResizeDirtyPolicy();
+ 	TestReflexFrameLimit();
++	TestTaggedFramesMatchThePresentedFrame();
++	TestPresentGate();
++	TestHistoryAndPacking();
+ 	std::printf("FrameGenPolicyTests: all passed\n");
+ 	return 0;
+ }
