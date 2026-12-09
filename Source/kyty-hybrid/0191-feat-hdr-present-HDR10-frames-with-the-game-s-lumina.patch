@@ -1,0 +1,950 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] feat(hdr): present HDR10 frames with the game's luminance
+
+With HDR allowed, the swapchain is A2B10G10R10 + HDR10_ST2084 and
+carries the display's HDR10 static metadata (BT.2020, D65, display
+range, MaxCLL/MaxFALL). The video-out reports dynamicRange HDR, so the
+game renders its own PQ BT.2020 picture and tone maps it to the reported
+peak.
+
+HdrPresent draws every PQ frame in linear light: decode, area filter
+when scaled, encode once. It replaces the blit, which would interpolate
+PQ codes.
+
+Astro Bot shows its SDR white at ~300 nits whatever peak it is told
+(HDR/SDR luminance ratio 298-301 from p2 to p50 in captures). With a
+paper white below that, the shadows and mid-tones are scaled to it on
+the largest channel, and the highlights ease back to the peak. Black
+stays 0 and the peak stays the peak (HdrPolicy::SceneFactor).
+
+The game also draws some highlights above the peak it is told: stars on
+the world map reach 1.7 times it, which the display would clip. From 95%
+of the peak, a shoulder on the largest channel keeps every light below
+the peak, with its hue (HdrPolicy::Shoulder). The game's own tone-map
+maximum lands at 98% of the peak.
+
+A PQ frame reaching an SDR swapchain is converted to BT.709 with its
+white at paper white. KYTY_HDR_CAPTURE_DIR (debugging) writes presented
+swapchain images on request, for Tools/hybrid/hdr_capture.py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   1 +
+ .../host_gpu/shaders/gpu_video_out_hdr.frag   | 116 ++++++
+ src/graphics/presentation/window/hdrPolicy.h  |  40 ++-
+ .../presentation/window/hdrPresent.cpp        | 340 ++++++++++++++++++
+ src/graphics/presentation/window/hdrPresent.h |  76 ++++
+ .../presentation/window/swapchain.cpp         |  96 ++++-
+ tests/HdrPolicyTests.cpp                      |  37 +-
+ 7 files changed, 677 insertions(+), 29 deletions(-)
+ create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_hdr.frag
+ create mode 100644 src/graphics/presentation/window/hdrPresent.cpp
+ create mode 100644 src/graphics/presentation/window/hdrPresent.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 37935c4..d5e155f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -467,6 +467,7 @@ add_gpu_blit_shader(gpu_blit_color32_to_depth gpu_blit_color32_to_depth.frag)
+ add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
+ add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
+ add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
++add_gpu_blit_shader(gpu_video_out_hdr gpu_video_out_hdr.frag)
+ list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
+ 
+ set(gpu_dcc_generated_dir "${PROJECT_BINARY_DIR}/gpu_dcc_shaders")
+diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_hdr.frag b/src/graphics/host_gpu/shaders/gpu_video_out_hdr.frag
+new file mode 100644
+index 0000000..7a84784
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_video_out_hdr.frag
+@@ -0,0 +1,116 @@
++#version 450
++
++// ASTROHYBRID_HDR (presentation/window/hdrPolicy.h): presents a PQ frame (SMPTE ST 2084, BT.2020:
++// the PS5's HDR10 video-out formats) scaled to the picture rectangle of the swapchain image. The
++// scaling filter weighs light, not PQ codes: each source texel is decoded to linear light, the
++// texels a target pixel covers are averaged by area (bilinear when enlarging), and the result is
++// encoded once more. With a paper white below the game's own SDR white (300 nits), the game's
++// shadows and mid-tones are scaled to it and the highlights ease back to the peak, and lights the
++// game draws above the peak pass a shoulder into it (Rebalance, HdrPolicy::PresentNits). An SDR swapchain (HDR lost while the game still renders PQ) gets the
++// same light shown with its SDR white at `paper_white` nits, BT.709, sRGB-encoded.
++
++layout(location = 0) out vec4 color;
++layout(binding = 0) uniform sampler2D source; // read with texelFetch only
++layout(push_constant) uniform HdrPresent {
++	ivec2 size;        // extent of the source
++	vec2  scale;       // source texels per target pixel
++	vec2  origin;      // target pixel of the picture's top-left corner
++	float paper_white; // nits of SDR white, for an SDR target
++	uint  sdr_target;  // 0: PQ target, 1: SDR target
++	float peak;        // nits the game tone maps its highlights to
++	float scene_scale; // HdrPolicy::SceneScale: 1 keeps the game's own brightness
++};
++
++const float M1 = 2610.0 / 16384.0;
++const float M2 = 2523.0 / 32.0;
++const float C1 = 3424.0 / 4096.0;
++const float C2 = 2413.0 / 128.0;
++const float C3 = 2392.0 / 128.0;
++const int   MAX_TAPS = 8;    // per axis: shrinks up to 7:1
++const float KNEE     = 0.95; // HdrPolicy::HighlightKnee
++
++vec3 LinearFromPq(vec3 code) {
++	vec3 e = pow(clamp(code, 0.0, 1.0), vec3(1.0 / M2));
++	return pow(max(e - C1, vec3(0.0)) / (C2 - C3 * e), vec3(1.0 / M1));
++}
++
++vec3 PqFromLinear(vec3 linear) {
++	vec3 p = pow(clamp(linear, 0.0, 1.0), vec3(M1));
++	return pow((C1 + C2 * p) / (1.0 + C3 * p), vec3(M2));
++}
++
++vec3 SrgbFromLinear(vec3 v) {
++	v = clamp(v, 0.0, 1.0);
++	return mix(v * 12.92, 1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, greaterThan(v, vec3(0.0031308)));
++}
++
++// HdrPolicy::PresentNits on the largest channel: hue and saturation stay, black stays 0, and no
++// light ends above the peak. `light` is in units of 10,000 nits.
++vec3 Rebalance(vec3 light) {
++	const float m = max(max(light.r, light.g), light.b) * 10000.0;
++	if (!(m > 0.0)) {
++		return light;
++	}
++	float nits = m;
++	if (scene_scale < 1.0) {
++		nits *= mix(scene_scale, 1.0, smoothstep(0.5, 1.0, clamp(m / peak, 0.0, 1.0)));
++	}
++	const float knee = KNEE * peak;
++	if (nits > knee) {
++		const float span = peak - knee;
++		nits             = knee + span * (1.0 - exp(-(nits - knee) / span));
++	}
++	return light * (nits / m);
++}
++
++// Area weights of the texels [first, first + count) under the footprint [c - h, c + h].
++int Weights(float c, float h, int extent, out int first, out float w[MAX_TAPS]) {
++	const float low  = c - h;
++	const float high = c + h;
++	first            = int(floor(low));
++	const int count  = min(int(ceil(high)) - first, MAX_TAPS);
++	float     total  = 0.0;
++	for (int i = 0; i < MAX_TAPS; i++) {
++		const float t = float(first + i);
++		w[i]          = i < count ? max(min(t + 1.0, high) - max(t, low), 0.0) : 0.0;
++		total += w[i];
++	}
++	for (int i = 0; i < MAX_TAPS; i++) {
++		w[i] /= total;
++	}
++	return count;
++}
++
++void main() {
++	// Target pixel centre in source texels; the footprint is one target pixel, at least one texel.
++	const vec2 c = (gl_FragCoord.xy - origin) * scale;
++	const vec2 h = 0.5 * max(scale, vec2(1.0));
++	int   fx, fy;
++	float wx[MAX_TAPS];
++	float wy[MAX_TAPS];
++	const int nx = Weights(c.x, h.x, size.x, fx, wx);
++	const int ny = Weights(c.y, h.y, size.y, fy, wy);
++	vec3 light = vec3(0.0);
++	for (int j = 0; j < ny; j++) {
++		const int y   = clamp(fy + j, 0, size.y - 1);
++		vec3      row = vec3(0.0);
++		for (int i = 0; i < nx; i++) {
++			const int x = clamp(fx + i, 0, size.x - 1);
++			row += wx[i] * LinearFromPq(texelFetch(source, ivec2(x, y), 0).rgb);
++		}
++		light += wy[j] * row;
++	}
++	light = Rebalance(light);
++	if (sdr_target == 0u) {
++		color = vec4(PqFromLinear(light), 1.0);
++		return;
++	}
++	// BT.2020 to BT.709 (ITU-R BT.2087 inverse), SDR white at paper_white nits, a soft shoulder
++	// above 0.8 instead of a hard clip.
++	const mat3 to_rec709 = mat3(1.660491, -0.124551, -0.018151,
++	                            -0.587641, 1.132900, -0.100579,
++	                            -0.072850, -0.008349, 1.118730);
++	vec3 sdr = max(to_rec709 * light * (10000.0 / paper_white), vec3(0.0));
++	sdr      = mix(sdr, 0.8 + 0.2 * (1.0 - exp(-(sdr - 0.8) / 0.2)), greaterThan(sdr, vec3(0.8)));
++	color    = vec4(SrgbFromLinear(sdr), 1.0);
++}
+diff --git a/src/graphics/presentation/window/hdrPolicy.h b/src/graphics/presentation/window/hdrPolicy.h
+index 0c57eb9..7bba3ec 100644
+--- a/src/graphics/presentation/window/hdrPolicy.h
++++ b/src/graphics/presentation/window/hdrPolicy.h
+@@ -99,6 +99,27 @@ inline constexpr float MinSceneScale = 0.25f;
+ 	return scale + (1.0f - scale) * s;
+ }
+ 
++// Astro Bot draws some highlights above the peak it is told (stars on the world map reach 1.7 times
++// it), which the display would clip. From HighlightKnee times the peak, a shoulder brings every
++// light below the peak: lights below the knee are unchanged, the curve rises everywhere, and the
++// peak itself lands at 98% of the peak.
++inline constexpr float HighlightKnee = 0.95f;
++
++[[nodiscard]] inline float Shoulder(float nits, float peak) noexcept {
++	const float knee = HighlightKnee * peak;
++	if (!(nits > knee) || !(peak > 0.0f)) {
++		return nits;
++	}
++	const float span = peak - knee;
++	return knee + span * (1.0f - std::exp(-(nits - knee) / span));
++}
++
++// Nits of the largest channel of a pixel after HdrPresent (gpu_video_out_hdr.frag, Rebalance): the
++// scene scale, then the shoulder. The other channels follow in proportion, so the hue stays.
++[[nodiscard]] inline float PresentNits(float max_channel, float peak, float scale) noexcept {
++	return Shoulder(max_channel * SceneFactor(max_channel, peak, scale), peak);
++}
++
+ struct Settings {
+ 	Mode  mode             = Mode::Off;
+ 	float peak_nits        = 0.0f;  // 0: the display's
+@@ -232,20 +253,11 @@ struct Metadata {
+ 	return m;
+ }
+ 
+-// Whether a frame is drawn by the HDR present shader instead of the blit: a PQ frame that is
+-// scaled (the blit would interpolate PQ codes, not light), whose mid-tones follow a paper white
+-// below the game's own (scene_scale < 1), or that reaches an SDR swapchain.
+-[[nodiscard]] inline bool UsesHdrPresent(bool hdr_enabled, bool frame_pq, bool target_hdr, uint32_t source_width,
+-                                         uint32_t source_height, int picture_width, int picture_height,
+-                                         float scene_scale = 1.0f) noexcept {
+-	if (!hdr_enabled || !frame_pq) {
+-		return false;
+-	}
+-	if (!target_hdr || scene_scale < 1.0f) {
+-		return true;
+-	}
+-	return static_cast<int64_t>(source_width) != picture_width ||
+-	       static_cast<int64_t>(source_height) != picture_height;
++// Whether a frame is drawn by the HDR present shader instead of the blit: every PQ frame. The
++// shader scales in light (the blit would interpolate PQ codes), applies paper white and the
++// highlight shoulder (PresentNits), and converts for an SDR swapchain. SDR frames keep the blit.
++[[nodiscard]] inline bool UsesHdrPresent(bool hdr_enabled, bool frame_pq) noexcept {
++	return hdr_enabled && frame_pq;
+ }
+ 
+ // Sets the default of the 32-bit scalar specialization constant decorated SpecId `spec_id` in a
+diff --git a/src/graphics/presentation/window/hdrPresent.cpp b/src/graphics/presentation/window/hdrPresent.cpp
+new file mode 100644
+index 0000000..28cd481
+--- /dev/null
++++ b/src/graphics/presentation/window/hdrPresent.cpp
+@@ -0,0 +1,340 @@
++#include "graphics/presentation/window/hdrPresent.h"
++
++#include "common/logging/log.h"
++#include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
++#include "gpu_blit_shaders/gpu_video_out_hdr_spv.h"
++#include "graphics/host_gpu/graphicContext.h"
++
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <system_error>
++
++namespace Libs::Graphics {
++
++namespace {
++
++struct HdrConstants {
++	int32_t  size[2];
++	float    scale[2];
++	float    origin[2];
++	float    paper_white;
++	uint32_t sdr_target;
++	float    peak;
++	float    scene_scale;
++};
++static_assert(sizeof(HdrConstants) == 40);
++
++vk::Pipeline CreatePipeline(vk::Device device, vk::PipelineLayout layout, vk::Format format) {
++	const auto vertex   = CompileSPV(GPU_BLIT_FS_TRIANGLE_SPV, device);
++	const auto fragment = CompileSPV(GPU_VIDEO_OUT_HDR_SPV, device);
++	std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
++	stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
++	stages[0].module = vertex;
++	stages[0].pName  = "main";
++	stages[1].stage  = vk::ShaderStageFlagBits::eFragment;
++	stages[1].module = fragment;
++	stages[1].pName  = "main";
++	vk::PipelineVertexInputStateCreateInfo   vertex_input {};
++	vk::PipelineInputAssemblyStateCreateInfo assembly {};
++	assembly.topology = vk::PrimitiveTopology::eTriangleList;
++	vk::PipelineViewportStateCreateInfo viewport {};
++	viewport.viewportCount = 1;
++	viewport.scissorCount  = 1;
++	vk::PipelineRasterizationStateCreateInfo rasterization {};
++	rasterization.lineWidth = 1.0f;
++	vk::PipelineMultisampleStateCreateInfo multisample {};
++	multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
++	vk::PipelineColorBlendAttachmentState attachment {};
++	attachment.blendEnable    = VK_FALSE;
++	attachment.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
++	                            vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
++	vk::PipelineColorBlendStateCreateInfo blend {};
++	blend.attachmentCount = 1;
++	blend.pAttachments    = &attachment;
++	const std::array dynamic_states {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
++	vk::PipelineDynamicStateCreateInfo dynamic {};
++	dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
++	dynamic.pDynamicStates    = dynamic_states.data();
++	vk::PipelineRenderingCreateInfo rendering {};
++	rendering.colorAttachmentCount    = 1;
++	rendering.pColorAttachmentFormats = &format;
++	vk::GraphicsPipelineCreateInfo create {};
++	create.pNext               = &rendering;
++	create.stageCount          = static_cast<uint32_t>(stages.size());
++	create.pStages             = stages.data();
++	create.pVertexInputState   = &vertex_input;
++	create.pInputAssemblyState = &assembly;
++	create.pViewportState      = &viewport;
++	create.pRasterizationState = &rasterization;
++	create.pMultisampleState   = &multisample;
++	create.pColorBlendState    = &blend;
++	create.pDynamicState       = &dynamic;
++	create.layout              = layout;
++	vk::Pipeline pipeline      = nullptr;
++	RequireVulkanSuccess(device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &pipeline),
++	                     "create video-out HDR pipeline");
++	device.destroyShaderModule(fragment, nullptr);
++	device.destroyShaderModule(vertex, nullptr);
++	return pipeline;
++}
++
++uint32_t BytesPerTexel(vk::Format format) {
++	switch (format) {
++		case vk::Format::eR16G16B16A16Sfloat: return 8;
++		case vk::Format::eA2B10G10R10UnormPack32:
++		case vk::Format::eA2R10G10B10UnormPack32:
++		case vk::Format::eB8G8R8A8Unorm:
++		case vk::Format::eR8G8B8A8Unorm:
++		case vk::Format::eB8G8R8A8Srgb:
++		case vk::Format::eR8G8B8A8Srgb: return 4;
++		default: return 0;
++	}
++}
++
++} // namespace
++
++void HdrPresent::Record(vk::Device device, vk::CommandBuffer command, vk::ImageView source_view, vk::Extent2D source,
++                        vk::ImageView target_view, vk::Format target_format, vk::Extent2D target,
++                        vk::Rect2D picture, bool sdr_target, float paper_white, float peak,
++                        float scene_scale) {
++	if (m_layout == nullptr) {
++		vk::SamplerCreateInfo sampler {};
++		sampler.magFilter    = vk::Filter::eNearest;
++		sampler.minFilter    = vk::Filter::eNearest;
++		sampler.mipmapMode   = vk::SamplerMipmapMode::eNearest;
++		sampler.addressModeU = vk::SamplerAddressMode::eClampToEdge;
++		sampler.addressModeV = vk::SamplerAddressMode::eClampToEdge;
++		sampler.addressModeW = vk::SamplerAddressMode::eClampToEdge;
++		RequireVulkanSuccess(device.createSampler(&sampler, nullptr, &m_sampler), "create video-out HDR sampler");
++		const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eCombinedImageSampler, 1,
++		                                              vk::ShaderStageFlagBits::eFragment};
++		vk::DescriptorSetLayoutCreateInfo    descriptors {};
++		descriptors.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
++		descriptors.bindingCount = 1;
++		descriptors.pBindings    = &binding;
++		RequireVulkanSuccess(device.createDescriptorSetLayout(&descriptors, nullptr, &m_descriptors),
++		                     "create video-out HDR descriptor layout");
++		const vk::PushConstantRange  constants {vk::ShaderStageFlagBits::eFragment, 0, sizeof(HdrConstants)};
++		vk::PipelineLayoutCreateInfo layout {};
++		layout.setLayoutCount         = 1;
++		layout.pSetLayouts            = &m_descriptors;
++		layout.pushConstantRangeCount = 1;
++		layout.pPushConstantRanges    = &constants;
++		RequireVulkanSuccess(device.createPipelineLayout(&layout, nullptr, &m_layout),
++		                     "create video-out HDR pipeline layout");
++	}
++	if (m_pipeline != nullptr && m_format != target_format) {
++		device.destroyPipeline(m_pipeline, nullptr);
++		m_pipeline = nullptr;
++	}
++	if (m_pipeline == nullptr) {
++		m_pipeline = CreatePipeline(device, m_layout, target_format);
++		m_format   = target_format;
++		std::printf("HDR present: %s target, scaling in linear light, game mid-tones x%.2f\n",
++		            sdr_target ? "SDR" : "HDR10", static_cast<double>(scene_scale));
++	}
++
++	const vk::DescriptorImageInfo image {m_sampler, source_view, vk::ImageLayout::eShaderReadOnlyOptimal};
++	vk::WriteDescriptorSet        write {};
++	write.dstBinding      = 0;
++	write.descriptorCount = 1;
++	write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
++	write.pImageInfo      = &image;
++	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_layout, 0, 1, &write);
++	const HdrConstants constants {
++	    {static_cast<int32_t>(source.width), static_cast<int32_t>(source.height)},
++	    {static_cast<float>(source.width) / static_cast<float>(picture.extent.width),
++	     static_cast<float>(source.height) / static_cast<float>(picture.extent.height)},
++	    {static_cast<float>(picture.offset.x), static_cast<float>(picture.offset.y)},
++	    paper_white,
++	    sdr_target ? 1u : 0u,
++	    peak,
++	    scene_scale};
++	command.pushConstants(m_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants), &constants);
++	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_pipeline);
++	vk::RenderingAttachmentInfo attachment {};
++	attachment.imageView   = target_view;
++	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
++	// Black outside the picture: PQ code 0 and SDR 0 are both 0 nits.
++	attachment.loadOp      = vk::AttachmentLoadOp::eClear;
++	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
++	attachment.clearValue  = vk::ClearValue {vk::ClearColorValue {std::array<float, 4> {0.0f, 0.0f, 0.0f, 1.0f}}};
++	vk::RenderingInfo rendering {};
++	rendering.renderArea.extent    = target;
++	rendering.layerCount           = 1;
++	rendering.colorAttachmentCount = 1;
++	rendering.pColorAttachments    = &attachment;
++	command.beginRendering(&rendering);
++	const vk::Viewport viewport {static_cast<float>(picture.offset.x),
++	                             static_cast<float>(picture.offset.y),
++	                             static_cast<float>(picture.extent.width),
++	                             static_cast<float>(picture.extent.height),
++	                             0.0f,
++	                             1.0f};
++	command.setViewport(0, 1, &viewport);
++	command.setScissor(0, 1, &picture);
++	command.draw(3, 1, 0, 0);
++	command.endRendering();
++}
++
++void HdrPresent::Release(vk::Device device) {
++	device.destroyPipeline(m_pipeline, nullptr);
++	device.destroyPipelineLayout(m_layout, nullptr);
++	device.destroyDescriptorSetLayout(m_descriptors, nullptr);
++	device.destroySampler(m_sampler, nullptr);
++	m_pipeline    = nullptr;
++	m_layout      = nullptr;
++	m_descriptors = nullptr;
++	m_sampler     = nullptr;
++	m_format      = vk::Format::eUndefined;
++}
++
++bool PresentCapture::Enabled() {
++	static const bool enabled = [] {
++		const char* dir = std::getenv("KYTY_HDR_CAPTURE_DIR");
++		return dir != nullptr && dir[0] != '\0';
++	}();
++	return enabled;
++}
++
++bool PresentCapture::Poll() {
++	if (!Enabled() || m_recorded) {
++		return false;
++	}
++	const auto now = std::chrono::steady_clock::now();
++	if (now < m_next_poll) {
++		return false;
++	}
++	m_next_poll = now + std::chrono::milliseconds(250);
++	std::error_code ec;
++	for (const auto& entry: std::filesystem::directory_iterator(std::getenv("KYTY_HDR_CAPTURE_DIR"), ec)) {
++		if (entry.path().extension() == ".req") {
++			m_name = entry.path().stem().string();
++			std::filesystem::remove(entry.path(), ec);
++			return true;
++		}
++	}
++	return false;
++}
++
++void PresentCapture::Record(GraphicContext& graphics, vk::CommandBuffer command, vk::Image image, vk::Format format,
++                            vk::ColorSpaceKHR color_space, vk::Extent2D extent, vk::ImageLayout layout,
++                            const HdrPolicy::Output& output, bool hdr) {
++	const uint32_t texel = BytesPerTexel(format);
++	if (texel == 0) {
++		std::printf("HDR capture %s: unsupported swapchain format %s\n", m_name.c_str(), vk::to_string(format).c_str());
++		return;
++	}
++	const uint64_t bytes = static_cast<uint64_t>(extent.width) * extent.height * texel;
++	if (bytes > m_capacity) {
++		Release(graphics);
++		VkBufferCreateInfo create {};
++		create.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++		create.size  = bytes;
++		create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++		VmaAllocationCreateInfo allocate {};
++		allocate.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
++		allocate.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
++		VmaAllocationInfo info {};
++		if (vmaCreateBuffer(graphics.allocator, &create, &allocate, &m_buffer, &m_allocation, &info) != VK_SUCCESS) {
++			std::printf("HDR capture %s: no host buffer of %llu bytes\n", m_name.c_str(),
++			     static_cast<unsigned long long>(bytes));
++			m_buffer     = VK_NULL_HANDLE;
++			m_allocation = nullptr;
++			return;
++		}
++		m_mapped   = info.pMappedData;
++		m_capacity = bytes;
++	}
++	vk::ImageMemoryBarrier2 barrier {};
++	barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
++	barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
++	barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
++	barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
++	barrier.oldLayout           = layout;
++	barrier.newLayout           = vk::ImageLayout::eTransferSrcOptimal;
++	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.image               = image;
++	barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++	vk::DependencyInfo dependency {};
++	dependency.imageMemoryBarrierCount = 1;
++	dependency.pImageMemoryBarriers    = &barrier;
++	command.pipelineBarrier2(dependency);
++	vk::BufferImageCopy copy {};
++	copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
++	copy.imageExtent      = vk::Extent3D {extent.width, extent.height, 1};
++	command.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, vk::Buffer(m_buffer), 1, &copy);
++	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
++	barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
++	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
++	barrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead;
++	barrier.oldLayout     = vk::ImageLayout::eTransferSrcOptimal;
++	barrier.newLayout     = layout;
++	command.pipelineBarrier2(dependency);
++	vk::BufferMemoryBarrier2 host {};
++	host.srcStageMask        = vk::PipelineStageFlagBits2::eTransfer;
++	host.srcAccessMask       = vk::AccessFlagBits2::eTransferWrite;
++	host.dstStageMask        = vk::PipelineStageFlagBits2::eHost;
++	host.dstAccessMask       = vk::AccessFlagBits2::eHostRead;
++	host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	host.buffer              = vk::Buffer(m_buffer);
++	host.size                = VK_WHOLE_SIZE;
++	vk::DependencyInfo to_host {};
++	to_host.bufferMemoryBarrierCount = 1;
++	to_host.pBufferMemoryBarriers    = &host;
++	command.pipelineBarrier2(to_host);
++
++	// Header: "KHDRCAP1", width, height, VkFormat, VkColorSpaceKHR, bytes per texel, flags (bit 0:
++	// HDR10 output), the game's peak, full-frame peak, black and the overlays' white (floats, nits).
++	std::memset(m_header, 0, sizeof(m_header));
++	std::memcpy(m_header, "KHDRCAP1", 8);
++	m_header[2] = extent.width;
++	m_header[3] = extent.height;
++	m_header[4] = static_cast<uint32_t>(format);
++	m_header[5] = static_cast<uint32_t>(color_space);
++	m_header[6] = texel;
++	m_header[7] = hdr ? 1u : 0u;
++	m_header[8] = HdrPolicy::FloatBits(output.peak);
++	m_header[9] = HdrPolicy::FloatBits(output.full_frame);
++	m_header[10] = HdrPolicy::FloatBits(output.black);
++	m_header[11] = HdrPolicy::FloatBits(output.paper_white);
++	m_recorded  = true;
++}
++
++void PresentCapture::Finish(GraphicContext& graphics) {
++	if (!m_recorded) {
++		return;
++	}
++	m_recorded = false;
++	const uint64_t bytes = static_cast<uint64_t>(m_header[2]) * m_header[3] * m_header[6];
++	vmaInvalidateAllocation(graphics.allocator, m_allocation, 0, VK_WHOLE_SIZE);
++	const auto path = std::filesystem::path(std::getenv("KYTY_HDR_CAPTURE_DIR")) / (m_name + ".bin");
++	const auto temp = std::filesystem::path(path).replace_extension(".tmp");
++	if (FILE* file = std::fopen(temp.string().c_str(), "wb"); file != nullptr) {
++		const bool written = std::fwrite(m_header, sizeof(m_header), 1, file) == 1 &&
++		                     std::fwrite(m_mapped, 1, bytes, file) == bytes;
++		std::fclose(file);
++		std::error_code ec;
++		std::filesystem::rename(temp, path, ec);
++		std::printf("HDR capture %s: %ux%u %s%s\n", m_name.c_str(), m_header[2], m_header[3],
++		     vk::to_string(static_cast<vk::Format>(m_header[4])).c_str(), written && !ec ? "" : " (write failed)");
++	}
++}
++
++void PresentCapture::Release(GraphicContext& graphics) {
++	if (m_buffer != VK_NULL_HANDLE) {
++		vmaDestroyBuffer(graphics.allocator, m_buffer, m_allocation);
++	}
++	m_buffer     = VK_NULL_HANDLE;
++	m_allocation = nullptr;
++	m_mapped     = nullptr;
++	m_capacity   = 0;
++	m_recorded   = false;
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/presentation/window/hdrPresent.h b/src/graphics/presentation/window/hdrPresent.h
+new file mode 100644
+index 0000000..e565a18
+--- /dev/null
++++ b/src/graphics/presentation/window/hdrPresent.h
+@@ -0,0 +1,76 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRPRESENT_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRPRESENT_H_
++
++// ASTROHYBRID_HDR (hdrPolicy.h): the present stages of native HDR output.
++
++#include "common/common.h"
++#include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/presentation/window/hdrPolicy.h"
++
++#include <chrono>
++#include <cstdint>
++#include <string>
++
++#include <vk_mem_alloc.h>
++
++namespace Libs::Graphics {
++
++struct GraphicContext;
++
++// Draws a PQ frame scaled into `picture` of the swapchain image in linear light
++// (gpu_video_out_hdr.frag) and clears the rest of the image to black. The source view is in
++// eShaderReadOnlyOptimal; the target is in eColorAttachmentOptimal.
++class HdrPresent final {
++public:
++	HdrPresent()  = default;
++	~HdrPresent() = default;
++	KYTY_CLASS_NO_COPY(HdrPresent);
++
++	void Record(vk::Device device, vk::CommandBuffer command, vk::ImageView source_view, vk::Extent2D source,
++	            vk::ImageView target_view, vk::Format target_format, vk::Extent2D target, vk::Rect2D picture,
++	            bool sdr_target, float paper_white, float peak, float scene_scale);
++	void Release(vk::Device device);
++
++private:
++	vk::Format              m_format      = vk::Format::eUndefined;
++	vk::Sampler             m_sampler     = nullptr;
++	vk::DescriptorSetLayout m_descriptors = nullptr;
++	vk::PipelineLayout      m_layout      = nullptr;
++	vk::Pipeline            m_pipeline    = nullptr;
++};
++
++// KYTY_HDR_CAPTURE_DIR=<directory> (diagnostics, default off): a file <name>.req there has the
++// next presented swapchain image, overlays included, written to <name>.bin (a 64-byte header, see
++// Write, then the rows of raw texels) and the request removed. Tools/hybrid/hdr_capture.py reads it.
++class PresentCapture final {
++public:
++	PresentCapture()  = default;
++	~PresentCapture() = default;
++	KYTY_CLASS_NO_COPY(PresentCapture);
++
++	[[nodiscard]] static bool Enabled();
++	// Once per present: whether this frame is captured (looks for a request at most 4 times a second).
++	[[nodiscard]] bool Poll();
++	// Copies `image` (in `layout`, which it is left in) into a host buffer.
++	void Record(GraphicContext& graphics, vk::CommandBuffer command, vk::Image image, vk::Format format,
++	            vk::ColorSpaceKHR color_space, vk::Extent2D extent, vk::ImageLayout layout,
++	            const HdrPolicy::Output& output, bool hdr);
++	[[nodiscard]] bool Recorded() const noexcept { return m_recorded; }
++	// Once the GPU completed the recorded copy: writes the file.
++	void Finish(GraphicContext& graphics);
++	void Release(GraphicContext& graphics);
++
++private:
++	std::string                           m_name;
++	std::chrono::steady_clock::time_point m_next_poll {};
++	bool                                  m_recorded   = false;
++	VkBuffer                              m_buffer     = VK_NULL_HANDLE;
++	VmaAllocation                         m_allocation = nullptr;
++	void*                                 m_mapped     = nullptr;
++	uint64_t                              m_capacity   = 0;
++	uint32_t                              m_header[16] {};
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRPRESENT_H_
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index ae6379c..0a88ed7 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -16,6 +16,9 @@
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/host_gpu/renderer/resolutionStats.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/presentation/window/hdrOutput.h"
++#include "graphics/presentation/window/hdrPolicy.h"
++#include "graphics/presentation/window/hdrPresent.h"
+ #include "graphics/presentation/window/lowLatency.h"
+ #include "graphics/presentation/openxrHeadset.h"
+ #include "graphics/presentation/performanceOverlay.h"
+@@ -30,6 +33,7 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <optional>
+@@ -300,6 +304,10 @@ public:
+ 	[[nodiscard]] vk::Format Format() const noexcept { return m_format; }
+ 	[[nodiscard]] bool       IsMinimized() const noexcept { return m_minimized; }
+ 	[[nodiscard]] bool IsHdrSupported() const noexcept { return m_hdr_supported.load(); }
++	// ASTROHYBRID_HDR: a capture of this present was recorded (KYTY_HDR_CAPTURE_DIR); write it once
++	// the GPU completed it.
++	[[nodiscard]] bool CaptureRecorded() const noexcept { return m_capture.Recorded(); }
++	void               FinishCapture() { m_capture.Finish(m_window.graphic_ctx); }
+ 	bool SetHdr(bool hdr) {
+ 		const bool changed = m_hdr_active != (hdr && IsHdrSupported());
+ 		m_hdr_requested = hdr;
+@@ -311,6 +319,12 @@ private:
+ 	/// Destroys the swapchain Vulkan objects and resets all members.
+ 	void Destroy();
+ 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer);
++	// ASTROHYBRID_HDR: HDR10 static metadata of the display (VK_EXT_hdr_metadata).
++	void SetHdrMetadata();
++	// Nits of SDR white in the overlays on an HDR10 swapchain.
++	[[nodiscard]] float OverlayPaperWhite() const noexcept {
++		return m_hdr_output.paper_white > 0.0f ? m_hdr_output.paper_white : 250.0f;
++	}
+ 
+ 	WindowContext&   m_window;
+ 	vk::SwapchainKHR m_handle = nullptr;
+@@ -318,6 +332,8 @@ private:
+ 	std::atomic_bool m_hdr_supported {false};
+ 	bool             m_hdr_requested = false;
+ 	bool             m_hdr_active    = false;
++	vk::ColorSpaceKHR m_color_space  = vk::ColorSpaceKHR::eSrgbNonlinear;
++	HdrPolicy::Output m_hdr_output {}; // ASTROHYBRID_HDR: what Config::HdrEnabled() resolved
+ 	vk::Extent2D     m_extent {};
+ 	// Drawable pixel size observed when this swapchain was created.
+ 	vk::Extent2D                   m_window_extent {};
+@@ -338,6 +354,8 @@ private:
+ 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
+ 	vk::Sampler                    m_overlay_sampler     = nullptr;
+ 	PresentFilter                  m_filter; // KYTY_PRESENT_BOX_DOWNSCALE
++	HdrPresent                     m_hdr_present; // ASTROHYBRID_HDR: PQ frames scaled in linear light
++	PresentCapture                 m_capture;     // KYTY_HDR_CAPTURE_DIR
+ 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
+ 	uint32_t                       m_frame_index         = 0;
+ 	std::chrono::steady_clock::time_point m_next_acquire_timeout_log {};
+@@ -406,7 +424,14 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
+ 		           graphics.GetFormatProperties(candidate.format).optimalTilingFeatures &
+ 		           vk::FormatFeatureFlagBits::eBlitDst);
+ 	});
+-	m_hdr_supported        = Config::HdrEnabled() && hdr_format != formats.end();
++	// ASTROHYBRID_HDR: the game may render HDR10 when the user's choice (KYTY_GPU_HDR), Windows HDR on
++	// the window's display (auto) and the surface allow it (hdrPolicy.h).
++	if (Config::HdrEnabled()) {
++		const auto display = HdrOutput::DescribeDisplay(m_window.window);
++		m_hdr_output       = HdrPolicy::Resolve(HdrOutput::UserSettings(), display, hdr_format != formats.end());
++		HdrOutput::Publish(m_hdr_output, display);
++	}
++	m_hdr_supported        = Config::HdrEnabled() && hdr_format != formats.end() && m_hdr_output.allowed;
+ 	m_hdr_active           = m_hdr_requested && IsHdrSupported();
+ 	if (m_hdr_active) {
+ 		return *hdr_format;
+@@ -524,6 +549,10 @@ void Swapchain::Create() {
+ 	create_info.imageArrayLayers = 1;
+ 	create_info.imageUsage =
+ 	    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst;
++	if (PresentCapture::Enabled() &&
++	    (surface.capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc)) {
++		create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
++	}
+ 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
+ 	create_info.preTransform     = transform;
+ 	create_info.compositeAlpha   = composite;
+@@ -556,6 +585,10 @@ void Swapchain::Create() {
+ 	EXIT_IF(m_handle == nullptr);
+ 	LowLatency::OnSwapchainCreated(static_cast<VkSwapchainKHR>(m_handle));
+ 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
++	m_color_space = format.colorSpace;
++	if (m_hdr_active) {
++		SetHdrMetadata();
++	}
+ 
+ 	m_images = EnumerateVulkan<vk::Image>(
+ 	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
+@@ -637,6 +670,8 @@ void Swapchain::Destroy() {
+ 	m_overlay_descriptors = nullptr;
+ 	m_overlay_sampler     = nullptr;
+ 	m_filter.Release(graphics.device);
++	m_hdr_present.Release(graphics.device);
++	m_capture.Release(graphics);
+ 
+ 	for (const auto semaphore: m_image_acquired) {
+ 		if (semaphore != nullptr) {
+@@ -968,6 +1003,31 @@ void PresentFilter::Release(vk::Device device) {
+ 	m_format      = vk::Format::eUndefined;
+ }
+ 
++// ASTROHYBRID_HDR: the display's luminance as HDR10 static metadata. FSR's frame-generation
++// swapchain is not the driver's, so it keeps none.
++void Swapchain::SetHdrMetadata() {
++	if (Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle)) ||
++	    VULKAN_HPP_DEFAULT_DISPATCHER.vkSetHdrMetadataEXT == nullptr) {
++		std::printf("HDR metadata: not set (%s)\n", VULKAN_HPP_DEFAULT_DISPATCHER.vkSetHdrMetadataEXT == nullptr
++		                                         ? "VK_EXT_hdr_metadata unavailable"
++		                                         : "FSR frame-generation swapchain");
++		return;
++	}
++	const auto        m = HdrPolicy::MetadataFor(m_hdr_output);
++	vk::HdrMetadataEXT metadata {};
++	metadata.displayPrimaryRed         = vk::XYColorEXT {m.red[0], m.red[1]};
++	metadata.displayPrimaryGreen       = vk::XYColorEXT {m.green[0], m.green[1]};
++	metadata.displayPrimaryBlue        = vk::XYColorEXT {m.blue[0], m.blue[1]};
++	metadata.whitePoint                = vk::XYColorEXT {m.white[0], m.white[1]};
++	metadata.maxLuminance              = m.max_luminance;
++	metadata.minLuminance              = m.min_luminance;
++	metadata.maxContentLightLevel      = m.max_content_light_level;
++	metadata.maxFrameAverageLightLevel = m.max_frame_average_light_level;
++	m_window.graphic_ctx.device.setHdrMetadataEXT(1, &m_handle, &metadata);
++	std::printf("HDR metadata: BT.2020, max %.1f nits, min %.4f nits, MaxCLL %.1f, MaxFALL %.1f\n", m.max_luminance,
++	     m.min_luminance, m.max_content_light_level, m.max_frame_average_light_level);
++}
++
+ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer) {
+ 	auto device = m_window.graphic_ctx.device;
+ 	if (m_overlay_pipeline == nullptr) {
+@@ -988,7 +1048,7 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
+ 		RequireVulkanSuccess(
+ 		    device.createDescriptorSetLayout(&descriptors, nullptr, &m_overlay_descriptors),
+ 		    "create video-out overlay descriptor layout");
+-		const vk::PushConstantRange alpha {vk::ShaderStageFlagBits::eFragment, 0, sizeof(uint32_t)};
++		const vk::PushConstantRange alpha {vk::ShaderStageFlagBits::eFragment, 0, 2 * sizeof(uint32_t)};
+ 		vk::PipelineLayoutCreateInfo layout {};
+ 		layout.setLayoutCount         = 1;
+ 		layout.pSetLayouts            = &m_overlay_descriptors;
+@@ -1073,8 +1133,9 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
+ 	const uint32_t flags = (layer.premultiplied_alpha ? 1u : 0u) |
+ 	                       (m_hdr_active ? 2u : 0u) | (frame.hdr ? 4u : 0u) |
+ 	                       (frame.image.format == vk::Format::eR16G16B16A16Sfloat ? 8u : 0u);
++	const std::array<uint32_t, 2> constants {flags, HdrPolicy::FloatBits(OverlayPaperWhite())};
+ 	command.pushConstants(m_overlay_layout, vk::ShaderStageFlagBits::eFragment, 0,
+-	                      sizeof(flags), &flags);
++	                      sizeof(constants), constants.data());
+ 	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_overlay_pipeline);
+ 	vk::RenderingAttachmentInfo attachment {};
+ 	attachment.imageView   = m_image_views[m_image_index];
+@@ -1112,9 +1173,14 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	const auto picture      = PicturePlacement(m_extent);
+ 	const bool letterboxed  = picture.width != static_cast<int>(m_extent.width) ||
+ 	                          picture.height != static_cast<int>(m_extent.height);
++	// ASTROHYBRID_HDR (hdrPolicy.h): a PQ frame is drawn by HdrPresent, in linear light, with paper
++	// white and the highlight shoulder, instead of the blit, which would interpolate PQ codes.
++	const bool hdr_drawn = source != nullptr && HdrPolicy::UsesHdrPresent(Config::HdrEnabled(), source->hdr);
+ 	// PresentFilter draws over the whole target, so a letterboxed picture takes the blit.
+-	const bool filtered = source != nullptr && !letterboxed && PresentBoxDownscaleEnabled() &&
+-	                      PresentNeedsFilter(source_extent, m_extent);
++	const bool box_filtered = !hdr_drawn && source != nullptr && !letterboxed && PresentBoxDownscaleEnabled() &&
++	                          PresentNeedsFilter(source_extent, m_extent);
++	// Either shader draws into the image as a colour attachment.
++	const bool filtered = box_filtered || hdr_drawn;
+ 	// ASTROHYBRID_FSRFG (renderer/fsr.h): the HUD-less copy of this frame was scaled with the blit
+ 	// below, so it is used with that blit only.
+ 	if (Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle))) {
+@@ -1163,7 +1229,16 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, write_stage,
+ 	                           vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1, &to_transfer);
+ 
+-	if (filtered) {
++	if (hdr_drawn) {
++		const vk::Rect2D rect {{picture.x, picture.y},
++		                       {static_cast<uint32_t>(picture.width), static_cast<uint32_t>(picture.height)}};
++		m_hdr_present.Record(m_window.graphic_ctx.device, vk_command, source->view, source_extent,
++		                     m_image_views[m_image_index], m_format, m_extent, rect, !m_hdr_active,
++		                     OverlayPaperWhite(),
++		                     m_hdr_output.peak > 0.0f ? m_hdr_output.peak : HdrPolicy::UndescribedPeak,
++		                     m_hdr_output.scene_scale);
++		picture_extent = rect.extent;
++	} else if (filtered) {
+ 		m_filter.Record(m_window.graphic_ctx.device, vk_command, source->view, 0, source_extent,
+ 		                m_image_views[m_image_index], m_format, m_extent);
+ 	} else if (source != nullptr) {
+@@ -1265,6 +1340,11 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
+ 		                           &to_present);
+ 	}
++	// KYTY_HDR_CAPTURE_DIR (hdrPresent.h): the presented image, overlays included.
++	if (m_capture.Poll()) {
++		m_capture.Record(m_window.graphic_ctx, vk_command, m_images[m_image_index], m_format, m_color_space,
++		                 m_extent, present_layout, m_hdr_output, m_hdr_active);
++	}
+ }
+ 
+ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+@@ -1528,6 +1608,10 @@ void Presenter::Impl::Present() {
+ 					layer.frame->present_tick = tick;
+ 				}
+ 			}
++			if (swapchain.CaptureRecorded()) {
++				present_scheduler.Wait(tick);
++				swapchain.FinishCapture();
++			}
+ 		}
+ 		status = swapchain.Present();
+ 		if (status == Swapchain::Status::Minimized) {
+diff --git a/tests/HdrPolicyTests.cpp b/tests/HdrPolicyTests.cpp
+index 02a3e7e..912900d 100644
+--- a/tests/HdrPolicyTests.cpp
++++ b/tests/HdrPolicyTests.cpp
+@@ -150,15 +150,10 @@ void TestMetadata() {
+ }
+ 
+ void TestPresentPath() {
+-	Require(!UsesHdrPresent(false, true, false, 3840, 2160, 3440, 1440), "HDR off never takes the HDR path");
+-	Require(!UsesHdrPresent(true, false, true, 3840, 2160, 3440, 1440), "SDR frames keep the blit");
+-	Require(!UsesHdrPresent(true, true, true, 3440, 1440, 3440, 1440), "a 1:1 PQ frame is copied");
+-	Require(UsesHdrPresent(true, true, true, 3840, 2160, 3440, 1440), "a scaled PQ frame is filtered in light");
+-	Require(UsesHdrPresent(true, true, true, 1920, 1080, 3440, 1440), "an enlarged PQ frame is filtered in light");
+-	Require(UsesHdrPresent(true, true, false, 3440, 1440, 3440, 1440), "a PQ frame on SDR is converted");
+-	Require(UsesHdrPresent(true, true, true, 3440, 1440, 3440, 1440, 0.67f), "a darker paper white draws 1:1 frames too");
+-	Require(!UsesHdrPresent(false, true, true, 3440, 1440, 3440, 1440, 0.67f), "HDR off ignores the paper white");
+-	Require(!UsesHdrPresent(true, false, true, 3440, 1440, 3440, 1440, 0.67f), "SDR frames ignore the paper white");
++	Require(!UsesHdrPresent(false, true), "HDR off never takes the HDR path");
++	Require(!UsesHdrPresent(false, false), "HDR off keeps the blit");
++	Require(!UsesHdrPresent(true, false), "SDR frames keep the blit");
++	Require(UsesHdrPresent(true, true), "PQ frames are drawn in light");
+ }
+ 
+ void TestSceneScale() {
+@@ -188,6 +183,29 @@ void TestSceneScale() {
+ 	Require(Near(previous, peak, 1e-3), "and ends at the peak");
+ }
+ 
++void TestShoulder() {
++	const float peak = 390.0f;
++	Require(Shoulder(0.0f, peak) == 0.0f && Shoulder(300.0f, peak) == 300.0f, "lights below the knee are unchanged");
++	Require(Shoulder(HighlightKnee * peak, peak) == HighlightKnee * peak, "the knee is fixed");
++	Require(Shoulder(peak, peak) >= 0.98f * peak && Shoulder(peak, peak) < peak, "the peak lands at 98% of the peak");
++	Require(Shoulder(668.0f, peak) <= peak && Shoulder(668.0f, peak) > 0.99f * peak && Shoulder(100000.0f, peak) <= peak,
++	        "lights above the peak end just below it");
++	float previous = 0.0f;
++	for (int i = 0; i <= 4000; i++) {
++		const float m = peak * 4.0f * static_cast<float>(i) / 4000.0f;
++		for (const float scale: {1.0f, 200.0f / 300.0f, MinSceneScale}) {
++			const float out = PresentNits(m, peak, scale);
++			Require(out <= peak, "PresentNits stays within the peak");
++			Require(m == 0.0f || out > 0.0f, "only black is black");
++		}
++		const float out = PresentNits(m, peak, 1.0f);
++		Require(out >= previous, "the shoulder rises everywhere");
++		previous = out;
++	}
++	Require(PresentNits(150.0f, peak, 1.0f) == 150.0f, "paper white 300 leaves the game's mid-tones alone");
++	Require(Near(PresentNits(150.0f, peak, 200.0f / 300.0f), 100.0, 1e-3), "paper white 200 scales them");
++}
++
+ void TestSpecConstant() {
+ 	// OpDecorate %7 SpecId 0; OpSpecConstant %float %7 250.0
+ 	std::vector<uint32_t> module = {0x07230203u, 0x00010000u, 0u, 16u, 0u,
+@@ -225,6 +243,7 @@ int main() {
+ 	TestMetadata();
+ 	TestPresentPath();
+ 	TestSceneScale();
++	TestShoulder();
+ 	TestSpecConstant();
+ 	std::printf("hdr policy tests passed\n");
+ 	return 0;
+-- 
+2.56.1.windows.2
+
