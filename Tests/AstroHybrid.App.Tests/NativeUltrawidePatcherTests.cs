@@ -75,6 +75,10 @@ namespace AstroHybrid.App.Tests
             Assert.Equal(0.0f, BitConverter.ToSingle(fixture, slotOffset + 8), 5);
             Assert.Equal(1.0f, BitConverter.ToSingle(fixture, slotOffset + 12), 5);
             Assert.Equal(expectedDisp, BitConverter.ToInt32(fixture, orthoDispOffset));
+            // FontOutputSurface upper-bound validation must preserve the 4K (3840x2160) ceiling so 3456x480
+            // level/bot name banners never fall back to a solid white rectangle in 3440x1440 or 3840x1080.
+            Assert.True(ContainsBytes(fixture, ParseHex("488B054B05F30D41BF000F0000904539EF7D28")));
+            Assert.True(ContainsBytes(fixture, ParseHex("488B050105F30D81FB700800007E34")));
         }
 
         [Fact]
@@ -248,6 +252,10 @@ namespace AstroHybrid.App.Tests
             int orthoRel = (int)codeMs.Position;
             WriteCode(ParseHex("C5FA100531710A08C5F8100D35750908C5FA10153D620A08"));
             orthoDispOffset = elf0Raw + orthoRel + 12;
+
+            // FontOutputSurface.cpp width/height ceiling checks (VA 0x12f9666 & 0x12f96b0).
+            WriteCode(ParseHex("488B054B05F30D448BB8000500004539EF7D28"));
+            WriteCode(ParseHex("488B050105F30D3998040500007D34"));
 
             // Include the render tier selection site (Fixed4KSites) so native tier-4 lock tests exercise the real binary site.
             WriteCode(ParseHex("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8"));

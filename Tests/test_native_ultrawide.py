@@ -51,6 +51,8 @@ def build_elf64_fixture() -> tuple[bytearray, dict[str, int]]:
 
     offsets["ortho_rel"] = len(code)
     code += patch_game._UI_ORTHO1080_SIG
+    code += patch_game._FONT_MAX_WIDTH_SIG
+    code += patch_game._FONT_MAX_HEIGHT_SIG
 
     code_off = 0x1000
     code_va = 0x400000
@@ -140,6 +142,8 @@ class NativeUltrawideLinuxTests(unittest.TestCase):
                 self.assertAlmostEqual(slot_vec[0], -s, places=5)
                 self.assertEqual(slot_vec[1:], (1.0, 0.0, 1.0))
                 self.assertEqual(struct.unpack_from("<i", buf, off["ortho_disp"])[0], off["expected_disp"])
+                self.assertIn(patch_game._FONT_MAX_WIDTH_REP, buf)
+                self.assertIn(patch_game._FONT_MAX_HEIGHT_REP, buf)
 
     def test_legacy_fallback_and_cli_variants(self) -> None:
         buf, _ = build_elf64_fixture()
@@ -152,7 +156,7 @@ class NativeUltrawideLinuxTests(unittest.TestCase):
             features = json.loads((run / "features.json").read_text(encoding="utf-8"))
             self.assertTrue(features["ultrawide"])
             self.assertTrue(features["superUltrawide"])
-            self.assertEqual(features["ultrawidePatchVersion"], 2)
+            self.assertEqual(features["ultrawidePatchVersion"], 3)
             self.assertIn("AstroBot-Ultrawide", features["variants"])
             self.assertIn("AstroBot-SuperUltrawide", features["variants"])
             # 16:9 base AstroBot must remain completely untouched

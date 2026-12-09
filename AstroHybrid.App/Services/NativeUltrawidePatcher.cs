@@ -16,7 +16,7 @@ namespace AstroHybrid.App.Services
     /// </summary>
     internal static class NativeUltrawidePatcher
     {
-        internal const int CurrentPatchVersion = 2;
+        internal const int CurrentPatchVersion = 3;
 
         internal sealed class Profile
         {
@@ -138,6 +138,15 @@ namespace AstroHybrid.App.Services
         private static readonly byte[] UiOrtho1080Sig = ParseHex("C5FA100531710A08C5F8100D35750908C5FA10153D620A08");
         private static readonly byte[] CamBcastAspectSig = ParseHex("C4E27918D0C4E279188738020000C4E269A8CBC4E2791815");
         private static readonly byte[] CamPubAspectSig = ParseHex("C5FA118060010000C5FA108338020000C5FA118064010000");
+
+        // FontOutputSurface.cpp upper-bound validation (VA 0x12f9666 & 0x12f96b0): Astro Bot allocates
+        // level-title / rescued-bot name banners up to 3456x480 (90% of the 4K UI canvas) and rejects
+        // surfaces wider than displayWidth or taller than displayHeight with a solid-white 1x1 fallback.
+        // Keep the 4K (3840x2160) ceiling when VideoOut is lowered to 3440x1440 (21:9) or 3840x1080 (32:9).
+        private static readonly byte[] FontMaxWidthSig = ParseHex("488B054B05F30D448BB8000500004539EF7D28");
+        private static readonly byte[] FontMaxWidthRep = ParseHex("488B054B05F30D41BF000F0000904539EF7D28");
+        private static readonly byte[] FontMaxHeightSig = ParseHex("488B050105F30D3998040500007D34");
+        private static readonly byte[] FontMaxHeightRep = ParseHex("488B050105F30D81FB700800007E34");
 
         // Dynamic resolution tier signatures (same 6 sites as RenderResolutionPatcher).
         private static readonly byte[] RetSwitch034Sig = ParseHex("C70780070000C70638040000C3C707000D0000C70650070000C3C707000F0000C70670080000C3");
@@ -602,6 +611,9 @@ namespace AstroHybrid.App.Services
             var ui3556 = (byte[])UiOrtho3556Sig.Clone();
             WriteSingle(ui3556, 8, 2.0f * profile.AspectRatio);
             list.Add(("2D UI ortho width", UiOrtho3556Sig, ui3556, 1));
+
+            list.Add(("font surface max width 3840", FontMaxWidthSig, FontMaxWidthRep, 1));
+            list.Add(("font surface max height 2160", FontMaxHeightSig, FontMaxHeightRep, 1));
 
             list.AddRange(BuildTierSites(Standard16By9Tiers, profile.Tiers));
             return list.ToArray();

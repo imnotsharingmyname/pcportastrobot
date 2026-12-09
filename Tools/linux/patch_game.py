@@ -38,7 +38,7 @@ GENERATED_VARIANTS = (
     "AstroBot-NonRT-SuperUltrawide-SoftAssert",
 )
 
-ULTRAWIDE_PATCH_VERSION = 2
+ULTRAWIDE_PATCH_VERSION = 3
 
 # (name, original hex, patched hex) ported from AstroHybrid.App/Services/GameSetup.cs.
 SOFT_ASSERT = (
@@ -85,6 +85,10 @@ _UI_INV960_SIG = bytes.fromhex("8000005358FF7FBF8988883A000049BF00008028BD378635
 _UI_ORTHO1080_SIG = bytes.fromhex("C5FA100531710A08C5F8100D35750908C5FA10153D620A08")
 _CAM_BCAST_ASPECT_SIG = bytes.fromhex("C4E27918D0C4E279188738020000C4E269A8CBC4E2791815")
 _CAM_PUB_ASPECT_SIG = bytes.fromhex("C5FA118060010000C5FA108338020000C5FA118064010000")
+_FONT_MAX_WIDTH_SIG = bytes.fromhex("488B054B05F30D448BB8000500004539EF7D28")
+_FONT_MAX_WIDTH_REP = bytes.fromhex("488B054B05F30D41BF000F0000904539EF7D28")
+_FONT_MAX_HEIGHT_SIG = bytes.fromhex("488B050105F30D3998040500007D34")
+_FONT_MAX_HEIGHT_REP = bytes.fromhex("488B050105F30D81FB700800007E34")
 
 _RET_SWITCH_034_SIG = bytes.fromhex("C70780070000C70638040000C3C707000D0000C70650070000C3C707000F0000C70670080000C3")
 _JMP_SWITCH_034_SIG = bytes.fromhex("C70780070000C70638040000EB1AC707000D0000C70650070000EB0CC707000F0000C70670080000")
@@ -298,6 +302,8 @@ def apply_native_ultrawide(buffer: bytearray, aspect_category: int) -> bool:
         ("rend_post", _REND_POST_SIG, make_patch(_REND_POST_SIG, [(6, "<I", (width,)), (35, "<I", (height,))]), 1),
         ("final_out", _FINAL_OUT_SIG, make_patch(_FINAL_OUT_SIG, [(6, "<I", (width,)), (35, "<I", (height,))]), 1),
         ("ui_3556", _UI_3556_SIG, make_patch(_UI_3556_SIG, [(8, "<f", (2.0 * aspect,))]), 1),
+        ("font_max_width", _FONT_MAX_WIDTH_SIG, _FONT_MAX_WIDTH_REP, 1),
+        ("font_max_height", _FONT_MAX_HEIGHT_SIG, _FONT_MAX_HEIGHT_REP, 1),
         ("ret_switch_034", _RET_SWITCH_034_SIG, make_patch(_RET_SWITCH_034_SIG, [(2, "<I", (w0,)), (8, "<I", (h0,)), (15, "<I", (w3,)), (21, "<I", (h3,)), (28, "<I", (w4,)), (34, "<I", (h4,))]), 2),
         ("jmp_switch_034", _JMP_SWITCH_034_SIG, make_patch(_JMP_SWITCH_034_SIG, [(2, "<I", (w0,)), (8, "<I", (h0,)), (16, "<I", (w3,)), (22, "<I", (h3,)), (30, "<I", (w4,)), (36, "<I", (h4,))]), 1),
         ("ret_switch_12", _RET_SWITCH_12_SIG, make_patch(_RET_SWITCH_12_SIG, [(11, "<I", (w1,)), (17, "<I", (h1,))]), 2),
