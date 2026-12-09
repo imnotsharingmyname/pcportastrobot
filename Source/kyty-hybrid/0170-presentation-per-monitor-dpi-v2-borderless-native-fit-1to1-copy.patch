@@ -1,0 +1,577 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] presentation: Per-Monitor DPI v2, borderless native fit, and
+ 1:1 copy
+
+---
+ .../host_gpu/renderer/resolutionStats.cpp     |   7 +-
+ .../host_gpu/renderer/resolutionStats.h       |   1 +
+ .../presentation/window/swapchain.cpp         | 222 ++++++++++++++++--
+ src/graphics/presentation/window/window.cpp   |  54 ++++-
+ src/graphics/presentation/window/windowFit.h  |  66 ++++++
+ tests/PresentGeometryTests.cpp                |  48 ++++
+ 6 files changed, 367 insertions(+), 31 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/resolutionStats.cpp b/src/graphics/host_gpu/renderer/resolutionStats.cpp
+index bd80eef..975e0ca 100644
+--- a/src/graphics/host_gpu/renderer/resolutionStats.cpp
++++ b/src/graphics/host_gpu/renderer/resolutionStats.cpp
+@@ -58,9 +58,14 @@ void Print(const Presentation& present, const Histogram& histogram) {
+ 	if (passes.empty()) {
+ 		passes = " [unknown]";
+ 	}
++	const char* filter_name = present.box_filter
++	                              ? "box"
++	                              : (present.exact_copy
++	                                     ? "1:1 copy"
++	                                     : (present.video_out == present.picture ? "1:1 blit" : "linear blit"));
+ 	std::printf("Resolution 10s: temporal%s; video-out %s -> picture %s (%s); swapchain %s; drawable %s\n",
+ 	            passes.c_str(), Describe(present.video_out).c_str(), Describe(present.picture).c_str(),
+-	            present.box_filter ? "box" : (present.video_out == present.picture ? "1:1 blit" : "linear blit"),
++	            filter_name,
+ 	            Describe(present.swapchain).c_str(),
+ 	            Describe(present.drawable).c_str());
+ 	std::fflush(stdout);
+diff --git a/src/graphics/host_gpu/renderer/resolutionStats.h b/src/graphics/host_gpu/renderer/resolutionStats.h
+index a7c14ab..a2f4106 100644
+--- a/src/graphics/host_gpu/renderer/resolutionStats.h
++++ b/src/graphics/host_gpu/renderer/resolutionStats.h
+@@ -58,6 +58,7 @@ struct Presentation {
+ 	Size swapchain;
+ 	Size drawable;
+ 	bool box_filter = false;
++	bool exact_copy = false;
+ };
+ 
+ struct Histogram {
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index 7d8f88e..ef4dc36 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -32,13 +32,20 @@
+ #include <chrono>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
++#include <fstream>
+ #include <optional>
+ #include <limits>
+ #include <memory>
+ #include <span>
++#include <string>
+ #include <vector>
+ #include <vulkan/vk_platform.h>
+ 
++#define STB_IMAGE_WRITE_IMPLEMENTATION
++#define STB_IMAGE_WRITE_STATIC
++#include "stb_image_write.h"
++
+ // IWYU pragma: no_include <intrin.h>
+ 
+ namespace Libs::Graphics {
+@@ -291,6 +298,7 @@ public:
+ 	[[nodiscard]] bool   PrepareSystemOverlay();
+ 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
+ 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
++	void     CaptureIfRequested(CommandScheduler& scheduler, Presenter::Frame* source);
+ 	uint64_t Submit(CommandScheduler& scheduler);
+ 	[[nodiscard]] Status Present();
+ 
+@@ -327,6 +335,7 @@ private:
+ 	/// swapchain creation or Destroy().
+ 	bool                           m_surface_extent_zero = false;
+ 	bool                           m_suboptimal          = false;
++	bool                           m_supports_transfer_src = false;
+ 	std::vector<vk::Image>         m_images;
+ 	std::vector<vk::ImageView>     m_image_views;
+ 	std::vector<vk::Semaphore>     m_image_acquired;
+@@ -525,6 +534,13 @@ void Swapchain::Create() {
+ 	create_info.imageArrayLayers = 1;
+ 	create_info.imageUsage =
+ 	    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst;
++	m_supports_transfer_src = false;
++	if (const char* cap_dir = std::getenv("ASTROHYBRID_SWAPCHAIN_CAPTURE_DIR");
++	    cap_dir != nullptr && cap_dir[0] != '\0' &&
++	    static_cast<bool>(surface.capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc)) {
++		create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
++		m_supports_transfer_src = true;
++	}
+ 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
+ 	create_info.preTransform     = transform;
+ 	create_info.compositeAlpha   = composite;
+@@ -1127,6 +1143,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	    picture, static_cast<int>(m_extent.width), static_cast<int>(m_extent.height));
+ 	const bool filtered = source != nullptr && PresentBoxDownscaleEnabled() &&
+ 	                      PresentNeedsFilter(source_extent, placed_extent);
++	const bool exact_copy = source != nullptr && !filtered &&
++	                        WindowFit::IsExactCopy(source_extent.width, source_extent.height, picture,
++	                                               m_extent.width, m_extent.height);
+ 	// ASTROHYBRID_FSRFG (renderer/fsr.h): the HUD-less copy of this frame was scaled with the blit
+ 	// below, so it is used with that blit only.
+ 	if (Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle))) {
+@@ -1191,29 +1210,40 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+ 			                           vk::DependencyFlags {}, 1, &clear_done, 0, nullptr, 0, nullptr);
+ 		}
+-		vk::ImageBlit region {};
+-		region.srcSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
+-		region.srcSubresource.mipLevel       = 0;
+-		region.srcSubresource.baseArrayLayer = 0;
+-		region.srcSubresource.layerCount     = 1;
+-		region.srcOffsets[1].x               = static_cast<int>(source->image.extent.width);
+-		region.srcOffsets[1].y               = static_cast<int>(source->image.extent.height);
+-		region.srcOffsets[1].z               = 1;
+-		region.dstSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
+-		region.dstSubresource.mipLevel       = 0;
+-		region.dstSubresource.baseArrayLayer = 0;
+-		region.dstSubresource.layerCount     = 1;
+-		region.dstOffsets[0].x               = picture.x;
+-		region.dstOffsets[0].y               = picture.y;
+-		region.dstOffsets[1].x               = picture.x + picture.width;
+-		region.dstOffsets[1].y               = picture.y + picture.height;
+-		region.dstOffsets[1].z               = 1;
+-		vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
+-		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
+-		                     &region, vk::Filter::eLinear);
+-		picture_extent = vk::Extent2D {
+-		    static_cast<uint32_t>(region.dstOffsets[1].x - region.dstOffsets[0].x),
+-		    static_cast<uint32_t>(region.dstOffsets[1].y - region.dstOffsets[0].y)};
++		if (exact_copy && source->image.format == m_format) {
++			vk::ImageCopy copy {};
++			copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
++			copy.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
++			copy.extent         = {source->image.extent.width, source->image.extent.height, 1};
++			vk_command.copyImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
++			                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
++			                     &copy);
++			picture_extent = {source->image.extent.width, source->image.extent.height};
++		} else {
++			vk::ImageBlit region {};
++			region.srcSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
++			region.srcSubresource.mipLevel       = 0;
++			region.srcSubresource.baseArrayLayer = 0;
++			region.srcSubresource.layerCount     = 1;
++			region.srcOffsets[1].x               = static_cast<int>(source->image.extent.width);
++			region.srcOffsets[1].y               = static_cast<int>(source->image.extent.height);
++			region.srcOffsets[1].z               = 1;
++			region.dstSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
++			region.dstSubresource.mipLevel       = 0;
++			region.dstSubresource.baseArrayLayer = 0;
++			region.dstSubresource.layerCount     = 1;
++			region.dstOffsets[0].x               = picture.x;
++			region.dstOffsets[0].y               = picture.y;
++			region.dstOffsets[1].x               = picture.x + picture.width;
++			region.dstOffsets[1].y               = picture.y + picture.height;
++			region.dstOffsets[1].z               = 1;
++			vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
++			                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
++			                     &region, exact_copy ? vk::Filter::eNearest : vk::Filter::eLinear);
++			picture_extent = vk::Extent2D {
++			    static_cast<uint32_t>(region.dstOffsets[1].x - region.dstOffsets[0].x),
++			    static_cast<uint32_t>(region.dstOffsets[1].y - region.dstOffsets[0].y)};
++		}
+ 	} else {
+ 		const vk::ClearColorValue black {};
+ 		vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal,
+@@ -1224,7 +1254,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 		ResolutionStats::RecordPresent({{source_extent.width, source_extent.height},
+ 		                                {picture_extent.width, picture_extent.height},
+ 		                                {m_extent.width, m_extent.height},
+-		                                {m_window_extent.width, m_window_extent.height}, filtered});
++		                                {m_window_extent.width, m_window_extent.height},
++		                                filtered, exact_copy});
+ 	}
+ 
+ 	// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's swapchain takes its images in the shader-read
+@@ -1293,6 +1324,148 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+ 	return tick;
+ }
+ 
++static void SaveImageToPng(GraphicContext& graphics, CommandScheduler& scheduler, vk::Image image,
++                           vk::Format format, vk::Extent2D extent, vk::ImageLayout current_layout,
++                           const std::filesystem::path& path) {
++	if (image == nullptr || extent.width == 0 || extent.height == 0) {
++		return;
++	}
++	const bool is_bgra =
++	    format == vk::Format::eB8G8R8A8Unorm || format == vk::Format::eB8G8R8A8Srgb;
++	const bool is_rgba =
++	    format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eR8G8B8A8Srgb;
++	const bool is_a2b10 = format == vk::Format::eA2B10G10R10UnormPack32;
++	const bool is_a2r10 = format == vk::Format::eA2R10G10B10UnormPack32;
++	if (!is_bgra && !is_rgba && !is_a2b10 && !is_a2r10) {
++		LOGF("SwapchainCapture: unsupported format %d for %s\n", static_cast<int>(format),
++		     path.string().c_str());
++		return;
++	}
++	const VkDeviceSize byte_size = static_cast<VkDeviceSize>(extent.width) * extent.height * 4u;
++	VkBufferCreateInfo buf_info {};
++	buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++	buf_info.size  = byte_size;
++	buf_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++	VmaAllocationCreateInfo alloc_info {};
++	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
++	alloc_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
++	VkBuffer          staging    = VK_NULL_HANDLE;
++	VmaAllocation     allocation = VK_NULL_HANDLE;
++	VmaAllocationInfo mapped {};
++	if (vmaCreateBuffer(graphics.allocator, &buf_info, &alloc_info, &staging, &allocation, &mapped) !=
++	    VK_SUCCESS) {
++		return;
++	}
++	auto& command = scheduler.BeginCommand();
++	auto  vk_cmd  = command.Handle();
++	vk::ImageMemoryBarrier barrier {};
++	barrier.oldLayout        = current_layout;
++	barrier.newLayout        = vk::ImageLayout::eTransferSrcOptimal;
++	barrier.srcAccessMask    = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eMemoryRead;
++	barrier.dstAccessMask    = vk::AccessFlagBits::eTransferRead;
++	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.image            = image;
++	barrier.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++	if (current_layout != vk::ImageLayout::eTransferSrcOptimal) {
++		vk_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
++		                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 0, nullptr, 1,
++		                       &barrier);
++	}
++	vk::BufferImageCopy region {};
++	region.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
++	region.imageExtent      = {extent.width, extent.height, 1};
++	vk_cmd.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, vk::Buffer(staging), 1, &region);
++	if (current_layout != vk::ImageLayout::eTransferSrcOptimal) {
++		barrier.oldLayout     = vk::ImageLayout::eTransferSrcOptimal;
++		barrier.newLayout     = current_layout;
++		barrier.srcAccessMask = vk::AccessFlagBits::eTransferRead;
++		barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
++		vk_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
++		                       vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 0, nullptr, 1,
++		                       &barrier);
++	}
++	const auto tick = scheduler.Submit();
++	scheduler.Wait(tick);
++	vmaInvalidateAllocation(graphics.allocator, allocation, 0, byte_size);
++
++	std::vector<uint8_t> rgba(static_cast<size_t>(byte_size));
++	const auto*          src    = static_cast<const uint8_t*>(mapped.pMappedData);
++	const size_t         pixels = static_cast<size_t>(extent.width) * extent.height;
++	if (is_rgba) {
++		std::memcpy(rgba.data(), src, rgba.size());
++		for (size_t i = 0; i < pixels; ++i) {
++			rgba[i * 4 + 3] = 255u;
++		}
++	} else if (is_bgra) {
++		for (size_t i = 0; i < pixels; ++i) {
++			rgba[i * 4 + 0] = src[i * 4 + 2];
++			rgba[i * 4 + 1] = src[i * 4 + 1];
++			rgba[i * 4 + 2] = src[i * 4 + 0];
++			rgba[i * 4 + 3] = 255u;
++		}
++	} else {
++		const auto* packed = static_cast<const uint32_t*>(mapped.pMappedData);
++		for (size_t i = 0; i < pixels; ++i) {
++			const uint32_t v  = packed[i];
++			const uint32_t c0 = (v & 0x3ffu) >> 2u;
++			const uint32_t c1 = ((v >> 10u) & 0x3ffu) >> 2u;
++			const uint32_t c2 = ((v >> 20u) & 0x3ffu) >> 2u;
++			rgba[i * 4 + 0]   = static_cast<uint8_t>(is_a2b10 ? c0 : c2);
++			rgba[i * 4 + 1]   = static_cast<uint8_t>(c1);
++			rgba[i * 4 + 2]   = static_cast<uint8_t>(is_a2b10 ? c2 : c0);
++			rgba[i * 4 + 3]   = 255u;
++		}
++	}
++	vmaDestroyBuffer(graphics.allocator, staging, allocation);
++	stbi_write_png(path.string().c_str(), static_cast<int>(extent.width),
++	               static_cast<int>(extent.height), 4, rgba.data(),
++	               static_cast<int>(extent.width * 4u));
++	std::printf("SwapchainCapture: saved %s (%ux%u, fmt=%d)\n", path.string().c_str(), extent.width,
++	            extent.height, static_cast<int>(format));
++	std::fflush(stdout);
++}
++
++void Swapchain::CaptureIfRequested(CommandScheduler& scheduler, Presenter::Frame* source) {
++	static const char* cap_dir = std::getenv("ASTROHYBRID_SWAPCHAIN_CAPTURE_DIR");
++	if (cap_dir == nullptr || cap_dir[0] == '\0' || m_image_index >= m_images.size()) {
++		return;
++	}
++	std::error_code       ec;
++	const auto            dir = std::filesystem::path(cap_dir);
++	const auto            req = dir / "capture.req";
++	if (!std::filesystem::exists(req, ec)) {
++		return;
++	}
++	std::string stem;
++	{
++		std::ifstream in(req);
++		std::getline(in, stem);
++	}
++	while (!stem.empty() && (stem.back() == '\r' || stem.back() == '\n' || stem.back() == ' ')) {
++		stem.pop_back();
++	}
++	std::filesystem::remove(req, ec);
++	if (stem.empty()) {
++		stem = "frame";
++	}
++	if (m_frame_index < m_frame_ticks.size() && m_frame_ticks[m_frame_index] != 0) {
++		scheduler.Wait(m_frame_ticks[m_frame_index]);
++	}
++	if (source != nullptr && source->image.image != nullptr) {
++		SaveImageToPng(m_window.graphic_ctx, scheduler, source->image.image, source->image.format,
++		               {source->image.extent.width, source->image.extent.height},
++		               source->image.state.layout, dir / (stem + ".videoout.png"));
++	}
++	if (m_supports_transfer_src) {
++		const bool fsr_swapchain  = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
++		const auto present_layout = fsr_swapchain ? vk::ImageLayout::eShaderReadOnlyOptimal
++		                                          : vk::ImageLayout::ePresentSrcKHR;
++		SaveImageToPng(m_window.graphic_ctx, scheduler, m_images[m_image_index], m_format, m_extent,
++		               present_layout, dir / (stem + ".swapchain.png"));
++	}
++}
++
+ Swapchain::Status Swapchain::Present() {
+ 	if (m_minimized || m_handle == nullptr) {
+ 		return Status::Minimized;
+@@ -1542,6 +1715,7 @@ void Presenter::Impl::Present() {
+ 					layer.frame->present_tick = tick;
+ 				}
+ 			}
++			swapchain.CaptureIfRequested(present_scheduler, layers[0].frame);
+ 		}
+ 		status = swapchain.Present();
+ 		if (status == Swapchain::Status::Minimized) {
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index a81710d..1d542c0 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -38,6 +38,16 @@
+ #include <vector>
+ #include <vulkan/vk_platform.h>
+ 
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
++
+ #define STB_IMAGE_IMPLEMENTATION
+ #define STBI_NO_SIMD
+ #include "stb_image.h"
+@@ -177,15 +187,28 @@ static WindowFit::Borders WindowBorders(SDL_Window* window) {
+ 
+ // Windowed size in pixels -> SDL coordinates -> fitted inside the usable area, centred. Window thread.
+ static void FitWindowToDisplay(SDL_Window* window, int requested_width, int requested_height) {
++	const SDL_DisplayID display = WindowDisplay(window);
++	const double        density = SDL_GetWindowPixelDensity(window);
++	const int           req_w   = WindowFit::ToWindowUnits(requested_width, density);
++	const int           req_h   = WindowFit::ToWindowUnits(requested_height, density);
++	SDL_Rect            bounds {};
++	if (SDL_GetDisplayBounds(display, &bounds) &&
++	    WindowFit::ShouldUseBorderlessForDisplay(req_w, req_h, bounds.w, bounds.h)) {
++		SDL_SetWindowBordered(window, false);
++		SDL_SetWindowSize(window, bounds.w, bounds.h);
++		SDL_SetWindowPosition(window, bounds.x, bounds.y);
++		SDL_SyncWindow(window);
++		LOGF("Window: borderless exact-display fit %dx%d at (%d,%d) (requested %dx%d px, density %.2f)\n",
++		     bounds.w, bounds.h, bounds.x, bounds.y, requested_width, requested_height, density);
++		return;
++	}
+ 	SDL_Rect usable {};
+-	if (!SDL_GetDisplayUsableBounds(WindowDisplay(window), &usable)) {
++	if (!SDL_GetDisplayUsableBounds(display, &usable)) {
+ 		SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+ 		return;
+ 	}
+-	const double density = SDL_GetWindowPixelDensity(window);
+-	const auto   fit     = WindowFit::FitToArea(WindowFit::ToWindowUnits(requested_width, density),
+-	                                            WindowFit::ToWindowUnits(requested_height, density),
+-	                                            WindowBorders(window), usable.x, usable.y, usable.w, usable.h);
++	const auto fit = WindowFit::FitToArea(req_w, req_h, WindowBorders(window), usable.x, usable.y,
++	                                      usable.w, usable.h);
+ 	SDL_SetWindowSize(window, fit.width, fit.height);
+ 	SDL_SetWindowPosition(window, fit.x, fit.y);
+ 	SDL_SyncWindow(window);
+@@ -1005,6 +1028,21 @@ static void WindowCreate(WindowContext& context) {
+ 	const int  window_width    = window_size_set ? static_cast<int>(Config::GetWindowWidth()) : width;
+ 	const int  window_height   = window_size_set ? static_cast<int>(Config::GetWindowHeight()) : height;
+ 
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	// Explicitly opt into Per-Monitor v2 DPI awareness before SDL initializes Win32 windows so
++	// Windows never DWM-stretches the client area at >100% display scaling.
++	if (HMODULE user32 = GetModuleHandleA("user32.dll"); user32 != nullptr) {
++		using FnSetDpiCtx = BOOL(WINAPI*)(void*);
++		if (const auto set_dpi = reinterpret_cast<FnSetDpiCtx>(
++		        reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
++		    set_dpi != nullptr) {
++			// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == ((DPI_AWARENESS_CONTEXT)-4).
++			const BOOL ok = set_dpi(reinterpret_cast<void*>(static_cast<intptr_t>(-4)));
++			LOGF("WindowCreate(): SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) -> %s\n",
++			     ok ? "ok" : "already set or unsupported");
++		}
++	}
++#endif
+ #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+ 	// RenderDoc can hide Wayland Vulkan surface support; prefer X11 for captures.
+ 	if (Config::RenderDocEnabled()) {
+@@ -1075,13 +1113,17 @@ static void WindowCreate(WindowContext& context) {
+ 		context.graphic_ctx.screen_width  = static_cast<uint32_t>(pixel_width);
+ 		context.graphic_ctx.screen_height = static_cast<uint32_t>(pixel_height);
+ 	}
++	LOGF("WindowCreate(): physical client %dx%d px (display scale %.2f, pixel density %.2f, fullscreen=%d)\n",
++	     pixel_width, pixel_height, static_cast<double>(SDL_GetWindowDisplayScale(context.window)),
++	     static_cast<double>(SDL_GetWindowPixelDensity(context.window)), start_fullscreen ? 1 : 0);
+ 	HostInputInit(context.window);
+ 	InitializeSystemOverlayInput(context.window);
+ 	context.UpdateIcon();
+ }
+ 
+ uint32_t WindowContext::InitialWindowFlags(bool fullscreen) noexcept {
+-	auto flags = static_cast<uint32_t>(SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
++	auto flags = static_cast<uint32_t>(SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
++	                                   SDL_WINDOW_HIGH_PIXEL_DENSITY);
+ 	if (fullscreen) {
+ 		flags |= static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN);
+ 	}
+diff --git a/src/graphics/presentation/window/windowFit.h b/src/graphics/presentation/window/windowFit.h
+index 5439fac..463d526 100644
+--- a/src/graphics/presentation/window/windowFit.h
++++ b/src/graphics/presentation/window/windowFit.h
+@@ -115,6 +115,72 @@ inline bool NeedsDownscaleFilter(uint32_t source_w, uint32_t source_h,
+ 	return shrinks && !halves && source_w <= 2ull * picture_w && source_h <= 2ull * picture_h;
+ }
+ 
++// Exact 1:1 present: source fills the swapchain at identical pixel dimensions with no letterbox or scaling.
++inline bool IsExactCopy(uint32_t source_w, uint32_t source_h, Rect picture,
++                        uint32_t target_w, uint32_t target_h) noexcept {
++	return source_w > 0 && source_h > 0 && picture.x == 0 && picture.y == 0 &&
++	       static_cast<uint32_t>(picture.width) == source_w &&
++	       static_cast<uint32_t>(picture.height) == source_h &&
++	       target_w == source_w && target_h == source_h;
++}
++
++// A windowed request matching or exceeding the full display (e.g. 3440x1440 on a 3440x1440 monitor)
++// would be shrunk by titlebar/taskbar borders and lose 1:1 pixel mapping; use a borderless window
++// covering the display bounds instead.
++inline bool ShouldUseBorderlessForDisplay(int requested_w, int requested_h,
++                                          int display_w, int display_h) noexcept {
++	return requested_w > 0 && requested_h > 0 && display_w > 0 && display_h > 0 &&
++	       requested_w >= display_w && requested_h >= display_h;
++}
++
++// True when a target is genuinely wider than 16:9 (e.g. 21:9 3440x1440 or 32:9 3840x1080/5120x1440).
++// Never true for 16:9 (1920x1080, 2560x1440, 3840x2160) or narrower.
++inline bool IsUltrawideExtent(uint32_t width, uint32_t height) noexcept {
++	if (width == 0 || height == 0) {
++		return false;
++	}
++	return static_cast<uint64_t>(width) * 9ull > static_cast<uint64_t>(height) * 16ull + 16ull;
++}
++
++// Centered 16:9 rectangle inside an ultrawide target; full target when not ultrawide.
++inline Rect Centered16By9Box(uint32_t target_w, uint32_t target_h) noexcept {
++	const Rect full {0, 0, static_cast<int>(target_w), static_cast<int>(target_h)};
++	if (!IsUltrawideExtent(target_w, target_h)) {
++		return full;
++	}
++	const int box_w = std::clamp(
++	    static_cast<int>(std::llround(static_cast<double>(target_h) * 16.0 / 9.0)),
++	    1, static_cast<int>(target_w));
++	return {(static_cast<int>(target_w) - box_w) / 2, 0, box_w, static_cast<int>(target_h)};
++}
++
++// Remaps horizontal viewport coordinates from [0, target_w] into the centered 16:9 box.
++inline void Center16By9Viewport(float& x, float& width, uint32_t target_w, uint32_t target_h) noexcept {
++	if (!IsUltrawideExtent(target_w, target_h)) {
++		return;
++	}
++	const auto   box   = Centered16By9Box(target_w, target_h);
++	const double scale = static_cast<double>(box.width) / static_cast<double>(target_w);
++	x                  = static_cast<float>(static_cast<double>(box.x) + static_cast<double>(x) * scale);
++	width              = static_cast<float>(static_cast<double>(width) * scale);
++}
++
++// Remaps horizontal scissor coordinates from [0, target_w] into the centered 16:9 box.
++inline void Center16By9Scissor(int32_t& x, uint32_t& width, uint32_t target_w, uint32_t target_h) noexcept {
++	if (!IsUltrawideExtent(target_w, target_h) || width == 0) {
++		return;
++	}
++	const auto    box           = Centered16By9Box(target_w, target_h);
++	const double  scale         = static_cast<double>(box.width) / static_cast<double>(target_w);
++	const int32_t left          = box.x + static_cast<int32_t>(std::llround(static_cast<double>(x) * scale));
++	const int32_t right         = box.x + static_cast<int32_t>(std::llround(
++	                                          static_cast<double>(x + static_cast<int32_t>(width)) * scale));
++	const int32_t clamped_left  = std::clamp(left, box.x, box.x + box.width);
++	const int32_t clamped_right = std::clamp(right, clamped_left, box.x + box.width);
++	x                           = clamped_left;
++	width                       = static_cast<uint32_t>(clamped_right - clamped_left);
++}
++
+ } // namespace Libs::Graphics::WindowFit
+ 
+ #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WINDOWFIT_H_
+diff --git a/tests/PresentGeometryTests.cpp b/tests/PresentGeometryTests.cpp
+index 39087d2..bbec910 100644
+--- a/tests/PresentGeometryTests.cpp
++++ b/tests/PresentGeometryTests.cpp
+@@ -105,6 +105,54 @@ int main() {
+ 		CheckRect(rFallback, {440, 0, 2560, 1440}, "zero source falls back to configured output");
+ 	}
+ 
++	// Exact 1:1 present copy detection.
++	{
++		const auto r21 = FitSourcePicture(3440, 1440, 3440, 1440, 3440, 1440);
++		Check(IsExactCopy(3440, 1440, r21, 3440, 1440), "3440x1440 -> 3440x1440 is exact 1:1 copy");
++		const auto r16 = FitSourcePicture(3840, 2160, 3840, 2160, 3840, 2160);
++		Check(IsExactCopy(3840, 2160, r16, 3840, 2160), "3840x2160 -> 3840x2160 is exact 1:1 copy");
++		const auto rPillar = FitSourcePicture(2560, 1440, 2560, 1440, 3440, 1440);
++		Check(!IsExactCopy(2560, 1440, rPillar, 3440, 1440), "pillarboxed frame is not exact full copy");
++		const auto rDown = FitSourcePicture(3440, 1440, 3440, 1440, 3232, 1353);
++		Check(!IsExactCopy(3440, 1440, rDown, 3232, 1353), "downscaled frame is not exact 1:1 copy");
++	}
++
++	// Borderless exact-display fit when windowed size meets/exceeds monitor size.
++	{
++		Check(ShouldUseBorderlessForDisplay(3440, 1440, 3440, 1440), "3440x1440 on 3440x1440 uses borderless");
++		Check(ShouldUseBorderlessForDisplay(5120, 1440, 3440, 1440), "5120x1440 on 3440x1440 uses borderless");
++		Check(!ShouldUseBorderlessForDisplay(2560, 1440, 3440, 1440), "2560x1440 on 3440x1440 stays windowed");
++		Check(!ShouldUseBorderlessForDisplay(1920, 1080, 3440, 1440), "1920x1080 on 3440x1440 stays windowed");
++	}
++
++	// Ultrawide HUD / 16:9 video viewport & scissor centering (16:9 untouched).
++	{
++		Check(!IsUltrawideExtent(1920, 1080), "1920x1080 is not ultrawide");
++		Check(!IsUltrawideExtent(2560, 1440), "2560x1440 is not ultrawide");
++		Check(!IsUltrawideExtent(3840, 2160), "3840x2160 is not ultrawide");
++		Check(IsUltrawideExtent(3440, 1440), "3440x1440 is ultrawide");
++		Check(IsUltrawideExtent(3840, 1080), "3840x1080 is ultrawide");
++		Check(IsUltrawideExtent(5120, 1440), "5120x1440 is ultrawide");
++
++		CheckRect(Centered16By9Box(3440, 1440), {440, 0, 2560, 1440}, "21:9 centered 16:9 box");
++		CheckRect(Centered16By9Box(3840, 1080), {960, 0, 1920, 1080}, "32:9 1080p centered 16:9 box");
++		CheckRect(Centered16By9Box(5120, 1440), {1280, 0, 2560, 1440}, "32:9 1440p centered 16:9 box");
++		CheckRect(Centered16By9Box(2560, 1440), {0, 0, 2560, 1440}, "16:9 box unchanged");
++
++		float vx = 0.0f, vw = 3440.0f;
++		Center16By9Viewport(vx, vw, 3440, 1440);
++		Check(std::fabs(vx - 440.0f) < 0.01f && std::fabs(vw - 2560.0f) < 0.01f, "21:9 full viewport centers to 440+2560");
++
++		int32_t sx = 0;
++		uint32_t sw = 3440;
++		Center16By9Scissor(sx, sw, 3440, 1440);
++		Check(sx == 440 && sw == 2560, "21:9 full scissor centers to 440+2560");
++
++		float vx16 = 100.0f, vw16 = 2000.0f;
++		Center16By9Viewport(vx16, vw16, 2560, 1440);
++		Check(vx16 == 100.0f && vw16 == 2000.0f, "16:9 viewport untouched");
++	}
++
+ 	std::printf("PresentGeometryTests: all checks passed\n");
+ 	return 0;
+ }
+-- 
+2.56.1.windows.2
+
