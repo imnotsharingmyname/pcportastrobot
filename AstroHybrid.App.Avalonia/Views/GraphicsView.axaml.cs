@@ -235,7 +235,10 @@ public partial class GraphicsView : UserControl, IPageRefresh
     {
         RenderScalePanel.IsVisible = _settings.Fixed4K;
         int percent = (int)RenderScaleSlider.Value;
-        var size = AstroHybrid.App.Services.RenderResolutionPatcher.Scaled4KRenderSize(percent);
+        int aspectRatio = _settings.Ultrawide
+            ? (_settings.Width > 0 && _settings.Height > 0 && (double)_settings.Width / _settings.Height >= 3.0 ? 32 : 21)
+            : 16;
+        var size = AstroHybrid.App.Services.RenderResolutionPatcher.Scaled4KRenderSize(percent, aspectRatio);
         RenderScaleText.Text = $"{percent}% ({size.Width} × {size.Height})";
     }
 

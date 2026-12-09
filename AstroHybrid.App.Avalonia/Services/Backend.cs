@@ -323,14 +323,14 @@ public sealed class Backend
             SetStatus(ex.Message);
             return;
         }
+        int aspectRatio = settings.Ultrawide
+            ? (settings.Width > 0 && settings.Height > 0 && (double)settings.Width / settings.Height >= 3.0 ? 32 : 21)
+            : 16;
         if (settings.Fixed4K || settings.Fixed1080p)
         {
             try
             {
                 string path = Path.Combine(HybridDirectory, executable);
-                int aspectRatio = settings.Ultrawide
-                    ? (settings.Width > 0 && settings.Height > 0 && (double)settings.Width / settings.Height >= 3.0 ? 32 : 21)
-                    : 16;
                 executable = settings.Fixed4K
                     ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent, aspectRatio)
                     : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path, aspectRatio);
@@ -339,6 +339,21 @@ public sealed class Backend
             {
                 SetStatus($"Could not prepare the selected internal resolution. {ex.Message}");
                 return;
+            }
+        }
+        else if (settings.Ultrawide)
+        {
+            try
+            {
+                string path = Path.Combine(HybridDirectory, executable);
+                int scale = InstalledFsr(settings.Fsr) is not null ? 67 : 100;
+                var nativeVariant = AstroHybrid.App.Services.RenderResolutionPatcher.TryCreateUltrawideNativeVariant(path, scale, aspectRatio);
+                if (nativeVariant is not null)
+                    executable = nativeVariant;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                GameOutput?.Invoke($"Ultrawide native scale skipped: {ex.Message}");
             }
         }
 

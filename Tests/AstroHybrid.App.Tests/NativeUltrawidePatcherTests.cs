@@ -125,6 +125,89 @@ namespace AstroHybrid.App.Tests
             Assert.Equal("1920", env["KYTY_GPU_WIDTH"]);
             Assert.Equal("1080", env["KYTY_GPU_HEIGHT"]);
             Assert.Equal("1", env["KYTY_GPU_FULLSCREEN"]);
+            Assert.False(env.ContainsKey("ASTROHYBRID_UPSCALER_LOD_BIAS"));
+        }
+
+        [Theory]
+        [InlineData(0, 0, 100)] // Native (no upscaler) -> 100%
+        [InlineData(1, 3, 100)] // DLSS DLAA -> 100%
+        [InlineData(1, 0, 67)]  // DLSS Quality -> 67%
+        [InlineData(1, 1, 58)]  // DLSS Balanced -> 58%
+        [InlineData(1, 2, 50)]  // DLSS Performance -> 50%
+        [InlineData(2, 0, 67)]  // FSR -> 67%
+        [InlineData(3, 0, 67)]  // XeSS -> 67%
+        public void DefaultUltrawideRenderScaleMatchesUpscalerMode(int upscale, int dlssQuality, int expectedPercent)
+        {
+            Assert.Equal(expectedPercent, RenderResolutionPatcher.DefaultUltrawideRenderScalePercent(upscale, dlssQuality));
+        }
+
+        [Theory]
+        [InlineData(5, 0, 0, "AstroBot-NonRT-Ultrawide-SoftAssert-Native100.exe", 3440, 1440)]
+        [InlineData(5, 1, 3, "AstroBot-NonRT-Ultrawide-SoftAssert-Native100.exe", 3440, 1440)]
+        [InlineData(5, 1, 0, "AstroBot-NonRT-Ultrawide-SoftAssert-Native67.exe", 2304, 968)]
+        [InlineData(5, 1, 1, "AstroBot-NonRT-Ultrawide-SoftAssert-Native58.exe", 1984, 832)]
+        [InlineData(5, 1, 2, "AstroBot-NonRT-Ultrawide-SoftAssert-Native50.exe", 1728, 720)]
+        [InlineData(6, 0, 0, "AstroBot-NonRT-SuperUltrawide-SoftAssert-Native100.exe", 3840, 1080)]
+        public void UltrawideLaunchLocksNativeOutputAndMatchesUpscalerInternalScale(
+            int sizeIndex, int upscale, int dlssQuality, string expectedExe, int expectedRenderW, int expectedRenderH)
+        {
+            bool superUw = sizeIndex == 6;
+            byte[] fixture = CreateFullNativeFixture(out _, out _, out _, out _, out _, out _, out _, out _, out _, out _);
+            Assert.True(NativeUltrawidePatcher.Apply(fixture, superUw));
+
+            string baseName = superUw ? "AstroBot-NonRT-SuperUltrawide-SoftAssert.exe" : "AstroBot-NonRT-Ultrawide-SoftAssert.exe";
+            File.WriteAllBytes(Path.Combine(_runtime, baseName), fixture);
+            File.WriteAllText(Path.Combine(_runtime, "astrohybrid-game.json"),
+                $"{{\"TitleId\":\"PPSA21567\",\"Version\":\"01.019.000\",\"UltrawidePatchVersion\":{NativeUltrawidePatcher.CurrentPatchVersion}}}");
+
+            var settings = new AppSettings
+            {
+                Size = sizeIndex,
+                Lighting = 0,
+                Fullscreen = true,
+                Ultrawide = true,
+                Upscale = upscale,
+                DlssQuality = dlssQuality
+            };
+            var env = new LauncherService(_root).BuildEnvironmentVariables(settings, null, null);
+
+            Assert.Equal(expectedExe, env["ASTROHYBRID_EXE"]);
+            byte[] patched = File.ReadAllBytes(Path.Combine(_runtime, expectedExe));
+            // Tier 4 lock must be applied so the game never drops to DRS Tier 0.
+            Assert.True(ContainsBytes(patched, ParseHex("80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8")));
+            if (expectedRenderW < (superUw ? 3840 : 3440))
+            {
+                Assert.True(ContainsBytes(patched, RepeatInt32(expectedRenderW, 5)));
+                Assert.True(ContainsBytes(patched, RepeatInt32(expectedRenderH, 5)));
+            }
+        }
+
+        [Fact]
+        public void CustomFixed4KScaleSetsExactUpscalerLodBias()
+        {
+            byte[] fixture = CreateFullNativeFixture(out _, out _, out _, out _, out _, out _, out _, out _, out _, out _);
+            Assert.True(NativeUltrawidePatcher.Apply(fixture, superUltrawide: false));
+            File.WriteAllBytes(Path.Combine(_runtime, "AstroBot-NonRT-Ultrawide-SoftAssert.exe"), fixture);
+            File.WriteAllText(Path.Combine(_runtime, "astrohybrid-game.json"),
+                $"{{\"TitleId\":\"PPSA21567\",\"Version\":\"01.019.000\",\"UltrawidePatchVersion\":{NativeUltrawidePatcher.CurrentPatchVersion}}}");
+
+            var settings = new AppSettings
+            {
+                Size = 5,
+                Lighting = 0,
+                Fullscreen = true,
+                Ultrawide = true,
+                Fixed4K = true,
+                RenderScalePercent = 75,
+                Upscale = 1,
+                DlssQuality = 0
+            };
+            var env = new LauncherService(_root).BuildEnvironmentVariables(settings, null, null);
+            Assert.Equal("-0.415", env["ASTROHYBRID_UPSCALER_LOD_BIAS"]);
+
+            settings.RenderScalePercent = 100;
+            var env100 = new LauncherService(_root).BuildEnvironmentVariables(settings, null, null);
+            Assert.Equal("0.000", env100["ASTROHYBRID_UPSCALER_LOD_BIAS"]);
         }
 
         private static byte[] CreateFullNativeFixture(
@@ -165,6 +248,9 @@ namespace AstroHybrid.App.Tests
             int orthoRel = (int)codeMs.Position;
             WriteCode(ParseHex("C5FA100531710A08C5F8100D35750908C5FA10153D620A08"));
             orthoDispOffset = elf0Raw + orthoRel + 12;
+
+            // Include the render tier selection site (Fixed4KSites) so native tier-4 lock tests exercise the real binary site.
+            WriteCode(ParseHex("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8"));
 
             // Pad .elf0 to 0x200 alignment
             int elf0RawSize = ((int)codeMs.Length + 0x1FF) & ~0x1FF;

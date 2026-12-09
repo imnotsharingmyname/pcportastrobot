@@ -53,8 +53,25 @@ namespace AstroHybrid.App.Services
                 profile.Tiers, targetTiers, Array.Empty<Site>());
         }
 
-        internal static string CreateFixed4KVariant(string sourcePath) =>
-            CreateVariant(sourcePath, "Fixed4K", "Fixed 4K", Fixed4KSites);
+        internal static string CreateFixed4KVariant(string sourcePath, string suffix = "Fixed4K") =>
+            CreateVariant(sourcePath, suffix, "Fixed 4K", Fixed4KSites);
+
+        internal static int DefaultUltrawideRenderScalePercent(int upscaleMode, int dlssQuality)
+        {
+            if (upscaleMode == 1)
+            {
+                return dlssQuality switch
+                {
+                    1 => 58,  // Balanced
+                    2 => 50,  // Performance
+                    3 => 100, // DLAA
+                    _ => 67   // Quality
+                };
+            }
+            if (upscaleMode == 2 || upscaleMode == 3)
+                return 67;
+            return 100;
+        }
 
         internal static (int Width, int Height) Scaled4KRenderSize(int percent, int aspectRatio = 16)
         {
@@ -64,22 +81,37 @@ namespace AstroHybrid.App.Services
             return NativeUltrawidePatcher.ScaledRenderSize(aspectRatio, percent);
         }
 
-        internal static string CreateScaled4KVariant(string sourcePath, int percent, int aspectRatio = 16)
+        internal static string CreateScaled4KVariant(string sourcePath, int percent, int aspectRatio = 16, string suffix = "Fixed4K")
         {
             if (percent == 100)
-                return CreateFixed4KVariant(sourcePath);
+                return CreateFixed4KVariant(sourcePath, suffix);
             var size = Scaled4KRenderSize(percent, aspectRatio);
             if (aspectRatio == 16)
             {
                 var sites = Fixed4KSites.Concat(InternalSizeSites(size.Width, size.Height)).ToArray();
-                return CreateVariant(sourcePath, "Fixed4K", "Fixed 4K output", sites);
+                return CreateVariant(sourcePath, suffix, "Fixed 4K output", sites);
             }
 
             var profile = NativeUltrawidePatcher.GetProfileForAspect(aspectRatio)
                 ?? throw new InvalidDataException($"Unsupported ultrawide aspect ratio: {aspectRatio}.");
             var targetTiers = new[] { size, size, size, size, size };
-            return CreateVariantWithFallbackTiers(sourcePath, "Fixed4K", $"Fixed {aspectRatio}:9 output",
+            return CreateVariantWithFallbackTiers(sourcePath, suffix, $"Fixed {aspectRatio}:9 output",
                 profile.Tiers, targetTiers, Fixed4KSites);
+        }
+
+        internal static string? TryCreateUltrawideNativeVariant(string sourcePath, int percent, int aspectRatio)
+        {
+            if (aspectRatio != 21 && aspectRatio != 32)
+                return null;
+            try
+            {
+                string suffix = "Native" + percent.ToString(CultureInfo.InvariantCulture);
+                return CreateScaled4KVariant(sourcePath, percent, aspectRatio, suffix);
+            }
+            catch (InvalidDataException)
+            {
+                return null;
+            }
         }
 
         private static string CreateVariantWithFallbackTiers(string sourcePath, string suffix, string mode,

@@ -527,14 +527,25 @@ namespace AstroHybrid.App.Services
                 AppendDebugLog($"command buffer upgrade skipped: {ex.Message}");
             }
 
+            int effectiveAspectRatio = useSuperUltrawide ? 32 : useUltrawide ? 21 : 16;
             if (settings.Fixed4K || settings.Fixed1080p)
             {
                 var source = env.TryGetValue("ASTROHYBRID_EXE", out string chosen) ? chosen : "AstroBot.exe";
                 string path = Path.Combine(runHybrid, source);
-                int aspectRatio = useSuperUltrawide ? 32 : useUltrawide ? 21 : 16;
                 env["ASTROHYBRID_EXE"] = settings.Fixed4K
-                    ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent, aspectRatio)
-                    : RenderResolutionPatcher.CreateFixed1080pVariant(path, aspectRatio);
+                    ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent, effectiveAspectRatio)
+                    : RenderResolutionPatcher.CreateFixed1080pVariant(path, effectiveAspectRatio);
+            }
+            else if (useUltrawide)
+            {
+                var source = env.TryGetValue("ASTROHYBRID_EXE", out string chosen) ? chosen : "AstroBot.exe";
+                string path = Path.Combine(runHybrid, source);
+                int defaultScale = RenderResolutionPatcher.DefaultUltrawideRenderScalePercent(settings.Upscale, settings.DlssQuality);
+                var nativeVariant = RenderResolutionPatcher.TryCreateUltrawideNativeVariant(path, defaultScale, effectiveAspectRatio);
+                if (nativeVariant != null)
+                {
+                    env["ASTROHYBRID_EXE"] = nativeVariant;
+                }
             }
             // FPS limit
             var fpsValues = new[] { "30", "35", "45", "50", "55", "60", "unlimited" };
@@ -616,6 +627,12 @@ namespace AstroHybrid.App.Services
                 var dlssQuality = new[] { "quality", "balanced", "performance", "dlaa" };
                 if (settings.DlssQuality > 0 && settings.DlssQuality < dlssQuality.Length)
                     env["ASTROHYBRID_DLSS_QUALITY"] = dlssQuality[settings.DlssQuality];
+            }
+            if ((settings.Upscale == 1 || settings.Upscale == 2 || settings.Upscale == 3) && settings.Fixed4K)
+            {
+                double ratio = Math.Min(100, Math.Max(50, settings.RenderScalePercent)) / 100.0;
+                double lodBias = ratio >= 0.999 ? 0.0 : Math.Log(ratio, 2.0);
+                env["ASTROHYBRID_UPSCALER_LOD_BIAS"] = lodBias.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
             }
 
             // AMD FSR frame generation (2x, any graphics card; the same AMD FSR SDK 2.4 loader plus
