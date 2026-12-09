@@ -639,6 +639,10 @@ namespace AstroHybrid.App.Services
             {
                 var relative = file.Substring(root.Length);
                 int separator = relative.IndexOf(Path.DirectorySeparatorChar);
+                // BuildApp0 deliberately excludes guest libraries; the host supplies them instead.
+                // A path that is never opened through app0 must not reject a valid installation.
+                if (separator > 0 && relative.Substring(0, separator).Equals("sce_module", StringComparison.OrdinalIgnoreCase))
+                    continue;
                 if (separator > 0 && aliases.TryGetValue(relative.Substring(0, separator), out var folder))
                 {
                     var path = Path.Combine(folder, relative.Substring(separator + 1));

@@ -92,6 +92,17 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void GuestLibrariesExcludedFromApp0DoNotConstrainTheInstallPath()
+        {
+            var dump = CreateDump(Path.Combine(_root, "dump"), @"data\levels\level.bin");
+            File.WriteAllBytes(Path.Combine(dump, "sce_module", new string('m', 110) + ".prx"), new byte[] { 1 });
+
+            var longest = GameSetup.LongestGameFiles(dump, new Dictionary<string, string>());
+
+            Assert.Equal(@"data\levels\level.bin", longest.InApp0);
+        }
+
+        [Fact]
         public void SetupFailsForATooDeepFolderAndTakesItsLinksOutOfApp0()
         {
             var appRoot = Path.Combine(_root, "app");

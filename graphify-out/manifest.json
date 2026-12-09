@@ -1,8 +1,8 @@
 {
   ".github/workflows/build-linux.yml": {
-    "mtime": 1796798422.1287737,
-    "seen": 1796799021.7817252,
-    "ast_hash": "55e6bd796a95818b19e0442fff73eb28",
+    "mtime": 1796858531.8890748,
+    "seen": 1796858598.8204648,
+    "ast_hash": "6e2baed4b5d80c09736f82212ace28d7",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/App.axaml.cs": {
@@ -12,9 +12,9 @@
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/AstroHybrid.App.Avalonia.csproj": {
-    "mtime": 1796798991.855124,
-    "seen": 1796799021.7817419,
-    "ast_hash": "a2be1bc1f2480e5d2021fe8a0521cbf5",
+    "mtime": 1796858531.8890748,
+    "seen": 1796858598.8204749,
+    "ast_hash": "bfb929c42798836b1041b9e2fc100ea9",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/MainWindow.axaml.cs": {
@@ -186,9 +186,9 @@
     "semantic_hash": ""
   },
   "AstroHybrid.App/Properties/AssemblyInfo.cs": {
-    "mtime": 1796798422.1265666,
-    "seen": 1796799021.7818234,
-    "ast_hash": "d6b00b201b34d7bdba0e64d4304f8aff",
+    "mtime": 1796858531.884617,
+    "seen": 1796858598.8205173,
+    "ast_hash": "4bd9aa2b7c84b77d595294f09668e2ee",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Properties/Resources.Designer.cs": {
@@ -234,9 +234,9 @@
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/GameSetup.cs": {
-    "mtime": 1796673294.5521746,
-    "seen": 1796673329.057577,
-    "ast_hash": "cde58330f4e7aa5cfc8c718bcc5bb54d",
+    "mtime": 1796858530.9756167,
+    "seen": 1796858598.8205283,
+    "ast_hash": "ef12cbc1c53a1c9223825f7d30d5d638",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/GameSource.cs": {
@@ -288,9 +288,9 @@
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/LauncherService.cs": {
-    "mtime": 1796799052.4120986,
-    "seen": 1796799219.571588,
-    "ast_hash": "6e8b292e15228347b254a423b323c784",
+    "mtime": 1796858478.2978554,
+    "seen": 1796858598.8205414,
+    "ast_hash": "ea1c8038e9f7251389c1da5c90a80fdf",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/PackageReader.cs": {
@@ -654,9 +654,9 @@
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/AstroHybrid.App.Tests.csproj": {
-    "mtime": 1796799052.422525,
-    "seen": 1796799219.5716786,
-    "ast_hash": "b789c9e348de7cc529461815b25a1fce",
+    "mtime": 1796858478.2978554,
+    "seen": 1796858598.820627,
+    "ast_hash": "3404b0649d9908bd5a731b2f15995b02",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/AsyncStagingTests.cs": {
@@ -852,9 +852,9 @@
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxWatchdog.Tests/AstroHybrid.LinuxWatchdog.Tests.csproj": {
-    "mtime": 1796673295.032053,
-    "seen": 1796673329.057712,
-    "ast_hash": "d0f718274af22e9c64d26e41336ff177",
+    "mtime": 1796799537.2288938,
+    "seen": 1796858598.8206785,
+    "ast_hash": "6ea3756b19ee2356b017d299c94e15b5",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxWatchdog.Tests/Program.cs": {
@@ -1800,9 +1800,9 @@
     "semantic_hash": ""
   },
   "verification/control-centre/PR_INTEGRATION_DEC8.md": {
-    "mtime": 1796768112.880219,
-    "seen": 1796799021.782545,
-    "ast_hash": "f71dd153de07968055c30eb754a7b71b",
+    "mtime": 1796799376.0740087,
+    "seen": 1796858598.8208852,
+    "ast_hash": "c0366bad5c2f557cea1725022e683975",
     "semantic_hash": ""
   },
   "Docs/LOCAL_BUILD_CACHE.md": {
@@ -1845,6 +1845,48 @@
     "mtime": 1796799173.2222102,
     "seen": 1796799219.5720356,
     "ast_hash": "4fad168e1feb47d3b4c391096cf1670c",
+    "semantic_hash": ""
+  },
+  "Tests/AstroHybrid.App.Tests/GameFilePathLengthTests.cs": {
+    "mtime": 1796858530.9756167,
+    "seen": 1796858598.8206391,
+    "ast_hash": "95b86e93a7c0c0a1e34cb18d3e12b616",
+    "semantic_hash": ""
+  },
+  "verification/control-centre/OVERLAY_UPSCALER_SMOKE_DEC9.json": {
+    "mtime": 1796856918.3372304,
+    "seen": 1796858598.8208187,
+    "ast_hash": "eb42d17d8f3e351f56389e8cd1ea263d",
+    "semantic_hash": ""
+  },
+  "verification/control-centre/QUIET_NATIVE_AB_DEC9.json": {
+    "mtime": 1796856517.7292845,
+    "seen": 1796858598.8208203,
+    "ast_hash": "5b16237ee5556b7d44c30d71d5b8c875",
+    "semantic_hash": ""
+  },
+  "verification/control-centre/RELEASE_1.2.40_ASSETS.json": {
+    "mtime": 1796858039.8748293,
+    "seen": 1796858598.8208213,
+    "ast_hash": "c19058d177d0d574bb67524c7c742e2a",
+    "semantic_hash": ""
+  },
+  "verification/control-centre/SOAK_NATIVE_DEC9.json": {
+    "mtime": 1796858039.8748293,
+    "seen": 1796858598.8208227,
+    "ast_hash": "c92a6aa15b14f766d8531125457adb5e",
+    "semantic_hash": ""
+  },
+  "verification/control-centre/HOST_PERFORMANCE_GATE_DEC9.md": {
+    "mtime": 1796858068.9794185,
+    "seen": 1796858598.820878,
+    "ast_hash": "968589311aa3d962689c202dfe0423a1",
+    "semantic_hash": ""
+  },
+  "verification/control-centre/RELEASE_1.2.40.md": {
+    "mtime": 1796858039.890898,
+    "seen": 1796858598.8208892,
+    "ast_hash": "5e56fa324efc80d8fdb87e8c4afaae6e",
     "semantic_hash": ""
   }
 }
