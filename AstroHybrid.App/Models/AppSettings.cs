@@ -207,6 +207,25 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("strictVsync")]
         public bool StrictVSync { get; set; } = false;
 
+        // Native HDR (Services/HdrOptions.cs): 0 automatic (when Windows HDR is on for the game's display), 1 on, 2 off.
+        [JsonPropertyName("hdr")]
+        public int HdrMode { get; set; } = 0;
+
+        // Peak and full-screen brightness in nits from the HDR calibration; 0 = what Windows reports for the display.
+        [JsonPropertyName("hdrPeak")]
+        public int HdrPeak { get; set; } = 0;
+
+        [JsonPropertyName("hdrFullFrame")]
+        public int HdrFullFrame { get; set; } = 0;
+
+        // Brightness of menus, HUD and the launcher's overlays in nits.
+        [JsonPropertyName("hdrPaperWhite")]
+        public int HdrPaperWhite { get; set; } = 200;
+
+        // Black level in nits; negative = the display's (0 on OLED).
+        [JsonPropertyName("hdrBlack")]
+        public double HdrBlack { get; set; } = -1;
+
         [JsonPropertyName("controlCentreKey")]
         public string ControlCentreKey { get; set; } = "F9";
 

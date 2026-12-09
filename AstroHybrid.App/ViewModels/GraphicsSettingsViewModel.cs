@@ -7,7 +7,7 @@ using AstroHybrid.App.Services;
 
 namespace AstroHybrid.App.ViewModels
 {
-    public class GraphicsSettingsViewModel : ViewModelBase
+    public partial class GraphicsSettingsViewModel : ViewModelBase
     {
         private readonly MainWindowViewModel _mainViewModel;
 
