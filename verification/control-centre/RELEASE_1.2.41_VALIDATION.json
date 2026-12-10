@@ -1,28 +1,36 @@
 {
   "windows_managed_tests": 250,
-  "linux_gui_regression_run": 48430185051,
-  "linux_native_donor_run": 48248160200,
-  "linux_native_unchanged_files": 373,
-  "native_code_changed_since_140": false,
-  "native_full_host_soak_seconds": 616.62,
-  "native_soak_fps": 30.705974656351163,
-  "code_321_confirmed_fixed": false,
+  "native_regression_tests": 19,
+  "linux_full_build_run": 48432499803,
+  "linux_source_commit": "4aa878079d88f64c1174271e2888648c2da0f997",
+  "native_patch_count": 139,
+  "native_source_tree": "c01b6d5571bc639b1772804118d32b73c30615fc",
+  "windows_gpu_sha256": "80ce6a13341413dbf1609a7fd7217ece4df83a33be86368703f14a6aa8b79f3b",
+  "fsr_failure_resource_retention_fixed": true,
+  "all_code321_causes_confirmed_fixed": false,
+  "original_affected_hardware_crash_verified_fixed": false,
+  "failure_recovery_observed_level_seconds": 568.48,
+  "extended_protocol_completed": false,
+  "manual_close_confirmed_by_user": true,
+  "retired_cached_contexts": 1,
+  "retirement_callbacks_after_gpu_completion": 1,
   "assets": [
     {
       "name": "AstroBotPC-AstroHybrid-1.2.41-Windows-x64.zip",
-      "bytes": 313577755,
-      "sha256": "e399cd1ea0ac90d558f68d857d03e6fff16eb9c2adbb992c41c094b0574b7348"
+      "bytes": 313578286,
+      "sha256": "7436ab255fae53d564ec3be2eaf9796e40fbf4c50e7a9c5912464326f40ec914"
     },
     {
       "name": "AstroBotPC-AstroHybrid-1.2.41-Linux-x64.tar.gz",
-      "bytes": 147885443,
-      "sha256": "557b793adec52f551080f2a656b161d542743ffbd74d5c483e27ac1af9efb727"
+      "bytes": 148046896,
+      "sha256": "dbd3243ef4f0110e690d057b7329c1ba55c92251dffdff58cc6f275d5224623f"
     }
   ],
-  "linux_native_hashes": {
+  "linux_core_sha256": {
     "Build/anyps5-hybrid/core/libs/libs/libc.prx": "ccc65e2965ebda0ab680ea646f3b74aa2671cc445461f7ef5c0c0c461761d8da",
     "Build/anyps5-hybrid/core/libs/libs/libkernel.prx": "1e91b73ec2cd441552db926203d7cf700205f78087cfed54ad256dd392d14a05",
-    "Build/anyps5-hybrid/core/libs/libs/libScePad.prx": "47a76a117ac0ca3d6cc2b8e00e70dcde46f03155aa2bd03f982e7484be325661",
-    "Build/kyty-gpu/kyty_gpu.so": "3b38945047befea48a902fd4f970626fbc9f1e04f9ce2953b25ce98cf108fb46"
+    "Build/anyps5-hybrid/core/libs/libs/libAstroHybridHost.prx": "b77140f89dac1106cbe33249712dd9fdbe1e3cb058d51d6d0a6aa368075b9b0f",
+    "Build/kyty-gpu/kyty_gpu.so": "4380b979b5226731c05f295845a88f220d59e09e84673a0fca7738ae793149bc",
+    "AstroHybrid": "84c02fad7c912dea99d6e71d42e69605152006f422b5b4a67b90f226644fb490"
   }
 }

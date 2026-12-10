@@ -1888,5 +1888,17 @@
     "seen": 1796858598.8208892,
     "ast_hash": "5e56fa324efc80d8fdb87e8c4afaae6e",
     "semantic_hash": ""
+  },
+  "verification/control-centre/RELEASE_1.2.41_VALIDATION.json": {
+    "mtime": 1796858986.3548405,
+    "seen": 1796860126.7144654,
+    "ast_hash": "fa7d1a7bf594cd3313bd06ddc48bbcae",
+    "semantic_hash": ""
+  },
+  "verification/control-centre/RELEASE_1.2.41.md": {
+    "mtime": 1796858985.0800881,
+    "seen": 1796860126.7145355,
+    "ast_hash": "be0c8b7c7cfe7d520f8f51f82f6204f7",
+    "semantic_hash": ""
   }
 }

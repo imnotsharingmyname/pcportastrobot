@@ -2,6 +2,12 @@
 
 Exit code 321 is not a root cause. No issue was closed by this audit.
 
+## Verified FSR failure-path fix for 1.2.41
+
+Further review of #544 found abandoned cached FSR contexts retained after a new context could not be created and the upscaler disabled itself. Canonical patch 0140 retires those unused resources through the existing GPU-completion callback, preserving in-flight work and the game's fallback pass. Real SDK/Vulkan tests covered failure after one successful context, first-creation failure and normal FSR operation. The longer recovery run continued through level changes until the user manually closed the window normally (exit 0, approximately 568 seconds); the intended 615-second protocol was not completed. See FSR_FAILURE_RECOVERY_DEC9.md for the source/binary hashes, test procedure and limits.
+
+This verifies the specific retention defect and recovery mechanism. It does not prove that every original allocation failure or other code-321 report is fixed. #544 and the other affected-hardware crash reports remain open pending their own reproduction or reporter confirmation.
+
 | Issue | Evidence category |
 |---|---|
 | [#544](https://github.com/imnotsharingmyname/pcportastrobot/issues/544) | Resource allocation |
