@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GrimacingSoftly <364166057+GrimacingSoftly@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:17:36 +0000
+Subject: [PATCH] Share in-flight graphics pipelines between speculative and
+ ordered lookups
+
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 9f5200beac20f6376a626eaaea4c86429322f97d..438bc240e4909d73d0fe6b52479643f81d0e554d 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -4480,7 +4480,7 @@ struct PipelineCache::PrefetchState {
+ 	struct Result {
+ 		std::unique_ptr<Pipeline> pipeline;
+ 		uint64_t compile_ns = 0;
+-		// Keyed builds (the skip builder): the content identity, journaled when it is published.
++		// Content identity for journal publication by the ordered draw.
+ 		GraphicsContent content;
+ 	};
+ 	struct Pending {
+@@ -4489,12 +4489,11 @@ struct PipelineCache::PrefetchState {
+ 		// Set by the worker before it runs the build: a build DropPending removed never started,
+ 		// and its future only holds a broken promise (no exceptions on Linux, so check first).
+ 		std::shared_ptr<std::atomic<bool>> started;
++		bool speculative_only;
++		bool optional_draw_seen = false;
+ 	};
+-	// keyed: builds describe their content and note it in the known-pipeline list (the skip
+-	// builder, KYTY_PIPELINE_SKIP: its pipelines are published like the CP's own builds).
+-	explicit PrefetchState(PipelineCache& owner, size_t threads, size_t limit = 128, bool keyed_builds = false,
+-	                       const char* name = "Pipeline prefetch")
+-	    : cache(owner), max_pending(limit), keyed(keyed_builds), log_name(name),
++	explicit PrefetchState(PipelineCache& owner, size_t threads, size_t limit, bool discard_on_stop)
++	    : cache(owner), max_pending(limit), drop_unused(discard_on_stop),
+ 	      queue(threads, limit, Common::PlaceCurrentThreadCold) {}
+ 	~PrefetchState() {
+ 		Stop();
+@@ -4508,9 +4507,10 @@ struct PipelineCache::PrefetchState {
+ 			ReleasePipelineLayout(cache.m_graphics, result.pipeline->pipeline_layout,
+ 			                      result.pipeline->descriptor_set_layout);
+ 		}
+-		PipelineCacheLog("{}: submitted {}, used {}, unused {}; worker compile {} ms, "
+-		                 "CP wait {} ms (worst {} ms)", log_name, submitted.load(), used.load(), pending.size(),
+-		                 compile_ns.load() / 1000000, wait_ns.load() / 1000000, max_wait_ns.load() / 1000000);
++		PipelineCacheLog("Graphics pipeline builds: submitted {}, used {}, unused {}; worker compile {} ms, "
++		                 "CP wait {} ms (worst {} ms), {} speculative builds claimed by draws", submitted.load(), used.load(), pending.size(),
++		                 compile_ns.load() / 1000000, wait_ns.load() / 1000000, max_wait_ns.load() / 1000000,
++		                 adopted.load());
+ 	}
+ 	void Stop() {
+ 		{
+@@ -4518,14 +4518,23 @@ struct PipelineCache::PrefetchState {
+ 			stopped = true;
+ 		}
+ 		// The skip builder's queue can hold hundreds of builds no draw waits for: drop them.
+-		if (keyed) (void)queue.DropPending();
++		if (drop_unused) (void)queue.DropPending();
+ 		queue.Stop();
+ 	}
+-	// True when this call queued the build.
+-	bool Request(const GraphicsPipelineKey& key, const ShaderVertexInputInfo& vertex,
+-	             const ShaderPixelInputInfo* pixel, const GraphicsPrograms& programs) {
++	// Leave capacity for demand builds when speculative work runs ahead.
++	void Request(const GraphicsPipelineKey& key, const ShaderVertexInputInfo& vertex,
++	             const ShaderPixelInputInfo* pixel, const GraphicsPrograms& programs, bool speculative = false) {
+ 		std::lock_guard lock(mutex);
+-		if (stopped || pending.size() >= max_pending || pending.contains(key)) return false;
++		const auto limit = speculative ? std::min<size_t>(128, max_pending) : max_pending;
++		if (stopped) return;
++		if (auto job = pending.find(key); job != pending.end()) {
++			if (!speculative && job->second.speculative_only) {
++				job->second.speculative_only = false;
++				adopted.fetch_add(1, std::memory_order_relaxed);
++			}
++			return;
++		}
++		if (pending.size() >= limit) return;
+ 		// Interface/resource arrays are copied. Compiled program metadata and shader modules
+ 		// are immutable and owned by ProgramCache until after Stop has joined every task.
+ 		auto task = std::make_shared<std::packaged_task<Result()>>(
+@@ -4535,7 +4544,7 @@ struct PipelineCache::PrefetchState {
+ 			    Result result {std::make_unique<Pipeline>()};
+ 			    const auto begin = CompileClockNs();
+ 			    GraphicsPipelineCreateHook keyed_hook;
+-			    if (keyed && (cache.m_known != nullptr || cache.m_journal != nullptr)) {
++			    if (cache.m_known != nullptr || cache.m_journal != nullptr) {
+ 				    keyed_hook = [&](const vk::GraphicsPipelineCreateInfo& info,
+ 				                     std::span<const uint32_t> layout_signature, vk::Pipeline* pipeline) {
+ 					    result.content    = DescribeGraphicsPipeline(info, layout_signature);
+@@ -4569,12 +4578,10 @@ struct PipelineCache::PrefetchState {
+ 			    started->store(true, std::memory_order_release);
+ 			    (*task)();
+ 		    }, ticket)) {
+-			pending.emplace(key, Pending {std::move(future), ticket, std::move(started)});
++			pending.emplace(key, Pending {std::move(future), ticket, std::move(started), speculative});
+ 			pending_count.fetch_add(1, std::memory_order_relaxed);
+ 			submitted.fetch_add(1, std::memory_order_relaxed);
+-			return true;
+ 		}
+-		return false;
+ 	}
+ 	Result Take(const GraphicsPipelineKey& key) {
+ 		std::future<Result> future;
+@@ -4608,14 +4615,15 @@ struct PipelineCache::PrefetchState {
+ 	// building after waiting up to wait_ns), or Ready (out holds the pipeline; the key stays
+ 	// reserved until Complete).
+ 	enum class Poll : uint8_t { Absent, Pending, Ready };
+-	Poll TryTake(const GraphicsPipelineKey& key, uint64_t wait_ns, Result& out) {
++	Poll TryTake(const GraphicsPipelineKey& key, uint64_t first_wait_ns, Result& out, bool& first_draw) {
+ 		std::future<Result> future;
+ 		{
+ 			std::lock_guard lock(mutex);
+ 			auto it = pending.find(key);
+ 			if (it == pending.end()) return Poll::Absent;
+ 			if (!it->second.future.valid()) return Poll::Pending;
+-			if (it->second.future.wait_for(std::chrono::nanoseconds(wait_ns)) != std::future_status::ready) {
++			first_draw = !std::exchange(it->second.optional_draw_seen, true);
++			if (it->second.future.wait_for(std::chrono::nanoseconds(first_draw ? first_wait_ns : 0)) != std::future_status::ready) {
+ 				return Poll::Pending;
+ 			}
+ 			future = std::move(it->second.future);
+@@ -4627,8 +4635,8 @@ struct PipelineCache::PrefetchState {
+ 
+ 	PipelineCache& cache;
+ 	const size_t max_pending;
+-	const bool keyed;
+-	const char* const log_name;
++	const bool drop_unused;
++	std::atomic<uint64_t> adopted {0};
+ 	std::mutex mutex;
+ 	bool stopped = false;
+ 	uint64_t next_ticket = 0;
+@@ -5875,20 +5883,20 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 			                                                : "off");
+ 		}
+ 	}
+-	if ((g_pipeline_prefetch.On() || EnvU64("KYTY_PIPELINE_PREFETCH_POOL", 0) != 0) && m_library == nullptr &&
+-	    m_fast_first == nullptr) {
+-		const auto threads = std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREFETCH_THREADS", 2), 1, 4);
+-		m_prefetch = std::make_unique<PrefetchState>(*this, threads);
+-		PipelineCacheLog("Pipeline prefetch: {} compile workers; draws always wait for their exact pipeline", threads);
+-	}
+-	if (EnvU64("KYTY_PIPELINE_SKIP", 0) != 0 && m_library == nullptr) {
+-		const auto threads = std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_THREADS", 3), 1, 8);
+-		m_skip_wait_ns     = std::min<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_WAIT_US", 2000), 1000000) * 1000ull;
+-		m_skip = std::make_unique<PrefetchState>(*this, threads, 1024, true, "Pipeline skip");
+-		PipelineCacheLog("Pipeline skip: {} background builders; draws that only change the picture wait "
+-		                 "{} us for a new pipeline, then are skipped until it is built "
+-		                 "(KYTY_PIPELINE_SKIP_THREADS, KYTY_PIPELINE_SKIP_WAIT_US)",
+-		                 threads, m_skip_wait_ns / 1000);
++	const bool prefetch = (g_pipeline_prefetch.On() || EnvU64("KYTY_PIPELINE_PREFETCH_POOL", 0) != 0) &&
++	                      m_library == nullptr && m_fast_first == nullptr;
++	const bool skip = EnvU64("KYTY_PIPELINE_SKIP", 0) != 0 && m_library == nullptr;
++	if (prefetch || skip) {
++		const auto threads = skip ? std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_THREADS", 3), 1, 8)
++		                          : std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREFETCH_THREADS", 2), 1, 4);
++		m_graphics_builds = std::make_unique<PrefetchState>(*this, threads, skip ? 1024 : 128, skip);
++		if (prefetch) m_prefetch = m_graphics_builds.get();
++		if (skip) {
++			m_skip = m_graphics_builds.get();
++			m_skip_wait_ns = std::min<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_WAIT_US", 2000), 1000000) * 1000ull;
++		}
++		PipelineCacheLog("Graphics pipeline builds: {} workers, prefetch {}, optional draw skip {}, wait {} us",
++		                 threads, prefetch, skip, m_skip_wait_ns / 1000);
+ 	}
+ 	if (EnvU64("KYTY_PIPELINE_STATS", 0) != 0) m_stats_reporter = std::make_unique<StatsReporter>(*this);
+ 	if (EnvU64("KYTY_PIPELINE_LIST_PREPARE", 0) != 0 && !PipelineCacheFileTitleId().empty()) RunListPrepare();
+@@ -5900,9 +5908,8 @@ PipelineCache::~PipelineCache() {
+ 	StopShaderPrecompile();
+ 	if (m_rt != nullptr) m_rt->Shutdown();
+ 	m_program_cache->StopBackgroundChecks();
+-	if (m_prefetch != nullptr) m_prefetch->Stop();
++	if (m_graphics_builds != nullptr) m_graphics_builds->Stop();
+ 	if (m_skip != nullptr) {
+-		m_skip->Stop();
+ 		const auto skip = GetSkipTotals();
+ 		PipelineCacheLog("Pipeline skip: {} draws skipped; {} pipelines built in the background ({} ms), {} "
+ 		                 "published, {} of them within the wait; {} lookups found the queue full",
+@@ -5920,8 +5927,9 @@ PipelineCache::~PipelineCache() {
+ 		                 stats.invalidated);
+ 	}
+ 	Save();
+-	m_prefetch.reset(); // Unused speculative pipelines before layouts and program modules.
+-	m_skip.reset();
++	m_prefetch = nullptr;
++	m_skip = nullptr;
++	m_graphics_builds.reset(); // Unused pipelines before layouts and program modules.
+ 	auto destroy = [this](const auto& pipelines) {
+ 		for (const auto& [key, pipeline]: pipelines) {
+ 			(void)key;
+@@ -6159,7 +6167,7 @@ struct PipelineCache::DriverCacheSaver {
+ 	uint64_t retry_after_ns = 0;
+ 	bool     oversized      = false;
+ 	// While a save runs vkGetPipelineCacheData; pipelines created meanwhile are counted as overlaps.
+-	std::atomic<bool> serializing {false};
++	std::atomic<uint64_t> snapshot_epoch {0}; // odd while serialization is active
+ 	std::jthread      thread; // Last: stopped before the members it uses are destroyed.
+ };
+ 
+@@ -6168,7 +6176,7 @@ void PipelineCache::NotePipelineCreated(uint64_t create_ns) {
+ 		return;
+ 	}
+ 	m_saver->NoteCreated();
+-	if (m_saver->serializing.load(std::memory_order_relaxed)) {
++	if ((m_saver->snapshot_epoch.load(std::memory_order_relaxed) & 1u) != 0) {
+ 		HangTrace::RecordPipelineCacheSaveOverlap(create_ns);
+ 	}
+ }
+@@ -6199,7 +6207,7 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 	std::vector<uint8_t> payload;
+ 	size_t               size   = 0;
+ 	vk::Result           result = vk::Result::eIncomplete;
+-	if (m_saver != nullptr) m_saver->serializing.store(true, std::memory_order_relaxed);
++	if (m_saver != nullptr) m_saver->snapshot_epoch.fetch_add(1, std::memory_order_relaxed);
+ 	// The known-pipeline list written after this save names only pipelines created before it.
+ 	if (m_known != nullptr) m_known->Seal();
+ 	for (uint32_t attempt = 0; attempt < 3 && result == vk::Result::eIncomplete; attempt++) {
+@@ -6215,7 +6223,7 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 		size   = payload.size();
+ 		result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, payload.data());
+ 	}
+-	if (m_saver != nullptr) m_saver->serializing.store(false, std::memory_order_relaxed);
++	if (m_saver != nullptr) m_saver->snapshot_epoch.fetch_add(1, std::memory_order_relaxed);
+ 	const auto serialized = CompileClockNs();
+ 	const char* kind      = periodic ? "periodic" : "exit";
+ 	if (result != vk::Result::eSuccess || size == 0 ||
+@@ -6280,8 +6288,7 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ void PipelineCache::Save() {
+ 	StopBackgroundPipelines();
+ 	StopShaderPrecompile();
+-	if (m_prefetch != nullptr) m_prefetch->Stop();
+-	if (m_skip != nullptr) m_skip->Stop();
++	if (m_graphics_builds != nullptr) m_graphics_builds->Stop();
+ 	if (m_program_disk != nullptr) {
+ 		// Pending background checks are dropped; a check never outlives the disk cache.
+ 		m_program_cache->StopBackgroundChecks();
+@@ -7406,7 +7413,7 @@ void PipelineCache::PrefetchGraphicsPipeline(const PipelineTargets& targets, con
+ 	if (!BuildGraphicsPipelineKey(targets, ctx, user_config, vertex_info, pixel_info, topology,
+ 	    primitive_restart_enable, programs, false, key) || !m_mutex.TryLock()) return;
+ 	// Recheck under the map lock: CP creation cannot race a speculative request into a second job.
+-	if (!m_graphics_pipelines.contains(key)) m_prefetch->Request(key, vertex_info, pixel_info, programs);
++	if (!m_graphics_pipelines.contains(key)) m_prefetch->Request(key, vertex_info, pixel_info, programs, true);
+ 	m_mutex.Unlock();
+ }
+ 
+@@ -7545,6 +7552,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 		return &pipeline;
+ 	};
+ 
++	const auto snapshot_epoch = m_stats_reporter && m_saver ? m_saver->snapshot_epoch.load(std::memory_order_relaxed) : 0;
+ 	PrefetchState::Result ready;
+ 	PrefetchState*        ready_from = nullptr;
+ 	uint64_t wait_begin = 0;
+@@ -7554,15 +7562,15 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	// (a driver-cache hit is usually done by then). A full queue falls back to building it here.
+ 	if (skippable && vertex_info.size() == 1 && topology != vk::PrimitiveTopology::ePatchList &&
+ 	    !graphics_debug_dump_enabled()) {
+-		bool queued = false;
++		bool first_draw = false;
+ 		{
+ 			Common::LockGuard lock(m_mutex);
+ 			if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
+ 				return remember(*iter->second);
+ 			}
+-			queued = m_skip->Request(key, vs_input_info, ps_input_info, programs);
++			m_skip->Request(key, vs_input_info, ps_input_info, programs);
+ 		}
+-		const auto poll = m_skip->TryTake(key, queued ? m_skip_wait_ns : 0, ready);
++		const auto poll = m_skip->TryTake(key, m_skip_wait_ns, ready, first_draw);
+ 		// Totals at most every 2 s while skips or skip builds happen (the exit report may not run).
+ 		const auto report = [this] {
+ 			static uint64_t last_ns = 0;
+@@ -7571,9 +7579,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 			last_ns         = now;
+ 			const auto skip = GetSkipTotals();
+ 			PipelineCacheLog("Pipeline skip: {} draws skipped so far; {} pipelines queued ({} ms building), {} "
+-			                 "published ({} within the wait); {} lookups found the queue full",
++			                 "published ({} within the wait); {} lookups found the queue full; {} speculative builds claimed",
+ 			                 skip.skipped_draws, skip.requested, skip.compile_ns / 1000000, skip.published,
+-			                 skip.ready_in_wait, skip.not_queued);
++			                 skip.ready_in_wait, skip.not_queued, m_skip->adopted.load(std::memory_order_relaxed));
+ 		};
+ 		if (poll == PrefetchState::Poll::Pending) {
+ 			if (m_skip_draws.fetch_add(1, std::memory_order_relaxed) == 0) {
+@@ -7586,9 +7594,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 			return nullptr;
+ 		}
+ 		if (poll == PrefetchState::Poll::Ready) {
+-			ready_from = m_skip.get();
++			ready_from = m_skip;
+ 			wait_begin = CompileClockNs();
+-			if (queued) m_skip_ready_in_wait.fetch_add(1, std::memory_order_relaxed);
++			if (first_draw) m_skip_ready_in_wait.fetch_add(1, std::memory_order_relaxed);
+ 			report();
+ 		} else {
+ 			m_skip_not_queued.fetch_add(1, std::memory_order_relaxed);
+@@ -7596,7 +7604,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	}
+ 	// A draw that cannot be skipped waits for a build the skip builder already has for its key
+ 	// (moved to the front of its queue) instead of building the pipeline a second time.
+-	if (!skippable && ready_from == nullptr && m_skip != nullptr &&
++	if (!skippable && ready_from == nullptr && m_skip != nullptr && m_prefetch == nullptr &&
+ 	    m_skip->pending_count.load(std::memory_order_relaxed) != 0) {
+ 		{
+ 			Common::LockGuard lock(m_mutex);
+@@ -7607,7 +7615,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 		wait_begin = CompileClockNs();
+ 		ready      = m_skip->Take(key);
+ 		if (ready.pipeline != nullptr) {
+-			ready_from = m_skip.get();
++			ready_from = m_skip;
+ 		} else {
+ 			wait_begin = 0;
+ 		}
+@@ -7625,7 +7633,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 		}
+ 		wait_begin = CompileClockNs();
+ 		ready = m_prefetch->Take(key);
+-		if (ready.pipeline != nullptr) ready_from = m_prefetch.get();
++		if (ready.pipeline != nullptr) ready_from = m_prefetch;
+ 	}
+ 	Common::LockGuard lock(m_mutex);
+ 	if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
+@@ -7729,6 +7737,13 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	}
+ 
+ 	const auto create_ns = CompileClockNs() - create_begin;
++	if (m_stats_reporter && create_ns >= 12'000'000) {
++		const bool snapshot = m_saver && ((snapshot_epoch & 1u) != 0 ||
++		    snapshot_epoch != m_saver->snapshot_epoch.load(std::memory_order_relaxed));
++		PipelineCacheLog("Slow graphics pipeline: key={:016x} VS={:016x} PS={:016x} CP={:.2f} ms "
++		                 "worker={:.2f} ms cache snapshot during lookup={}", content.key,
++		                 vs_hash, ps_hash, create_ns / 1e6, ready.compile_ns / 1e6, snapshot);
++	}
+ 	PipelineDiagnostics::Ids guest {};
+ 	for (size_t i = 0; i < vertex_info.size() && i < 3; ++i) {
+ 		guest[i] = vertex_info[i].stage.program->shader_hash;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index c32e7b697364daf8266903c5778bd9a6ffbe1674..76ed8edf02a1dae5ec7402e2356857a799390de0 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -449,9 +449,11 @@ private:
+ 	// (KYTY_PIPELINE_FAST_FIRST, pipelineFastFirst.h); null when off.
+ 	std::unique_ptr<FastFirstState> m_fast_first;
+ 	struct PrefetchState;
+-	std::unique_ptr<PrefetchState> m_prefetch;
+-	// KYTY_PIPELINE_SKIP: the background builder of skipped draws' pipelines (a keyed PrefetchState).
+-	std::unique_ptr<PrefetchState> m_skip;
++	// One pending table per device. A required lookup and a speculative request for the
++	// same key must consume the same native build. The two modes can be enabled separately.
++	std::unique_ptr<PrefetchState> m_graphics_builds;
++	PrefetchState*                 m_prefetch = nullptr;
++	PrefetchState*                 m_skip = nullptr;
+ 	uint64_t                       m_skip_wait_ns = 0;
+ 	std::atomic<uint64_t>          m_skip_draws {0}, m_skip_ready_in_wait {0}, m_skip_not_queued {0};
+ 	Pipeline* GetGraphicsPipelineImpl(std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,

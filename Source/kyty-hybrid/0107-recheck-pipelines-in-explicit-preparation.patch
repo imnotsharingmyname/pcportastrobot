@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GrimacingSoftly <364166057+GrimacingSoftly@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:17:33 +0000
+Subject: [PATCH] Recheck known graphics pipelines during explicit preparation
+
+A persisted key does not guarantee that the driver cache contains compiled state for that pipeline.
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index e9f3892191bcc4af6f773dc4839d39c9a4a548e3..9f5200beac20f6376a626eaaea4c86429322f97d 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -5065,8 +5065,9 @@ struct PipelineCache::JournalReplay {
+ 	void Start(uint32_t thread_count, bool force_known) {
+ 		force    = force_known;
+ 		begin_ns = CompileClockNs();
+-		running  = std::max<uint32_t>(1, thread_count);
+-		for (uint32_t i = 0; i < running; i++) threads.emplace_back([this] { Worker(); });
++		const auto workers = std::max<uint32_t>(1, thread_count);
++		running = workers;
++		for (uint32_t i = 0; i < workers; i++) threads.emplace_back([this] { Worker(); });
+ 	}
+ 
+ 	// The boot level's records first, then the rest by rank (stable: first-needed order within one).
+@@ -5208,7 +5209,7 @@ struct PipelineCache::JournalReplay {
+ 			failed.fetch_add(1, std::memory_order_relaxed);
+ 			return;
+ 		}
+-		if (!force && !item.from_list && cache.IsKnownPipeline(record.key)) {
++		if (!item.from_list && CanSkip(record.key)) {
+ 			skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 			g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 			NoteReplayKey(record.key);
+@@ -5283,7 +5284,7 @@ struct PipelineCache::JournalReplay {
+ 			// The rebuilt create info must describe the journaled pipeline exactly.
+ 			const auto check = DescribeGraphicsPipeline(snapshot->Info(), signature.subspan(0));
+ 			if (check.key != 0) NoteReplayKey(check.key);
+-			if (retargeted && check.key != 0 && !force && cache.IsKnownPipeline(check.key)) {
++			if (retargeted && check.key != 0 && CanSkip(check.key)) {
+ 				skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 				g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 				ok = true;
+@@ -5306,6 +5307,10 @@ struct PipelineCache::JournalReplay {
+ 					built.fetch_add(1, std::memory_order_relaxed);
+ 					if (item.from_list) built_list.fetch_add(1, std::memory_order_relaxed);
+ 					cache.NoteKnownPipeline(check.key);
++					if (preparing) {
++						std::scoped_lock lock(prepared_mutex);
++						prepared_keys.insert(check.key);
++					}
+ 					cache.NotePipelineCreated(ns);
+ 				}
+ 			} else {
+@@ -5318,6 +5323,16 @@ struct PipelineCache::JournalReplay {
+ 		if (!ok) failed.fetch_add(1, std::memory_order_relaxed);
+ 	}
+ 
++	// A persisted key means this driver once built the pipeline. Vulkan can omit compiled
++	// state from the blob it returns. During explicit preparation, exercise each actual
++	// create info against the loaded blob and coalesce local/list duplicates after success.
++	bool CanSkip(uint64_t key) {
++		if (force) return false;
++		if (!preparing) return cache.IsKnownPipeline(key);
++		std::scoped_lock lock(prepared_mutex);
++		return prepared_keys.contains(key);
++	}
++
+ 	struct BuildContext {
+ 		PipelineCache*                        cache    = nullptr;
+ 		const vk::GraphicsPipelineCreateInfo* info     = nullptr;
+@@ -5360,6 +5375,9 @@ struct PipelineCache::JournalReplay {
+ 	const bool                   verify;
+ 	const bool                   strict;
+ 	bool                         force        = false;
++	bool                         preparing    = false;
++	std::mutex                   prepared_mutex;
++	std::unordered_set<uint64_t> prepared_keys;
+ 	bool                         low_priority = true;
+ 	// Coverage bookkeeping (KYTY_PIPELINE_LIST or _VERIFY): every key the replay computed and every key
+ 	// the game created.
+@@ -5526,6 +5544,7 @@ void PipelineCache::InitializePipelineJournal() {
+ 		return;
+ 	}
+ 	replay.low_priority = !prepare;
++	replay.preparing    = prepare;
+ 	replay.report_ns    = prepare ? 5'000'000'000ull : 10'000'000'000ull;
+ 	// With a pipeline list (a first start builds hundreds at once) 8: a cold spring_punch_sky_aztec
+ 	// stalled 5.5 s on 8 threads, 10.3 s on 4 (the level needs ~290 pipelines in its first 20 s).
