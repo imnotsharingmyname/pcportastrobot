@@ -29,6 +29,15 @@ namespace AstroHybrid.App
                 return;
             }
 
+            // AstroHybrid.exe --hdr-calibrate <result file> <peak> <full frame> <paper white>: the HDR calibration
+            // screens on the game's display (Graphics page), in their own process.
+            if (e.Args.Length >= 2 && e.Args[0] == HdrCalibration.Argument)
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                Shutdown(HdrCalibration.Run(e.Args));
+                return;
+            }
+
             // Optional software rendering fallback (#110, #137) for GPUs/overlays that crash WPF D3D9 on cold boot.
             if (Environment.GetEnvironmentVariable("ASTROHYBRID_SOFTWARE_RENDER") == "1" ||
                 e.Args.Any(a => string.Equals(a, "--software-render", StringComparison.OrdinalIgnoreCase)))
