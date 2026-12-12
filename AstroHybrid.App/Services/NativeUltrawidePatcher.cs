@@ -543,14 +543,43 @@ namespace AstroHybrid.App.Services
             return b;
         }
 
+        private static byte[] NativeVideoOutSignature(Profile profile)
+        {
+            var signature = (byte[])VideoOutSig.Clone();
+            WriteInt32(signature, 2, profile.OutputWidth);
+            WriteInt32(signature, 6, profile.OutputHeight);
+            return signature;
+        }
+
+        internal static bool HasNativeVideoOut(string executable, int aspectRatio)
+        {
+            var profile = GetProfileForAspect(aspectRatio);
+            if (profile == null)
+                return false;
+
+            // Legacy variants have the wide camera, but still present an anamorphic 16:9 VideoOut image.
+            byte[] signature = NativeVideoOutSignature(profile);
+            const int blockSize = 64 * 1024;
+            var buffer = new byte[blockSize + signature.Length - 1];
+            using var file = File.OpenRead(executable);
+            int carry = 0;
+            int read;
+            while ((read = file.Read(buffer, carry, blockSize)) > 0)
+            {
+                int length = carry + read;
+                if (new ReadOnlySpan<byte>(buffer, 0, length).IndexOf(signature) >= 0)
+                    return true;
+                carry = Math.Min(length, signature.Length - 1);
+                Buffer.BlockCopy(buffer, length - carry, buffer, 0, carry);
+            }
+            return false;
+        }
+
         private static (string Name, byte[] Signature, byte[] Replacement, int ExpectedCount)[] BuildNativeReplacements(Profile profile)
         {
             var list = new List<(string Name, byte[] Signature, byte[] Replacement, int ExpectedCount)>();
 
-            var vo = (byte[])VideoOutSig.Clone();
-            WriteInt32(vo, 2, profile.OutputWidth);
-            WriteInt32(vo, 6, profile.OutputHeight);
-            list.Add(("videoout display size", VideoOutSig, vo, 1));
+            list.Add(("videoout display size", VideoOutSig, NativeVideoOutSignature(profile), 1));
 
             var canvas = (byte[])CanvasSig.Clone();
             WriteInt32(canvas, 1, profile.OutputWidth);
@@ -632,6 +661,7 @@ namespace AstroHybrid.App.Services
             list.Add(("font surface max height 2160", FontMaxHeightSig, FontMaxHeightRep, 1));
 
             list.AddRange(BuildTierSites(Standard16By9Tiers, profile.Tiers));
+            list.Add(BuildWetnessTierSite(Standard16By9Tiers, profile.Tiers));
             return list.ToArray();
         }
 
@@ -661,7 +691,6 @@ namespace AstroHybrid.App.Services
                 for (int j = 1; j < pattern.Length; j++)
                 {
                     if (data[pos + j] != pattern[j])
-            list.Add(BuildWetnessTierSite(Standard16By9Tiers, profile.Tiers));
                     {
                         match = false;
                         break;

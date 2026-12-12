@@ -290,7 +290,7 @@ public sealed class Backend
         Action<string>? onLine = null, CancellationToken cancellationToken = default) =>
         await RunAsync(arguments, null, onLine, cancellationToken);
 
-    internal static string[] DisplayArguments(AppSettings settings)
+    internal static string[] DisplayArguments(AppSettings settings, bool nativeUltrawide = false)
     {
         string[] display =
         [
@@ -298,7 +298,7 @@ public sealed class Backend
             "--env", "KYTY_GPU_HEIGHT", settings.Height.ToString(CultureInfo.InvariantCulture),
             "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
         ];
-        return settings.Ultrawide
+        return nativeUltrawide
             ? [..display, "--env", "ASTROHYBRID_NATIVE_ULTRAWIDE", "1",
                "--env", PresentationOptions.SideFillVariable, PresentationOptions.SideFill(settings.UltrawideSideFill)]
             : display;
@@ -334,19 +334,22 @@ public sealed class Backend
             GameOutput?.Invoke($"Controller prompts skipped: {exception.Message}");
         }
 
+        int aspectRatio = settings.Ultrawide
+            ? (settings.Width > 0 && settings.Height > 0 && (double)settings.Width / settings.Height >= 3.0 ? 32 : 21)
+            : 16;
         string executable;
+        bool nativeUltrawide;
         try
         {
             executable = VariantName(settings);
+            nativeUltrawide = settings.Ultrawide && AstroHybrid.App.Services.NativeUltrawidePatcher.HasNativeVideoOut(
+                Path.Combine(HybridDirectory, executable), aspectRatio);
         }
-        catch (FileNotFoundException ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             SetStatus(ex.Message);
             return;
         }
-        int aspectRatio = settings.Ultrawide
-            ? (settings.Width > 0 && settings.Height > 0 && (double)settings.Width / settings.Height >= 3.0 ? 32 : 21)
-            : 16;
         if (settings.Fixed4K || settings.Fixed1080p)
         {
             try
@@ -397,7 +400,7 @@ public sealed class Backend
         arguments.Add("--env");
         arguments.Add("DISABLE_VK_LAYER_VALVE_steam_fossilize_1");
         arguments.Add("1");
-        arguments.AddRange(DisplayArguments(settings));
+        arguments.AddRange(DisplayArguments(settings, nativeUltrawide));
         WindowSizeOptions.RuntimeSize(settings.WindowSize, settings.Width, settings.Height,
             out var windowWidth, out var windowHeight);
         arguments.Add("--env");

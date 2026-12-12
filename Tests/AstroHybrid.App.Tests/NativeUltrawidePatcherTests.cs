@@ -187,6 +187,7 @@ namespace AstroHybrid.App.Tests
             Assert.Equal("1080", env["KYTY_GPU_HEIGHT"]);
             Assert.Equal("1", env["KYTY_GPU_FULLSCREEN"]);
             Assert.False(env.ContainsKey("ASTROHYBRID_UPSCALER_LOD_BIAS"));
+            Assert.False(env.ContainsKey("ASTROHYBRID_NATIVE_ULTRAWIDE"));
         }
 
         [Theory]
@@ -233,6 +234,7 @@ namespace AstroHybrid.App.Tests
             var env = new LauncherService(_root).BuildEnvironmentVariables(settings, null, null);
 
             Assert.Equal(expectedExe, env["ASTROHYBRID_EXE"]);
+            Assert.Equal("1", env["ASTROHYBRID_NATIVE_ULTRAWIDE"]);
             byte[] patched = File.ReadAllBytes(Path.Combine(_runtime, expectedExe));
             // Tier 4 lock must be applied so the game never drops to DRS Tier 0.
             Assert.True(ContainsBytes(patched, ParseHex("80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8")));
@@ -243,6 +245,22 @@ namespace AstroHybrid.App.Tests
                 Assert.True(ContainsBytes(patched, NativeUltrawidePatcher.BuildTable16(
                     new[] { (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH) })));
             }
+        }
+
+        [Fact]
+        public void LegacyWideLaunchPreservesAnamorphicPresentation()
+        {
+            var (stock, _) = RenderResolutionFixture.Create();
+            File.WriteAllBytes(Path.Combine(_runtime, "AstroBot-Ultrawide.exe"), stock);
+            File.WriteAllText(Path.Combine(_runtime, "astrohybrid-game.json"),
+                $"{{\"TitleId\":\"PPSA21567\",\"UltrawidePatchVersion\":{NativeUltrawidePatcher.CurrentPatchVersion}}}");
+
+            var settings = new AppSettings { Size = 5, Lighting = 1, Ultrawide = true, Fixed1080p = true };
+            var env = new LauncherService(_root).BuildEnvironmentVariables(settings, null, null);
+
+            Assert.Equal("AstroBot-Ultrawide-Fixed1080p.exe", env["ASTROHYBRID_EXE"]);
+            Assert.False(env.ContainsKey("ASTROHYBRID_NATIVE_ULTRAWIDE"));
+            Assert.False(env.ContainsKey(PresentationOptions.SideFillVariable));
         }
 
         [Fact]
@@ -271,6 +289,13 @@ namespace AstroHybrid.App.Tests
             settings.RenderScalePercent = 100;
             var env100 = new LauncherService(_root).BuildEnvironmentVariables(settings, null, null);
             Assert.Equal("0.000", env100["ASTROHYBRID_UPSCALER_LOD_BIAS"]);
+        }
+
+        internal static byte[] CreateNativeVariantFixture(bool superUltrawide)
+        {
+            byte[] fixture = CreateFullNativeFixture(out _, out _, out _, out _, out _, out _, out _, out _, out _, out _);
+            Assert.True(NativeUltrawidePatcher.Apply(fixture, superUltrawide));
+            return fixture;
         }
 
         private static byte[] CreateFullNativeFixture(

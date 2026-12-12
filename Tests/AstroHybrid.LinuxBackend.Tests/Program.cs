@@ -25,16 +25,19 @@ foreach (bool fullscreen in new[] { false, true })
 }
 foreach (var (index, value) in new[] { (0, "auto"), (1, "black"), (-1, "auto") })
 {
-    var display = Backend.DisplayArguments(new AppSettings
+    var settings = new AppSettings
     {
         Width = 5120, Height = 1440, Ultrawide = true, UltrawideSideFill = index,
-    });
+    };
+    var display = Backend.DisplayArguments(settings, nativeUltrawide: true);
     if (!display.Skip(9).SequenceEqual(new[]
         {
             "--env", "ASTROHYBRID_NATIVE_ULTRAWIDE", "1",
             "--env", "ASTROHYBRID_UW_16X9_SIDES", value,
         }))
         throw new Exception("Incorrect native ultrawide side fill arguments");
+    if (Backend.DisplayArguments(settings).Length != 9)
+        throw new Exception("Legacy ultrawide must keep its existing display arguments");
 }
 if (!OperatingSystem.IsLinux())
 {

@@ -514,13 +514,6 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_EXE"] = chosen ?? "AstroBot.exe";
             }
 
-            if (useUltrawide && GameFeatures.Load(runHybrid) is { UltrawidePatchVersion: >= 2 } nativeFeatures &&
-                (useSuperUltrawide ? nativeFeatures.SuperUltrawide : nativeFeatures.Ultrawide))
-            {
-                env["ASTROHYBRID_NATIVE_ULTRAWIDE"] = "1";
-                env[PresentationOptions.SideFillVariable] = PresentationOptions.SideFill(settings.UltrawideSideFill);
-            }
-
             // Bigger worker command buffers (#159): an install set up by 1.1.0 - 1.2.5 has 8 MiB, which
             // ran out in booster_construction. Raised to 16 MiB once per executable; a failure here only
             // keeps the old size, it never stops the game from starting.
@@ -568,6 +561,13 @@ namespace AstroHybrid.App.Services
             }
 
             AddDisplayEnvironment(env, settings);
+            bool nativeUltrawide = useUltrawide &&
+                NativeUltrawidePatcher.HasNativeVideoOut(Path.Combine(runHybrid, env["ASTROHYBRID_EXE"]), effectiveAspectRatio);
+            if (nativeUltrawide)
+            {
+                env["ASTROHYBRID_NATIVE_ULTRAWIDE"] = "1";
+                env[PresentationOptions.SideFillVariable] = PresentationOptions.SideFill(settings.UltrawideSideFill);
+            }
 
             // Game speed
             // Real-time game speed when enabled and supported by this game version.
@@ -647,7 +647,7 @@ namespace AstroHybrid.App.Services
                 if (settings.DlssQuality > 0 && settings.DlssQuality < dlssQuality.Length)
                     env["ASTROHYBRID_DLSS_QUALITY"] = dlssQuality[settings.DlssQuality];
             }
-            if ((settings.Upscale == 1 || settings.Upscale == 2 || settings.Upscale == 3) && settings.Fixed4K)
+            if (nativeUltrawide && settings.Fixed4K && (settings.Upscale == 1 || settings.Upscale == 2 || settings.Upscale == 3))
             {
                 double ratio = Math.Min(100, Math.Max(50, settings.RenderScalePercent)) / 100.0;
                 double lodBias = ratio >= 0.999 ? 0.0 : Math.Log(ratio, 2.0);

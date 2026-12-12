@@ -76,7 +76,8 @@ namespace AstroHybrid.App.Tests
                 UltrawidePatchVersion = NativeUltrawidePatcher.CurrentPatchVersion
             }));
             var variant = size == 8 ? "SuperUltrawide" : "Ultrawide";
-            File.WriteAllBytes(Path.Combine(runtime, $"AstroBot-NonRT-{variant}-SoftAssert.exe"), new byte[128]);
+            File.WriteAllBytes(Path.Combine(runtime, $"AstroBot-NonRT-{variant}-SoftAssert.exe"),
+                NativeUltrawidePatcherTests.CreateNativeVariantFixture(superUltrawide: size == 8));
             var settings = JsonSerializer.Deserialize<AppSettings>($"{{\"Size\":{size},\"UltrawideSideFill\":{fill}}}")!;
             settings.Sanitize();
             var launcher = new LauncherService(root);
