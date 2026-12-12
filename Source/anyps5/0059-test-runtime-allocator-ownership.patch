@@ -5,8 +5,8 @@ Subject: [PATCH] Test guest and host allocation ownership with optional
 
 ---
  core/libs/prx/libc/CMakeLists.txt   |  9 ++++++-
- core/libs/tests/ApplicationHeap.cpp | 38 +++++++++++++++++++++++++++++
- 2 files changed, 46 insertions(+), 1 deletion(-)
+ core/libs/tests/ApplicationHeap.cpp | 41 +++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 1 deletion(-)
 
 diff --git a/core/libs/prx/libc/CMakeLists.txt b/core/libs/prx/libc/CMakeLists.txt
 index 5235cad706..dc8c816b27 100644
@@ -36,18 +36,21 @@ index 5235cad706..dc8c816b27 100644
      endif()
      add_test_executable(guest_allocator_failures_tests ${LIBS_INCLUDE_DIR}/tests/GuestAllocatorFailures.cpp)
 diff --git a/core/libs/tests/ApplicationHeap.cpp b/core/libs/tests/ApplicationHeap.cpp
-index 62f136df73..d735f3ae21 100644
+index 62f136df73..e877285760 100644
 --- a/core/libs/tests/ApplicationHeap.cpp
 +++ b/core/libs/tests/ApplicationHeap.cpp
-@@ -4,6 +4,7 @@
+@@ -4,8 +4,10 @@
  #include <array>
  #include <cstddef>
  #include <cstdint>
 +#include <cstdlib>
  #include <cstring>
  #include <cstdio>
++#include <filesystem>
  #include <limits>
-@@ -197,6 +198,43 @@ int main(int argc, char** argv) {
+ #include <new>
+ #include <stdexcept>
+@@ -197,6 +199,45 @@ int main(int argc, char** argv) {
      write(replacement, 0x40, &align);
      write(replacement, 0x48, &realign);
      write(replacement, 0x50, &posixAlign);
@@ -63,8 +66,10 @@ index 62f136df73..d735f3ae21 100644
 +        if (argc == 3) {
 +            // The launcher loads the DLL before guest modules. Also keep a pre-existing
 +            // host block live across the load to exercise allocator ownership.
-+            HMODULE allocator = LoadLibraryExA(argv[2], nullptr,
++            const auto path = std::filesystem::path(argv[2]).make_preferred();
++            HMODULE allocator = LoadLibraryExW(path.c_str(), nullptr,
 +                                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++            if (!allocator) std::fprintf(stderr, "Cannot load mimalloc: Windows error %lu\n", GetLastError());
 +            require(allocator != nullptr);
 +            const auto owned = reinterpret_cast<bool (*)(const void*)>(GetProcAddress(allocator, "mi_is_in_heap_region"));
 +            const auto allocate = reinterpret_cast<void* (*)(std::size_t)>(GetProcAddress(allocator, "mi_malloc"));
