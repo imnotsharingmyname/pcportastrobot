@@ -1,6 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
-Date: Fri, 11 Dec 2026 22:05:40 -0300
 Subject: [PATCH] perf(cp): keep a second key per read-binding memo set
 
 ---
@@ -14,10 +13,10 @@ Subject: [PATCH] perf(cp): keep a second key per read-binding memo set
  create mode 100644 tests/BindingMemoPolicyTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 6b431be..886d79e 100644
+index ee00f95..16dfeb7 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1105,6 +1105,8 @@ endif()
+@@ -1123,6 +1123,8 @@ endif()
  
  add_executable(vblank_frame_limit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VblankFrameLimitTests.cpp")
  target_include_directories(vblank_frame_limit_tests PRIVATE "${KYTY_SOURCE_DIR}")
@@ -26,7 +25,7 @@ index 6b431be..886d79e 100644
  
  add_executable(eop_timestamp_tests EXCLUDE_FROM_ALL
  	"${KYTY_TESTS_DIR}/EopTimestampTests.cpp"
-@@ -1282,6 +1284,7 @@ if(BUILD_TESTING)
+@@ -1300,6 +1302,7 @@ if(BUILD_TESTING)
  	add_test(NAME eop_timestamp COMMAND $<TARGET_FILE:eop_timestamp_tests>)
  	add_test(NAME host_input_pulse COMMAND $<TARGET_FILE:host_input_pulse_tests>)
  	add_test(NAME vblank_frame_limit COMMAND $<TARGET_FILE:vblank_frame_limit_tests>)
@@ -34,7 +33,7 @@ index 6b431be..886d79e 100644
  	add_test(NAME repeat_trace COMMAND $<TARGET_FILE:repeat_trace_tests>)
  	add_test(NAME binding_path COMMAND $<TARGET_FILE:binding_path_tests>)
  	add_test(NAME cp_recorder COMMAND $<TARGET_FILE:cp_recorder_tests>)
-@@ -2564,6 +2567,7 @@ if(BUILD_TESTING)
+@@ -2585,6 +2588,7 @@ if(BUILD_TESTING)
  		shader_vertex_metadata_tests
  		resource_materialization_tests
  		resource_tracking_tests
@@ -82,10 +81,10 @@ index 0000000..0b54c69
 +
 +#endif
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index 3bbb0a2..9873b78 100644
+index 1e38a6f..b06c2ab 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-@@ -1565,6 +1565,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+@@ -1560,6 +1560,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
  		                                                              : BindingMemoSlots);
  		m_binding_memo_verify = BindingEpochMemoVerifyMode();
  		m_binding_memo_cross  = BindingMemoCrossEpochEnabled();
@@ -96,7 +95,7 @@ index 3bbb0a2..9873b78 100644
  	MemoryTracker::SetFaultAheadOverride(FaultAheadOverridePages());
  	m_written_sync_skip = WrittenSyncSkipEnabled();
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
-index 6cc728f..033bbb0 100644
+index c00099b..f3645a1 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
 @@ -8,6 +8,7 @@
@@ -107,7 +106,7 @@ index 6cc728f..033bbb0 100644
  #include "graphics/host_gpu/renderer/cache/faultManager.h"
  #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
  #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
-@@ -529,8 +530,13 @@ private:
+@@ -528,8 +529,13 @@ private:
  		return (vaddr >> 4u) * 0x9e3779b97f4a7c15ull ^ size * 0xc2b2ae3d27d4eb4full;
  	}
  	[[nodiscard]] BindingMemo& BindingMemoSlot(uint64_t vaddr, uint64_t size) noexcept {
@@ -123,7 +122,7 @@ index 6cc728f..033bbb0 100644
  	}
  	// KYTY_CP_BINDING_HOT_MEMO (default off, live): a 4 KiB front tier for recent binding memos.
  	// Copies carry exactly the main memo's certificates. Its hash prefix is shorter than either
-@@ -808,6 +814,7 @@ private:
+@@ -807,6 +813,7 @@ private:
  	bool                                              m_relaxed_queries = false;
  	// KYTY_BINDING_EPOCH_MEMO (nullptr when disabled; GPU thread) and its outcomes (tests read them).
  	std::unique_ptr<BindingMemo[]>                    m_binding_memo;
@@ -181,6 +180,3 @@ index 0000000..e1890be
 +} // namespace
 +
 +int main() { return 0; }
--- 
-2.56.1.windows.2
-
