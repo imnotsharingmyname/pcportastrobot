@@ -68,13 +68,13 @@ On 2026-12-12 this profile was compared with the 1.2.41 control in Sky Garden on
 3440×1440 and 240 Hz, with DLSS Quality and frame generation off. The control is the 1.2.41 Kyty
 tree (`c01b6d55`) built with `u59-int21-1`. The candidate is the #548 tree (`44450c80`) built with
 this profile after remapping it to that checkout. Its renderer switches stay off by default, so the
-profile is the main difference. Both DLLs were built with LLVM 22.1.8 outside `C:/kyty-src19`. The
-control's profile was not remapped, so its functions in anonymous namespaces got no profile data.
-A build from the reference path keeps that data, so part of the gain below may come from this
-coverage rather than from the wide-view counts. The #548 tree predates the last 0195 revision,
-which only changes capture builds. A pair counts when control and candidate share a repeat, the
-game window keeps the foreground for the whole measured window, and the median SM clocks differ by
-at most 4%. All three pairs qualified, all at 3240 MHz. Values are native FPS.
+profile is the main difference. All DLLs were built with LLVM 22.1.8 outside `C:/kyty-src19`. The
+first control's profile was not remapped, so its functions in anonymous namespaces got no profile
+data. A second control, described below, keeps that data. The #548 tree predates the last 0195
+revision, which only changes capture builds. A pair counts when control and candidate share a
+repeat, the game window keeps the foreground for the whole measured window, and the median SM
+clocks differ by at most 4%. All three pairs with the first control qualified, all at 3240 MHz.
+Values are native FPS.
 
 | Pair | W FPS | W 1% low | S FPS | S 1% low |
 |---|---|---|---|---|
@@ -85,23 +85,47 @@ at most 4%. All three pairs qualified, all at 3240 MHz. Values are native FPS.
 
 The gain is within the run-to-run spread. The three controls ranged from 48.24 to 50.04 FPS in W.
 Each pair ran its control first while the controls drifted upward. Pairing each candidate with the
-next control instead gives +2.6% and 0.0% in W. Read this as no FPS regression and a possible small
-gain, not as a measured speedup. The 1% low in W was lower in all three pairs.
+next control instead gives +2.6% and 0.0% in W. The 1% low in W was lower in all three pairs.
 
-The third candidate launch ran for 800 seconds. Frames continued until 799.9 s, which is 679.8 s
-after the 120-second warmup. The longest frame took 34.8 ms, and no frame reached 100 ms. The game
-kept the foreground and 3240 MHz throughout. It reported no Vulkan errors and did not exit early.
-The last 562 seconds at S averaged 52.24 FPS with a 1% low of 38.98.
+The second control uses the same 1.2.41 tree, LLVM and build options, with `u59-int21-1` remapped
+to that checkout by `repath_profile.py`. The remap moved 135 anonymous-namespace hashes. Four more
+pairs ran the same day, with the order alternating; pairs 1 and 3 ran the control first. Pair 1 is
+excluded after the fact. Both of its runs started within 9 minutes of the end of the control build,
+and each had the slowest W result of its DLL. Their W windows took 16.45 ms (control) and 14.15 ms
+(candidate) of CP time per frame, against 13.35 to 13.74 ms in every later run at the same draw
+count. The other three pairs qualified at 3240 MHz.
 
-Of four candidate launches, one stopped at 95 seconds, before the measurement started. The game's
+| Pair | W FPS | W 1% low | S FPS | S 1% low |
+|---|---|---|---|---|
+| 2 | 51.03 → 50.76 (−0.5%) | 37.49 → 38.65 | 51.94 → 51.46 (−0.9%) | 39.16 → 36.98 |
+| 3 | 51.07 → 51.33 (+0.5%) | 40.15 → 37.21 | 51.57 → 52.63 (+2.1%) | 39.70 → 38.42 |
+| 4 | 50.64 → 51.78 (+2.3%) | 39.11 → 38.33 | 52.37 → 52.71 (+0.6%) | 40.25 → 39.10 |
+| Mean | 50.91 → 51.29 (+0.7%) | 38.92 → 38.06 (−2.2%) | 51.96 → 52.27 (+0.6%) | 39.70 → 38.17 (−3.9%) |
+
+With profile data on both sides, the FPS difference is inside the run-to-run spread, so this
+profile shows no measurable speedup on the 1.2.41 tree. Including pair 1 would give +3.2% in W and
++2.1% in S, almost all from that pair. The full-coverage controls averaged 4.1% (W) and 3.4% (S)
+above the first controls, while the same candidate DLL ran 2.5% and 1.8% faster than in the first
+session. About 1.6 points of the first comparison's gain therefore came from the first control's
+missing coverage, which matches the drop from +2.3% to +0.7% in W and from +2.2% to +0.6% in S.
+In S, all three candidate 1% lows (36.98 to 39.10) fell below all three controls (39.16 to 40.25).
+Three runs each are too few to call that a regression, but the profile shows no 1% low gain either.
+
+The third candidate launch of the first session ran for 800 seconds. Frames continued until
+799.9 s, which is 679.8 s after the 120-second warmup. The longest frame took 34.8 ms, and no frame
+reached 100 ms. The game kept the foreground and 3240 MHz throughout. It reported no Vulkan errors
+and did not exit early. The last 562 seconds at S averaged 52.24 FPS with a 1% low of 38.98.
+
+Of eight candidate launches, one stopped at 95 seconds, before the measurement started. The game's
 own check reported `There are too many objects/batches in this scene`
 (`command_buffer_writer.ppr.cpp:31`) on its *Draw Extra Geometry* thread. The
 [overnight log](../../../Docs/OVERNIGHT.md) records this intermittent assertion in 6 of 27 earlier
-Sky Garden runs, before this profile existed. None of the three controls hit it. That is too few
-launches to tell whether the profile changes how often it happens. The test harness stopped a fifth
-launch, which is not counted. An earlier attempt with the same DLL aborted at graphics startup. The
-host could not release the PS5 system-managed range (`0x200000000 + 0x5ffff0000`). That abort did
-not recur in these five launches, and its cause is unknown.
+Sky Garden runs, before this profile existed. None of the seven control launches hit it. That is
+too few launches to tell whether the profile changes how often it happens. The test harness stopped
+a ninth launch, which is not counted. An earlier attempt with the same DLL aborted at graphics
+startup. The host could not release the PS5 system-managed range (`0x200000000 + 0x5ffff0000`).
+That abort did not recur in these nine launches, and its cause is unknown. All eight launches of
+the second session completed both scenes without Vulkan errors.
 
 ## Record another profile
 
