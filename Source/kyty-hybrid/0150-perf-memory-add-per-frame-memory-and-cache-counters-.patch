@@ -1,0 +1,968 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Fri, 11 Dec 2026 22:05:40 -0300
+Subject: [PATCH] perf(memory): add per-frame memory and cache counters
+ (KYTY_MEM_TRACK_STATS)
+
+---
+ CMakeLists.txt                                |   6 +
+ src/graphics/host_gpu/memTrackStats.h         | 243 ++++++++++++++++++
+ src/graphics/host_gpu/memoryTracker.cpp       |  12 +
+ src/graphics/host_gpu/memoryTracker.h         |  26 +-
+ src/graphics/host_gpu/pageManager.cpp         |  20 ++
+ .../host_gpu/renderer/cache/bufferCache.cpp   |  63 +++++
+ .../host_gpu/renderer/cache/textureCache.cpp  |  44 ++++
+ .../host_gpu/renderer/cache/uploadDma.cpp     |  14 +
+ .../renderer/pipeline/textureBindingMemo.cpp  |  16 ++
+ tests/MemTrackStatsTests.cpp                  |  71 +++++
+ 10 files changed, 514 insertions(+), 1 deletion(-)
+ create mode 100644 src/graphics/host_gpu/memTrackStats.h
+ create mode 100644 tests/MemTrackStatsTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 886d79e..a2bf12d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -887,6 +887,10 @@ add_executable(range_set_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RangeSetTests
+ target_link_libraries(range_set_tests common)
+ target_include_directories(range_set_tests PRIVATE ${inc_headers})
+ 
++add_executable(mem_track_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MemTrackStatsTests.cpp")
++target_link_libraries(mem_track_stats_tests common)
++target_include_directories(mem_track_stats_tests PRIVATE ${inc_headers})
++
+ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+@@ -1297,6 +1301,7 @@ if(BUILD_TESTING)
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-box-downscale-only)
+ 	add_test(NAME swapchain_acquire COMMAND $<TARGET_FILE:swapchain_acquire_tests>)
+ 	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
++	add_test(NAME mem_track_stats COMMAND $<TARGET_FILE:mem_track_stats_tests>)
+ 	add_test(NAME image_gpu_keep_device
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
+ 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
+@@ -2539,6 +2544,7 @@ if(BUILD_TESTING)
+ 		resolution_stats_tests
+ 		clear_register_decode_tests
+ 		range_set_tests
++		mem_track_stats_tests
+ 		memory_tracker_tests
+ 		page_manager_tests
+ 		archive_file_tests
+diff --git a/src/graphics/host_gpu/memTrackStats.h b/src/graphics/host_gpu/memTrackStats.h
+new file mode 100644
+index 0000000..53226b0
+--- /dev/null
++++ b/src/graphics/host_gpu/memTrackStats.h
+@@ -0,0 +1,243 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMTRACKSTATS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMTRACKSTATS_H_
++
++#include "common/liveSwitch.h"
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <cstdint>
++#include <cstdio>
++
++namespace Libs::Graphics::MemTrackStats {
++
++// KYTY_MEM_TRACK_STATS=1 (live, default off): per-frame memory tracking, page protection,
++// buffer cache, texture cache, detiling, and upload-byte counters printed every 10 seconds
++// as one "MemTrackStats 10s:" console line. When off, every hook is one predicted branch.
++enum class Counter : uint8_t {
++	// Page protections / unprotections
++	ProtectCalls,
++	ProtectPages,
++	ProtectNs,
++	UnprotectCalls,
++	UnprotectPages,
++	UnprotectNs,
++	GuestProtectCalls,
++	GuestProtectPages,
++	DeferProtectSpans,
++	DeferProtectPages,
++	// Write faults
++	WriteFaults,
++	FaultAheadPages,
++	FaultAlreadyDirty,
++	// Dirty tracking walks & queries
++	DirtyWalks,
++	DirtyRegionsVisited,
++	DirtyRegionsSkipped,
++	DirtyQueries,
++	RangeSignatures,
++	// Buffer cache lookups, invalidations & uploads
++	BufMemoCalls,
++	BufMemoHits,
++	BufMemoCrossHits,
++	BufMemoStreamHits,
++	BufMemoMissEmpty,
++	BufMemoMissOtherKey,
++	BufMemoMissSig,
++	BufMemoMissGuard,
++	BufMemoMissEpoch,
++	BufFindCalls,
++	BufCreateCalls,
++	BufSyncCalls,
++	BufSyncSkips,
++	BufSyncUploads,
++	BufUploadCopies,
++	BufUploadBytes,
++	BufStreamCopies,
++	BufStreamReuses,
++	BufStreamBytes,
++	BdaPasses,
++	BdaSkips,
++	BdaUploadBytes,
++	BufInvalidations,
++	BufFlushes,
++	// Texture cache lookups, invalidations, uploads & detiling
++	TexMemoHits,
++	TexMemoMisses,
++	TexMemoRevalidates,
++	TexRepeatViewHits,
++	TexRepeatViewMisses,
++	TexFindCalls,
++	TexCreateCalls,
++	TexRegionQueries,
++	TexRegionPages,
++	TexRegionCandidates,
++	TexRegionHits,
++	TexInvalidations,
++	TexUploads,
++	TexReuploads,
++	TexUploadBytes,
++	TexDetileCalls,
++	TexDetileBytes,
++	// Upload DMA / host sync
++	UploadDmaJobs,
++	UploadDmaBytes,
++	UploadDmaWaits,
++	UploadDmaWaitNs,
++	Count
++};
++
++namespace Detail {
++
++inline constexpr size_t kCount = static_cast<size_t>(Counter::Count);
++
++inline Live::Switch& Switch() noexcept {
++	static Live::Switch sw("KYTY_MEM_TRACK_STATS", Live::ParseDefaultOff);
++	return sw;
++}
++
++struct State {
++	std::array<std::atomic<uint64_t>, kCount> totals {};
++	std::array<uint64_t, kCount>              last {};
++	std::atomic<uint64_t>                     last_frame {0};
++	std::atomic<int64_t>                      last_ns {0};
++	std::atomic<int>                          test_override {-1};
++};
++
++inline State& GetState() noexcept {
++	static State state;
++	return state;
++}
++
++inline int64_t NowNs() noexcept {
++	return std::chrono::duration_cast<std::chrono::nanoseconds>(
++	           std::chrono::steady_clock::now().time_since_epoch())
++	    .count();
++}
++
++} // namespace Detail
++
++inline void SetEnabledForTests(int value) noexcept {
++	Detail::GetState().test_override.store(value, std::memory_order_relaxed);
++}
++
++[[nodiscard]] inline bool Enabled() noexcept {
++	const int ov = Detail::GetState().test_override.load(std::memory_order_relaxed);
++	if (ov >= 0) [[unlikely]] {
++		return ov != 0;
++	}
++	return Detail::Switch().On();
++}
++
++inline void Add(Counter counter, uint64_t amount = 1) noexcept {
++	if (!Enabled() || amount == 0) [[likely]] {
++		return;
++	}
++	Detail::GetState().totals[static_cast<size_t>(counter)].fetch_add(amount,
++	                                                                  std::memory_order_relaxed);
++}
++
++inline void AddUnchecked(Counter counter, uint64_t amount = 1) noexcept {
++	if (amount == 0) {
++		return;
++	}
++	Detail::GetState().totals[static_cast<size_t>(counter)].fetch_add(amount,
++	                                                                  std::memory_order_relaxed);
++}
++
++[[nodiscard]] inline uint64_t GetTotal(Counter counter) noexcept {
++	return Detail::GetState().totals[static_cast<size_t>(counter)].load(std::memory_order_relaxed);
++}
++
++inline void ResetForTests() noexcept {
++	auto& st = Detail::GetState();
++	for (size_t i = 0; i < Detail::kCount; ++i) {
++		st.totals[i].store(0, std::memory_order_relaxed);
++		st.last[i] = 0;
++	}
++	st.last_frame.store(0, std::memory_order_relaxed);
++	st.last_ns.store(0, std::memory_order_relaxed);
++}
++
++// Called once per completed guest flip (MemoryTracker::AdvanceFrame). Prints one 10s summary line.
++inline void OnFrame(uint64_t frame) noexcept {
++	if (!Enabled()) [[likely]] {
++		return;
++	}
++	auto&      st  = Detail::GetState();
++	const auto now = Detail::NowNs();
++	auto       prev_ns = st.last_ns.load(std::memory_order_relaxed);
++	if (prev_ns == 0) {
++		if (st.last_ns.compare_exchange_strong(prev_ns, now, std::memory_order_acq_rel)) {
++			st.last_frame.store(frame, std::memory_order_relaxed);
++			for (size_t i = 0; i < Detail::kCount; ++i) {
++				st.last[i] = st.totals[i].load(std::memory_order_relaxed);
++			}
++		}
++		return;
++	}
++	constexpr int64_t kIntervalNs = 10'000'000'000ll;
++	if (now - prev_ns < kIntervalNs) {
++		return;
++	}
++	if (!st.last_ns.compare_exchange_strong(prev_ns, now, std::memory_order_acq_rel)) {
++		return;
++	}
++	const uint64_t prev_frame = st.last_frame.exchange(frame, std::memory_order_relaxed);
++	const uint64_t frames     = frame > prev_frame ? frame - prev_frame : 1u;
++	std::array<uint64_t, Detail::kCount> delta {};
++	for (size_t i = 0; i < Detail::kCount; ++i) {
++		const uint64_t cur = st.totals[i].load(std::memory_order_relaxed);
++		delta[i]           = cur - st.last[i];
++		st.last[i]         = cur;
++	}
++	const auto pf = [frames, &delta](Counter c) -> double {
++		return static_cast<double>(delta[static_cast<size_t>(c)]) / static_cast<double>(frames);
++	};
++	const double total_upload_kib =
++	    (pf(Counter::BufUploadBytes) + pf(Counter::BufStreamBytes) + pf(Counter::TexUploadBytes)) /
++	    1024.0;
++	std::printf(
++	    "MemTrackStats 10s (frames=%" PRIu64 "): "
++	    "prot %.1f/%.0fp/%.2fms unprot %.1f/%.0fp/%.2fms gprot %.1f/%.0fp defer %.1f/%.0fp | "
++	    "faults %.1f (ahead %.0fp alr %.1f) | "
++	    "dirty walks %.1f (vis %.1f skip %.1f) q %.1f sig %.1f | "
++	    "bufMemo %.1f (hit %.1f cross %.1f strm %.1f miss: emp %.1f key %.1f sig %.1f grd %.1f ep %.1f) "
++	    "bufFind %.1f crt %.1f sync %.1f (skip %.1f up %.1f cp %.1f %.1fKiB) "
++	    "strm %.1f (reuse %.1f %.1fKiB) bda %.1f (skip %.1f %.1fKiB) inv %.1f flsh %.1f | "
++	    "texMemo hit %.1f miss %.1f reval %.1f repView %.1f/%.1f texFind %.1f crt %.1f "
++	    "texReg %.1f (pg %.1f cand %.1f hit %.1f) texInv %.1f "
++	    "texUp %.1f (reup %.1f %.1fKiB) detile %.1f (%.1fKiB) | "
++	    "dma %.1f (%.1fKiB wait %.1f/%.2fms) totalUp %.1fKiB/f\n",
++	    frames, pf(Counter::ProtectCalls), pf(Counter::ProtectPages),
++	    pf(Counter::ProtectNs) / 1e6, pf(Counter::UnprotectCalls), pf(Counter::UnprotectPages),
++	    pf(Counter::UnprotectNs) / 1e6, pf(Counter::GuestProtectCalls),
++	    pf(Counter::GuestProtectPages), pf(Counter::DeferProtectSpans),
++	    pf(Counter::DeferProtectPages), pf(Counter::WriteFaults), pf(Counter::FaultAheadPages),
++	    pf(Counter::FaultAlreadyDirty), pf(Counter::DirtyWalks), pf(Counter::DirtyRegionsVisited),
++	    pf(Counter::DirtyRegionsSkipped), pf(Counter::DirtyQueries), pf(Counter::RangeSignatures),
++	    pf(Counter::BufMemoCalls), pf(Counter::BufMemoHits), pf(Counter::BufMemoCrossHits),
++	    pf(Counter::BufMemoStreamHits), pf(Counter::BufMemoMissEmpty),
++	    pf(Counter::BufMemoMissOtherKey), pf(Counter::BufMemoMissSig),
++	    pf(Counter::BufMemoMissGuard), pf(Counter::BufMemoMissEpoch), pf(Counter::BufFindCalls),
++	    pf(Counter::BufCreateCalls), pf(Counter::BufSyncCalls), pf(Counter::BufSyncSkips),
++	    pf(Counter::BufSyncUploads), pf(Counter::BufUploadCopies),
++	    pf(Counter::BufUploadBytes) / 1024.0, pf(Counter::BufStreamCopies),
++	    pf(Counter::BufStreamReuses), pf(Counter::BufStreamBytes) / 1024.0, pf(Counter::BdaPasses),
++	    pf(Counter::BdaSkips), pf(Counter::BdaUploadBytes) / 1024.0, pf(Counter::BufInvalidations),
++	    pf(Counter::BufFlushes), pf(Counter::TexMemoHits), pf(Counter::TexMemoMisses),
++	    pf(Counter::TexMemoRevalidates), pf(Counter::TexRepeatViewHits),
++	    pf(Counter::TexRepeatViewMisses), pf(Counter::TexFindCalls), pf(Counter::TexCreateCalls),
++	    pf(Counter::TexRegionQueries), pf(Counter::TexRegionPages),
++	    pf(Counter::TexRegionCandidates), pf(Counter::TexRegionHits), pf(Counter::TexInvalidations),
++	    pf(Counter::TexUploads), pf(Counter::TexReuploads), pf(Counter::TexUploadBytes) / 1024.0,
++	    pf(Counter::TexDetileCalls), pf(Counter::TexDetileBytes) / 1024.0,
++	    pf(Counter::UploadDmaJobs), pf(Counter::UploadDmaBytes) / 1024.0,
++	    pf(Counter::UploadDmaWaits), pf(Counter::UploadDmaWaitNs) / 1e6, total_upload_kib);
++	std::fflush(stdout);
++}
++
++} // namespace Libs::Graphics::MemTrackStats
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMTRACKSTATS_H_
+diff --git a/src/graphics/host_gpu/memoryTracker.cpp b/src/graphics/host_gpu/memoryTracker.cpp
+index 62a02f9..aa4754b 100644
+--- a/src/graphics/host_gpu/memoryTracker.cpp
++++ b/src/graphics/host_gpu/memoryTracker.cpp
+@@ -261,6 +261,9 @@ bool MemoryTracker::DirtyWalkEnabled() noexcept {
+ 
+ bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
+ 	CheckNotInUploadCallback();
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::DirtyQueries);
++	}
+ 	if (LockFreeDirtyHere()) {
+ 		return Iterate<true>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+ 			return manager->IsModifiedAcquire<DirtySource::Cpu>(offset, bytes);
+@@ -274,6 +277,9 @@ bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
+ 
+ bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
+ 	CheckNotInUploadCallback();
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::DirtyQueries);
++	}
+ 	if (LockFreeDirtyHere()) {
+ 		return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+ 			return manager->IsModifiedAcquire<DirtySource::Gpu>(offset, bytes);
+@@ -306,6 +312,9 @@ MemoryTracker::DirtyState MemoryTracker::QueryDirty(uint64_t vaddr, uint64_t siz
+ 
+ bool MemoryTracker::QueryDirtyRelaxed(uint64_t vaddr, uint64_t size, DirtyState& state) const {
+ 	ValidateRange(vaddr, size);
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::DirtyQueries);
++	}
+ 	state             = {};
+ 	uint64_t remaining = size;
+ 	uint64_t index     = vaddr / TRACKER_REGION_SIZE;
+@@ -327,6 +336,9 @@ bool MemoryTracker::QueryDirtyRelaxed(uint64_t vaddr, uint64_t size, DirtyState&
+ 
+ bool MemoryTracker::QueryCpuDirtyRelaxed(uint64_t vaddr, uint64_t size, bool& dirty) const {
+ 	ValidateRange(vaddr, size);
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::DirtyQueries);
++	}
+ 	dirty              = false;
+ 	uint64_t remaining = size;
+ 	uint64_t index     = vaddr / TRACKER_REGION_SIZE;
+diff --git a/src/graphics/host_gpu/memoryTracker.h b/src/graphics/host_gpu/memoryTracker.h
+index 951df8d..baf2537 100644
+--- a/src/graphics/host_gpu/memoryTracker.h
++++ b/src/graphics/host_gpu/memoryTracker.h
+@@ -4,6 +4,7 @@
+ #include "common/assert.h"
+ #include "graphics/host_gpu/cleanVerdictCache.h"
+ #include "graphics/host_gpu/faultCost.h"
++#include "graphics/host_gpu/memTrackStats.h"
+ #include "graphics/host_gpu/pageManager.h"
+ #include "graphics/host_gpu/rangeSet.h"
+ #include "graphics/host_gpu/regionManager.h"
+@@ -127,6 +128,9 @@ public:
+ 	// serial before it changes a bit, so a signature read now describes the bits as they are now
+ 	// (a transition still waiting for the lock has not happened yet). Any thread.
+ 	[[nodiscard]] uint64_t RangeSignature(uint64_t vaddr, uint64_t size) const noexcept {
++		if (MemTrackStats::Enabled()) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::RangeSignatures);
++		}
+ 		return SumRegions(vaddr, size, [](const RegionManager& manager) { return manager.Serial(); });
+ 	}
+ 	// The same over the regions' dirtying serials (RegionManager::Dirtied): unchanged means no page
+@@ -206,6 +210,13 @@ private:
+ 			if (fault.already_dirty) {
+ 				t_fault_found_dirty = true;
+ 			}
++			if (write_fault && MemTrackStats::Enabled()) [[unlikely]] {
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::WriteFaults);
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::FaultAheadPages, fault.ahead_pages);
++				if (fault.already_dirty) {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::FaultAlreadyDirty);
++				}
++			}
+ 			MemoryStats::Count(MemoryStats::Counter::FaultAheadPages, fault.ahead_pages);
+ 			MemoryStats::Count(MemoryStats::Counter::HotPromotions, fault.promoted);
+ 		});
+@@ -236,7 +247,10 @@ public:
+ 		return std::exchange(t_fault_found_dirty, false);
+ 	}
+ 	// Guest frame counter for hot-page detection (any thread, once per completed guest flip).
+-	void AdvanceFrame() noexcept { m_frame.fetch_add(1, std::memory_order_relaxed); }
++	void AdvanceFrame() noexcept {
++		const auto f = m_frame.fetch_add(1, std::memory_order_relaxed) + 1;
++		MemTrackStats::OnFrame(f);
++	}
+ 	[[nodiscard]] uint32_t Frame() const noexcept {
+ 		return m_frame.load(std::memory_order_relaxed);
+ 	}
+@@ -302,11 +316,21 @@ public:
+ 		// with no CPU-dirty page in the range: their collection below would find nothing and
+ 		// change nothing (a region created here starts CPU-dirty and is visited).
+ 		const bool dirty_walk = !is_written && DirtyWalkEnabled();
++		const bool track_stats = MemTrackStats::Enabled();
++		if (track_stats) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::DirtyWalks);
++		}
+ 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+ 			if (dirty_walk && (!manager->AnyCpuModifiedRelaxed() ||
+ 			                   !manager->IsModifiedAcquire<DirtySource::Cpu>(offset, bytes))) {
++				if (track_stats) [[unlikely]] {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::DirtyRegionsSkipped);
++				}
+ 				return;
+ 			}
++			if (track_stats) [[unlikely]] {
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::DirtyRegionsVisited);
++			}
+ 			manager->lock.lock();
+ 			demoted += manager->CollectUpload(
+ 			    manager->GetCpuAddr() + offset, bytes, keep_hot, frame, m_hot_count,
+diff --git a/src/graphics/host_gpu/pageManager.cpp b/src/graphics/host_gpu/pageManager.cpp
+index c457669..744eead 100644
+--- a/src/graphics/host_gpu/pageManager.cpp
++++ b/src/graphics/host_gpu/pageManager.cpp
+@@ -8,6 +8,7 @@
+ #include "common/virtualMemory.h"
+ #include "graphics/host_gpu/faultCost.h"
+ #include "graphics/host_gpu/memoryStats.h"
++#include "graphics/host_gpu/memTrackStats.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/parkingLock.h"
+ #include "graphics/host_gpu/regionDefinitions.h"
+@@ -593,6 +594,16 @@ struct PageManager::Impl {
+ 		FaultCost::SimProtectEnd();
+ 		const auto ns = FaultCost::NowNs() - start;
+ 		FaultCost::NoteProtect(unprotect, pages, ns);
++		if (MemTrackStats::Enabled()) [[unlikely]] {
++			MemTrackStats::AddUnchecked(unprotect ? MemTrackStats::Counter::UnprotectCalls
++			                                      : MemTrackStats::Counter::ProtectCalls);
++			MemTrackStats::AddUnchecked(unprotect ? MemTrackStats::Counter::UnprotectPages
++			                                      : MemTrackStats::Counter::ProtectPages,
++			                            pages);
++			MemTrackStats::AddUnchecked(unprotect ? MemTrackStats::Counter::UnprotectNs
++			                                      : MemTrackStats::Counter::ProtectNs,
++			                            ns);
++		}
+ 		t_protects.calls++;
+ 		t_protects.pages += pages;
+ 		t_protects.ns += ns;
+@@ -969,6 +980,10 @@ struct PageManager::Impl {
+ 		list.push_back({owner, &region, base_addr, static_cast<uint32_t>(lo),
+ 		                static_cast<uint32_t>(hi)});
+ 		g_dp.spans.fetch_add(1, std::memory_order_relaxed);
++		if (MemTrackStats::Enabled()) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::DeferProtectSpans);
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::DeferProtectPages, pages);
++		}
+ 	}
+ 
+ 	// KYTY_DEFER_PROTECTS=verify, after a pending span was applied: with the region's host calls
+@@ -1242,6 +1257,11 @@ void PageManager::ResyncHostProtection(uint64_t vaddr, uint64_t size) {
+ 	}
+ 	const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+ 	const auto end   = std::min(Common::AlignUp(vaddr + size, PAGE_SIZE), ADDRESS_SIZE);
++	if (MemTrackStats::Enabled() && end > begin) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::GuestProtectCalls);
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::GuestProtectPages,
++		                            (end - begin) / PAGE_SIZE);
++	}
+ 	for (auto chunk_begin = begin; chunk_begin < end;) {
+ 		const auto chunk_end   = std::min(end, Common::AlignUp(chunk_begin + 1, REGION_SIZE));
+ 		const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 9873b78..5c2ffd0 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -18,6 +18,7 @@
+ #include "graphics/host_gpu/gpuBreadcrumbs.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/memoryStats.h"
++#include "graphics/host_gpu/memTrackStats.h"
+ #include "graphics/host_gpu/readFaultDiag.h"
+ #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+@@ -1661,6 +1662,9 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
+ 	if (!GuestRange {vaddr, size}.Valid()) {
+ 		EXIT("BufferCache: invalid memory-invalidation range\n");
+ 	}
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufInvalidations);
++	}
+ 	ForgetKnownFills(vaddr, size);
+ 	const auto flush = [this, vaddr, size] { ReadMemory(vaddr, size, true); };
+ 	if (!write_fault) {
+@@ -1949,6 +1953,9 @@ private:
+ } // namespace
+ 
+ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool retried_write) {
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufFlushes);
++	}
+ 	std::optional<ReadFaultDiagScope> diag;
+ 	if (ReadFaultDiag::Covers(vaddr, size) && !is_write && !GuestGpu::IsGpuThread()) {
+ 		diag.emplace(vaddr, m_scheduler.GetMasterSemaphore());
+@@ -3040,6 +3047,9 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
+ 	if (vaddr == 0) {
+ 		return NULL_BUFFER_ID;
+ 	}
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufFindCalls);
++	}
+ 	if (!GuestRange {vaddr, size}.Valid()) {
+ 		EXIT("BufferCache: invalid buffer discovery request\n");
+ 	}
+@@ -3116,6 +3126,9 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
+ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+ 	const CpGaps::Scope create_gap(CpGaps::Cat::BufferCreate);
+ 	EXIT_IF(m_scheduler.Current().IsInvalid());
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufCreateCalls);
++	}
+ 	const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::CreateBuffer);
+ 	// Read the clock only in a diagnostic run. A single slow allocation can dominate a flip.
+ 	const auto stamp = [] { return CpGaps::Enabled() ? HangTrace::NowNs() : uint64_t {0}; };
+@@ -3190,11 +3203,17 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+                                     bool is_texel_buffer, BdaSyncStats* stats,
+                                     const char* upload_reason) {
+ 	KYTY_GPU_OP_SITE("buffercache.upload");
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufSyncCalls);
++	}
+ 	// KYTY_TRACKER_RELAXED_QUERIES: a read-only synchronization of a range without a CPU-dirty
+ 	// page (hot pages are CPU-dirty too) collects and uploads nothing. Texel reads also download
+ 	// GPU-written images; the BDA hot-pass verification scans in full.
+ 	if (!is_written && !is_texel_buffer && (stats == nullptr || stats->verify_fault_epoch == 0) &&
+ 	    RelaxedNothingToUpload(vaddr, size)) {
++		if (MemTrackStats::Enabled()) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufSyncSkips);
++		}
+ 		return false;
+ 	}
+ 	// KYTY_WRITTEN_SYNC_SKIP (bufferCache.h): a range the GPU already owns entirely. (Only texel
+@@ -3449,6 +3468,15 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+ 			                          0, static_cast<uint32_t>(copies.size()), 0, total_size, size);
+ 		}
+ 		auto& command = m_scheduler.Current();
++		if (MemTrackStats::Enabled()) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufSyncUploads);
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufUploadCopies, copies.size());
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufUploadBytes, total_size + late_size);
++			if (stats != nullptr) {
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::BdaUploadBytes,
++				                            total_size + late_size);
++			}
++		}
+ 		if (UploadBatchEnabled() && !late_source) {
+ 			// One barrier pair per flush for all queued uploads instead of one per upload. Inside
+ 			// an UploadBatch scope the copy waits for the scope end (or an earlier flush point).
+@@ -4117,6 +4145,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 		stats = &GetBindingMemoStats();
+ 		stats->calls++;
+ 	}
++	const bool track_mem = MemTrackStats::Enabled();
++	if (track_mem) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufMemoCalls);
++	}
+ 	using LookupOutcome = BufferLookupStats::Outcome;
+ 	using LookupMiss    = BufferLookupStats::Miss;
+ 	if (BufferLookupStats::Enabled() && BufferLookupStats::KeysEnabled()) [[unlikely]] {
+@@ -4131,12 +4163,20 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 		BufferLookupStats::AddMiss(before == 0                            ? LookupMiss::NoRegion
+ 		                           : memo.kind == BindingMemoKind::Empty ? LookupMiss::Empty
+ 		                                                                  : LookupMiss::OtherKey);
++		if (track_mem) [[unlikely]] {
++			MemTrackStats::AddUnchecked(before == 0 || memo.kind == BindingMemoKind::Empty
++			                                ? MemTrackStats::Counter::BufMemoMissEmpty
++			                                : MemTrackStats::Counter::BufMemoMissOtherKey);
++		}
+ 	} else if (memo.signature != before) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoMissSignature);
+ 		if (stats != nullptr) {
+ 			stats->signature++;
+ 		}
+ 		BufferLookupStats::AddMiss(LookupMiss::Signature);
++		if (track_mem) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufMemoMissSig);
++		}
+ 	} else if (const bool stream = memo.kind == BindingMemoKind::Stream;
+ 	           memo.guard != (stream ? m_scheduler.CurrentTick()
+ 	                                 : m_bda_structure_epoch.load(std::memory_order_acquire))) {
+@@ -4145,6 +4185,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 			stats->guard++;
+ 		}
+ 		BufferLookupStats::AddMiss(LookupMiss::Guard);
++		if (track_mem) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufMemoMissGuard);
++		}
+ 	} else {
+ 		bool cross = false;
+ 		if (memo.epoch != epoch) {
+@@ -4198,6 +4241,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 					stats->epoch++;
+ 				}
+ 				BufferLookupStats::AddMiss(LookupMiss::Epoch);
++				if (track_mem) [[unlikely]] {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufMemoMissEpoch);
++				}
+ 				if (!stream && m_binding_memo_cross) {
+ 					Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoCrossRejects);
+ 					m_binding_memo_totals.cross_rejects++;
+@@ -4227,11 +4273,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 			if (stream) {
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoStreamHits);
+ 				m_binding_memo_totals.stream_hits++;
++				if (track_mem) [[unlikely]] {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufMemoStreamHits);
++				}
+ 				hit.first = &m_stream_buffer;
+ 				BufferLookupStats::SetOutcome(LookupOutcome::MemoStream);
+ 			} else {
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoCachedHits);
+ 				m_binding_memo_totals.cached_hits++;
++				if (track_mem) [[unlikely]] {
++					MemTrackStats::AddUnchecked(cross ? MemTrackStats::Counter::BufMemoCrossHits
++					                                  : MemTrackStats::Counter::BufMemoHits);
++				}
+ 				const BufferLookupStats::PartScope touch_scope(BufferLookupStats::Part::ReadTouch);
+ 				hit.first = memo.buffer;
+ 				if (!g_binding_memo_touch.On()) {
+@@ -4654,6 +4707,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ 			}
+ 			if (read) {
+ 				m_stream_buffer.Commit();
++				if (MemTrackStats::Enabled()) [[unlikely]] {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamCopies);
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamBytes, size);
++				}
+ 				return {&m_stream_buffer, offset};
+ 			}
+ 		}
+@@ -5615,6 +5672,9 @@ void BufferCache::SynchronizeBdaBuffers(const RangeSet& mapped_ranges) {
+ 	    structure == m_bda_synced_structure) {
+ 		BufferLookupStats::AddPart(BufferLookupStats::Part::BdaSkip, 0);
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncEpochSkips);
++		if (MemTrackStats::Enabled()) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::BdaSkips);
++		}
+ 		m_bda_epoch_totals.skips++;
+ 		if (m_bda_epoch_verify != 0) {
+ 			VerifyBdaEpochSkip(mapped_ranges);
+@@ -5649,6 +5709,9 @@ void BufferCache::SynchronizeBdaBuffers(const RangeSet& mapped_ranges) {
+ 	}
+ 	m_bda_count_uploads = false;
+ 	m_bda_epoch_totals.passes++;
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BdaPasses);
++	}
+ 	if (same_submission) {
+ 		m_bda_epoch_totals.submission_verify_passes++;
+ 		m_bda_epoch_totals.submission_deferred_bytes += m_bda_pass_upload_bytes - uploaded_before;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 217c448..1bd6f82 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -15,6 +15,7 @@
+ #include "graphics/host_gpu/cleanVerdictCache.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/memoryStats.h"
++#include "graphics/host_gpu/memTrackStats.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/renderer/cache/buttonPrompts.h"
+ #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
+@@ -751,6 +752,9 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t resident_first
+ 	                                  ? resident_first
+ 	                                  : 0u;
+ 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, sparse_first);
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexCreateCalls);
++	}
+ 	if (VramStats::Enabled()) {
+ 		if (const auto bytes = m_graphics.NativeImageBytes(m_slot_images[id].backing); bytes != 0) {
+ 			m_vram_creates.first++;
+@@ -1843,6 +1847,12 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
+ 	}
+ 
+ 	ImageIds result;
++	const bool track_mem = MemTrackStats::Enabled();
++	if (track_mem) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionQueries);
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionPages,
++		                            pages.last_exclusive - pages.first);
++	}
+ 	TexelImageLookup::ForEachOwnerList(m_image_page_table, address, size, [&](const ImageIds& owners) {
+ 		owners.ForEach([&](ImageId id) {
+ 			auto* image = m_slot_images.try_get(id);
+@@ -1853,11 +1863,17 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
+ 				return;
+ 			}
+ 			image->query_epoch = query_epoch;
++			if (track_mem) [[unlikely]] {
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionCandidates);
++			}
+ 			if (image->Overlaps(address, size, page_overlap)) {
+ 				result.push_back(id);
+ 			}
+ 		});
+ 	});
++	if (track_mem && !result.empty()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionHits, result.size());
++	}
+ 	return result;
+ }
+ 
+@@ -2587,6 +2603,13 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
+ }
+ 
+ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexUploads);
++		if (image.WasEverUploaded()) {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexReuploads);
++		}
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexUploadBytes, image.live.size);
++	}
+ 	// Scratch buffers from the tiler stay alive until this operation's last tick (tiler.h).
+ 	const TileManager::ScratchHold scratch_hold(m_tiler);
+ 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
+@@ -2617,11 +2640,19 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
+ 		if (!transfer.tiles.empty() && transfer.color_transform == ColorTransform::None &&
+ 		    m_tiler.DetileToImage(destination, source.Handle(), source_offset, image.live.size,
+ 		                          transfer.LinearSize(), transfer.tiles, transfer.regions)) {
++			if (MemTrackStats::Enabled()) [[unlikely]] {
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexDetileCalls);
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexDetileBytes, image.live.size);
++			}
+ 			return;
+ 		}
+ 		TileManager::Result linear {source.Handle(), source_offset, image.live.size};
+ 		if (!transfer.tiles.empty()) {
+ 			// The detile pass applies the colour transform.
++			if (MemTrackStats::Enabled()) [[unlikely]] {
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexDetileCalls);
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexDetileBytes, image.live.size);
++			}
+ 			linear = m_tiler.Detile(source.Handle(), source_offset, image.live.size,
+ 			                        transfer.LinearSize(), transfer.tiles, transfer.color_transform);
+ 		} else if (transfer.color_transform != ColorTransform::None) {
+@@ -2659,6 +2690,10 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
+ 	}
+ 	TileManager::Result linear {source.Handle(), source_offset, source.Size() - source_offset};
+ 	if (info.IsTiled()) {
++		if (MemTrackStats::Enabled()) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexDetileCalls);
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexDetileBytes, info.data.size);
++		}
+ 		const auto tiles = BuildDepthTiles(info);
+ 		linear =
+ 		    m_tiler.Detile(source.Handle(), source_offset, info.data.size, info.data.size, tiles);
+@@ -4125,6 +4160,9 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
+ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup* record) {
+ 	const CpGaps::Scope lookup_gap(CpGaps::Cat::ImageLookup);
+ 	KYTY_PROFILER_DETAIL_FUNCTION();
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexFindCalls);
++	}
+ 	if (record != nullptr) {
+ 		*record = {};
+ 	}
+@@ -5248,6 +5286,9 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
+ 	// released (KYTY_DEFER_UNPROTECT). Constructed before the lock guard, destroyed after it.
+ 	const PageManager::DeferUnprotectScope defer_unprotect;
+ 	std::scoped_lock                       lock {m_lock};
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexInvalidations);
++	}
+ 	InvalidateCpuAliases(address, size);
+ 	NotePendingWritebackCpuWrite(address, size);
+ }
+@@ -6123,6 +6164,9 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+ 		return;
+ 	}
+ 	std::scoped_lock lock {m_lock};
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexInvalidations);
++	}
+ 	const auto       images = FindImagesInRegion(address, size, true);
+ 	// KYTY_IMAGE_EXACT_RANGE_INVALIDATE (after BryanKAdams/KytyPS5 18ec846): Sky Garden's compute
+ 	// passes write several tiled render-target surfaces as raw storage buffers, each exactly one
+diff --git a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+index 8340353..39ae9eb 100644
+--- a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
++++ b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+@@ -8,6 +8,7 @@
+ #include "common/profiler.h"
+ #include "graphics/host_gpu/gpuBreadcrumbs.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/memTrackStats.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+ 
+ #include <algorithm>
+@@ -225,6 +226,10 @@ std::optional<uint64_t> UploadDma::Stage(vk::Buffer source, uint64_t source_offs
+ 	}
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::UploadDmaCopies);
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::UploadDmaBytes, size);
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::UploadDmaJobs);
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::UploadDmaBytes, size);
++	}
+ 	std::vector<UploadHostCopy> copies;
+ 	if (host_copies != nullptr && !host_copies->empty()) {
+ 		uint64_t bytes = 0;
+@@ -411,10 +416,19 @@ void UploadDma::WaitSubmittable(uint64_t value) {
+ 	}
+ 	HangWatchdog::Scope wait_scope("upload-dma-submit", reinterpret_cast<uint64_t>(this), value,
+ 	                               submitted);
++	const bool track_wait = MemTrackStats::Enabled();
++	const auto wait_t0    = track_wait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+ 	while (submitted < value) {
+ 		m_submitted.wait(submitted, std::memory_order_acquire);
+ 		submitted = m_submitted.load(std::memory_order_acquire);
+ 	}
++	if (track_wait) [[unlikely]] {
++		const auto wait_ns = static_cast<uint64_t>(
++		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_t0)
++		        .count());
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::UploadDmaWaits);
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::UploadDmaWaitNs, wait_ns);
++	}
+ }
+ 
+ void UploadDma::WaitHost(uint64_t value) {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+index fcad021..77a1778 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+@@ -5,6 +5,7 @@
+ #include "common/assert.h"
+ #include "common/onceValue.h"
+ #include "common/profiler.h"
++#include "graphics/host_gpu/memTrackStats.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+@@ -339,6 +340,9 @@ bool TextureBindingMemo::TryResolve(TextureCache& cache, const Key& key, uint64_
+ 	m_last_dcc_hit     = false;
+ 	if (!m_entries) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::TextureBindingMemoMisses);
++		if (MemTrackStats::Enabled()) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexMemoMisses);
++		}
+ 		return false;
+ 	}
+ 	const auto slot  = SlotIndex(hash);
+@@ -353,6 +357,9 @@ bool TextureBindingMemo::TryResolve(TextureCache& cache, const Key& key, uint64_
+ 	}
+ 	if (entry.tag == 0 || !(hinted || entry.key == key)) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::TextureBindingMemoMisses);
++		if (MemTrackStats::Enabled()) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexMemoMisses);
++		}
+ 		return false;
+ 	}
+ 	// KYTY_CP_COMMIT=texdcc: MaterializeDccClear would decide the same, and do nothing but its
+@@ -395,6 +402,9 @@ bool TextureBindingMemo::TryResolve(TextureCache& cache, const Key& key, uint64_
+ 			revalidated        = true;
+ 			Profiler::CountFrameEvent(Profiler::FrameEvent::TextureBindingMemoRevalidated);
+ 			m_totals.revalidated++;
++			if (MemTrackStats::Enabled()) [[unlikely]] {
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexMemoRevalidates);
++			}
+ 		}
+ 		if (entry.has_partner && !image->alias_owner && !image->info.HasStencil()) {
+ 			return stale();
+@@ -407,6 +417,9 @@ bool TextureBindingMemo::TryResolve(TextureCache& cache, const Key& key, uint64_
+ 		}
+ 	}
+ 	ApplyHit(entry, slot, binding);
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexMemoHits);
++	}
+ 	m_last_revalidated = revalidated;
+ 	m_last_dcc_hit     = entry.dcc;
+ 	return true;
+@@ -703,6 +716,9 @@ bool TextureBindingMemo::TryRepeatViews(TextureCache& cache, std::span<TextureBi
+ 		binding.image_view = entry.view;
+ 	}
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::TextureViewMemoHits, bindings.size());
++	if (MemTrackStats::Enabled()) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRepeatViewHits, bindings.size());
++	}
+ 	return true;
+ }
+ 
+diff --git a/tests/MemTrackStatsTests.cpp b/tests/MemTrackStatsTests.cpp
+new file mode 100644
+index 0000000..7fb7e27
+--- /dev/null
++++ b/tests/MemTrackStatsTests.cpp
+@@ -0,0 +1,71 @@
++#include "graphics/host_gpu/memTrackStats.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++using namespace Libs::Graphics::MemTrackStats;
++
++#define REQUIRE(cond)                                                                      \
++	do {                                                                                   \
++		if (!(cond)) {                                                                     \
++			std::fprintf(stderr, "MemTrackStatsTests FAILED: %s (%s:%d)\n", #cond,         \
++			             __FILE__, __LINE__);                                              \
++			std::exit(1);                                                                  \
++		}                                                                                  \
++	} while (false)
++
++int main() {
++	ResetForTests();
++	SetEnabledForTests(0);
++	REQUIRE(!Enabled());
++
++	Add(Counter::ProtectCalls, 5);
++	Add(Counter::WriteFaults, 10);
++	Add(Counter::BufUploadBytes, 4096);
++	REQUIRE(GetTotal(Counter::ProtectCalls) == 0);
++	REQUIRE(GetTotal(Counter::WriteFaults) == 0);
++	REQUIRE(GetTotal(Counter::BufUploadBytes) == 0);
++
++	SetEnabledForTests(1);
++	REQUIRE(Enabled());
++
++	Add(Counter::ProtectCalls, 3);
++	Add(Counter::ProtectPages, 12);
++	Add(Counter::UnprotectCalls, 2);
++	Add(Counter::GuestProtectCalls, 1);
++	Add(Counter::WriteFaults, 7);
++	Add(Counter::DirtyWalks, 4);
++	Add(Counter::BufMemoCalls, 100);
++	Add(Counter::BufMemoHits, 85);
++	Add(Counter::TexUploads, 2);
++	Add(Counter::TexReuploads, 1);
++	Add(Counter::TexDetileCalls, 2);
++	Add(Counter::BufUploadBytes, 8192);
++	Add(Counter::TexUploadBytes, 16384);
++
++	REQUIRE(GetTotal(Counter::ProtectCalls) == 3);
++	REQUIRE(GetTotal(Counter::ProtectPages) == 12);
++	REQUIRE(GetTotal(Counter::UnprotectCalls) == 2);
++	REQUIRE(GetTotal(Counter::GuestProtectCalls) == 1);
++	REQUIRE(GetTotal(Counter::WriteFaults) == 7);
++	REQUIRE(GetTotal(Counter::DirtyWalks) == 4);
++	REQUIRE(GetTotal(Counter::BufMemoCalls) == 100);
++	REQUIRE(GetTotal(Counter::BufMemoHits) == 85);
++	REQUIRE(GetTotal(Counter::TexUploads) == 2);
++	REQUIRE(GetTotal(Counter::TexReuploads) == 1);
++	REQUIRE(GetTotal(Counter::TexDetileCalls) == 2);
++	REQUIRE(GetTotal(Counter::BufUploadBytes) == 8192);
++	REQUIRE(GetTotal(Counter::TexUploadBytes) == 16384);
++
++	OnFrame(1);
++	OnFrame(2);
++
++	SetEnabledForTests(0);
++	Add(Counter::ProtectCalls, 99);
++	REQUIRE(GetTotal(Counter::ProtectCalls) == 3);
++
++	ResetForTests();
++	SetEnabledForTests(-1);
++	std::printf("MemTrackStatsTests PASSED\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+

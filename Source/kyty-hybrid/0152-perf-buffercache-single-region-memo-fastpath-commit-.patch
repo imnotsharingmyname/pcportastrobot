@@ -1,0 +1,605 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Fri, 11 Dec 2026 22:05:40 -0300
+Subject: [PATCH] perf(buffercache): single-region memo fastpath, commit-epoch
+ defaults, stream copy reuse, and eager write readbacks
+
+---
+ CMakeLists.txt                                |   6 +
+ src/graphics/host_gpu/memoryTracker.h         |  15 ++
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 163 ++++++++++++------
+ .../host_gpu/renderer/cache/bufferCache.h     |  42 +++--
+ .../host_gpu/renderer/cache/streamCopyMemo.h  |  58 +++++++
+ tests/StreamCopyMemoTests.cpp                 |  41 +++++
+ 6 files changed, 257 insertions(+), 68 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/cache/streamCopyMemo.h
+ create mode 100644 tests/StreamCopyMemoTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bcc8385..cc34af9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -895,6 +895,10 @@ add_executable(write_tick_map_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/WriteTic
+ target_link_libraries(write_tick_map_tests common)
+ target_include_directories(write_tick_map_tests PRIVATE ${inc_headers})
+ 
++add_executable(stream_copy_memo_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StreamCopyMemoTests.cpp")
++target_link_libraries(stream_copy_memo_tests common)
++target_include_directories(stream_copy_memo_tests PRIVATE ${inc_headers})
++
+ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+@@ -1307,6 +1311,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
+ 	add_test(NAME mem_track_stats COMMAND $<TARGET_FILE:mem_track_stats_tests>)
+ 	add_test(NAME write_tick_map COMMAND $<TARGET_FILE:write_tick_map_tests>)
++	add_test(NAME stream_copy_memo COMMAND $<TARGET_FILE:stream_copy_memo_tests>)
+ 	add_test(NAME image_gpu_keep_device
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
+ 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
+@@ -2551,6 +2556,7 @@ if(BUILD_TESTING)
+ 		range_set_tests
+ 		mem_track_stats_tests
+ 		write_tick_map_tests
++		stream_copy_memo_tests
+ 		memory_tracker_tests
+ 		page_manager_tests
+ 		archive_file_tests
+diff --git a/src/graphics/host_gpu/memoryTracker.h b/src/graphics/host_gpu/memoryTracker.h
+index baf2537..df8f80e 100644
+--- a/src/graphics/host_gpu/memoryTracker.h
++++ b/src/graphics/host_gpu/memoryTracker.h
+@@ -133,6 +133,21 @@ public:
+ 		}
+ 		return SumRegions(vaddr, size, [](const RegionManager& manager) { return manager.Serial(); });
+ 	}
++	// Returns the single RegionManager covering [vaddr, vaddr + size) when it already exists and
++	// the range does not cross a 4 MiB region boundary; nullptr otherwise. RegionManagers live for
++	// the entire lifetime of MemoryTracker, so callers may cache the pointer to read Serial()
++	// directly without indexing the 2 MiB m_regions table on every lookup.
++	[[nodiscard]] const RegionManager* SingleRegionOf(uint64_t vaddr, uint64_t size) const noexcept {
++		if (size == 0 || vaddr >= TRACKER_ADDRESS_SIZE || size > TRACKER_ADDRESS_SIZE - vaddr) {
++			return nullptr;
++		}
++		const auto first = vaddr / TRACKER_REGION_SIZE;
++		const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
++		if (first != last) {
++			return nullptr;
++		}
++		return m_regions[first].load(std::memory_order_acquire);
++	}
+ 	// The same over the regions' dirtying serials (RegionManager::Dirtied): unchanged means no page
+ 	// of the range's regions turned CPU-dirty in between (verify modes). 0 as above.
+ 	[[nodiscard]] uint64_t RangeDirtiedSignature(uint64_t vaddr, uint64_t size) const noexcept {
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 5c2ffd0..e52c86b 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -120,6 +120,13 @@ int64_t ParseOnVerifyExit(const char* value) {
+ Live::Switch g_binding_memo_touch("KYTY_BINDING_MEMO_TOUCH", Live::ParseDefaultOff);
+ // KYTY_BINDING_LEAN_MISS (BufferCache::TryLeanReadMiss): 0 (default) off, 1 on, verify (2), exit (3).
+ Live::Switch g_binding_lean_miss("KYTY_BINDING_LEAN_MISS", ParseOnVerifyExit);
++// KYTY_BUF_MEMO_FAST (live, default on; =0 off): skip hot-tier slot lookup when disabled, check
++// key match before RangeSignature, and read cached single-region serial directly without indexing
++// the 2 MiB MemoryTracker::m_regions array.
++Live::Switch g_buf_memo_fast("KYTY_BUF_MEMO_FAST", Live::ParseDefaultOn);
++// KYTY_STREAM_COPY_REUSE (live, default on; =0 off): reuse identical small CPU-dirty stream copies
++// within the same command buffer tick and SyncEpoch (streamCopyMemo.h).
++Live::Switch g_stream_copy_reuse("KYTY_STREAM_COPY_REUSE", Live::ParseDefaultOn);
+ 
+ // KYTY_FAULT_AHEAD_ADAPT (live): the fault-ahead window of write faults
+ // (MemoryTracker::SetFaultAheadOverride, applied at every guest flip).
+@@ -316,7 +323,8 @@ std::atomic<uint64_t> g_readback_flush_side_copies {0};
+ // calls) still drain: nothing faults again after them.
+ Live::Switch g_readback_side_writes("KYTY_READBACK_SIDE_WRITES", Live::ParseDefaultOn);
+ // Learn GPU-owned pages that guest jobs repeatedly write, as well as pages they read.
+-Live::Switch g_readback_eager_writes("KYTY_READBACK_EAGER_WRITES", Live::ParseDefaultOff);
++// Default on (matches upstream Astro Bot preset); KYTY_READBACK_EAGER_WRITES=0 disables.
++Live::Switch g_readback_eager_writes("KYTY_READBACK_EAGER_WRITES", Live::ParseDefaultOn);
+ std::atomic<uint64_t> g_readback_side_writes_copies {0};
+ 
+ // KYTY_READ_FAULT_PUBLISHED (live, default off; =1 on, =verify): a guest thread's read fault on a
+@@ -746,16 +754,25 @@ bool BindingMemoCrossEpochEnabled() {
+ 	return ParseEnvU64("KYTY_BINDING_MEMO_CROSS_EPOCH", 1) != 0;
+ }
+ 
+-// ASTROHYBRID_COMMIT_EPOCH_FASTPATH (bufferCache.h): 0 off (default), 1 on, 2 verify, 3 exit.
+-int CommitEpochFastPathMode() {
+-	const char* value = std::getenv("ASTROHYBRID_COMMIT_EPOCH_FASTPATH");
+-	if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
++// KYTY_COMMIT_EPOCH_FASTPATH / ASTROHYBRID_COMMIT_EPOCH_FASTPATH (live, default 1: on;
++// 0 off, 2 verify, 3 exit).
++Live::Switch g_commit_epoch_fastpath("KYTY_COMMIT_EPOCH_FASTPATH", [](const char* value) -> int64_t {
++	const char* effective = (value != nullptr && value[0] != '\0')
++	                            ? value
++	                            : std::getenv("ASTROHYBRID_COMMIT_EPOCH_FASTPATH");
++	if (effective == nullptr || effective[0] == '\0') {
++		return 1;
++	}
++	if (std::strcmp(effective, "0") == 0) {
+ 		return 0;
+ 	}
+-	if (std::strcmp(value, "verify") == 0) {
++	if (std::strcmp(effective, "verify") == 0) {
+ 		return 2;
+ 	}
+-	return std::strcmp(value, "exit") == 0 ? 3 : 1;
++	return std::strcmp(effective, "exit") == 0 ? 3 : 1;
++});
++int CommitEpochFastPathMode() {
++	return static_cast<int>(g_commit_epoch_fastpath.Get());
+ }
+ 
+ // KYTY_WRITTEN_SYNC_SKIP (default on; =0 off): a written synchronization of a range that is
+@@ -839,7 +856,7 @@ bool EagerReadbackEnabled() {
+ EagerReadbackPages::Limits EagerReadbackLimits() {
+ 	EagerReadbackPages::Limits limits;
+ 	limits.capacity =
+-	    static_cast<uint32_t>(std::min<uint64_t>(ParseEnvU64("KYTY_READBACK_EAGER_PAGES", 64), 256));
++	    static_cast<uint32_t>(std::min<uint64_t>(ParseEnvU64("KYTY_READBACK_EAGER_PAGES", 256), 256));
+ 	limits.idle_frames = static_cast<uint32_t>(
+ 	    std::clamp<uint64_t>(ParseEnvU64("KYTY_READBACK_EAGER_IDLE_FRAMES", 600), 1, 1000000));
+ 	limits.frame_budget = static_cast<uint32_t>(
+@@ -1576,7 +1593,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 		m_written_sync_skip_verify = EnvVerifyMode("KYTY_WRITTEN_SYNC_SKIP_VERIFY");
+ 	}
+ 	m_written_epoch_mode = CommitEpochFastPathMode();
+-	if (m_written_epoch_mode != 0 && m_written_sync_skip) {
++	if (m_written_sync_skip) {
+ 		m_written_epoch = std::make_unique<WrittenEpochMemo[]>(WrittenEpochSlots);
+ 	}
+ 	m_false_sharing = FalseSharingWritesEnabled();
+@@ -3807,7 +3824,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t
+ 	    GuestGpu::IsGpuThread()) {
+ 		return ObtainReadBinding(vaddr, size, id);
+ 	}
+-	if (is_written && !is_texel_buffer && m_written_epoch != nullptr && GuestGpu::IsGpuThread()) {
++	if (is_written && !is_texel_buffer && m_written_epoch != nullptr &&
++	    CommitEpochFastPathMode() != 0 && GuestGpu::IsGpuThread()) {
+ 		return ObtainWrittenEpoch(vaddr, size, {}, false, id);
+ 	}
+ 	return ObtainBufferNow(vaddr, size, is_written, is_texel_buffer, id, nullptr);
+@@ -3850,7 +3868,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
+ 		if (signature != 0 && signature == slot.signature && !IsBufferInvalid(slot.id) &&
+ 		    m_slot_buffers[slot.id].IsInBounds(vaddr, size)) {
+ 			totals.hits++;
+-			if (m_written_epoch_mode == 1) {
++			const int epoch_mode = CommitEpochFastPathMode();
++			if (epoch_mode == 1) {
+ 				return ApplyWrittenEpochHit(slot.id, vaddr, size, written, narrowed);
+ 			}
+ 			// verify / exit: the full path decides; the accepted binding must equal it.
+@@ -3902,7 +3921,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
+ 					            problem, vaddr, size, narrowed ? 1 : 0);
+ 					std::fflush(stdout);
+ 				}
+-				if (m_written_epoch_mode == 3) {
++				if (epoch_mode == 3) {
+ 					EXIT("CommitEpochFastVerify: %s: addr=0x%016" PRIx64 " size=0x%" PRIx64 "\n",
+ 					     problem, vaddr, size);
+ 				}
+@@ -4111,8 +4130,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 	// KYTY_CP_BINDING_MEMO_PREFETCH (default off, live): issue the read hint before the tracker
+ 	// query, so its region/serial loads can overlap the random memo-line fetch. This is a CPU cache
+ 	// hint only: every key, signature, epoch, tick and structure check below still runs.
+-	m_binding_hot_enabled = g_binding_hot_memo.On();
+-	if (m_binding_hot_enabled) {
++	const bool buf_memo_fast = g_buf_memo_fast.On();
++	m_binding_hot_enabled    = g_binding_hot_memo.On();
++	BindingMemo* memo_ptr    = nullptr;
++	bool         hot_key     = false;
++	if (m_binding_hot_enabled) [[unlikely]] {
+ 		const auto generation = g_binding_hot_generation.load(std::memory_order_relaxed);
+ 		if (generation == UINT64_MAX || m_binding_hot_generation != generation) {
+ 			for (auto& entry: m_binding_hot_memo) {
+@@ -4120,35 +4142,44 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 			}
+ 			m_binding_hot_generation = generation;
+ 		}
++		auto& hot = BindingHotMemoSlot(vaddr, size);
++		hot_key   = hot.kind != BindingMemoKind::Empty && hot.vaddr == vaddr && hot.size == size;
++		memo_ptr  = hot_key ? &hot : &BindingMemoSlot(vaddr, size);
++	} else {
++		memo_ptr = &BindingMemoSlot(vaddr, size);
+ 	}
+-	auto& full = BindingMemoSlot(vaddr, size);
+-	auto& hot  = BindingHotMemoSlot(vaddr, size);
+-	const bool hot_key = m_binding_hot_enabled && hot.kind != BindingMemoKind::Empty &&
+-	                     hot.vaddr == vaddr && hot.size == size;
+-	auto& memo = hot_key ? hot : full;
+-	if (!hot_key && g_binding_memo_prefetch.On()) {
++	auto& memo = *memo_ptr;
++	if (!hot_key && g_binding_memo_prefetch.On()) [[unlikely]] {
+ #if defined(__clang__) || defined(__GNUC__)
+ 		__builtin_prefetch(&memo, 0, 3);
+ #elif defined(_M_X64) || defined(_M_IX86)
+ 		_mm_prefetch(reinterpret_cast<const char*>(&memo), _MM_HINT_T0);
+ #endif
+ 	}
++	const bool track_mem = MemTrackStats::Enabled();
++	if (track_mem) [[unlikely]] {
++		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufMemoCalls);
++	}
++	const bool key       = memo.kind != BindingMemoKind::Empty && memo.vaddr == vaddr && memo.size == size;
+ 	const auto sig_start = CommitStats::StepsEnabled() ? CommitStats::Now() : 0;
+-	const auto epoch  = SyncEpoch::Current();
+-	const auto before = m_memory_tracker.RangeSignature(vaddr, size);
++	const auto epoch     = SyncEpoch::Current();
++	uint64_t   before    = 0;
++	if (buf_memo_fast && key && memo.single_region != nullptr) [[likely]] {
++		before = memo.single_region->Serial();
++		if (track_mem) [[unlikely]] {
++			MemTrackStats::AddUnchecked(MemTrackStats::Counter::RangeSignatures);
++		}
++	} else {
++		before = m_memory_tracker.RangeSignature(vaddr, size);
++	}
+ 	if (sig_start != 0) {
+ 		CommitStats::AddSub(CommitStats::Sub::ReadSig, CommitStats::Now() - sig_start);
+ 	}
+-	const bool key    = memo.kind != BindingMemoKind::Empty && memo.vaddr == vaddr && memo.size == size;
+ 	BindingMemoStats* stats = nullptr;
+ 	if (BindingMemoStatsEnabled()) [[unlikely]] {
+ 		stats = &GetBindingMemoStats();
+ 		stats->calls++;
+ 	}
+-	const bool track_mem = MemTrackStats::Enabled();
+-	if (track_mem) [[unlikely]] {
+-		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufMemoCalls);
+-	}
+ 	using LookupOutcome = BufferLookupStats::Outcome;
+ 	using LookupMiss    = BufferLookupStats::Miss;
+ 	if (BufferLookupStats::Enabled() && BufferLookupStats::KeysEnabled()) [[unlikely]] {
+@@ -4200,9 +4231,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 			bool                     cpu_only = false;
+ 			// ASTROHYBRID_COMMIT_EPOCH_FASTPATH (BindingMemo::clean): the signature equals
+ 			// memo.signature (checked above), under which the locked query below once passed.
+-			const bool fast = !stream && m_binding_memo_cross && memo.clean &&
+-			                  m_written_epoch_mode != 0;
+-			if (fast && m_written_epoch_mode == 1) {
++			const int  epoch_mode = CommitEpochFastPathMode();
++			const bool fast = !stream && m_binding_memo_cross && memo.clean && epoch_mode != 0;
++			if (fast && epoch_mode == 1) {
+ 				cross = true;
+ 				m_written_epoch_totals.read_fast++;
+ 			} else {
+@@ -4226,13 +4257,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 								            vaddr, size);
+ 								std::fflush(stdout);
+ 							}
+-							if (m_written_epoch_mode == 3) {
++							if (epoch_mode == 3) {
+ 								EXIT("CommitEpochFastVerify: a clean read memo has CPU-dirty pages\n");
+ 							}
+ 						}
+ 					}
+ 				}
+-				if (cross && m_written_epoch_mode != 0) {
++				if (cross && epoch_mode != 0) {
+ 					memo.clean = true;
+ 				}
+ 			}
+@@ -4258,14 +4289,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 		}
+ 		if (memo.epoch == epoch) {
+ 			m_last_read_hit = true;
+-			if (m_binding_hot_enabled) {
++			if (m_binding_hot_enabled) [[unlikely]] {
+ 				if (hot_key) {
+ 					m_binding_memo_totals.hot_hits++;
+ 				} else {
+-					hot = memo;
++					BindingHotMemoSlot(vaddr, size) = memo;
+ 				}
+ 			}
+-			std::pair<Buffer*, uint64_t> hit {nullptr, memo.offset};
++			std::pair<Buffer*, uint64_t> hit {nullptr, memo.Offset()};
+ 			if (stats != nullptr) {
+ 				(stream ? stats->stream_hits : stats->cached_hits)++;
+ 				PrintBindingMemoStats();
+@@ -4291,9 +4322,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 					TouchBuffer(*hit.first);
+ 				} else {
+ 					// KYTY_BINDING_MEMO_TOUCH (bufferCache.h).
+-					if (memo.touched != m_gc_tick) {
++					const auto gc_tick32 = static_cast<uint32_t>(m_gc_tick);
++					if (memo.touched != gc_tick32 || m_gc_tick >= UINT32_MAX) {
+ 						TouchBuffer(*hit.first);
+-						memo.touched = m_gc_tick;
++						memo.touched = gc_tick32;
+ 					} else {
+ 						m_binding_memo_totals.touch_skips++;
+ 					}
+@@ -4381,15 +4413,17 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
+ 	TouchBuffer(buffer);
+ 	// RecordBinding's cache-buffer entry, with the signature the decision was taken under.
+ 	BindingMemo entry;
+-	entry.vaddr     = vaddr;
+-	entry.size      = static_cast<uint32_t>(size);
+-	entry.epoch     = epoch;
+-	entry.offset    = result.second;
+-	entry.signature = before;
+-	entry.guard     = structure;
+-	entry.buffer    = &buffer;
+-	entry.touched   = m_gc_tick;
+-	entry.kind      = BindingMemoKind::Cached;
++	entry.vaddr         = vaddr;
++	entry.size          = static_cast<uint32_t>(size);
++	entry.epoch         = epoch;
++	entry.SetOffset(result.second);
++	entry.signature     = before;
++	entry.guard         = structure;
++	entry.buffer        = &buffer;
++	entry.single_region = m_memory_tracker.SingleRegionOf(vaddr, size);
++	entry.touched       = static_cast<uint32_t>(m_gc_tick);
++	entry.kind          = BindingMemoKind::Cached;
++	entry.clean         = true; // QueryCpuDirtyRelaxed + RangeSignature == before just proved clean!
+ 	BindingMemoSlot(vaddr, size) = entry;
+ 	if (m_binding_hot_enabled) {
+ 		BindingHotMemoSlot(vaddr, size) = entry;
+@@ -4405,11 +4439,12 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
+ 		return; // a tracker region did not exist yet (its creation made the range CPU-dirty)
+ 	}
+ 	BindingMemo entry;
+-	entry.vaddr  = vaddr;
+-	entry.size   = static_cast<uint32_t>(size);
+-	entry.epoch  = epoch;
+-	entry.offset = result.second;
+-	entry.buffer = result.first;
++	entry.vaddr         = vaddr;
++	entry.size          = static_cast<uint32_t>(size);
++	entry.epoch         = epoch;
++	entry.SetOffset(result.second);
++	entry.buffer        = result.first;
++	entry.single_region = m_memory_tracker.SingleRegionOf(vaddr, size);
+ 	if (result.first == &m_stream_buffer) {
+ 		// The decision and the copy saw one tracker state: no transition since `before`.
+ 		if (m_memory_tracker.RangeSignature(vaddr, size) != before) {
+@@ -4425,6 +4460,7 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
+ 		    &m_slot_buffers[id] != result.first) {
+ 			return;
+ 		}
++		bool proved_clean = false;
+ 		if (size <= CACHING_PAGESIZE) {
+ 			// The next small read decides from the bits `after` pins: record only when that is no
+ 			// stream copy (not after a stream decision whose ring allocation failed, nor with hot
+@@ -4434,12 +4470,19 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
+ 			    m_memory_tracker.RangeSignature(vaddr, size) != after) {
+ 				return;
+ 			}
++			proved_clean = !state.cpu;
++		} else if (CommitEpochFastPathMode() != 0) {
++			bool cpu_dirty = true;
++			proved_clean   = m_memory_tracker.QueryCpuDirtyRelaxed(vaddr, size, cpu_dirty) &&
++			                 !cpu_dirty && !m_memory_tracker.IsRegionCpuModified(vaddr, size) &&
++			                 m_memory_tracker.RangeSignature(vaddr, size) == after;
+ 		}
+ 		entry.signature = after;
+ 		entry.guard     = structure;
+ 		// The normal path touched the buffer in this tick (ObtainBufferNow).
+-		entry.touched   = m_gc_tick;
++		entry.touched   = static_cast<uint32_t>(m_gc_tick);
+ 		entry.kind      = BindingMemoKind::Cached;
++		entry.clean     = proved_clean;
+ 	}
+ 	BindingMemoSlot(vaddr, size) = entry;
+ 	if (m_binding_hot_enabled) {
+@@ -4685,6 +4728,17 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ 			stream = decide();
+ 		}
+ 		if (stream) {
++			const bool reuse_enabled = g_stream_copy_reuse.On() && SyncEpoch::Enabled();
++			const auto reuse_tick    = reuse_enabled ? m_scheduler.CurrentTick() : 0;
++			const auto reuse_epoch   = reuse_enabled ? SyncEpoch::Current() : 0;
++			uint64_t   reused_offset = 0;
++			if (reuse_enabled &&
++			    m_stream_copy_memo.Find(vaddr, size, reuse_tick, reuse_epoch, reused_offset)) {
++				if (MemTrackStats::Enabled()) [[unlikely]] {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamReuses);
++				}
++				return {&m_stream_buffer, reused_offset};
++			}
+ 			const auto alignment = std::max<uint64_t>(
+ 			    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+ 			auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
+@@ -4707,6 +4761,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ 			}
+ 			if (read) {
+ 				m_stream_buffer.Commit();
++				if (reuse_enabled) {
++					m_stream_copy_memo.Note(vaddr, size, reuse_tick, reuse_epoch, offset);
++				}
+ 				if (MemTrackStats::Enabled()) [[unlikely]] {
+ 					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamCopies);
+ 					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamBytes, size);
+@@ -4758,7 +4815,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBuffer(uint64_t vaddr, ui
+ 			     range.address, range.size, vaddr, size);
+ 		}
+ 	}
+-	if (m_written_epoch != nullptr && GuestGpu::IsGpuThread()) {
++	if (m_written_epoch != nullptr && CommitEpochFastPathMode() != 0 && GuestGpu::IsGpuThread()) {
+ 		return ObtainWrittenEpoch(vaddr, size, written, true, id);
+ 	}
+ 	return ObtainWrittenBufferNow(vaddr, size, written, id, nullptr);
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 033bbb0..133a757 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -12,6 +12,7 @@
+ #include "graphics/host_gpu/renderer/cache/faultManager.h"
+ #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
++#include "graphics/host_gpu/renderer/cache/streamCopyMemo.h"
+ #include "graphics/host_gpu/writeTickMap.h"
+ 
+ #include <array>
+@@ -505,21 +506,31 @@ private:
+ 	// One 64-byte line per slot (the table is cache-line aligned). Ranges of 4 GiB or more are
+ 	// never memoized (no storage binding is that large).
+ 	struct alignas(64) BindingMemo {
+-		uint64_t        vaddr     = 0;
+-		uint32_t        size      = 0;
+-		BindingMemoKind kind      = BindingMemoKind::Empty;
+-		// ASTROHYBRID_COMMIT_EPOCH_FASTPATH: a cached memo recorded while no page of the range
+-		// was CPU-dirty or hot, with `signature` read before and after that check. While the
+-		// signature still holds no page has turned CPU-dirty since (every such transition advances
+-		// a region serial first), which is what the cross-epoch locked query establishes, so a
+-		// cross-epoch hit is accepted from the signature alone. verify runs the locked query too.
+-		bool            clean     = false;
+-		uint64_t        epoch     = 0;
+-		uint64_t        signature = 0;
+-		uint64_t        guard     = 0; // stream: tick; cached: buffer structure epoch
+-		uint64_t        offset    = 0;
+-		Buffer*         buffer    = nullptr; // the cache buffer (or the stream buffer)
+-		uint64_t        touched   = UINT64_MAX; // cached: the GC tick of the memo's last touch
++		uint64_t             vaddr         = 0;
++		uint32_t             size          = 0;
++		BindingMemoKind      kind          = BindingMemoKind::Empty;
++		// ASTROHYBRID_COMMIT_EPOCH_FASTPATH / KYTY_COMMIT_EPOCH_FASTPATH: a cached memo recorded
++		// while no page of the range was CPU-dirty or hot, with `signature` read before and after
++		// that check. While the signature still holds no page has turned CPU-dirty since (every
++		// such transition advances a region serial first), which is what the cross-epoch locked
++		// query establishes, so a cross-epoch hit is accepted from the signature alone.
++		bool                 clean         = false;
++		uint16_t             offset_hi     = 0;          // upper 16 bits of 48-bit buffer offset
++		uint32_t             offset_lo     = 0;          // lower 32 bits of 48-bit buffer offset
++		uint32_t             touched       = UINT32_MAX; // cached: low 32 bits of GC tick of last touch
++		uint64_t             epoch         = 0;
++		uint64_t             signature     = 0;
++		uint64_t             guard         = 0;          // stream: tick; cached: buffer structure epoch
++		Buffer*              buffer        = nullptr;    // the cache buffer (or the stream buffer)
++		const RegionManager* single_region = nullptr;    // cached RegionManager* for single-region bindings
++
++		[[nodiscard]] uint64_t Offset() const noexcept {
++			return (static_cast<uint64_t>(offset_hi) << 32u) | offset_lo;
++		}
++		void SetOffset(uint64_t value) noexcept {
++			offset_lo = static_cast<uint32_t>(value);
++			offset_hi = static_cast<uint16_t>(value >> 32u);
++		}
+ 	};
+ 	static_assert(sizeof(BindingMemo) == 64);
+ 	static constexpr uint64_t BindingMemoMaxSize = uint64_t {1} << 32u;
+@@ -1035,6 +1046,7 @@ private:
+ 	uint64_t m_content_revision_epoch = 1;
+ 	// Writer ticks of buffer contents (GPU thread). Missing ranges are no newer than the floor.
+ 	WriteTickMap m_write_ticks;
++	StreamCopyMemo m_stream_copy_memo;
+ 	uint64_t     m_write_tick_floor      = 0;
+ 	size_t       m_write_tick_prune_size = 1024;
+ 	// Recording tick that holds an unbounded (address) GPU writer; 0 when none.
+diff --git a/src/graphics/host_gpu/renderer/cache/streamCopyMemo.h b/src/graphics/host_gpu/renderer/cache/streamCopyMemo.h
+new file mode 100644
+index 0000000..a538d70
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/streamCopyMemo.h
+@@ -0,0 +1,58 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_STREAMCOPYMEMO_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_STREAMCOPYMEMO_H_
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++namespace Libs::Graphics {
++
++// KYTY_STREAM_COPY_REUSE (BufferCache::ObtainBufferNow; based on Jetsku/KytyPS5 c68f634):
++// a small read binding over CPU-dirty, not GPU-dirty bytes is copied into the stream buffer
++// at every binding, even when draw after draw binds the same constants. Within one command
++// buffer (tick) the stream buffer keeps a copy, and the guest can only change the bytes the
++// GPU reads from a submitted command buffer across a SyncEpoch advance (memory write, wait,
++// fence, service command, or submission slice). Reusing the first copy's offset while both
++// tick and sync_epoch hold avoids redundant backing reads and stream ring writes.
++class StreamCopyMemo final {
++public:
++	static constexpr size_t Slots = 1024;
++
++	[[nodiscard]] static constexpr size_t SlotOf(uint64_t vaddr, uint64_t size) noexcept {
++		return static_cast<size_t>((((vaddr >> 4u) * 0x9E3779B97F4A7C15ull) >> 54u) ^ (size & 1023u)) &
++		       (Slots - 1u);
++	}
++
++	[[nodiscard]] bool Find(uint64_t vaddr, uint64_t size, uint64_t tick, uint64_t sync_epoch,
++	                        uint64_t& offset) const noexcept {
++		const auto& entry = m_entries[SlotOf(vaddr, size)];
++		if (entry.vaddr != vaddr || entry.size != size || entry.tick != tick ||
++		    entry.sync_epoch != sync_epoch) {
++			return false;
++		}
++		offset = entry.offset;
++		return true;
++	}
++
++	void Note(uint64_t vaddr, uint64_t size, uint64_t tick, uint64_t sync_epoch,
++	          uint64_t offset) noexcept {
++		m_entries[SlotOf(vaddr, size)] = {vaddr, size, tick, sync_epoch, offset};
++	}
++
++	void Clear() noexcept { m_entries = {}; }
++
++private:
++	struct Entry {
++		uint64_t vaddr      = 0;
++		uint64_t size       = 0;
++		uint64_t tick       = 0;
++		uint64_t sync_epoch = 0; // SyncEpoch starts at 1, so 0 never matches.
++		uint64_t offset     = 0;
++	};
++
++	std::array<Entry, Slots> m_entries {};
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_STREAMCOPYMEMO_H_
+diff --git a/tests/StreamCopyMemoTests.cpp b/tests/StreamCopyMemoTests.cpp
+new file mode 100644
+index 0000000..3fdafce
+--- /dev/null
++++ b/tests/StreamCopyMemoTests.cpp
+@@ -0,0 +1,41 @@
++#include "graphics/host_gpu/renderer/cache/streamCopyMemo.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++using Libs::Graphics::StreamCopyMemo;
++
++#define REQUIRE(cond)                                                                      \
++	do {                                                                                   \
++		if (!(cond)) {                                                                     \
++			std::fprintf(stderr, "StreamCopyMemoTests FAILED: %s (%s:%d)\n", #cond,        \
++			             __FILE__, __LINE__);                                              \
++			std::exit(1);                                                                  \
++		}                                                                                  \
++	} while (false)
++
++int main() {
++	StreamCopyMemo memo;
++	uint64_t       offset = 0;
++
++	// Empty table misses.
++	REQUIRE(!memo.Find(0x10000, 256, 1, 1, offset));
++
++	// Note and hit with matching (vaddr, size, tick, sync_epoch).
++	memo.Note(0x10000, 256, 7, 42, 0x12340);
++	REQUIRE(memo.Find(0x10000, 256, 7, 42, offset));
++	REQUIRE(offset == 0x12340);
++
++	// Different size, tick, or sync_epoch must miss.
++	REQUIRE(!memo.Find(0x10000, 512, 7, 42, offset));
++	REQUIRE(!memo.Find(0x10000, 256, 8, 42, offset));
++	REQUIRE(!memo.Find(0x10000, 256, 7, 43, offset));
++	REQUIRE(!memo.Find(0x10010, 256, 7, 42, offset));
++
++	// Clear drops entries.
++	memo.Clear();
++	REQUIRE(!memo.Find(0x10000, 256, 7, 42, offset));
++
++	std::printf("StreamCopyMemoTests PASSED\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
