@@ -6,12 +6,12 @@ Subject: [PATCH] Verify stream backing and opt into buffer memo policies
  CMakeLists.txt                                |   9 +
  src/graphics/host_gpu/memoryTracker.h         |  15 ++
  .../renderer/cache/bindingMemoPolicy.h        |  27 +++
- .../host_gpu/renderer/cache/bufferCache.cpp   | 190 ++++++++++++------
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 196 ++++++++++++------
  .../host_gpu/renderer/cache/bufferCache.h     |  59 ++++--
  .../host_gpu/renderer/cache/streamCopyMemo.h  |  73 +++++++
  tests/BindingMemoPolicyTests.cpp              |  32 +++
  tests/StreamCopyMemoTests.cpp                 |  71 +++++++
- 8 files changed, 397 insertions(+), 79 deletions(-)
+ 8 files changed, 403 insertions(+), 79 deletions(-)
  create mode 100644 src/graphics/host_gpu/renderer/cache/streamCopyMemo.h
  create mode 100644 tests/StreamCopyMemoTests.cpp
 
@@ -121,7 +121,7 @@ index 0b54c69..46e4127 100644
  
  #endif
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index 5c2ffd0..3077c2c 100644
+index 5c2ffd0..8c984b6 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 @@ -116,10 +116,14 @@ int64_t ParseOnVerifyExit(const char* value) {
@@ -461,51 +461,57 @@ index 5c2ffd0..3077c2c 100644
  	}
  	BindingMemoSlot(vaddr, size) = entry;
  	if (m_binding_hot_enabled) {
-@@ -4685,15 +4738,32 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4685,15 +4738,35 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  			stream = decide();
  		}
  		if (stream) {
-+		const bool reuse_enabled = size <= StreamCopyMemo::MaxBytes && g_stream_copy_reuse.On() && SyncEpoch::Enabled();
-+			const auto reuse_tick    = reuse_enabled ? m_scheduler.CurrentTick() : 0;
-+			const auto reuse_epoch   = reuse_enabled ? SyncEpoch::Current() : 0;
-+			uint64_t   reused_offset = 0;
-+		const auto read_backing = [vaddr](uint8_t* data, size_t bytes) {
-+			return Libs::LibKernel::Memory::TryReadBacking(vaddr, data, bytes);
-+		};
-+		if (reuse_enabled && m_stream_copy_memo.Find(vaddr, size, reuse_tick, reuse_epoch,
-+		                                            m_stream_buffer.Mapped(), read_backing, reused_offset) &&
-+		    m_scheduler.CurrentTick() == reuse_tick && SyncEpoch::Current() == reuse_epoch) {
-+				if (MemTrackStats::Enabled()) [[unlikely]] {
-+					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamReuses);
++			const bool reuse_enabled = size <= StreamCopyMemo::MaxBytes && g_stream_copy_reuse.On() &&
++			                           SyncEpoch::Enabled();
++			const auto reuse_tick  = reuse_enabled ? m_scheduler.CurrentTick() : 0;
++			const auto reuse_epoch = reuse_enabled ? SyncEpoch::Current() : 0;
++			if (reuse_enabled && m_stream_copy_memo) {
++				const auto read_backing = [vaddr](uint8_t* data, size_t bytes) {
++					return Libs::LibKernel::Memory::TryReadBacking(vaddr, data, bytes);
++				};
++				uint64_t reused_offset = 0;
++				if (m_stream_copy_memo->Find(vaddr, size, reuse_tick, reuse_epoch, m_stream_buffer.Mapped(),
++				                             read_backing, reused_offset) &&
++				    m_scheduler.CurrentTick() == reuse_tick && SyncEpoch::Current() == reuse_epoch) {
++					if (MemTrackStats::Enabled()) [[unlikely]] {
++						MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamReuses);
++					}
++					return {&m_stream_buffer, reused_offset};
 +				}
-+				return {&m_stream_buffer, reused_offset};
 +			}
  			const auto alignment = std::max<uint64_t>(
  			    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
  			auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
  			bool read = false;
-+		bool deferred = false;
++			bool deferred = false;
  			if (mapped != nullptr && StreamDirectReadEnabled()) {
  				std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
  				read = true;
  			} else if (mapped != nullptr && TryDeferStreamCopy(mapped, vaddr, size)) {
  				read = true; // KYTY_STREAM_COPY_DEFER: the recorder copies the bytes
-+			deferred = true;
++				deferred = true;
  			} else if (mapped != nullptr) {
  				// KYTY_CP_COMMIT=streamread: the reservation is committed only after a successful
  				// read, so the direct read may leave partial bytes in it when it fails.
-@@ -4707,6 +4777,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4707,6 +4780,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  			}
  			if (read) {
  				m_stream_buffer.Commit();
 +				if (reuse_enabled && !deferred && m_scheduler.CurrentTick() == reuse_tick &&
 +				    SyncEpoch::Current() == reuse_epoch) {
-+					m_stream_copy_memo.Note(vaddr, size, reuse_tick, reuse_epoch, offset);
++					if (!m_stream_copy_memo) {
++						m_stream_copy_memo = std::make_unique<StreamCopyMemo>();
++					}
++					m_stream_copy_memo->Note(vaddr, size, reuse_tick, reuse_epoch, offset);
 +				}
  				if (MemTrackStats::Enabled()) [[unlikely]] {
  					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamCopies);
  					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamBytes, size);
-@@ -4758,7 +4832,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBuffer(uint64_t vaddr, ui
+@@ -4758,7 +4838,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBuffer(uint64_t vaddr, ui
  			     range.address, range.size, vaddr, size);
  		}
  	}
@@ -515,7 +521,7 @@ index 5c2ffd0..3077c2c 100644
  	}
  	return ObtainWrittenBufferNow(vaddr, size, written, id, nullptr);
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
-index 033bbb0..0bce3a9 100644
+index 033bbb0..5bba0fb 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
 @@ -12,6 +12,7 @@
@@ -611,7 +617,7 @@ index 033bbb0..0bce3a9 100644
  	uint64_t m_content_revision_epoch = 1;
  	// Writer ticks of buffer contents (GPU thread). Missing ranges are no newer than the floor.
  	WriteTickMap m_write_ticks;
-+	StreamCopyMemo m_stream_copy_memo;
++	std::unique_ptr<StreamCopyMemo> m_stream_copy_memo;
  	uint64_t     m_write_tick_floor      = 0;
  	size_t       m_write_tick_prune_size = 1024;
  	// Recording tick that holds an unbounded (address) GPU writer; 0 when none.
