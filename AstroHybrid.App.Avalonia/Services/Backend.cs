@@ -45,6 +45,7 @@ public sealed class AppSettings
     // Graphics
     public string OverlayMode { get; set; } = "";
     public string PresentFilter { get; set; } = "bilinear";
+    public int UltrawideSideFill { get; set; }
     public bool LowLatency { get; set; }
 
     // Controller
@@ -289,12 +290,19 @@ public sealed class Backend
         Action<string>? onLine = null, CancellationToken cancellationToken = default) =>
         await RunAsync(arguments, null, onLine, cancellationToken);
 
-    internal static string[] DisplayArguments(AppSettings settings) =>
-    [
-        "--env", "KYTY_GPU_WIDTH", settings.Width.ToString(CultureInfo.InvariantCulture),
-        "--env", "KYTY_GPU_HEIGHT", settings.Height.ToString(CultureInfo.InvariantCulture),
-        "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
-    ];
+    internal static string[] DisplayArguments(AppSettings settings)
+    {
+        string[] display =
+        [
+            "--env", "KYTY_GPU_WIDTH", settings.Width.ToString(CultureInfo.InvariantCulture),
+            "--env", "KYTY_GPU_HEIGHT", settings.Height.ToString(CultureInfo.InvariantCulture),
+            "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
+        ];
+        return settings.Ultrawide
+            ? [..display, "--env", "ASTROHYBRID_NATIVE_ULTRAWIDE", "1",
+               "--env", PresentationOptions.SideFillVariable, PresentationOptions.SideFill(settings.UltrawideSideFill)]
+            : display;
+    }
 
     public void StartGame(AppSettings settings)
     {
@@ -390,10 +398,6 @@ public sealed class Backend
         arguments.Add("DISABLE_VK_LAYER_VALVE_steam_fossilize_1");
         arguments.Add("1");
         arguments.AddRange(DisplayArguments(settings));
-        if (settings.Ultrawide)
-        {
-            arguments.AddRange(["--env", "ASTROHYBRID_NATIVE_ULTRAWIDE", "1"]);
-        }
         WindowSizeOptions.RuntimeSize(settings.WindowSize, settings.Width, settings.Height,
             out var windowWidth, out var windowHeight);
         arguments.Add("--env");

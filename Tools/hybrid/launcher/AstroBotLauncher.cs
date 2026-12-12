@@ -357,6 +357,10 @@ static class AstroBotLauncher
         var ultrawide = new CheckBox { Text = "Ultrawide 21:9 rendering (experimental, has bugs)", AutoSize = true, Checked = ReadBool(json, "ultrawide", false), Location = new Point(150, y) };
         form.Controls.Add(ultrawide);
         y += 34;
+        var sideFill = AddRow(form, "Costados 16:9", new[] { "Automático", "Negro" },
+            ReadInt(json, "ultrawidesidefill", 0, 2), ref y);
+        sideFill.Enabled = ultrawide.Checked;
+        ultrawide.CheckedChanged += (s, e) => sideFill.Enabled = ultrawide.Checked;
         form.Controls.Add(new Label { Text = "Upscaling and NVIDIA RTX", Font = new Font("Segoe UI", 9f, FontStyle.Bold), AutoSize = true, Location = new Point(18, y) });
         y += 24;
         var upscale = AddRow(form, "Upscaling", UpscaleLabels, ReadInt(json, "upscale", 0, UpscaleLabels.Length), ref y);
@@ -477,12 +481,12 @@ static class AstroBotLauncher
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(settingsPath));
                 File.WriteAllText(settingsPath, string.Format(
-                    "{{\r\n    \"lighting\":  {0},\r\n    \"fps\":  {1},\r\n    \"size\":  {2},\r\n    \"fullscreen\":  {3},\r\n    \"ultrawide\":  {4},\r\n    \"realspeed\":  {5},\r\n    \"speed\":  {6},\r\n    \"overlay\":  {7},\r\n    \"upscale\":  {8},\r\n    \"fgmode\":  {9},\r\n    \"lowlatency\":  {10},\r\n    \"fgtarget\":  {11},\r\n    \"pad\":  {12},\r\n    \"rumble\":  {13},\r\n    \"rumblepct\":  {14},\r\n    \"switchboost\":  {15},\r\n    \"fpsv\":  2\r\n}}",
+                    "{{\r\n    \"lighting\":  {0},\r\n    \"fps\":  {1},\r\n    \"size\":  {2},\r\n    \"fullscreen\":  {3},\r\n    \"ultrawide\":  {4},\r\n    \"realspeed\":  {5},\r\n    \"speed\":  {6},\r\n    \"overlay\":  {7},\r\n    \"upscale\":  {8},\r\n    \"fgmode\":  {9},\r\n    \"lowlatency\":  {10},\r\n    \"fgtarget\":  {11},\r\n    \"pad\":  {12},\r\n    \"rumble\":  {13},\r\n    \"rumblepct\":  {14},\r\n    \"switchboost\":  {15},\r\n    \"ultrawidesidefill\":  {16},\r\n    \"fpsv\":  2\r\n}}",
                     lighting.SelectedIndex, fps.SelectedIndex, size.SelectedIndex,
                     fullscreen.Checked ? "true" : "false", ultrawide.Checked ? "true" : "false", "true", speed.SelectedIndex, overlay.SelectedIndex,
                     upscale.SelectedIndex, framegen.SelectedIndex, lowlat.Checked ? "true" : "false",
                     target.SelectedIndex, pad.SelectedIndex, LegacyRumbleIndex(chosenRumble()), chosenRumble(),
-                    switchBoost.Checked ? "true" : "false"));
+                    switchBoost.Checked ? "true" : "false", sideFill.SelectedIndex));
             }
             catch { }
             form.DialogResult = DialogResult.OK;
@@ -517,6 +521,7 @@ static class AstroBotLauncher
             ReadIntRange(features, "UltrawidePatchVersion", 0, 0, int.MaxValue) >= 2)
         {
             psi.EnvironmentVariables["ASTROHYBRID_NATIVE_ULTRAWIDE"] = "1";
+            psi.EnvironmentVariables["ASTROHYBRID_UW_16X9_SIDES"] = sideFill.SelectedIndex == 1 ? "black" : "auto";
         }
         psi.EnvironmentVariables["ASTROHYBRID_FPS_LIMIT"] = FpsValues[fps.SelectedIndex];
         psi.EnvironmentVariables["KYTY_GPU_WIDTH"] = SizeValues[size.SelectedIndex, 0].ToString();

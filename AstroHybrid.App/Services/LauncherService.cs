@@ -518,6 +518,7 @@ namespace AstroHybrid.App.Services
                 (useSuperUltrawide ? nativeFeatures.SuperUltrawide : nativeFeatures.Ultrawide))
             {
                 env["ASTROHYBRID_NATIVE_ULTRAWIDE"] = "1";
+                env[PresentationOptions.SideFillVariable] = PresentationOptions.SideFill(settings.UltrawideSideFill);
             }
 
             // Bigger worker command buffers (#159): an install set up by 1.1.0 - 1.2.5 has 8 MiB, which

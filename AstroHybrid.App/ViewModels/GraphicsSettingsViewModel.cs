@@ -235,6 +235,21 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
+        public string[] UltrawideSideFillLabels => PresentationOptions.SideFillLabels;
+
+        public int UltrawideSideFillIndex
+        {
+            get => PresentationOptions.SideFillIndex(_mainViewModel.Settings.UltrawideSideFill);
+            set
+            {
+                if (value == UltrawideSideFillIndex || value < 0 || value >= UltrawideSideFillLabels.Length)
+                    return;
+                _mainViewModel.Settings.UltrawideSideFill = value;
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
+
         public string UltrawideNote => "Experimental: new bugs, crashes and visual problems are still being found and fixed. If something looks wrong or the game crashes, turn ultrawide off. Renders 3D natively in 21:9 (3440x1440) or 32:9 (3840x1080) with Hor+ camera, 100% native scale by default, centered 16:9 HUD, and 1:1 aspect-preserving presentation. 16:9 remains unchanged.";
 
         public string[] RenderResolutionLabels => new[] { "Dynamic (game) / Native 100% in ultrawide", "Fixed 1920 × 1080 (reduced internal resolution)", "Fixed native temporal output (custom render scale)" };

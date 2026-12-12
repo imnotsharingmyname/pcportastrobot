@@ -116,6 +116,7 @@
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
 
                             <TextBlock Grid.Row="0" Style="{StaticResource BodyTextStyle}" Text="Display resolution" VerticalAlignment="Center" Width="150"/>
@@ -136,6 +137,13 @@
 
                             <CheckBox Grid.Row="4" Grid.Column="1" Content="Ultrawide 21:9 / 32:9 rendering (experimental, has bugs)"
                                       IsChecked="{Binding Ultrawide}" Style="{StaticResource ModernCheckBoxStyle}" Margin="0,10,0,0"/>
+
+                            <TextBlock Grid.Row="5" Text="Costados de pantallas 16:9" TextWrapping="Wrap" Width="150"
+                                       Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center" Margin="0,10,0,0"/>
+                            <ComboBox Grid.Row="5" Grid.Column="1" Width="400" Margin="0,10,0,0" HorizontalAlignment="Left"
+                                      Style="{StaticResource ModernComboBoxStyle}" IsEnabled="{Binding Ultrawide}"
+                                      ItemsSource="{Binding UltrawideSideFillLabels}" SelectedIndex="{Binding UltrawideSideFillIndex}"
+                                      AutomationProperties.Name="Costados de pantallas 16:9"/>
                         </Grid>
                         <TextBlock Text="{Binding UltrawideNote}" Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
 

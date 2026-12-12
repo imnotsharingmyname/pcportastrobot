@@ -45,6 +45,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         FpsBox.ItemsSource = FpsLabels;
         OverlayBox.ItemsSource = OverlayLabels;
         PresentFilterBox.ItemsSource = PresentationOptions.FilterLabels;
+        UltrawideSideFillBox.ItemsSource = PresentationOptions.SideFillLabels;
         RenderResolutionBox.ItemsSource = new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
 
         // Windows-only rows keep the WPF labels and values so the page reads the
@@ -137,6 +138,8 @@ public partial class GraphicsView : UserControl, IPageRefresh
         FullscreenBox.IsChecked = _settings.Fullscreen;
         RefreshWindowSize();
         UltrawideBox.IsChecked = _settings.Ultrawide && ultrawideAvailable;
+        UltrawideSideFillBox.IsEnabled = UltrawideBox.IsChecked == true;
+        UltrawideSideFillBox.SelectedIndex = PresentationOptions.SideFillIndex(_settings.UltrawideSideFill);
         RenderResolutionBox.SelectedIndex = _settings.Fixed4K ? 2 : _settings.Fixed1080p ? 1 : 0;
         RenderScaleSlider.Value = Math.Clamp(_settings.RenderScalePercent, 50, 100);
         ShowRenderScale();
@@ -265,6 +268,9 @@ public partial class GraphicsView : UserControl, IPageRefresh
             _settings.WindowSize = WindowSizeOptions.Normalize(WindowSizeBox.SelectedIndex);
         }
         _settings.Ultrawide = UltrawideBox.IsChecked == true && UltrawideBox.IsEnabled;
+        UltrawideSideFillBox.IsEnabled = _settings.Ultrawide;
+        if (UltrawideSideFillBox.SelectedIndex >= 0)
+            _settings.UltrawideSideFill = PresentationOptions.SideFillIndex(UltrawideSideFillBox.SelectedIndex);
         if (RenderResolutionBox.SelectedIndex >= 0)
         {
             _settings.Fixed1080p = RenderResolutionBox.SelectedIndex == 1;
