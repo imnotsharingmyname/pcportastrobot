@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Own the instrumented PGO worker through graphics API shutdown
+
+---
+ CMakeLists.txt               | 10 ++++
+ src/common/pgoDump.h         | 88 ++++++++++++++++++++++++++++++++++++
+ src/hybrid/kytyGpuBridge.cpp | 12 +++++
+ src/main.cpp                 | 61 ++-----------------------
+ tests/PgoDumpWorkerTests.cpp | 45 ++++++++++++++++++
+ 5 files changed, 158 insertions(+), 58 deletions(-)
+ create mode 100644 src/common/pgoDump.h
+ create mode 100644 tests/PgoDumpWorkerTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431be..050cd25 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1178,6 +1178,16 @@ if(LINUX)
+ 	target_link_libraries(cp_recorder_tests Threads::Threads)
+ endif()
+ 
++if(BUILD_TESTING AND NOT KYTY_PGO_GENERATE)
++	add_executable(pgo_dump_worker_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PgoDumpWorkerTests.cpp")
++	target_include_directories(pgo_dump_worker_tests PRIVATE "${KYTY_SOURCE_DIR}")
++	if(LINUX)
++		target_link_libraries(pgo_dump_worker_tests Threads::Threads)
++	endif()
++	add_test(NAME pgo_dump_worker COMMAND $<TARGET_FILE:pgo_dump_worker_tests>)
++	set_tests_properties(pgo_dump_worker PROPERTIES TIMEOUT 10)
++endif()
++
+ # P3 op stream (command_processor/cpOps.h): every op kind through the op ring, wrap-around and a
+ # producer/consumer thread pair, without a Vulkan device (KYTY_CP_SEQ).
+ add_executable(cp_sequencer_tests EXCLUDE_FROM_ALL
+diff --git a/src/common/pgoDump.h b/src/common/pgoDump.h
+new file mode 100644
+index 0000000..f75f651
+--- /dev/null
++++ b/src/common/pgoDump.h
+@@ -0,0 +1,88 @@
++#ifndef COMMON_PGODUMP_H_
++#define COMMON_PGODUMP_H_
++
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <exception>
++#include <filesystem>
++#include <mutex>
++#include <string>
++#include <thread>
++
++#if defined(_WIN32)
++#include <process.h>
++#else
++#include <unistd.h>
++#endif
++
++extern "C" void __llvm_profile_set_filename(const char*);
++extern "C" int __llvm_profile_write_file(void);
++
++namespace Common {
++
++// Start and Stop are serialized by the owning API (or called from standalone main).
++// In a DLL, Stop must run before unloading, outside the loader lock.
++class PgoDumpWorker {
++public:
++	void Start() noexcept {
++		const char* file = std::getenv("KYTY_PGO_FILE");
++		if (m_thread.joinable() || file == nullptr || *file == '\0') {
++			return;
++		}
++		try {
++			std::string target = file;
++			if (const auto at = target.find("%p"); at != std::string::npos) {
++#if defined(_WIN32)
++				target.replace(at, 2, std::to_string(_getpid()));
++#else
++				target.replace(at, 2, std::to_string(getpid()));
++#endif
++			}
++			const char* seconds = std::getenv("KYTY_PGO_DUMP_SECONDS");
++			char*       end     = nullptr;
++			const long  value   = seconds != nullptr ? std::strtol(seconds, &end, 10) : 0;
++			const auto period   = std::chrono::seconds(value > 0 && *end == '\0' && value <= 86400 ? value : 20);
++			m_thread = std::jthread([this, target, temp = target + ".tmp", period](std::stop_token stop) {
++				for (;;) {
++					std::unique_lock lock(m_mutex);
++					m_wake.wait_for(lock, stop, period, [] { return false; });
++					const bool stopping = stop.stop_requested();
++					lock.unlock();
++					__llvm_profile_set_filename(temp.c_str());
++					const int written = __llvm_profile_write_file();
++					__llvm_profile_set_filename(target.c_str());
++					std::error_code error;
++					if (written == 0) {
++						std::filesystem::rename(temp, target, error);
++					}
++					std::printf("PGO: profile %s\n", written != 0 ? "write failed" :
++					                                  error ? "publish failed" : "published");
++					std::fflush(stdout);
++					if (stopping) {
++						return;
++					}
++				}
++			});
++		} catch (const std::exception& error) {
++			std::fprintf(stderr, "PGO: could not start profile worker: %s\n", error.what());
++		}
++	}
++
++	void Stop() {
++		if (m_thread.joinable()) {
++			m_thread.request_stop();
++			m_thread.join();
++		}
++	}
++
++private:
++	std::mutex                  m_mutex;
++	std::condition_variable_any m_wake;
++	std::jthread                m_thread;
++};
++
++} // namespace Common
++
++#endif
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 7f1706f..a06dbb3 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -24,6 +24,9 @@
+ #include "graphics/host_gpu/faultCost.h"
+ #include "graphics/host_gpu/pageManager.h"
+ #include "common/logging/log.h"
++#if defined(KYTY_PGO_GENERATE)
++#include "common/pgoDump.h"
++#endif
+ #include "common/profiler.h"
+ #include "common/subsystems.h"
+ #include "common/threads.h"
+@@ -486,6 +489,9 @@ void* BridgeFunction(const char* name) {
+ 
+ void* g_staged[g_row_count];
+ bool  g_stage_only = false;
++#if defined(KYTY_PGO_GENERATE)
++Common::PgoDumpWorker g_pgo_dumps;
++#endif
+ 
+ int ApiInit(const KytyGpuHostCallbacks* host) {
+ 	if (host == nullptr) {
+@@ -538,6 +544,9 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
+ 		return KYTY_GPU_E_UNKNOWN_NID;
+ 	}
+ 	g_state.store(State::Initialized);
++#if defined(KYTY_PGO_GENERATE)
++	g_pgo_dumps.Start();
++#endif
+ 	Log(0, "init: %u graphics NIDs bound (Kyty %s)", g_row_count, KYTY_GIT_VERSION);
+ 	return KYTY_GPU_OK;
+ }
+@@ -833,6 +842,9 @@ void ApiShutdown() {
+ 	if (g_renderer_thread.joinable()) {
+ 		g_renderer_thread.join();
+ 	}
++#if defined(KYTY_PGO_GENERATE)
++	g_pgo_dumps.Stop();
++#endif
+ 	g_state.store(State::Stopped);
+ }
+ 
+diff --git a/src/main.cpp b/src/main.cpp
+index 39a6cae..70961ea 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -33,68 +33,12 @@
+ #endif
+ 
+ #if defined(KYTY_PGO_GENERATE)
+-#include <chrono>
+-#include <cstdlib>
+-#include <filesystem>
+-#include <string>
+-#include <system_error>
+-#include <thread>
+-#if defined(_WIN32)
+-#include <process.h>
+-#else
+-#include <unistd.h>
+-#endif
+-
+-// compiler-rt profile runtime (instrumented builds, CMake KYTY_PGO_GENERATE).
+-extern "C" void __llvm_profile_set_filename(const char*);
+-extern "C" int  __llvm_profile_write_file(void);
++#include "common/pgoDump.h"
+ #endif
+ 
+ using namespace Common;
+ using namespace Emulator;
+ 
+-#if defined(KYTY_PGO_GENERATE)
+-// The profile runtime writes its counters only at a normal exit, but the timing harness stops the
+-// emulator with TerminateProcess. With KYTY_PGO_FILE=<file.profraw>, a thread writes them every
+-// KYTY_PGO_DUMP_SECONDS (default 20) to <file>.tmp and renames that over <file>, so the file always
+-// holds the last complete dump.
+-static void StartPgoDumps() {
+-	const char* file = std::getenv("KYTY_PGO_FILE");
+-	if (file == nullptr || *file == '\0') {
+-		::printf("PGO: instrumented build without KYTY_PGO_FILE: no profile is written\n");
+-		return;
+-	}
+-	const char* seconds_text = std::getenv("KYTY_PGO_DUMP_SECONDS");
+-	const int   seconds      = (seconds_text != nullptr && std::atoi(seconds_text) > 0) ? std::atoi(seconds_text) : 20;
+-	// "%p" in the name becomes the process id, so repeated launches (a player's own training
+-	// sessions) each keep their own profile instead of overwriting the previous one.
+-	std::string name = file;
+-	if (const auto at = name.find("%p"); at != std::string::npos) {
+-#if defined(_WIN32)
+-		name.replace(at, 2, std::to_string(_getpid()));
+-#else
+-		name.replace(at, 2, std::to_string(getpid()));
+-#endif
+-	}
+-	static const std::string target = name;
+-	static const std::string temp   = target + ".tmp";
+-	::printf("PGO: writing the profile to %s every %d s\n", target.c_str(), seconds);
+-	std::thread([seconds]() {
+-		for (uint32_t dump = 1;; dump++) {
+-			std::this_thread::sleep_for(std::chrono::seconds(seconds));
+-			__llvm_profile_set_filename(temp.c_str());
+-			const int       written = __llvm_profile_write_file();
+-			std::error_code error;
+-			if (written == 0) {
+-				std::filesystem::rename(temp, target, error);
+-			}
+-			::printf("PGO: dump %u %s\n", dump, written != 0 ? "failed to write" : (error ? "failed to rename" : "written"));
+-			::fflush(stdout);
+-		}
+-	}).detach();
+-}
+-#endif
+-
+ static std::string GetBuildString() {
+ 	Date date = Date::FromMacros(std::string(__DATE__));
+ 
+@@ -756,7 +700,8 @@ static int Main(int argc, char* argv[]) {
+ 	InitializeThreads();
+ #if defined(KYTY_PGO_GENERATE)
+ 	// After the address-space reservations: the thread's stack must not land in the guest range.
+-	StartPgoDumps();
++	Common::PgoDumpWorker pgo_dumps;
++	pgo_dumps.Start();
+ #endif
+ 
+ 	RunOptions options;
+diff --git a/tests/PgoDumpWorkerTests.cpp b/tests/PgoDumpWorkerTests.cpp
+new file mode 100644
+index 0000000..f4965b1
+--- /dev/null
++++ b/tests/PgoDumpWorkerTests.cpp
+@@ -0,0 +1,45 @@
++#include "common/pgoDump.h"
++
++#include <fstream>
++
++namespace {
++std::string filename;
++int         writes = 0;
++}
++
++extern "C" void __llvm_profile_set_filename(const char* path) {
++	filename = path;
++}
++
++extern "C" int __llvm_profile_write_file() {
++	std::ofstream file(filename, std::ios::binary);
++	file << ++writes;
++	file.close();
++	return file ? 0 : -1;
++}
++
++int main() {
++	const char* path = "pgo_dump_worker_tests.profraw";
++#if defined(_WIN32)
++	_putenv_s("KYTY_PGO_FILE", path);
++	_putenv_s("KYTY_PGO_DUMP_SECONDS", "3600");
++#else
++	setenv("KYTY_PGO_FILE", path, 1);
++	setenv("KYTY_PGO_DUMP_SECONDS", "3600", 1);
++#endif
++	Common::PgoDumpWorker worker;
++	for (int generation : {1, 2}) {
++		worker.Start();
++		worker.Start();
++		worker.Stop();
++		worker.Stop();
++		int value = 0;
++		std::ifstream(path) >> value;
++		if (value != generation || writes != generation || filename != path ||
++		    std::filesystem::exists(std::string(path) + ".tmp")) {
++			return 1;
++		}
++	}
++	std::filesystem::remove(path);
++	return 0;
++}
