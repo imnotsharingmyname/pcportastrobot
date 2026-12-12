@@ -11,7 +11,8 @@ Subject: [PATCH] Test and gate texture page tags and batched fault scans
  .../renderer/pipeline/textureBindingMemo.cpp  | 132 ++++++++++-----
  .../shaders/fault_buffer_process.comp         |  49 +++++-
  tests/ImagePageTableTests.cpp                 |  29 ++++
- 8 files changed, 407 insertions(+), 97 deletions(-)
+ tests/ShaderRecompilerComputeTests.cpp        |  48 ++++--
+ 9 files changed, 442 insertions(+), 110 deletions(-)
  create mode 100644 src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -876,3 +877,89 @@ index 940310b..8045241 100644
  	std::printf("ImagePageTableTests: all cases passed\n");
  	return 0;
  }
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index b327bf7..2d381e3 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -443,11 +443,22 @@ struct TextureCacheTestAccess {
+     return result;
+   }
+ 
++  static size_t PageOwnerCountLocked(const TextureCache &cache, uint64_t page) {
++    if (cache.m_tagged_image_pages) {
++      size_t count = 0;
++      if (const auto *owners = cache.m_tagged_image_pages->Find(page)) {
++        owners->ForEach([&](const auto &) { ++count; });
++      }
++      return count;
++    }
++    const auto *owners = cache.m_image_page_table.Find(page);
++    return owners == nullptr ? 0 : owners->size();
++  }
++
+   static size_t PageOwnerCount(TextureCache &cache, uint64_t address) {
+     std::lock_guard lock(cache.m_lock);
+-    const auto *owners = cache.m_image_page_table.Find(static_cast<size_t>(
+-        address >> TextureCache::ImagePageTable::kPageBits));
+-    return owners == nullptr ? 0 : owners->size();
++    return PageOwnerCountLocked(cache,
++                                address >> TextureCache::ImagePageTable::kPageBits);
+   }
+ 
+   static size_t OwnedPageCount(TextureCache &cache, uint64_t address,
+@@ -459,25 +470,37 @@ struct TextureCacheTestAccess {
+     }
+     size_t count = 0;
+     for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+-      const auto *owners = cache.m_image_page_table.Find(page);
+-      count += owners != nullptr && owners->Contains(id) ? 1 : 0;
++      if (cache.m_tagged_image_pages) {
++        if (const auto *owners = cache.m_tagged_image_pages->Find(page)) {
++          owners->ForEach([&](const auto &entry) { count += entry.id == id; });
++        }
++      } else if (const auto *owners = cache.m_image_page_table.Find(page)) {
++        count += owners->Contains(id);
++      }
+     }
+     return count;
+   }
+ 
+   static void AddPageOwner(TextureCache &cache, uint64_t address, ImageId id) {
+     std::lock_guard lock(cache.m_lock);
+-    cache
+-        .m_image_page_table[static_cast<size_t>(
+-            address >> TextureCache::ImagePageTable::kPageBits)]
+-        .push_back(id);
++    const auto page = address >> TextureCache::ImagePageTable::kPageBits;
++    if (cache.m_tagged_image_pages) {
++      // The injected stale owner covers this byte but has no live slot.
++      (*cache.m_tagged_image_pages)[page].push_back({address, 1, id});
++    } else {
++      cache.m_image_page_table[page].push_back(id);
++    }
+   }
+ 
+   static bool RemovePageOwner(TextureCache &cache, uint64_t address,
+                               ImageId id) {
+     std::lock_guard lock(cache.m_lock);
+-    auto *owners = cache.m_image_page_table.Find(static_cast<size_t>(
+-        address >> TextureCache::ImagePageTable::kPageBits));
++    const auto page = address >> TextureCache::ImagePageTable::kPageBits;
++    if (cache.m_tagged_image_pages) {
++      auto *owners = cache.m_tagged_image_pages->Find(page);
++      return owners != nullptr && owners->Erase(id);
++    }
++    auto *owners = cache.m_image_page_table.Find(page);
+     return owners != nullptr && owners->Erase(id);
+   }
+ 
+@@ -695,8 +718,7 @@ struct TextureCacheTestAccess {
+       return false;
+     }
+     for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+-      const auto *owners = cache.m_image_page_table.Find(page);
+-      const size_t listed = owners == nullptr ? 0 : owners->size();
++      const size_t listed = PageOwnerCountLocked(cache, page);
+       if (cache.m_image_page_counts[page].load() != listed) {
+         return false;
+       }
