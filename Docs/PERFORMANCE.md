@@ -66,37 +66,72 @@ on the title screen and "heavy queue lag" in game, matching these numbers.
 - Per draw (APS5_PROFILE_DRAW): worker 63 us (lock wait 23, capture 13, shader key 12), recorder 66 us
   (record 25, lookup 15, readTarget 7). ~777 draws per world-map frame.
 
-## GPU passes, Software RT and shader recompiler, round 2 (2026-12-09, Ryzen 7 9700X, RTX 5070 Ti, W = Sky Garden wide view)
+## GPU passes, Software RT and shader recompiler, round 2 (2026-12-09)
 
-These measurements were reported for the contributor's experimental build. [PR #554](https://github.com/imnotsharingmyname/pcportastrobot/pull/554)
+The study looked for a 10% native FPS gain in the wide view of Sky Garden (W). The strongest
+shader bundle improved the measured W result by 3.2%, and the clean bundle improved it by 1.0%.
+Each fell below the 5% bar for keeping a candidate. The measurements identify two distinct costs
+worth tracking in future work, synchronous `BufferCache` write drains and cold pipeline creation.
+[PR #554](https://github.com/imnotsharingmyname/pcportastrobot/pull/554)
 
-Question: can shader recompiler codegen, Software RT / BVH traversal, or SRT/descriptor codegen deliver ≥ +10 %
-(or ≥ +5 % per candidate) in wide views (W)? Measured on Kyty `744705e` + `0001–0142` (`origin/main` +
-`perf/a-cpu-wide-views` + `perf/b-gpu-present`, IPO + wide-views PGO), 3440×1440 @ 240 Hz, DLSS Quality,
-Immediate, unlimited FPS (config U) and 1920×1080 without upscaling/FG (config C). SM clock steady at
-2595–2602 MHz (desktop background GPU load ~25–26 % stretched baseline `gpu_busy` from ~13.8 ms to ~20.7 ms;
-all A/B runs shared the same GPU clock and load).
+### Configuration and measurement
 
-- **Vulkan pass timestamps (`KYTY_GPU_OP_PROFILE=20`, `STAMPS=alternate`, W/U 20.98 ms pass+seg vs W/C 20.61 ms):**
-  - `SEG segment.emulator` (621 barriers/f, uploads, detile): 6.44 ms (4.36 ms barriers + 1.86 ms render passes + 0.77 ms transfers; outside shader codegen).
-  - `RP 1920x1080 c5` (GBuffer, 2,613 draws): 5.43 ms (6.18 ms in C); hottest draw pipeline `vs:0xa93d2973527d02e9|ps:0xc88ebedb0945c78a` is 0.50–0.73 ms non-preempted.
-  - `SEG segment.compute` (281 dispatches): 2.70 ms (3.24 ms in C); dominated by Software RT tiled deferred lighting `cs:0x6856320a9c6f89fd` at **1.20 ms** (1 dispatch, 48 KiB LDS, wave64, 200k SPIR-V words; the other 6 RT-only dispatches total 0.23 ms).
-  - `RP 1920x1080 c1` (HDR/transparent/particles, 59 render passes): 2.40 ms; `RP 2048x2048 d:D16` (shadows, 1,668 draws): 1.04 ms; `RP 960x540` + `480x270`: 1.06 ms; depth prepass: 0.48 ms.
-  - Config C (`fixed1080=true`, no DLSS/4K downscale) saved ~2 ms GPU busy (`20.73 → 18.83 ms`, 43.13 FPS, +4.6 %) with the same internal 1080p GBuffer/compute passes.
-- **Software RT vs NonRT (`AstroBot-NonRT-Ultrawide.exe`, "faster lighting") in W/U:**
-  - NonRT jumped from 41.24 → **45.55 FPS (+10.5 %)**, dropping `SEG segment.compute` from 2.70 → 0.88 ms (−1.82 ms) and `gpu_busy` from 20.73 → 19.73 ms (−1.00 ms).
-  - Crucially, ~65 % of NonRT's frame-time win came from eliminating `BufferCache` CPU-side write drains (`gpuwait.drain`: **3.015 → 0.004 ms/f**, `drains/f: write`: **1.17 → 0.00**; memory tracking zone, triggered by RT/BVH buffer updates), not from GPU compute alone.
-  - `VK_KHR_ray_query` cannot directly replace `IMAGE_BVH64_INTERSECT_RAY`: Astro Bot builds proprietary PS5/RDNA2 binary BVH nodes (`Box16`/`Box32`/`BoxPs5` type-6 shared-exponent + 4-triangle fans) in guest GPU memory via compute shaders (`BDA_WRITES`) without a Vulkan BLAS/TLAS build API; rebuilding a Vulkan AS every frame cannot beat a 0.69–1.20 ms compute pass (~half of which is tiled deferred lighting + 48 KiB LDS).
-- **Existing Kyty shader codegen is already near the NVIDIA Blackwell ceiling:** `movrel_range`, `movrel_known_zeros`, `movrel_switch`, `uniform_lane_reads`, `fast_float_min_max`, `fast_pkrtz`, `single_f2i_saturation`, `lod_stats_gate`, `lod_stats_plain_variant`, `robust_buffer_loads`, `readonly_buffers`, `mad_mode=Position`, `exec_selects`, `lane_reductions` and `rt_function=1` are already on by default.
-- **Tried and not kept (each below the +5 % bar in W; no Kyty patches kept):**
+- Ryzen 7 9700X, RTX 5070 Ti 16 GB, Vulkan 1.4.357. The historical build combined AstroHybrid main
+  `0ece09f`, CPU/PGO branch `19a080f` and presentation branch `51e681d` at
+  [snapshot `487c4eb`](https://github.com/mauroalvare/pcportastrobot/commit/487c4ebb051873014499ff60004971da982287df).
+  It used Kyty `744705e` with patches 0001–0142, IPO and the historical wide-view Windows PGO profile.
+- 11 of 12 runs supplied measurements. U used 3440×1440 at 240 Hz, DLSS Quality, Immediate and an
+  uncapped frame rate. C used the fixed 1920×1080 profile with upscaling and frame generation off.
+  W and S are two points in Sky Garden. `base-ws-1..3` provides the three-run baseline.
+- The GPU clock stayed at 2595–2602 MHz. Background desktop GPU load (~25–26%) affected absolute
+  timings and coincided with variations in write-drain frequency. Keep clocks, load and the
+  `drains/f: write` regime comparable when repeating the candidate pairs. Use
+  `KYTY_GPU_OP_PROFILE=20` and `KYTY_GPU_OP_PROFILE_STAMPS=alternate` for Vulkan pass and shader
+  attribution. Collect native FPS with profiling off for the steady-state comparison.
 
-| Candidate (W = Sky Garden wide view, U) | W FPS vs base (41.24) | S FPS vs base (42.55) | GPU busy (ms) | Notes |
-|---|---:|---:|---:|---|
-| Base (`base-ws-1..3`, 3-run mean) | 41.24 (warm 41.55) | 42.55 | 20.73 | 1% low 21.92 (warm 32.56), p99 31.81 ms |
-| All 7 existing opt-in switches (`BRANCHLESS_LOADS`, `LANE_LOCAL`, `WAVE64_WARPS`, `FOLD_LANE_MASKS`, `NATIVE_FMINMAX`, `SHORT_F32_HELPERS`, `RT_NODE_BUDGET=0`) | 41.50 (+0.6 %) | 42.87 (+0.8 %) | 20.48 | `LANE_LOCAL` rejects all 8 RT shaders (LDS); `WAVE64_WARPS` rejects workgroup ≠ 64 |
-| `KYTY_RT_FAST_BVH` + `KYTY_LOD_STATS_COUNT_GATE` + `BoxResult` sort branch | 40.50 (−1.8 %) | 41.85 (−1.6 %) | 21.42 | Count gate added atomic load + branch on GBuffer; sort branch diverged |
-| Max ceiling (`RT_FAST_BVH` + `RT_FUNCTION=2` + `RO_INTERNAL_BUFFERS` + `FAST_FLOAT_CONTROLS` + `ATOMIC_BARRIER_SKIP` + `MAD_MODE=fused` + all opt-in) | 41.92–42.08 (+1.6–2.0 %) | 42.67 (+0.3 %) | 20.20 | `RT_FUNCTION=2` (`DontInline`) held back `cs:0x6856320a9c6f89fd`; unsafe float/barrier flags break unit tests |
-| Same max ceiling + `RT_FUNCTION=1` (`diag-W-U-cand2-gpuops`) | 42.54 (+3.2 %, same `drain_w` regime) | — | 18.29–20.2 | **`cs:0x6856320a9c6f89fd` cut −42.6 % (1.20 → 0.69 ms)**; visually identical W capture |
-| Clean safe bundle (`RT_FAST_BVH` + `RT_FUNCTION=1` + `RO_INTERNAL_BUFFERS` + safe opt-in, no profiling) | 41.67 (+1.0 %) | 42.80 (+0.6 %) | 20.63 | Confirms sub-5 % ceiling in steady-state W |
+### Vulkan pass timings in W
 
-- **Bonus finding for shader/pipeline cache (`perf/r2-shader-cache`):** replacing the ~80-instruction software `ExactDiv` and emulated float math in `spirvEmitterRayTracing.cpp` (`KYTY_RT_FAST_BVH`, division-free Möller-Trumbore + hardware `NMax`/`NMin` + 16-byte `LoadBlock` + `OpSwitch`) cut cold Vulkan pipeline compilation time of Astro Bot's Software RT shaders by **4.5×** (`cs:0x6856320a9c6f89fd`: `11,431 → 2,536–2,607 ms`; `cs:0xd2c5a6652fd00b38`: `12,226 → 2,649–2,708 ms`), reducing first-ready latency from ~23 s to ~9.5 s.
+| Pass or segment | U (ms) | C (ms) | What ran in U |
+|---|---:|---:|---|
+| Emulation | 6.44 | 5.45 | 621 barriers/frame, uploads and detiling |
+| 1920×1080 GBuffer | 5.43 | 6.18 | 2,613 draws, with the hottest pipeline taking 0.50–0.73 ms |
+| Compute | 2.70 | 3.24 | 281 dispatches, of which the main Software RT lighting shader took 1.20 ms and six other RT dispatches took 0.23 ms combined |
+| HDR, transparencies and particles | 2.40 | 3.44 | 59 passes |
+| Shadows / downsample and post / depth prepass | 1.04 / 1.06 / 0.48 | | Shadows alone drew 1,668 times |
+| All reported passes and segments | 20.98 | 20.61 | Total pass timestamp measurement |
+
+The main lighting dispatch `cs:0x6856320a9c6f89fd` used 48 KiB of shared memory, a wave size of 64
+and about 200,000 SPIR-V words. Config C retained the same internal GBuffer and compute resolution
+while GPU busy time moved from 20.73 to 18.83 ms/frame and native FPS rose to 43.13 (+4.6%). The hottest
+GBuffer pipeline paired `vs:0xa93d2973527d02e9` with `ps:0xc88ebedb0945c78a`.
+
+### Software RT, shader candidates and cold compilation
+
+With the NonRT executable in W/U (faster lighting), native FPS went from 41.24 to **45.55 (+10.5%)**.
+Compute fell from 2.70 to 0.88 ms/frame and GPU busy from 20.73 to 19.73 ms/frame. The same run reduced
+`gpuwait.drain` from 3.015 to 0.004 ms/frame and write drains from 1.17 to 0.00/frame. The executable
+changes the lighting workload and memory behavior together, so this comparison cannot isolate the
+contribution of each. Astro Bot builds its PS5/RDNA2 BVH nodes in guest memory with compute shaders.
+A `VK_KHR_ray_query` path would need to translate that guest data into Vulkan acceleration structures
+and account for the build cost on each update before comparing traversal times.
+
+| Candidate, W/U | W native FPS (change) | S native FPS (change) | Observation |
+|---|---:|---:|---|
+| Baseline | 41.24 | 42.55 | Three-run mean. W 1% low rose from 21.92 in the mean to 32.56 in the warm run |
+| Seven existing opt-in codegen switches | 41.50 (+0.6%) | 42.87 (+0.8%) | LDS and workgroup constraints limited which shaders could use lane-local and wave64 rewrites |
+| `KYTY_RT_FAST_BVH` + `KYTY_LOD_STATS_COUNT_GATE` + `BoxResult` sort branch | 40.50 (−1.8%) | 41.85 (−1.6%) | Added an atomic load and increased branch divergence |
+| Aggressive bundle, `KYTY_RT_FUNCTION=2` | 41.92–42.08 (+1.6–2.0%) | 42.67 (+0.3%) | Fast-float and barrier settings broke correctness tests |
+| Aggressive bundle, `KYTY_RT_FUNCTION=1` | 42.54 (+3.2%) | | The main RT dispatch fell from 1.20 to 0.69 ms in the instrumented comparison |
+| Clean bundle, fast BVH + `KYTY_RT_FUNCTION=1` + read-only internal buffers + safe opt-ins | 41.67 (+1.0%) | 42.80 (+0.6%) | Steady-state run with profiling off |
+
+The seven opt-ins were `BRANCHLESS_LOADS`, `LANE_LOCAL`, `WAVE64_WARPS`, `FOLD_LANE_MASKS`,
+`NATIVE_FMINMAX`, `SHORT_F32_HELPERS` and `RT_NODE_BUDGET=0` (all `KYTY_` settings). The aggressive
+bundle also used `KYTY_RT_FAST_BVH`, `KYTY_RO_INTERNAL_BUFFERS`, `KYTY_FAST_FLOAT_CONTROLS`,
+`KYTY_ATOMIC_BARRIER_SKIP` and `KYTY_MAD_MODE=fused`.
+
+The fast-BVH experiment also simplified IR enough to cut **cold pipeline compilation about 4.5×**
+in two measured cases. `cs:0x6856320a9c6f89fd` went from 11.43 s to 2.54–2.61 s and
+`cs:0xd2c5a6652fd00b38` from 12.23 s to 2.65–2.71 s. The rewrite avoided the software `ExactDiv` in
+the intersection, used native min/max and simplified node loads and dispatch. First-ready latency in
+the experiment moved from roughly 23 s to 9.5 s. To evaluate the shader-cache lead, rerun against an
+empty pipeline cache and report cold creation latency alongside warm steady-state FPS.
