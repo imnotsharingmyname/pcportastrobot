@@ -623,7 +623,7 @@ index 033bbb0..5bba0fb 100644
  	// Recording tick that holds an unbounded (address) GPU writer; 0 when none.
 diff --git a/src/graphics/host_gpu/renderer/cache/streamCopyMemo.h b/src/graphics/host_gpu/renderer/cache/streamCopyMemo.h
 new file mode 100644
-index 0000000..55c2990
+index 0000000..7f2024a
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/cache/streamCopyMemo.h
 @@ -0,0 +1,73 @@
@@ -652,14 +652,14 @@ index 0000000..55c2990
 +	}
 +
 +	template <typename ReadBacking>
++	[[nodiscard]]
 +#if defined(_MSC_VER)
 +	__declspec(noinline)
 +#else
 +	[[gnu::noinline]]
 +#endif
-+	[[nodiscard]] bool Find(uint64_t vaddr, uint64_t size, uint64_t tick, uint64_t sync_epoch,
-+	                        std::span<const uint8_t> upload, ReadBacking&& read_backing,
-+	                        uint64_t& offset) const {
++	bool Find(uint64_t vaddr, uint64_t size, uint64_t tick, uint64_t sync_epoch,
++	          std::span<const uint8_t> upload, ReadBacking&& read_backing, uint64_t& offset) const {
 +		if (size == 0 || size > MaxBytes || sync_epoch == 0) {
 +			return false;
 +		}
