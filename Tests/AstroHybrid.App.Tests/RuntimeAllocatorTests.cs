@@ -11,21 +11,17 @@ namespace AstroHybrid.App.Tests
         private readonly string _root = Path.Combine(Path.GetTempPath(), "astrohybrid-alloc-" + Guid.NewGuid().ToString("N"));
         private readonly string? _previousOpt = Environment.GetEnvironmentVariable("ASTROHYBRID_MIMALLOC");
 
-        [Fact]
-        public void EnablesMimallocByDefault()
+        [Theory]
+        [InlineData(null, null)]
+        [InlineData("invalid", null)]
+        [InlineData("1", "1")]
+        [InlineData("0", "")]
+        public void SetsAllocatorOnlyForAnExplicitChoice(string? setting, string? expected)
         {
-            Environment.SetEnvironmentVariable("ASTROHYBRID_MIMALLOC", null);
+            Environment.SetEnvironmentVariable("ASTROHYBRID_MIMALLOC", setting);
             var env = new LauncherService(_root).BuildEnvironmentVariables(new AppSettings(), null, "NVIDIA");
-            Assert.True(env.TryGetValue("APS5_MIMALLOC", out var value));
-            Assert.Equal("1", value);
-        }
-
-        [Fact]
-        public void DisablesMimallocWhenOptedOut()
-        {
-            Environment.SetEnvironmentVariable("ASTROHYBRID_MIMALLOC", "0");
-            var env = new LauncherService(_root).BuildEnvironmentVariables(new AppSettings(), null, "NVIDIA");
-            Assert.Equal(string.Empty, env["APS5_MIMALLOC"]);
+            Assert.Equal(expected != null, env.TryGetValue("APS5_MIMALLOC", out var actual));
+            Assert.Equal(expected, actual);
         }
 
         public void Dispose()
