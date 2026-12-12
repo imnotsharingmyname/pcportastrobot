@@ -10,8 +10,8 @@ Subject: [PATCH] feat(present): fill verified 16:9 sides inside native
  .../presentation/window/menuSideFill.h        |  54 +++++++
  .../presentation/window/swapchain.cpp         | 139 ++++++++++++++++--
  .../presentation/window/windowInternal.h      |  15 ++
- tests/ShaderRecompilerComputeTests.cpp        | 107 ++++++++++++++
- 7 files changed, 421 insertions(+), 11 deletions(-)
+ tests/ShaderRecompilerComputeTests.cpp        | 109 ++++++++++++++
+ 7 files changed, 423 insertions(+), 11 deletions(-)
  create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.frag
  create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
  create mode 100644 src/graphics/presentation/window/menuSideFill.h
@@ -84,7 +84,7 @@ index 0000000..275a432
 +}
 diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
 new file mode 100644
-index 0000000..a90dd8c
+index 0000000..30db011
 --- /dev/null
 +++ b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
 @@ -0,0 +1,75 @@
@@ -120,9 +120,9 @@ index 0000000..a90dd8c
 +	const int right = left + source_center.z;
 +	const int height = source_center.w;
 +	const vec3 background = pixel(0, height / 2);
-+	const float tolerance = 3.0 / 255.0;
++	const float tolerance = 5.0 / 255.0;
 +	// Black bands already provide the intended cinematic presentation.
-+	if (difference(background, vec3(0.0)) <= tolerance ||
++	if (difference(background, vec3(0.0)) <= 2.0 / 255.0 ||
 +	    difference(background, pixel(width - 1, height / 2)) > tolerance) {
 +		return;
 +	}
@@ -147,8 +147,8 @@ index 0000000..a90dd8c
 +		    difference(background, pixel(width - 1, y)) > tolerance) {
 +			return;
 +		}
-+		left_seam += int(difference(background, pixel(left + inset, y)) >= 6.0 / 255.0);
-+		right_seam += int(difference(background, pixel(right - 1 - inset, y)) >= 6.0 / 255.0);
++		left_seam += int(difference(background, pixel(left + inset, y)) >= 12.0 / 255.0);
++		right_seam += int(difference(background, pixel(right - 1 - inset, y)) >= 12.0 / 255.0);
 +		const vec3 inner_edge = pixel(edge + direction * inset, y);
 +		flat_edge = flat_edge && difference(edge_color, inner_edge) <= tolerance &&
 +		            difference(edge_color, pixel(edge + direction * inset * 2, y)) <= tolerance;
@@ -480,10 +480,10 @@ index f5b0e78..04c6487 100644
  	SDL_Event        event {};
  	bool             need_exit = false;
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index b327bf7..4014cc1 100644
+index b327bf7..c474c25 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
-@@ -22587,6 +22587,108 @@ public:
+@@ -22587,6 +22587,110 @@ public:
              "the picture area was not filtered like a full target");
    }
  
@@ -557,6 +557,8 @@ index b327bf7..4014cc1 100644
 +      };
 +      paint(cyan, dark);
 +      expect_fill(dark, automatic);
++      frame[static_cast<u32>(plan.left_end) - 8] = 0xfff8edd0u;
++      expect_fill(dark, automatic);
 +      paint(cyan, flat);
 +      expect_fill(flat, automatic);
 +      expect_fill(dark, black);
@@ -592,7 +594,7 @@ index b327bf7..4014cc1 100644
    void CheckSamplerBorderColors() {
      constexpr const char *name = "SamplerBorderColors";
      auto &context = RuntimeRenderer();
-@@ -59361,6 +59463,11 @@ int main(int argc, char **argv) {
+@@ -59361,6 +59465,11 @@ int main(int argc, char **argv) {
      vulkan.CheckPresentBoxDownscale();
      return 0;
    }
