@@ -65,3 +65,7 @@ on the title screen and "heavy queue lag" in game, matching these numbers.
   materializeDrawStage 19%, dispatches 16%, label waits 11.5%, ShaderResources::Complete 10%.
 - Per draw (APS5_PROFILE_DRAW): worker 63 us (lock wait 23, capture 13, shader key 12), recorder 66 us
   (record 25, lookup 15, readTarget 7). ~777 draws per world-map frame.
+
+## Command-processor parallelism
+
+The contributor's wide-view measurements and candidate results are documented separately. [Command-processor parallelism, round 2](CP_PARALLELISM_RESEARCH_PR542.md)
