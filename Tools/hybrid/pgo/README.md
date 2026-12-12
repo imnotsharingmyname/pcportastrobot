@@ -75,7 +75,8 @@ comparison and a ten-minute stability run are still pending for that revision.
 2. Before launching the game with that DLL, set `KYTY_PGO_FILE` to a writable path such as
    `C:\profiles\wide-%p.profraw`. `%p` adds the process ID. The instrumented DLL periodically
    publishes a complete profile (`KYTY_PGO_DUMP_SECONDS`, default 20), then writes a final one
-   and joins the worker on graphics shutdown. Keep each session's last complete `.profraw`.
+   and joins the worker on graphics shutdown. The LLVM exit writer is routed away from the published
+   profile so its final counters are counted once. Keep each session's last complete `.profraw`.
 3. Merge with `llvm-profdata` from the same LLVM directory. The historical mix used the commands
    below. For a fresh profile alone, use `fresh.profdata` as `KYTY_WINDOWS_PGO_PROFILE` and set
    `KYTY_WINDOWS_PGO_FROM` to the source root used to compile the instrumented build.

@@ -4,11 +4,11 @@ Subject: [PATCH] Own the instrumented PGO worker through graphics API shutdown
 
 ---
  CMakeLists.txt               | 10 ++++
- src/common/pgoDump.h         | 88 ++++++++++++++++++++++++++++++++++++
+ src/common/pgoDump.h         | 97 ++++++++++++++++++++++++++++++++++++
  src/hybrid/kytyGpuBridge.cpp | 12 +++++
- src/main.cpp                 | 61 ++-----------------------
- tests/PgoDumpWorkerTests.cpp | 45 ++++++++++++++++++
- 5 files changed, 158 insertions(+), 58 deletions(-)
+ src/main.cpp                 | 61 ++---------------------
+ tests/PgoDumpWorkerTests.cpp | 48 ++++++++++++++++++
+ 5 files changed, 170 insertions(+), 58 deletions(-)
  create mode 100644 src/common/pgoDump.h
  create mode 100644 tests/PgoDumpWorkerTests.cpp
 
@@ -35,10 +35,10 @@ index 6b431be..050cd25 100644
  add_executable(cp_sequencer_tests EXCLUDE_FROM_ALL
 diff --git a/src/common/pgoDump.h b/src/common/pgoDump.h
 new file mode 100644
-index 0000000..f75f651
+index 0000000..3bde855
 --- /dev/null
 +++ b/src/common/pgoDump.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,97 @@
 +#ifndef COMMON_PGODUMP_H_
 +#define COMMON_PGODUMP_H_
 +
@@ -91,12 +91,21 @@ index 0000000..f75f651
 +					m_wake.wait_for(lock, stop, period, [] { return false; });
 +					const bool stopping = stop.stop_requested();
 +					lock.unlock();
-+					__llvm_profile_set_filename(temp.c_str());
-+					const int written = __llvm_profile_write_file();
-+					__llvm_profile_set_filename(target.c_str());
 +					std::error_code error;
-+					if (written == 0) {
-+						std::filesystem::rename(temp, target, error);
++					std::filesystem::remove(temp, error);
++					int written = -1;
++					if (!error) {
++						__llvm_profile_set_filename(temp.c_str());
++						written = __llvm_profile_write_file();
++						// compiler-rt appends another snapshot on exit. Keep it out of the published file.
++#if defined(_WIN32)
++						__llvm_profile_set_filename("NUL");
++#else
++						__llvm_profile_set_filename("/dev/null");
++#endif
++						if (written == 0) {
++							std::filesystem::rename(temp, target, error);
++						}
 +					}
 +					std::printf("PGO: profile %s\n", written != 0 ? "write failed" :
 +					                                  error ? "publish failed" : "published");
@@ -257,10 +266,10 @@ index 39a6cae..70961ea 100644
  	RunOptions options;
 diff --git a/tests/PgoDumpWorkerTests.cpp b/tests/PgoDumpWorkerTests.cpp
 new file mode 100644
-index 0000000..f4965b1
+index 0000000..e514934
 --- /dev/null
 +++ b/tests/PgoDumpWorkerTests.cpp
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,48 @@
 +#include "common/pgoDump.h"
 +
 +#include <fstream>
@@ -275,7 +284,7 @@ index 0000000..f4965b1
 +}
 +
 +extern "C" int __llvm_profile_write_file() {
-+	std::ofstream file(filename, std::ios::binary);
++	std::ofstream file(filename, std::ios::binary | std::ios::app);
 +	file << ++writes;
 +	file.close();
 +	return file ? 0 : -1;
@@ -283,23 +292,26 @@ index 0000000..f4965b1
 +
 +int main() {
 +	const char* path = "pgo_dump_worker_tests.profraw";
++	const auto temp = std::string(path) + ".tmp";
 +#if defined(_WIN32)
++	const char* exit_path = "NUL";
 +	_putenv_s("KYTY_PGO_FILE", path);
 +	_putenv_s("KYTY_PGO_DUMP_SECONDS", "3600");
 +#else
++	const char* exit_path = "/dev/null";
 +	setenv("KYTY_PGO_FILE", path, 1);
 +	setenv("KYTY_PGO_DUMP_SECONDS", "3600", 1);
 +#endif
 +	Common::PgoDumpWorker worker;
 +	for (int generation : {1, 2}) {
++		std::ofstream(temp) << "stale";
 +		worker.Start();
 +		worker.Start();
 +		worker.Stop();
 +		worker.Stop();
 +		int value = 0;
 +		std::ifstream(path) >> value;
-+		if (value != generation || writes != generation || filename != path ||
-+		    std::filesystem::exists(std::string(path) + ".tmp")) {
++		if (value != generation || writes != generation || filename != exit_path || std::filesystem::exists(temp)) {
 +			return 1;
 +		}
 +	}
