@@ -37,6 +37,9 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("presentFilter")]
         public int PresentFilter { get; set; } = 0;
 
+        [JsonPropertyName("ultrawideSideFill")]
+        public int UltrawideSideFill { get; set; }
+
         [JsonIgnore]
         public string PresentFilterMode => PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilter)];
 
@@ -419,6 +422,7 @@ namespace AstroHybrid.App.Models
             if (FrameGenTarget < 0 || FrameGenTarget > 6) FrameGenTarget = 2;
             if (DlssQuality < 0 || DlssQuality > 3) DlssQuality = 0;
             PresentFilter = PresentationOptions.FilterIndex(PresentFilter);
+            UltrawideSideFill = PresentationOptions.SideFillIndex(UltrawideSideFill);
             DlssPreset = PresentationOptions.PresetIndex(DlssPreset);
             CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
             CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);

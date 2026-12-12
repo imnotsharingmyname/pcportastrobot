@@ -45,6 +45,7 @@ public sealed class AppSettings
     // Graphics
     public string OverlayMode { get; set; } = "";
     public string PresentFilter { get; set; } = "bilinear";
+    public int UltrawideSideFill { get; set; }
     public bool LowLatency { get; set; }
 
     // Controller
@@ -289,12 +290,19 @@ public sealed class Backend
         Action<string>? onLine = null, CancellationToken cancellationToken = default) =>
         await RunAsync(arguments, null, onLine, cancellationToken);
 
-    internal static string[] DisplayArguments(AppSettings settings) =>
-    [
-        "--env", "KYTY_GPU_WIDTH", settings.Width.ToString(CultureInfo.InvariantCulture),
-        "--env", "KYTY_GPU_HEIGHT", settings.Height.ToString(CultureInfo.InvariantCulture),
-        "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
-    ];
+    internal static string[] DisplayArguments(AppSettings settings)
+    {
+        string[] display =
+        [
+            "--env", "KYTY_GPU_WIDTH", settings.Width.ToString(CultureInfo.InvariantCulture),
+            "--env", "KYTY_GPU_HEIGHT", settings.Height.ToString(CultureInfo.InvariantCulture),
+            "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
+        ];
+        return settings.Ultrawide
+            ? [..display, "--env", "ASTROHYBRID_NATIVE_ULTRAWIDE", "1",
+               "--env", PresentationOptions.SideFillVariable, PresentationOptions.SideFill(settings.UltrawideSideFill)]
+            : display;
+    }
 
     public void StartGame(AppSettings settings)
     {
@@ -326,20 +334,47 @@ public sealed class Backend
             GameOutput?.Invoke($"Controller prompts skipped: {exception.Message}");
         }
 
-        string executable = VariantName(settings);
+        string executable;
+        try
+        {
+            executable = VariantName(settings);
+        }
+        catch (FileNotFoundException ex)
+        {
+            SetStatus(ex.Message);
+            return;
+        }
+        int aspectRatio = settings.Ultrawide
+            ? (settings.Width > 0 && settings.Height > 0 && (double)settings.Width / settings.Height >= 3.0 ? 32 : 21)
+            : 16;
         if (settings.Fixed4K || settings.Fixed1080p)
         {
             try
             {
                 string path = Path.Combine(HybridDirectory, executable);
                 executable = settings.Fixed4K
-                    ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
-                    : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path);
+                    ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent, aspectRatio)
+                    : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path, aspectRatio);
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
             {
                 SetStatus($"Could not prepare the selected internal resolution. {ex.Message}");
                 return;
+            }
+        }
+        else if (settings.Ultrawide)
+        {
+            try
+            {
+                string path = Path.Combine(HybridDirectory, executable);
+                int scale = InstalledFsr(settings.Fsr) is not null ? 67 : 100;
+                var nativeVariant = AstroHybrid.App.Services.RenderResolutionPatcher.TryCreateUltrawideNativeVariant(path, scale, aspectRatio);
+                if (nativeVariant is not null)
+                    executable = nativeVariant;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                GameOutput?.Invoke($"Ultrawide native scale skipped: {ex.Message}");
             }
         }
 
@@ -913,11 +948,15 @@ public sealed class Backend
     {
         var nonRt = settings.Lighting == 0;
         var ultrawide = settings.Ultrawide;
-        var candidates = (nonRt, ultrawide) switch
+        var superUltrawide = ultrawide && settings.Width > 0 && settings.Height > 0 &&
+                             (double)settings.Width / settings.Height >= 3.0;
+        var candidates = (nonRt, ultrawide, superUltrawide) switch
         {
-            (true, true) => new[] { "AstroBot-NonRT-Ultrawide-SoftAssert", "AstroBot-NonRT-Ultrawide", "AstroBot-NonRT", "AstroBot" },
-            (true, false) => new[] { "AstroBot-NonRT-SoftAssert", "AstroBot-NonRT", "AstroBot" },
-            (false, true) => new[] { "AstroBot-Ultrawide", "AstroBot" },
+            (true, true, true) => new[] { "AstroBot-NonRT-SuperUltrawide-SoftAssert", "AstroBot-NonRT-SuperUltrawide" },
+            (true, true, false) => new[] { "AstroBot-NonRT-Ultrawide-SoftAssert", "AstroBot-NonRT-Ultrawide" },
+            (false, true, true) => new[] { "AstroBot-SuperUltrawide" },
+            (false, true, false) => new[] { "AstroBot-Ultrawide" },
+            (true, false, _) => new[] { "AstroBot-NonRT-SoftAssert", "AstroBot-NonRT", "AstroBot" },
             _ => new[] { "AstroBot" },
         };
 
@@ -927,6 +966,13 @@ public sealed class Backend
             {
                 return candidate;
             }
+        }
+
+        if (ultrawide)
+        {
+            var ratioLabel = superUltrawide ? "32:9" : "21:9";
+            throw new FileNotFoundException(
+                $"The {ratioLabel} ultrawide executable ({candidates[0]}) is missing. Run setup again to build it, or turn off Ultrawide.");
         }
 
         return "AstroBot";
