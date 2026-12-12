@@ -5,7 +5,8 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Begin', 'Finish')][string]$Command,
     [Parameter(Mandatory)][string]$Source,
-    [Parameter(Mandatory)][string]$Out
+    [Parameter(Mandatory)][string]$Out,
+    [string]$Build
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,11 +21,24 @@ $TmpDir = Join-Path $OutDir '.kyty-record-tmp'
 $TmpObjects = Join-Path $TmpDir 'objects'
 
 try {
+    $pgoInputs = $null
+    if ($Build) {
+        $cache = Join-Path $Build 'CMakeCache.txt'
+        $inputsByName = @{}
+        foreach ($line in (Select-String -LiteralPath $cache -Pattern '^(CMAKE_CXX_COMPILER|KYTY_PGO_USE):[^=]+=(.*)$')) {
+            $match = $line.Matches[0]
+            $inputsByName[$match.Groups[1].Value] = $match.Groups[2].Value
+        }
+        $pgoInputs = [ordered]@{
+            compilerSha256 = Get-FileSha $inputsByName['CMAKE_CXX_COMPILER']
+            indexedProfileSha256 = Get-FileSha $inputsByName['KYTY_PGO_USE']
+        }
+    }
     if ($Command -eq 'Begin') {
-        $inputs = Start-KytyBuildRecord $OutDir
+        $inputs = Start-KytyBuildRecord $OutDir $pgoInputs
         Write-Host "Kyty source verified: $KytyPinnedTag + $($inputs.patchCount) patches (tree $($inputs.sourceTree))"
     } else {
-        $record = Complete-KytyBuildRecord $OutDir
+        $record = Complete-KytyBuildRecord $OutDir $pgoInputs
         Write-Host "Kyty build record written: $(Join-Path $OutDir $KytyBuildRecordName) ($($record.runtimeId), $($record.dllSha256))"
     }
     Assert-ScratchDirectory $TmpDir
