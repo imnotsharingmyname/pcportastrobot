@@ -134,7 +134,7 @@
                             <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding WindowSizeNote}"
                                        Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
 
-                            <CheckBox Grid.Row="4" Grid.Column="1" Content="Ultrawide 21:9 / 32:9 rendering"
+                            <CheckBox Grid.Row="4" Grid.Column="1" Content="Ultrawide 21:9 / 32:9 rendering (experimental, has bugs)"
                                       IsChecked="{Binding Ultrawide}" Style="{StaticResource ModernCheckBoxStyle}" Margin="0,10,0,0"/>
                         </Grid>
                         <TextBlock Text="{Binding UltrawideNote}" Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
@@ -145,6 +145,7 @@
                                       Style="{StaticResource ModernComboBoxStyle}" Width="400"
                                       ToolTip="Choose the game's rendering policy. Presentation follows the display settings."/>
                         </StackPanel>
+                        <TextBlock Text="{Binding RenderResolutionNote}" Style="{StaticResource MutedTextStyle}" Margin="150,4,0,0" TextWrapping="Wrap"/>
                         <StackPanel Orientation="Horizontal" Margin="0,10,0,0"
                                     Visibility="{Binding ShowRenderScale, Converter={StaticResource BooleanToVisibilityConverter}}">
                             <TextBlock Text="Render scale" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center" Width="150"/>
