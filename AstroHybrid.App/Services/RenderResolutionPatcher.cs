@@ -117,20 +117,28 @@ namespace AstroHybrid.App.Services
         private static string CreateVariantWithFallbackTiers(string sourcePath, string suffix, string mode,
             (int Width, int Height)[] nativeTiers, (int Width, int Height)[] targetTiers, Site[] extraSites)
         {
-            var nativeSites = extraSites.Concat(ConvertTierSites(NativeUltrawidePatcher.BuildTierSites(nativeTiers, targetTiers))).ToArray();
+            Site[] BuildProfileSites((int Width, int Height)[] sourceTiers, bool allowMissingWetnessTable)
+            {
+                var tierSites = NativeUltrawidePatcher.BuildTierSites(sourceTiers, targetTiers);
+                var wetness = NativeUltrawidePatcher.BuildWetnessTierSite(sourceTiers, targetTiers);
+                return extraSites
+                    .Concat(tierSites.Select(site => new Site(site.Name, site.Signature, site.Replacement, site.ExpectedCount)))
+                    .Append(new Site(wetness.Name, wetness.Signature, wetness.Replacement, wetness.ExpectedCount,
+                        allowMissing: allowMissingWetnessTable))
+                    .ToArray();
+            }
+
             try
             {
-                return CreateVariant(sourcePath, suffix, mode, nativeSites);
+                return CreateVariant(sourcePath, suffix, mode, BuildProfileSites(nativeTiers, allowMissingWetnessTable: false));
             }
             catch (InvalidDataException)
             {
-                var stockSites = extraSites.Concat(ConvertTierSites(NativeUltrawidePatcher.BuildTierSites(NativeUltrawidePatcher.Standard16By9Tiers, targetTiers))).ToArray();
+                // Older executables can still match all six stock tier signatures without the wetness table.
+                var stockSites = BuildProfileSites(NativeUltrawidePatcher.Standard16By9Tiers, allowMissingWetnessTable: true);
                 return CreateVariant(sourcePath, suffix, mode, stockSites);
             }
         }
-
-        private static Site[] ConvertTierSites((string Name, byte[] Signature, byte[] Replacement, int ExpectedCount)[] sites) =>
-            sites.Select(s => new Site(s.Name, s.Signature, s.Replacement, s.ExpectedCount)).ToArray();
 
         private static string CreateVariant(string sourcePath, string suffix, string mode, Site[] sites)
         {
@@ -213,8 +221,9 @@ namespace AstroHybrid.App.Services
             }
             foreach (var site in sites)
             {
-                if (offsets[site].Count != site.Count)
-                    throw Unsupported(mode, site, offsets[site].Count.ToString(CultureInfo.InvariantCulture));
+                int found = offsets[site].Count;
+                if (found != site.Count && !(site.AllowMissing && found == 0))
+                    throw Unsupported(mode, site, found.ToString(CultureInfo.InvariantCulture));
             }
             return offsets;
         }
@@ -228,6 +237,7 @@ namespace AstroHybrid.App.Services
             internal readonly byte[] Signature;
             internal readonly byte[] Replacement;
             internal readonly int Count;
+            internal readonly bool AllowMissing;
 
             internal Site(string name, string hex, int count, int width, int height,
                 int[] widths, int[] heights)
@@ -251,10 +261,11 @@ namespace AstroHybrid.App.Services
                     throw new ArgumentException("A game patch needs equal-length signatures and replacements.");
             }
 
-            internal Site(string name, byte[] signature, byte[] replacement, int count)
+            internal Site(string name, byte[] signature, byte[] replacement, int count, bool allowMissing = false)
             {
                 Name = name;
                 Count = count;
+                AllowMissing = allowMissing;
                 Signature = signature;
                 Replacement = replacement;
                 if (Signature.Length != Replacement.Length)

@@ -123,6 +123,56 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void FixedUltrawideProfileRejectsAmbiguousStockWetnessTable()
+        {
+            var (stock, _) = RenderResolutionFixture.Create();
+            byte[] table = NativeUltrawidePatcher.BuildTable16(NativeUltrawidePatcher.Standard16By9Tiers);
+            byte[] original = Combine(stock, table, table);
+            string file = Path.Combine(_runtime, "AstroBot-Ultrawide.exe");
+            File.WriteAllBytes(file, original);
+
+            var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateFixed1080pVariant(file, 21));
+
+            Assert.Contains("tier 16-bit size table", error.Message);
+            Assert.False(File.Exists(Path.Combine(_runtime, "AstroBot-Ultrawide-Fixed1080p.exe")));
+            Assert.Equal(original, File.ReadAllBytes(file));
+        }
+
+        [Theory]
+        [InlineData(21, false, false)]
+        [InlineData(21, true, false)]
+        [InlineData(32, false, false)]
+        [InlineData(32, true, false)]
+        [InlineData(21, false, true)]
+        [InlineData(32, true, true)]
+        public void FixedUltrawideProfilesPatchStockTiersWithOrWithoutWetnessTable(
+            int aspectRatio, bool scaled4K, bool hasWetnessTable)
+        {
+            var profile = NativeUltrawidePatcher.GetProfile(aspectRatio == 32);
+            var size = scaled4K ? RenderResolutionPatcher.Scaled4KRenderSize(67, aspectRatio) : profile.Fixed1080pSize;
+            var (original, expected) = RenderResolutionFixture.Create(patchedWidth: size.Width, patchedHeight: size.Height);
+            if (scaled4K)
+            {
+                original = Combine(original, ParseHex("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8"));
+                expected = Combine(expected, ParseHex("80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8"));
+            }
+            if (hasWetnessTable)
+            {
+                original = Combine(original, NativeUltrawidePatcher.BuildTable16(NativeUltrawidePatcher.Standard16By9Tiers));
+                expected = Combine(expected, NativeUltrawidePatcher.BuildTable16(new[] { size, size, size, size, size }));
+            }
+            string file = Path.Combine(_runtime, "AstroBot-Ultrawide.exe");
+            File.WriteAllBytes(file, original);
+
+            string name = scaled4K
+                ? RenderResolutionPatcher.CreateScaled4KVariant(file, 67, aspectRatio)
+                : RenderResolutionPatcher.CreateFixed1080pVariant(file, aspectRatio);
+
+            Assert.Equal(expected, File.ReadAllBytes(Path.Combine(_runtime, name)));
+            Assert.Equal(original, File.ReadAllBytes(file));
+        }
+
+        [Fact]
         public void Standard16By9LaunchEnvironmentRemainsUnchanged()
         {
             File.WriteAllBytes(Path.Combine(_runtime, "AstroBot.exe"), new byte[] { 0xC3 });

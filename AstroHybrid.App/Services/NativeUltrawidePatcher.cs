@@ -524,14 +524,13 @@ namespace AstroHybrid.App.Services
                     BuildTable(sourceTiers, widths: false),
                     BuildTable(targetTiers, widths: false),
                     3),
-                // 16-bit tier table (VA 0x8B14FE8 in GfxSceneParameters.cpp) sizing the A2B10G10R10
-                // GBuffer normal copy (in_normal_temp) used by deferred wetness/water decals.
-                ("tier 16-bit size table",
-                    BuildTable16(sourceTiers),
-                    BuildTable16(targetTiers),
-                    1),
             };
         }
+
+        // GfxSceneParameters.cpp uses this table for the normal copy sampled by wetness decals.
+        internal static (string Name, byte[] Signature, byte[] Replacement, int ExpectedCount) BuildWetnessTierSite(
+            (int Width, int Height)[] sourceTiers, (int Width, int Height)[] targetTiers) =>
+            ("tier 16-bit size table", BuildTable16(sourceTiers), BuildTable16(targetTiers), 1);
 
         internal static byte[] BuildTable16((int Width, int Height)[] tiers)
         {
@@ -662,6 +661,7 @@ namespace AstroHybrid.App.Services
                 for (int j = 1; j < pattern.Length; j++)
                 {
                     if (data[pos + j] != pattern[j])
+            list.Add(BuildWetnessTierSite(Standard16By9Tiers, profile.Tiers));
                     {
                         match = false;
                         break;
