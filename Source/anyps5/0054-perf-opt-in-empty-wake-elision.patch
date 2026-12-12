@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Gate empty synchronization wake elision and keep deletion
+ wakes
+
+---
+ core/libs/prx/libkernel/CMakeLists.txt               | 12 ++++++++----
+ core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp  |  8 ++++++--
+ core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp  |  8 ++++++--
+ core/libs/prx/libkernel/Time/include/WaitOptions.hpp |  8 ++++++++
+ 4 files changed, 28 insertions(+), 8 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index bb1f787222..7ed62bf5b7 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -1070,8 +1070,10 @@ if(BUILD_TESTING)
+     configure_windows_unwind(guest_semaphore_tests)
+     add_test(NAME guest_semaphore COMMAND guest_semaphore_tests)
+     add_test(NAME guest_semaphore_zero_fast COMMAND guest_semaphore_tests)
+-    set_tests_properties(guest_semaphore guest_semaphore_zero_fast PROPERTIES TIMEOUT 20)
++    add_test(NAME guest_semaphore_skip_empty_wake COMMAND guest_semaphore_tests)
++    set_tests_properties(guest_semaphore guest_semaphore_zero_fast guest_semaphore_skip_empty_wake PROPERTIES TIMEOUT 20)
+     set_tests_properties(guest_semaphore_zero_fast PROPERTIES ENVIRONMENT "APS5_WAIT_ZERO_FAST=1")
++    set_tests_properties(guest_semaphore_skip_empty_wake PROPERTIES ENVIRONMENT "APS5_SYNC_SKIP_EMPTY_WAKE=1")
+     if(Python3_Interpreter_FOUND)
+         add_test_executable(semaphore_trace_tests
+             ${LIBS_INCLUDE_DIR}/tests/SemaphoreTrace.cpp
+@@ -1085,7 +1087,7 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_semaphore_trace PROPERTIES TIMEOUT 20)
+     endif()
+     if(WIN32)
+-        set_tests_properties(guest_semaphore guest_semaphore_zero_fast guest_semaphore_trace PROPERTIES ENVIRONMENT_MODIFICATION
++        set_tests_properties(guest_semaphore guest_semaphore_zero_fast guest_semaphore_skip_empty_wake guest_semaphore_trace PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
+     add_test_executable(guest_pthread_timed_locks_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadTimedLocks.cpp)
+@@ -1506,11 +1508,13 @@ if(BUILD_TESTING)
+     add_test(NAME guest_kernel_errors COMMAND guest_kernel_error_tests)
+     add_test(NAME guest_kernel_errors_sharded COMMAND guest_kernel_error_tests)
+     add_test(NAME guest_kernel_errors_zero_fast COMMAND guest_kernel_error_tests)
+-    set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded guest_kernel_errors_zero_fast PROPERTIES TIMEOUT 20)
++    add_test(NAME guest_kernel_errors_skip_empty_wake COMMAND guest_kernel_error_tests)
++    set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded guest_kernel_errors_zero_fast guest_kernel_errors_skip_empty_wake PROPERTIES TIMEOUT 20)
+     set_tests_properties(guest_kernel_errors_sharded PROPERTIES ENVIRONMENT "APS5_EVENT_FLAG_SHARDING=1")
+     set_tests_properties(guest_kernel_errors_zero_fast PROPERTIES ENVIRONMENT "APS5_WAIT_ZERO_FAST=1")
++    set_tests_properties(guest_kernel_errors_skip_empty_wake PROPERTIES ENVIRONMENT "APS5_SYNC_SKIP_EMPTY_WAKE=1")
+     if(WIN32)
+-        set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded guest_kernel_errors_zero_fast PROPERTIES ENVIRONMENT_MODIFICATION
++        set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded guest_kernel_errors_zero_fast guest_kernel_errors_skip_empty_wake PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
+     add_test_executable(guest_getrlimit_tests ${LIBS_INCLUDE_DIR}/tests/GuestGetrlimit.cpp)
+diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+index 29c06ed9b7..9426dd5e63 100644
+--- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
++++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+@@ -282,9 +282,11 @@ int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
+     if (flag->_deleted) return entry->opened ? SCE_OK : SCE_KERNEL_ERROR_ESRCH;
+     flag->_pattern |= bit_pattern;
+     if (TraceSync()) std::fprintf(stderr, "[evf] set %p '%s' |=0x%llx -> 0x%llx\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), static_cast<unsigned long long>(flag->_pattern));
++    bool wokeAny = false;
+     for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) {
+         if (!waiter->satisfied && IsSatisfied(flag->_pattern, waiter->bitPattern, waiter->waitMode)) {
+             waiter->satisfied = true;
++            wokeAny = true;
+             waiter->resultPattern = flag->_pattern;
+             if (waiter->waitMode & EVF_WAITMODE_CLEAR_ALL) {
+                 flag->_pattern = 0;
+@@ -293,7 +295,7 @@ int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
+             }
+         }
+     }
+-    flag->_changed.NotifyAll();
++    if (wokeAny || !TimedWait::SkipEmptyWakeEnabled()) flag->_changed.NotifyAll();
+     return SCE_OK;
+ }
+ 
+@@ -383,7 +385,9 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         ~WaiterGuard() {
+             flag->removeWaiter(node);
+             --flag->_waiters;
+-            flag->_changed.NotifyAll();
++            if (!TimedWait::SkipEmptyWakeEnabled() || (flag->_deleted && flag->_waiters == 0)) {
++                flag->_changed.NotifyAll();
++            }
+         }
+     } waiterGuard{flag, &waiter};
+     const auto released = [&] { return flag->_deleted || flag->_cancelGeneration != generation || waiter.satisfied; };
+diff --git a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+index b75912ca13..cd2f9c8367 100644
+--- a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
++++ b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+@@ -72,6 +72,7 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
+  const auto before = sem->tokenCount;
+  sem->tokenCount += count;
+  if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d\n", static_cast<void*>(sem), sem->name.c_str(), count, before, sem->tokenCount);
++ bool wokeAny = false;
+  for (auto it = sem->queue.begin(); it != sem->queue.end();) {
+   KernelSemaWaiter* waiter = *it;
+   if (waiter->need > sem->tokenCount) {
+@@ -80,9 +81,10 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
+   }
+   sem->tokenCount -= waiter->need;
+   waiter->released = true;
++  wokeAny = true;
+   it = sem->queue.erase(it);
+  }
+- sem->condition.NotifyAll();
++ if (wokeAny || !TimedWait::SkipEmptyWakeEnabled()) sem->condition.NotifyAll();
+  return KERNEL_SEMA_OK;
+ }
+ 
+@@ -130,7 +132,9 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
+    if (!waiter->released) {
+     sem->queue.remove(waiter);
+    }
+-   sem->condition.NotifyAll();
++   if (!TimedWait::SkipEmptyWakeEnabled() || (sem->deleted && sem->waiterCount == 0)) {
++    sem->condition.NotifyAll();
++   }
+   }
+  } waiterGuard{sem, &waiter};
+ 
+diff --git a/core/libs/prx/libkernel/Time/include/WaitOptions.hpp b/core/libs/prx/libkernel/Time/include/WaitOptions.hpp
+index 7de41e70d7..9dc42525dd 100644
+--- a/core/libs/prx/libkernel/Time/include/WaitOptions.hpp
++++ b/core/libs/prx/libkernel/Time/include/WaitOptions.hpp
+@@ -13,4 +13,12 @@ inline bool ZeroTimeoutFastEnabled() {
+     return enabled;
+ }
+ 
++inline bool SkipEmptyWakeEnabled() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("APS5_SYNC_SKIP_EMPTY_WAKE");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
+ } // namespace TimedWait

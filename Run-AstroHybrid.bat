@@ -61,6 +61,9 @@ if not defined APS5_PAD_TRIGGER_STATE set APS5_PAD_TRIGGER_STATE=1
 rem Older Astro Bot builds (e.g. PPSA21564 01.007.000, issue #27) call sceSaveDataTransferringMount
 rem as their initial save mount; opt into the mount3 fallback unless explicitly disabled.
 if not defined APS5_SAVEDATA_TRANSFER_FALLBACK set APS5_SAVEDATA_TRANSFER_FALLBACK=1
+rem ASTROHYBRID_MIMALLOC=1 opts into mimalloc. An explicit 0 clears the inherited setting.
+if "%ASTROHYBRID_MIMALLOC%"=="0" set "APS5_MIMALLOC="
+if "%ASTROHYBRID_MIMALLOC%"=="1" set "APS5_MIMALLOC=1"
 rem Motion sensors (2026-11-12, OVERNIGHT.md): the controller's accelerometer and gyroscope reach the game
 rem (shake and tilt moves); before, the game always read a controller at rest. ASTROHYBRID_PAD_MOTION=0 restores that.
 if not defined ASTROHYBRID_PAD_MOTION set ASTROHYBRID_PAD_MOTION=1

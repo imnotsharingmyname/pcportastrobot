@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Require explicit Windows native TLS for yield counters
+
+---
+ core/libs/prx/libkernel/CMakeLists.txt        |  4 +-
+ .../libs/prx/libkernel/Pthread/src/Thread.cpp | 46 ++++++++++++-------
+ .../libs/tests/GuestPthreadCondContention.cpp |  7 +++
+ 3 files changed, 40 insertions(+), 17 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index 66ee1c7793..afb944ea9c 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -998,8 +998,10 @@ if(BUILD_TESTING)
+     set_tests_properties(guest_pthread_cond_contention PROPERTIES TIMEOUT 30)
+     if(WIN32)
+         add_test(NAME guest_pthread_cond_contention_coarse COMMAND guest_pthread_cond_contention_tests)
++        add_test(NAME guest_pthread_yield_native_tls COMMAND guest_pthread_cond_contention_tests)
+         set_tests_properties(guest_pthread_cond_contention_coarse PROPERTIES TIMEOUT 30 ENVIRONMENT "APS5_COARSE_TIMED_WAITS=1")
+-        set_tests_properties(guest_pthread_cond_contention guest_pthread_cond_contention_coarse PROPERTIES ENVIRONMENT_MODIFICATION
++        set_tests_properties(guest_pthread_yield_native_tls PROPERTIES TIMEOUT 30 ENVIRONMENT "APS5_NATIVE_YIELD_TLS=1")
++        set_tests_properties(guest_pthread_cond_contention guest_pthread_cond_contention_coarse guest_pthread_yield_native_tls PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+ 
+         add_test_executable(guest_condition_handoff_tests
+diff --git a/core/libs/prx/libkernel/Pthread/src/Thread.cpp b/core/libs/prx/libkernel/Pthread/src/Thread.cpp
+index 26ad941255..cf24b9bab6 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Thread.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Thread.cpp
+@@ -1216,24 +1216,38 @@ Pthread APS5_VABI scePthreadSelf() {
+ 
+ void APS5_VABI scePthreadYield() {
+ #ifdef _WIN32
+-    thread_local unsigned int spins = 0;
+-    thread_local std::uint64_t lastTsc = 0;
+-    const auto now = __rdtsc();
+-    if (now - lastTsc > 10000) {
+-        spins = 0;
+-    }
+-    lastTsc = now;
+-    if (SwitchToThread()) {
++    const auto yieldWithState = [](unsigned& spins, std::uint64_t& lastTsc) {
++        const auto now = __rdtsc();
++        if (now - lastTsc > 10000) spins = 0;
++        lastTsc = now;
++        if (SwitchToThread()) {
++            spins = 0;
++            return;
++        }
++        if (++spins < 512) {
++            _mm_pause();
++            return;
++        }
+         spins = 0;
+-        return;
+-    }
+-    if (++spins < 512) {
+-        _mm_pause();
+-        return;
++        Sleep(1);
++        lastTsc = __rdtsc();
++    };
++    static const bool nativeTls = [] {
++        const char* value = std::getenv("APS5_NATIVE_YIELD_TLS");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    if (nativeTls) {
++        struct YieldState {
++            unsigned spins = 0;
++            std::uint64_t lastTsc = 0;
++        };
++        auto& state = WindowsThreadLocal<YieldState>::Get();
++        yieldWithState(state.spins, state.lastTsc);
++    } else {
++        thread_local unsigned spins = 0;
++        thread_local std::uint64_t lastTsc = 0;
++        yieldWithState(spins, lastTsc);
+     }
+-    spins = 0;
+-    Sleep(1);
+-    lastTsc = __rdtsc();
+ #else
+     std::this_thread::yield();
+ #endif
+diff --git a/core/libs/tests/GuestPthreadCondContention.cpp b/core/libs/tests/GuestPthreadCondContention.cpp
+index 8e03897842..de7aa628b4 100644
+--- a/core/libs/tests/GuestPthreadCondContention.cpp
++++ b/core/libs/tests/GuestPthreadCondContention.cpp
+@@ -221,6 +221,13 @@ int main() {
+     TestSignaltoIntrusiveWaiters();
+     TestConcurrentShardedPingPong();
+     TestLazyInitAndDestroy();
++    std::thread yielders[4];
++    for (auto& worker : yielders) {
++        worker = std::thread([] {
++            for (int i = 0; i < 1024; ++i) scePthreadYield();
++        });
++    }
++    for (auto& worker : yielders) worker.join();
+     std::puts("GuestPthreadCondContention: all passed");
+     return 0;
+ }

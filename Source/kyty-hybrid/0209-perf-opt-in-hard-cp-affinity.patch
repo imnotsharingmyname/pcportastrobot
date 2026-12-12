@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Make hard CP affinity and Windows priority changes opt-in
+
+---
+ src/common/cpuPlacement.cpp | 167 +++++++++++++++++++++++++++++++++++-
+ src/common/cpuPlacement.h   |  12 +++
+ tests/CpuPlacementTests.cpp |   9 ++
+ 3 files changed, 186 insertions(+), 2 deletions(-)
+
+diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
+index 0498237..12371df 100644
+--- a/src/common/cpuPlacement.cpp
++++ b/src/common/cpuPlacement.cpp
+@@ -28,6 +28,10 @@ namespace Common {
+ 
+ namespace {
+ 
++#if defined(_WIN32)
++bool IsWine();
++#endif
++
+ const char* EnvValue(const char* name) {
+ 	const auto* value = std::getenv(name);
+ 	return value != nullptr && *value != '\0' ? value : nullptr;
+@@ -416,6 +420,23 @@ VCacheMode GetVCacheMode() {
+ 	return mode;
+ }
+ 
++uint64_t PrimaryLogicalMask(uint64_t mask) {
++	return mask != 0 ? (mask & (~mask + 1u)) : uint64_t {0};
++}
++
++bool ParseHardReserveFlag(const char* text) {
++	return text != nullptr && std::strcmp(text, "1") == 0;
++}
++
++bool HardReserveEnabled() {
++#if defined(_WIN32)
++	static const bool enabled = !IsWine() && ParseHardReserveFlag(EnvValue("KYTY_CPU_RESERVE_HARD"));
++	return enabled;
++#else
++	return false;
++#endif
++}
++
+ uint64_t GeneralPoolAffinity(uint64_t affinity, const CpuLayout& layout) {
+ 	if (!layout.reserved || layout.general_mask == 0 || (affinity & layout.general_mask) != 0) {
+ 		return affinity;
+@@ -672,6 +693,9 @@ struct State {
+ #if defined(_WIN32)
+ 	// The threads placed on reserved cores (their sets are re-applied when the layout changes).
+ 	std::array<HANDLE, static_cast<size_t>(ThreadRole::Count)> threads {};
++	std::array<DWORD, static_cast<size_t>(ThreadRole::Count)>  thread_tids {};
++	uint64_t                                                   hard_general_applied = 0;
++	bool                                                       priority_raised      = false;
+ 	bool applied_default = false; // our process default CPU sets are in effect
+ 	struct WineAffinity {
+ 		HANDLE   handle   = nullptr;
+@@ -720,6 +744,8 @@ State& GetState() {
+ // Sampling state, lock-free.
+ std::atomic<uint64_t> g_cp_mask {0};          // the reserved CP processors (0: none)
+ std::atomic<uint64_t> g_recorder_mask {0};    // the reserved recorder processors (0: none)
++std::atomic<uint32_t> g_cp_tid {0};           // the CP thread's Windows TID (0: unknown)
++std::atomic<uint32_t> g_recorder_tid {0};     // the recorder thread's Windows TID (0: unknown)
+ std::atomic<uint32_t> g_cp_core {UINT32_MAX}; // the CP's last sampled core
+ std::array<std::array<std::atomic<uint32_t>, PlacementHistogram::Processors>,
+            static_cast<size_t>(ThreadRole::Count)>
+@@ -757,6 +783,66 @@ void ApplyThreadSets(HANDLE thread, const std::vector<uint32_t>& ids) {
+ 	(void)SetThreadSelectedCpuSets(thread, list.empty() ? nullptr : list.data(),
+ 	                               static_cast<ULONG>(list.size()));
+ }
++
++void ApplyHardCpAffinity(HANDLE thread, uint64_t cp_mask, uint64_t process_mask) {
++	if (thread == nullptr) {
++		return;
++	}
++	const uint64_t primary = PrimaryLogicalMask(cp_mask & process_mask);
++	if (primary == 0) {
++		return;
++	}
++	(void)SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(primary));
++	(void)SetThreadIdealProcessor(thread, static_cast<DWORD>(std::countr_zero(primary)));
++	(void)SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
++}
++
++void ApplyHardGeneralIsolation(uint64_t general_mask, uint64_t prev_general_mask,
++                               uint64_t process_mask, DWORD cp_tid, DWORD recorder_tid) {
++	const uint64_t target = general_mask & process_mask;
++	if (target == 0 || target == process_mask) {
++		return;
++	}
++	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++	if (snapshot == INVALID_HANDLE_VALUE) {
++		return;
++	}
++	const DWORD   pid = GetCurrentProcessId();
++	THREADENTRY32 entry {};
++	entry.dwSize = sizeof(entry);
++	for (BOOL more = Thread32First(snapshot, &entry); more != 0;
++	     more      = Thread32Next(snapshot, &entry)) {
++		if (entry.th32OwnerProcessID != pid) {
++			continue;
++		}
++		if (entry.th32ThreadID == cp_tid ||
++		    (recorder_tid != 0 && entry.th32ThreadID == recorder_tid)) {
++			continue;
++		}
++		HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION |
++		                               THREAD_SET_LIMITED_INFORMATION |
++		                               THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
++		                           FALSE, entry.th32ThreadID);
++		if (thread == nullptr) {
++			continue;
++		}
++		GROUP_AFFINITY aff {};
++		if (GetThreadGroupAffinity(thread, &aff) != 0 && aff.Group == 0) {
++			const auto mask = static_cast<uint64_t>(aff.Mask);
++			// Pin threads using the full process mask (or our previous general mask after a
++			// process affinity change), leaving explicit external/test hard affinities alone.
++			if (mask == process_mask ||
++			    (prev_general_mask != 0 && mask == (prev_general_mask & process_mask))) {
++				(void)SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(target));
++			}
++		}
++		if (cp_tid != 0 && GetThreadPriority(thread) == THREAD_PRIORITY_HIGHEST) {
++			(void)SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
++		}
++		CloseHandle(thread);
++	}
++	CloseHandle(snapshot);
++}
+ #endif
+ 
+ #if defined(_WIN32)
+@@ -1129,10 +1215,39 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
+ 		}
+ 	}
+ 	const bool reserved = state.layout.reserved;
++	const bool hard     = reserved && HardReserveEnabled();
+ 	ApplyThreadSets(state.threads[static_cast<size_t>(ThreadRole::Cp)],
+ 	                reserved ? state.layout.cp_ids : std::vector<uint32_t> {});
+ 	ApplyThreadSets(state.threads[static_cast<size_t>(ThreadRole::Recorder)],
+ 	                reserved ? state.layout.recorder_ids : std::vector<uint32_t> {});
++	if (hard) {
++		ApplyHardCpAffinity(state.threads[static_cast<size_t>(ThreadRole::Cp)],
++		                    state.layout.cp_mask, state.affinity);
++		if (state.layout.recorder_mask != 0 &&
++		    state.threads[static_cast<size_t>(ThreadRole::Recorder)] != nullptr) {
++			const uint64_t rec_mask = state.layout.recorder_mask & state.affinity;
++			if (rec_mask != 0) {
++				(void)SetThreadAffinityMask(
++				    state.threads[static_cast<size_t>(ThreadRole::Recorder)],
++				    static_cast<DWORD_PTR>(rec_mask));
++			}
++		}
++		if (!state.priority_raised) {
++			const DWORD cls = GetPriorityClass(GetCurrentProcess());
++			if (cls == NORMAL_PRIORITY_CLASS || cls == ABOVE_NORMAL_PRIORITY_CLASS) {
++				(void)SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
++			}
++			state.priority_raised = true;
++		}
++		const DWORD cp_tid = state.thread_tids[static_cast<size_t>(ThreadRole::Cp)];
++		const DWORD rec_tid =
++		    state.layout.recorder_mask != 0
++		        ? state.thread_tids[static_cast<size_t>(ThreadRole::Recorder)]
++		        : 0u;
++		ApplyHardGeneralIsolation(state.layout.general_mask, state.hard_general_applied,
++		                          state.affinity, cp_tid, rec_tid);
++		state.hard_general_applied = state.layout.general_mask & state.affinity;
++	}
+ 	for (size_t role = 0; role < state.threads.size(); role++) {
+ 		if (role != static_cast<size_t>(ThreadRole::Cp) &&
+ 		    role != static_cast<size_t>(ThreadRole::Recorder)) {
+@@ -1178,12 +1293,13 @@ void StartMonitor() {
+ 		                      std::lock_guard lock(state.mutex);
+ 		                      return VCacheWatchedLocked(state);
+ 	                      }();
++	const bool hard_iso = GetCpuReserveMode() != CpuReserveMode::Off && HardReserveEnabled();
+ 	const bool repin    = maintain && RepinEnabled();
+ 	const bool scan     = repin || PlacementSamplingEnabled();
+ 	if (!maintain && !scan) {
+ 		return;
+ 	}
+-	std::thread([maintain, repin, scan] {
++	std::thread([maintain, hard_iso, repin, scan] {
+ 		Profiler::SetThreadName("CPU placement monitor");
+ 		PlaceCurrentThreadCold();
+ 		for (uint32_t second = 1;; second++) {
+@@ -1191,6 +1307,20 @@ void StartMonitor() {
+ 			if (maintain) {
+ 				MaintainCpuPlacement();
+ 			}
++			if (hard_iso && second % 5 == 1) {
++				auto&           state = GetState();
++				std::lock_guard lock(state.mutex);
++				if (state.initialized && state.layout.reserved) {
++					const DWORD cp_tid = state.thread_tids[static_cast<size_t>(ThreadRole::Cp)];
++					const DWORD rec_tid =
++					    state.layout.recorder_mask != 0
++					        ? state.thread_tids[static_cast<size_t>(ThreadRole::Recorder)]
++					        : 0u;
++					ApplyHardGeneralIsolation(state.layout.general_mask, state.hard_general_applied,
++					                          state.affinity, cp_tid, rec_tid);
++					state.hard_general_applied = state.layout.general_mask & state.affinity;
++				}
++			}
+ 			if (scan && second % 5 == 2) {
+ 				(void)ScanThreadAffinities(repin);
+ 			}
+@@ -1327,10 +1457,34 @@ void PlaceCurrentThread(ThreadRole role) {
+ 	                    FALSE, DUPLICATE_SAME_ACCESS) != 0) {
+ 		slot = handle;
+ 	}
++	state.thread_tids[static_cast<size_t>(role)] = GetCurrentThreadId();
++	if (role == ThreadRole::Cp) {
++		g_cp_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
++	} else if (role == ThreadRole::Recorder) {
++		g_recorder_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
++	}
+ 	if (state.layout.reserved) {
+ 		ApplyThreadSets(GetCurrentThread(),
+ 		                role == ThreadRole::Cp ? state.layout.cp_ids : state.layout.recorder_ids);
+ 		ApplyWineReservationLocked(state);
++		if (HardReserveEnabled()) {
++			if (role == ThreadRole::Cp) {
++				ApplyHardCpAffinity(GetCurrentThread(), state.layout.cp_mask, state.affinity);
++				const DWORD rec_tid =
++				    state.layout.recorder_mask != 0
++				        ? state.thread_tids[static_cast<size_t>(ThreadRole::Recorder)]
++				        : 0u;
++				ApplyHardGeneralIsolation(state.layout.general_mask, state.hard_general_applied,
++				                          state.affinity, GetCurrentThreadId(), rec_tid);
++				state.hard_general_applied = state.layout.general_mask & state.affinity;
++			} else if (role == ThreadRole::Recorder && state.layout.recorder_mask != 0) {
++				const uint64_t rec_mask = state.layout.recorder_mask & state.affinity;
++				if (rec_mask != 0) {
++					(void)SetThreadAffinityMask(GetCurrentThread(),
++					                            static_cast<DWORD_PTR>(rec_mask));
++				}
++			}
++		}
+ 	}
+ #else
+ 	(void)role;
+@@ -1476,9 +1630,18 @@ AffinityScan ScanThreadAffinities(bool repin) {
+ 		const auto     mask = GetThreadGroupAffinity(thread, &affinity) != 0 && affinity.Group == 0
+ 		                          ? static_cast<uint64_t>(affinity.Mask)
+ 		                          : process;
++		// Exclude our own hard-isolation masks (the CP's single-logical mask and the general pool).
++		const bool own_hard =
++		    layout.reserved && HardReserveEnabled() &&
++		    (mask == (layout.general_mask & process) ||
++		     (entry.th32ThreadID == g_cp_tid.load(std::memory_order_relaxed) &&
++		      mask == PrimaryLogicalMask(layout.cp_mask & process)) ||
++		     (layout.recorder_mask != 0 &&
++		      entry.th32ThreadID == g_recorder_tid.load(std::memory_order_relaxed) &&
++		      mask == (layout.recorder_mask & process)));
+ 		// A strict subset of the process mask (a mask with other bits is mid-update by a process
+ 		// affinity change).
+-		if (mask != process && (mask & ~process) == 0) {
++		if (!own_hard && mask != process && (mask & ~process) == 0) {
+ 			scan.hard++;
+ 			const auto tid          = static_cast<uint32_t>(entry.th32ThreadID);
+ 			const bool new_hard     = state.hard_seen.insert(tid).second;
+diff --git a/src/common/cpuPlacement.h b/src/common/cpuPlacement.h
+index 21b1bba..715e208 100644
+--- a/src/common/cpuPlacement.h
++++ b/src/common/cpuPlacement.h
+@@ -188,6 +188,18 @@ inline constexpr uint32_t kMinGeneralProcessors = 6;
+ // (the CPU sets narrow it), otherwise every general processor.
+ [[nodiscard]] uint64_t GeneralPoolAffinity(uint64_t affinity, const CpuLayout& layout);
+ 
++// Pure (tested): the lowest set bit of `mask` (primary logical processor of a reserved physical
++// core, keeping its SMT sibling idle under KYTY_CPU_RESERVE_HARD). 0 when `mask` is 0.
++[[nodiscard]] uint64_t PrimaryLogicalMask(uint64_t mask);
++
++// KYTY_CPU_RESERVE_HARD=1 (native Windows opt-in, requires KYTY_CPU_RESERVE): pins the CP to
++// the primary logical processor of its reserved core with hard affinity, hard-excludes the
++// reserved core(s) from all other process threads so Windows soft CPU sets cannot spill onto the
++// CP's SMT sibling, keeps non-CP helpers below the CP's priority, and raises the process priority
++// class to HIGH. The existing soft CPU sets apply by default.
++[[nodiscard]] bool ParseHardReserveFlag(const char* text);
++[[nodiscard]] bool HardReserveEnabled(); // KYTY_CPU_RESERVE_HARD, evaluated once
++
+ // KYTY_CPU_RESERVE=off|cp|cp+recorder (also 0|1|2); nullptr is off. `valid` false: unknown text.
+ [[nodiscard]] CpuReserveMode ParseCpuReserveMode(const char* text, bool* valid = nullptr);
+ [[nodiscard]] CpuReserveMode GetCpuReserveMode(); // KYTY_CPU_RESERVE, evaluated once
+diff --git a/tests/CpuPlacementTests.cpp b/tests/CpuPlacementTests.cpp
+index 70f8411..ecda968 100644
+--- a/tests/CpuPlacementTests.cpp
++++ b/tests/CpuPlacementTests.cpp
+@@ -1381,6 +1381,15 @@ int main(int argc, char** argv) {
+ 	TestLayouts();
+ 	TestVCache();
+ 	TestAffinityAndModes();
++	Check(Common::PrimaryLogicalMask(0) == 0, "PrimaryLogicalMask(0)");
++	Check(Common::PrimaryLogicalMask(0xC0u) == 0x40u, "PrimaryLogicalMask(0xC0)");
++	Check(Common::PrimaryLogicalMask(0x3u) == 0x1u, "PrimaryLogicalMask(0x3)");
++	Check(!Common::ParseHardReserveFlag(nullptr), "ParseHardReserveFlag(nullptr)");
++	Check(!Common::ParseHardReserveFlag(""), "ParseHardReserveFlag(empty)");
++	Check(!Common::ParseHardReserveFlag("invalid"), "ParseHardReserveFlag(invalid)");
++	Check(Common::ParseHardReserveFlag("1") == true, "ParseHardReserveFlag(1)");
++	Check(Common::ParseHardReserveFlag("0") == false, "ParseHardReserveFlag(0)");
++	Check(Common::ParseHardReserveFlag("off") == false, "ParseHardReserveFlag(off)");
+ 	Check(Common::GetCpuReserveMode() == mode, "KYTY_CPU_RESERVE");
+ #if defined(_WIN32)
+ 	if (WineWithoutThreadCpuSets()) {

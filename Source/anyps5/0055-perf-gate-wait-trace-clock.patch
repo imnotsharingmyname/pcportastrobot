@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Read the wait trace clock only when traces are enabled
+
+---
+ .../prx/libkernel/EventFlag/src/EventFlag.cpp   |  7 +++++--
+ core/libs/prx/libkernel/Pthread/src/Cond.cpp    | 17 +++++++++++++----
+ .../prx/libkernel/Semaphore/src/Semaphore.cpp   |  7 +++++--
+ core/libs/prx/libkernel/Time/Time.cpp           |  4 ++--
+ .../prx/libkernel/Time/include/WaitOptions.hpp  |  5 +++++
+ core/libs/tests/SemaphoreTrace.cpp              | 12 +++++++++++-
+ core/libs/tests/test_semaphore_trace.py         |  2 ++
+ 7 files changed, 43 insertions(+), 11 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+index 9426dd5e63..80e7e6c68e 100644
+--- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
++++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+@@ -392,7 +392,8 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+     } waiterGuard{flag, &waiter};
+     const auto released = [&] { return flag->_deleted || flag->_cancelGeneration != generation || waiter.satisfied; };
+     bool timedOut = false;
+-    const auto waitStart = std::chrono::steady_clock::now();
++    const bool traceWaits = TimedWait::TraceWaitsEnabled();
++    const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     if (timeout) {
+         const std::uint64_t deadline = TimedWait::DeadlineNanos(*timeout);
+         timedOut = !flag->_changed.WaitUntil(lock, deadline, released);
+@@ -400,7 +401,9 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+     } else {
+         flag->_changed.Wait(lock, released);
+     }
+-    KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
++    if (traceWaits) {
++        KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
++    }
+     if (flag->_deleted) {
+         if (result_pat) *result_pat = 0;
+         return SCE_KERNEL_ERROR_EACCES;
+diff --git a/core/libs/prx/libkernel/Pthread/src/Cond.cpp b/core/libs/prx/libkernel/Pthread/src/Cond.cpp
+index 2a899990cb..d9f45a47af 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Cond.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Cond.cpp
+@@ -8,6 +8,7 @@
+ #include "prx/libkernel/KernelErrors.hpp"
+ #include "prx/libkernel/Time/include/Time.hpp"
+ #include "prx/libkernel/Time/include/TimedWait.hpp"
++#include "prx/libkernel/Time/include/WaitOptions.hpp"
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -165,11 +166,19 @@ int waitUntil(std::shared_ptr<PthreadCondState> state, PthreadMutex* mutex, std:
+     if (const int error = mutexOwnership(mutex, &m))
+         return error;
+     bool timedOut = false;
+-    const auto waitStart = std::chrono::steady_clock::now();
++    const bool traceWaits = TimedWait::TraceWaitsEnabled();
++    const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     struct Trace {
+-        const void* caller; const bool& timedOut; std::chrono::steady_clock::time_point start;
+-        ~Trace() { KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
+-    } trace{caller, timedOut, waitStart};
++        const void* caller;
++        const bool& timedOut;
++        std::chrono::steady_clock::time_point start;
++        bool enabled;
++        ~Trace() {
++            if (enabled) {
++                KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut);
++            }
++        }
++    } trace{caller, timedOut, waitStart, traceWaits};
+     if (m->_type == MutexType::Recursive) {
+         WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
+         std::unique_lock lock(waking, std::adopt_lock);
+diff --git a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+index cd2f9c8367..d799d5703c 100644
+--- a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
++++ b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+@@ -138,9 +138,12 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
+   }
+  } waiterGuard{sem, &waiter};
+ 
+- const auto waitStart = std::chrono::steady_clock::now();
++ const bool traceWaits = TimedWait::TraceWaitsEnabled();
++ const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const auto traceWait = [&](bool timedOut) {
+-  KernelTraceWait_nid_postfix("sema", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
++  if (traceWaits) {
++   KernelTraceWait_nid_postfix("sema", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
++  }
+  };
+  const auto released = [&] { return waiter.released || sem->deleted || sem->cancelGeneration != generation; };
+  bool acquired = true;
+diff --git a/core/libs/prx/libkernel/Time/Time.cpp b/core/libs/prx/libkernel/Time/Time.cpp
+index d97b8b752a..2baaea2607 100644
+--- a/core/libs/prx/libkernel/Time/Time.cpp
++++ b/core/libs/prx/libkernel/Time/Time.cpp
+@@ -4,6 +4,7 @@
+ #include "prx/libc/include/Api.hpp"
+ #include "prx/libkernel/Time/include/Time.hpp"
+ #include "prx/libkernel/Time/include/TimedWait.hpp"
++#include "prx/libkernel/Time/include/WaitOptions.hpp"
+ #include "prx/libkernel/Time/include/SleepWake.hpp"
+ #include "prx/libkernel/Pthread/include/Cancel.hpp"
+ 
+@@ -300,8 +301,7 @@ static void TraceSleep(const void* caller, std::uint64_t microseconds) {
+ }
+ 
+ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint64_t waitedNanos, bool timedOut) {
+-    static const bool enabled = std::getenv("APS5_TRACE_WAITS") != nullptr;
+-    if (!enabled) return;
++    if (!TimedWait::TraceWaitsEnabled()) return;
+     struct Site { std::uint64_t calls = 0; std::uint64_t timeouts = 0; std::uint64_t nanos = 0; std::uint64_t longest = 0; unsigned long lastThread = 0; };
+     static std::mutex mutex;
+     static std::unordered_map<std::string, Site> sites;
+diff --git a/core/libs/prx/libkernel/Time/include/WaitOptions.hpp b/core/libs/prx/libkernel/Time/include/WaitOptions.hpp
+index 9dc42525dd..b65d45f639 100644
+--- a/core/libs/prx/libkernel/Time/include/WaitOptions.hpp
++++ b/core/libs/prx/libkernel/Time/include/WaitOptions.hpp
+@@ -21,4 +21,9 @@ inline bool SkipEmptyWakeEnabled() {
+     return enabled;
+ }
+ 
++inline bool TraceWaitsEnabled() {
++    static const bool enabled = std::getenv("APS5_TRACE_WAITS") != nullptr;
++    return enabled;
++}
++
+ } // namespace TimedWait
+diff --git a/core/libs/tests/SemaphoreTrace.cpp b/core/libs/tests/SemaphoreTrace.cpp
+index c8488fd53f..a39df447cb 100644
+--- a/core/libs/tests/SemaphoreTrace.cpp
++++ b/core/libs/tests/SemaphoreTrace.cpp
+@@ -2,9 +2,17 @@
+ #include "prx/libkernel/Time/include/Time.hpp"
+ #include <atomic>
+ #include <chrono>
++#include <cstdlib>
++#include <cstring>
+ #include <thread>
+ 
+-extern "C" void KernelTraceWait_nid_postfix(const char*, const void*, std::uint64_t, bool) {}
++namespace {
++std::atomic<unsigned> waitTraces{0};
++}
++
++extern "C" void KernelTraceWait_nid_postfix(const char* name, const void*, std::uint64_t nanos, bool timedOut) {
++    if (std::strcmp(name, "sema") == 0 && nanos != 0 && !timedOut) ++waitTraces;
++}
+ extern "C" Pthread APS5_VABI scePthreadSelf() { return nullptr; }
+ extern "C" int APS5_VABI scePthreadGetprio(Pthread, int*) { return -1; }
+ 
+@@ -32,5 +40,7 @@ int main() {
+     const int signaled = sceKernelSignalSema(sem, 1);
+     waiter.join();
+     const int deleted = sceKernelDeleteSema(sem);
++    const unsigned expectedTraces = std::getenv("APS5_TRACE_WAITS") != nullptr ? 1 : 0;
++    if (waitTraces.load() != expectedTraces) return 4;
+     return signaled == KERNEL_SEMA_OK && result.load() == KERNEL_SEMA_OK && deleted == KERNEL_SEMA_OK ? 0 : 3;
+ }
+diff --git a/core/libs/tests/test_semaphore_trace.py b/core/libs/tests/test_semaphore_trace.py
+index 004692b8ce..2695175d44 100644
+--- a/core/libs/tests/test_semaphore_trace.py
++++ b/core/libs/tests/test_semaphore_trace.py
+@@ -7,8 +7,10 @@ import sys
+ def run(executable, enabled):
+     environment = os.environ.copy()
+     environment.pop("APS5_TRACE_SYNC", None)
++    environment.pop("APS5_TRACE_WAITS", None)
+     if enabled:
+         environment["APS5_TRACE_SYNC"] = "1"
++        environment["APS5_TRACE_WAITS"] = "1"
+     return subprocess.run([executable], capture_output=True, check=False, env=environment, text=True, timeout=15)
+ 
+ 
