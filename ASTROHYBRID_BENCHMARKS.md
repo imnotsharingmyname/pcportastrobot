@@ -51,3 +51,20 @@
   - Wall: **31.01 ms/frame (323 frames / 10s)** (**+22.8% CP throughput**) | Commit: **19.82 ms (4811 draws/f)** (**-29.6%**) | Gap: **11.19 ms** (`idle 5.497 ms`, `headwait.deep 0.269 ms`)
 - **Steady-State `DrawRun 10s`**:
   - `activity by service command=3` (**-99.96%**), `submission resume=1245` (**-52.9%**), `continued=74.4%`
+
+### Run — Frame Generation fitted to the display (Kyty 0141 + 0142, 2026-12-08)
+
+The numbers are from the contributor's experimental build. The integrated options and their defaults are documented in [Presentation and upscaler options](Docs/PRESENTATION_SETTINGS.md).
+- **Machine**: Ryzen 7 9700X, RTX 5070 Ti 16 GB, one screen 3440x1440 at **120 Hz**, focused window (Streamline turns DLSS-G off for an unfocused window).
+- **Config U**: render 3840x2160 -> 3440x1440 (area filter), DLSS Quality, **FG 3x fixed**, Reflex on. 135 s per run, last 60 s; same DLL for both sides, "main" = `ASTROHYBRID_DLSSG_REQUIRE_TAGS=0 ASTROHYBRID_DLSSG_DISPLAY_FIT=0 ASTROHYBRID_DLSSG_DISPLAY_CAP=0`.
+- **Cause**: 3x of a ~53 FPS render is ~157 frames/s for a 120 Hz screen; the present queue fills and holds the game at exactly 40.0 FPS with a 45-50 ms frame every 5-6.
+
+| Scene | Runs (main/new) | Render FPS main -> new | 1% low main -> new | p99 ms | Shown/s | "missing common constants" in level |
+|---|---|---|---|---|---|---|
+| W: Sky Garden landing (wide view) | 3/3 | 40.00 -> **52.32 (+30.8%)** | 18.14 -> **41.49 (+128.7%)** | 51.9 -> 23.2 | 120.2 -> 104.8 | 8 -> 0 |
+| S: Sky Garden walk | 2/2 | 40.00 -> 53.81 (+34.6%) | 18.64 -> 42.16 (+126.1%) | 51.2 -> 22.9 | 120.1 -> 107.8 | 7 -> 0 |
+| H: Hoover Beach | 3/2 | 40.00 -> 58.00 (+45.0%) | 17.55 -> 48.94 (+178.9%) | 56.1 -> 20.1 | 120.2 -> 116.1 | 6 -> 0 |
+| M: world map | 2/2 | 40.01 -> 57.99 (+44.9%) | 16.59 -> 51.70 (+211.5%) | 55.2 -> 18.8 | 120.2 -> 116.0 | 4 -> 0 |
+
+- Shown frames drop because the multiplier goes 3x -> 2x while 3x does not fit the screen; render FPS and pacing improve. Same draws per frame and same image (screenshots per run).
+- FG off on the same scene (W): 54.58 FPS / 1% low 40.90: the remaining limit is Kyty's CP, not presentation.
