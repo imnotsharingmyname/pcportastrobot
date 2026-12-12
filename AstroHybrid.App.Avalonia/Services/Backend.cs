@@ -30,11 +30,12 @@ public sealed class AppSettings
     public bool VSync { get; set; }
     public bool StrictVSync { get; set; }
     public string ControlCentreKey { get; set; } = "F9";
+    public string ControlCentreButton { get; set; } = "guide";
     public bool Ultrawide { get; set; }
     public int GpuIndex { get; set; } = -1;
     public bool GameSpeed { get; set; } = true;
     public int GameSpeedPercent { get; set; } = 100;
-    public bool PadMotion { get; set; }
+    public bool PadMotion { get; set; } = true;
     /// <summary>"", "fsr3" or "fsr4".</summary>
     public string Fsr { get; set; } = "";
     public bool DirectAudio { get; set; } = true;
@@ -43,6 +44,7 @@ public sealed class AppSettings
 
     // Graphics
     public string OverlayMode { get; set; } = "";
+    public string PresentFilter { get; set; } = "bilinear";
     public bool LowLatency { get; set; }
 
     // Controller
@@ -71,6 +73,9 @@ public sealed class AppSettings
     public int CheatInfiniteHealth { get; set; }
     public int CheatMovementSpeed { get; set; }
     public int CheatCoinMultiplier { get; set; }
+    public int CheatInfiniteAirJumps { get; set; }
+    public int CheatNoClip { get; set; }
+    public int CheatCoinMagnet { get; set; }
 
     public void NormalizeCheats()
     {
@@ -79,6 +84,9 @@ public sealed class AppSettings
         CheatInfiniteHealth = CheatCatalog.Sanitize(CheatId.InfiniteHealth, CheatInfiniteHealth);
         CheatMovementSpeed = CheatCatalog.Sanitize(CheatId.MovementSpeed, CheatMovementSpeed);
         CheatCoinMultiplier = CheatCatalog.Sanitize(CheatId.CoinMultiplier, CheatCoinMultiplier);
+        CheatInfiniteAirJumps = CheatCatalog.Sanitize(CheatId.InfiniteAirJumps, CheatInfiniteAirJumps);
+        CheatNoClip = CheatCatalog.Sanitize(CheatId.NoClip, CheatNoClip);
+        CheatCoinMagnet = CheatCatalog.Sanitize(CheatId.CoinMagnet, CheatCoinMagnet);
     }
 
     // Trophies
@@ -169,6 +177,10 @@ public sealed class Backend
     private bool _stopping;
     private string _statusMessage = "Loading…";
     private bool _isBusy;
+    private int _buildChange;
+    public bool BuildChangeInProgress => Volatile.Read(ref _buildChange) != 0;
+    public bool TryBeginBuildChange() => !GameRunning && Interlocked.CompareExchange(ref _buildChange,1,0)==0;
+    public void EndBuildChange() => Interlocked.Exchange(ref _buildChange,0);
     private readonly AppSettingsStore _store = new();
 
     public event Action<bool>? GameRunningChanged;
@@ -286,6 +298,7 @@ public sealed class Backend
 
     public void StartGame(AppSettings settings)
     {
+        if (BuildChangeInProgress) { SetStatus("Wait for the build installation to finish"); return; }
         if (GameRunning)
         {
             return;
@@ -388,18 +401,16 @@ public sealed class Backend
         arguments.Add("--env");
         arguments.Add("ASTROHYBRID_CONTROL_CENTRE_KEY");
         arguments.Add(string.IsNullOrWhiteSpace(settings.ControlCentreKey) ? "F9" : settings.ControlCentreKey.Trim());
-        if (settings.FpsLimit > 0)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_FPS_LIMIT");
-            arguments.Add(settings.FpsLimit.ToString());
-        }
-        if (settings.VSync)
-        {
-            arguments.Add("--env");
-            arguments.Add("KYTY_GPU_PRESENT_MODE");
-            arguments.Add(settings.StrictVSync ? "Fifo" : "Mailbox");
-        }
+        var centreButtons = new[] { "guide", "touchpad", "back", "start" };
+        var centreButton = (settings.ControlCentreButton ?? "guide").Trim().ToLowerInvariant();
+        arguments.Add("--env");arguments.Add("ASTROHYBRID_CONTROL_CENTRE_BUTTON");
+        arguments.Add(Array.IndexOf(centreButtons,centreButton)>=0?centreButton:"guide");
+        arguments.Add("--env");
+        arguments.Add("ASTROHYBRID_FPS_LIMIT");
+        arguments.Add(settings.FpsLimit > 0 ? settings.FpsLimit.ToString() : "unlimited");
+        arguments.Add("--env");
+        arguments.Add("KYTY_GPU_PRESENT_MODE");
+        arguments.Add(settings.VSync ? (settings.StrictVSync ? "Fifo" : "Mailbox") : "Immediate");
         if (settings.GameSpeed)
         {
             arguments.Add("--env");
@@ -418,12 +429,8 @@ public sealed class Backend
             arguments.Add("ASTROHYBRID_FSR");
             arguments.Add(fsr);
         }
-        if (settings.PadMotion)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_PAD_MOTION");
-            arguments.Add("1");
-        }
+        else {arguments.Add("--env");arguments.Add("ASTROHYBRID_FSR");arguments.Add("0");}
+        arguments.Add("--env");arguments.Add("ASTROHYBRID_PAD_MOTION");arguments.Add(settings.PadMotion ? "1" : "0");
         if (!string.IsNullOrWhiteSpace(settings.OverlayMode))
         {
             arguments.Add("--env");
@@ -459,6 +466,15 @@ public sealed class Backend
         arguments.Add("--env");
         arguments.Add(CheatCatalog.Get(CheatId.CoinMultiplier).EnvironmentVariable);
         arguments.Add(CheatCatalog.SavedText(CheatId.CoinMultiplier, settings.CheatCoinMultiplier));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.InfiniteAirJumps).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.InfiniteAirJumps, settings.CheatInfiniteAirJumps));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.NoClip).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.NoClip, settings.CheatNoClip));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.CoinMagnet).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.CoinMagnet, settings.CheatCoinMagnet));
         if (settings.GpuIndex >= 0)
         {
             arguments.Add("--env");
@@ -482,12 +498,8 @@ public sealed class Backend
             arguments.Add("KYTY_DRAW_PREP");
             arguments.Add("off");
         }
-        if (settings.LowLatency)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_LOW_LATENCY");
-            arguments.Add("1");
-        }
+        arguments.Add("--env");arguments.Add("ASTROHYBRID_LOW_LATENCY");arguments.Add(settings.LowLatency ? "1" : "0");
+        arguments.Add("--env");arguments.Add("ASTROHYBRID_PRESENT_FILTER");arguments.Add(PresentationOptions.Filter(settings.PresentFilter));
         if (!string.IsNullOrWhiteSpace(settings.ControllerPref) && settings.ControllerPref != "auto")
         {
             arguments.Add("--env");

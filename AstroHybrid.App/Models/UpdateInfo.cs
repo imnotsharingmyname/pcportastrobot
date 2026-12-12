@@ -88,6 +88,8 @@ namespace AstroHybrid.App.Models
 
     public class GitHubAsset
     {
+        [JsonPropertyName("digest")]
+        public string Digest { get; set; } = "";
         [JsonPropertyName("name")]
         public string Name { get; set; } = "";
 

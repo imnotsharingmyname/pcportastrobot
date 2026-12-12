@@ -1,0 +1,121 @@
+[
+  {
+    "mode": "centre-fifo",
+    "frame_generation": false,
+    "requested_present_mode": "Fifo",
+    "success": true,
+    "overlay_submitted": true,
+    "upscaler_log": [
+      "Kyty presentation: 1920x1080, Fifo",
+      "AstroHybrid: control centre opened",
+      "AstroHybrid: control centre submitted to the existing Vulkan overlay"
+    ],
+    "screenshot": "review/dec9/quiet-full-host-overlay-centre-fifo/game-window.png",
+    "frame_generation_counters": [],
+    "local_evidence": "quiet-full-host-overlay-centre-fifo"
+  },
+  {
+    "mode": "dlss",
+    "frame_generation": false,
+    "requested_present_mode": "Fifo",
+    "success": true,
+    "overlay_submitted": true,
+    "upscaler_log": [
+      "Kyty presentation: 1920x1080, Fifo",
+      "AstroHybrid: control centre opened",
+      "AstroHybrid: control centre submitted to the existing Vulkan overlay",
+      "DLSS 10s: evaluations 218 (1920x1080->2432x1368 (195), 3328x1872->3840x2160 (6), 2432x1368->3840x2160 (6), 2432x1368->2432x1368 (6), 3840x2160->3840x2160 (5), jitter 0.031 -0.069 px) | game pass kept: none",
+      "DLSS 10s: evaluations 285 (1920x1080 -> 2432x1368, jitter -0.062 -0.097 px) | game pass kept: none"
+    ],
+    "screenshot": "review/dec9/quiet-full-host-overlay-dlss/game-window.png",
+    "frame_generation_counters": [],
+    "local_evidence": "quiet-full-host-overlay-dlss"
+  },
+  {
+    "mode": "dlssg",
+    "frame_generation": true,
+    "requested_present_mode": "Fifo",
+    "success": true,
+    "overlay_submitted": true,
+    "upscaler_log": [
+      "DLSS-G: Streamline initialised; Vulkan through sl.interposer.dll",
+      "DLSS-G: window surface created through Streamline -> 0",
+      "SL: [22-52-04][streamline][warn][tid:21020][4s:848ms:926us]dlss_gEntry.cpp:1144[slGetData] slDLSSGGetState must be synchronized with the present thread, if not already, especially if using DLSS-G inputs-processing completion fence and value!",
+      "DLSS-G: on only for presents with their frame's inputs (ASTROHYBRID_DLSSG_REQUIRE_TAGS=0: always on)",
+      "Kyty presentation: 1920x1080, Fifo",
+      "AstroHybrid: control centre opened",
+      "AstroHybrid: control centre submitted to the existing Vulkan overlay",
+      "DLSS 10s: evaluations 136 (1920x1080->2432x1368 (113), 3328x1872->3840x2160 (6), 2432x1368->3840x2160 (6), 2432x1368->2432x1368 (6), 3840x2160->3840x2160 (5), jitter -0.016 -0.116 px) | game pass kept: none",
+      "DLSS 10s: evaluations 285 (1920x1080 -> 2432x1368, jitter 0.031 -0.069 px) | game pass kept: none"
+    ],
+    "screenshot": "review/dec9/quiet-full-host-overlay-dlssg/game-window.png",
+    "frame_generation_counters": [
+      "DLSS-G 10s: 601 game presents, 827 frames shown (1.38 per game frame) | state 0 status 0x0, last 1, max generated 5, VRAM 0 MiB | tags 226 (failed 0), reflex sleeps 226, camera yes | multiplier 2x, game 60.0 FPS, 0 switches",
+      "DLSS-G 10s: 375 presents without their frame's inputs (DLSS-G off for them), 433 on/off switches",
+      "DLSS-G 10s: 601 game presents, 867 frames shown (1.44 per game frame) | state 0 status 0x0, last 1, max generated 5, VRAM 0 MiB | tags 267 (failed 0), reflex sleeps 267, camera yes | multiplier 2x, game 60.0 FPS, 0 switches",
+      "DLSS-G 10s: 335 presents without their frame's inputs (DLSS-G off for them), 482 on/off switches"
+    ],
+    "local_evidence": "quiet-full-host-overlay-dlssg"
+  },
+  {
+    "mode": "fsr",
+    "frame_generation": false,
+    "requested_present_mode": "Fifo",
+    "success": true,
+    "overlay_submitted": true,
+    "upscaler_log": [
+      "Kyty presentation: 1920x1080, Fifo",
+      "AstroHybrid: control centre opened",
+      "AstroHybrid: control centre submitted to the existing Vulkan overlay",
+      "FSR 10s: FSR 3.1.6, evaluations 280 (1920x1080->2432x1368 (257), 3328x1872->3840x2160 (6), 2432x1368->3840x2160 (6), 2432x1368->2432x1368 (6), 3840x2160->3840x2160 (5)) | game pass kept: none",
+      "FSR 10s: FSR 3.1.6, evaluations 289 (1920x1080 -> 2432x1368) | game pass kept: none"
+    ],
+    "screenshot": "review/dec9/quiet-full-host-overlay-fsr/game-window.png",
+    "frame_generation_counters": [],
+    "local_evidence": "quiet-full-host-overlay-fsr"
+  },
+  {
+    "mode": "fsrfg",
+    "frame_generation": true,
+    "requested_present_mode": "Fifo",
+    "success": true,
+    "overlay_submitted": true,
+    "upscaler_log": [
+      "FSR FG: frame generation on, queues 000000DF62BE14D0 (game, family 0) 000000DF62BE3CD0 000000DF62BE50D0 000000DF62BE64D0 (family 0)",
+      "FSR FG: frame generation swapchain 1920x1080, format 44, 3 images, present mode 2",
+      "Kyty presentation: 1920x1080, Fifo",
+      "AstroHybrid: control centre opened",
+      "AstroHybrid: control centre submitted to the existing Vulkan overlay",
+      "FSR FG: frame generation versions offered: 3.1.6 (ASTROHYBRID_FSRFG_VERSION=auto)",
+      "FSR FG: frame generation version 3.1.6",
+      "FSR FG: frame generation context created, display 1920x1080 (format 44), render up to 3840x2160, async compute queue",
+      "FSR 10s: FSR 3.1.6, evaluations 198 (1920x1080->2432x1368 (175), 3328x1872->3840x2160 (6), 2432x1368->3840x2160 (6), 2432x1368->2432x1368 (6), 3840x2160->3840x2160 (5)) | game pass kept: none",
+      "FSR 10s: FSR 3.1.6, evaluations 229 (1920x1080 -> 2432x1368) | game pass kept: none"
+    ],
+    "screenshot": "review/dec9/quiet-full-host-overlay-fsrfg/game-window.png",
+    "frame_generation_counters": [
+      "FSR FG 10s: 602 game presents, 0 generated (1.00 shown per game frame) | not generated: none | inputs 0, 0x0, jitter 0.000 0.000 px, frame 16.7 ms, camera near 0.100 far 1000.0 vfov 57.3 deg | HUD-less: 0 copies, 0 used, 0 unavailable | FSR descriptor sets 0 | video memory 2456 of 7271 MiB",
+      "FSR FG 10s: 600 game presents, 72 generated (1.12 shown per game frame) | not generated: repeat=208 | inputs 72, 1920x1080, jitter -0.078 0.051 px, frame 40.8 ms, camera near 0.100 far 600.1 vfov 70.0 deg | HUD-less: 0 copies, 0 used, 0 unavailable | FSR descriptor sets 720 | video memory 6246 of 7066 MiB",
+      "FSR FG 10s: 601 game presents, 239 generated (1.40 shown per game frame) | not generated: repeat=362 | inputs 239, 1920x1080, jitter 0.047 -0.032 px, frame 39.6 ms, camera near 0.100 far 600.1 vfov 70.0 deg | HUD-less: 0 copies, 0 used, 0 unavailable | FSR descriptor sets 720 | video memory 6118 of 7066 MiB",
+      "FSR FG 10s: 601 game presents, 197 generated (1.33 shown per game frame) | not generated: repeat=404 | inputs 197, 1920x1080, jitter -0.109 -0.060 px, frame 54.9 ms, camera near 0.050 far 600.1 vfov 54.5 deg | HUD-less: 0 copies, 0 used, 0 unavailable | FSR descriptor sets 720 | video memory 6567 of 7135 MiB"
+    ],
+    "local_evidence": "quiet-full-host-overlay-fsrfg"
+  },
+  {
+    "mode": "xess",
+    "frame_generation": false,
+    "requested_present_mode": "Fifo",
+    "success": true,
+    "overlay_submitted": true,
+    "upscaler_log": [
+      "Kyty presentation: 1920x1080, Fifo",
+      "AstroHybrid: control centre opened",
+      "AstroHybrid: control centre submitted to the existing Vulkan overlay",
+      "XeSS 10s: executions 269 (1920x1080->2432x1368 (253), 3840x2160->3840x2160 (4), 3328x1872->3840x2160 (4), 2432x1368->3840x2160 (4), 2432x1368->2432x1368 (4), ultra quality plus, jitter 0.047 -0.032 px) | game pass kept: warming=10",
+      "XeSS 10s: executions 282 (1920x1080 -> 2432x1368, ultra quality plus, jitter 0.094 -0.014 px) | game pass kept: none"
+    ],
+    "screenshot": "review/dec9/quiet-full-host-overlay-xess/game-window.png",
+    "frame_generation_counters": [],
+    "local_evidence": "quiet-full-host-overlay-xess"
+  }
+]

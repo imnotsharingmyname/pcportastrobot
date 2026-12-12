@@ -97,12 +97,13 @@ public partial class MainWindow : Window
 
     private async void InstallUpdate(object? sender, RoutedEventArgs e)
     {
-        if (_update is null)
+        if (_update is null || !_backend.TryBeginBuildChange())
         {
             return;
         }
 
         UpdateButton.IsEnabled = false;
+        try {
         var ok = await _updates.DownloadAndApplyAsync(_update,
             (progress, status) => Dispatcher.UIThread.Post(() => _backend.SetStatus(status, progress < 1)));
         UpdateButton.IsEnabled = true;
@@ -111,6 +112,7 @@ public partial class MainWindow : Window
             UpdateButton.IsVisible = false;
             _backend.SetStatus("Update installed — restart the launcher");
         }
+        } finally { _backend.EndBuildChange(); UpdateButton.IsEnabled = true; }
     }
 
     /// <summary>

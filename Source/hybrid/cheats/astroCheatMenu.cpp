@@ -150,6 +150,7 @@ bool KeyInput(SDL_Keycode key, Input* out) {
     case SDLK_KP_ENTER:
     case SDLK_SPACE: *out = Input::Confirm; return true;
     case SDLK_ESCAPE: *out = Input::Close; return true;
+    case SDLK_TAB: *out = Input::Options; return true;
     default: return false;
     }
 }
@@ -162,6 +163,7 @@ bool PadInput(int button, Input* out) {
     case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: *out = Input::Right; return true;
     case SDL_GAMEPAD_BUTTON_SOUTH: *out = Input::Confirm; return true;
     case SDL_GAMEPAD_BUTTON_EAST: *out = Input::Close; return true;
+    case SDL_GAMEPAD_BUTTON_START: *out = Input::Options; return true;
     default: return false;
     }
 }
@@ -267,6 +269,7 @@ void CentreAction(centre::Action action) {
     case Action::Fps: Libs::Graphics::TogglePerformanceOverlay(); break;
     case Action::Details: Libs::Graphics::TogglePerformanceOverlayDetails(); break;
     case Action::FrameLimit: Libs::VideoOut::CycleFrameLimit(); break;
+    case Action::PhysicsStep: (void)Libs::VideoOut::ToggleFixedPhysicsStep(); break;
     case Action::Fullscreen: g_fullscreen_request.store(true, std::memory_order_release); WakeWindowLoop(); break;
     case Action::Quit: { SDL_Event quit{}; quit.type = SDL_EVENT_QUIT; SDL_PushEvent(&quit); break; }
     case Action::None: break;
@@ -371,6 +374,7 @@ const char* NavigationPrompt() {
 void ForceClose(const char* reason) {
     std::lock_guard lock(g_mutex);
     if (!g_life.ForceClose()) return;
+    centre::DeactivateAudio();
     g_held.Clear();
     g_events.clear();
     PublishState();
@@ -387,8 +391,12 @@ bool ProcessEvent(const SDL_Event& event) {
         const auto key = value != nullptr ? SDL_GetKeyFromName(value) : SDLK_F9;
         return key == SDLK_UNKNOWN ? SDLK_F9 : key;
     }();
+    static const SDL_GamepadButton extra_button=[] {
+        const char* value=std::getenv("ASTROHYBRID_CONTROL_CENTRE_BUTTON");
+        return value?SDL_GetGamepadButtonFromString(value):SDL_GAMEPAD_BUTTON_INVALID;
+    }();
     if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
-        event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) {
+        (event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE || event.gbutton.button == extra_button)) {
         if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) ToggleFromKey(true);
         return true;
     }

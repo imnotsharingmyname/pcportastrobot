@@ -1,0 +1,932 @@
+From aedb0ab98f04967267ebfbfac0069449df81d283 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Mon, 7 Dec 2026 21:03:51 +0000
+Subject: [PATCH] feat(overlay): connect system and game audio, microphone
+ controls and local input meter
+
+---
+ CMakeLists.txt                              |  10 +
+ src/graphics/presentation/videoOut.cpp      |   4 +
+ src/graphics/presentation/videoOut.h        |   2 +
+ src/hybrid/cheats/astroCheatMenu.cpp        |   9 +-
+ src/hybrid/cheats/astroControlCentre.cpp    | 134 +++++++--
+ src/hybrid/cheats/astroControlCentre.h      |  49 +++-
+ src/hybrid/cheats/astroControlCentreAudio.h | 286 ++++++++++++++++++++
+ src/hybrid/cheats/astro_cheat_menu_logic.h  |   7 +-
+ tests/ControlCentreAudioTests.cpp           |  61 +++++
+ tests/ControlCentreRuntimeTests.cpp         |   4 +
+ tests/ControlCentreTests.cpp                |   7 +-
+ 11 files changed, 531 insertions(+), 42 deletions(-)
+ create mode 100644 src/hybrid/cheats/astroControlCentreAudio.h
+ create mode 100644 tests/ControlCentreAudioTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0081d35..a0ebcca 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2783,9 +2783,19 @@ target_include_directories(control_centre_runtime_tests PRIVATE ${inc_headers})
+ target_link_libraries(control_centre_runtime_tests PRIVATE imgui SDL3::SDL3-static)
+ if(BUILD_TESTING)
+   add_test(NAME control_centre_runtime COMMAND control_centre_runtime_tests)
++  add_test(NAME control_centre_touchpad COMMAND control_centre_runtime_tests)
++  set_tests_properties(control_centre_touchpad PROPERTIES ENVIRONMENT "ASTROHYBRID_CONTROL_CENTRE_BUTTON=touchpad" TIMEOUT 60)
+   set_tests_properties(control_centre_runtime PROPERTIES TIMEOUT 60)
+   add_dependencies(kyty_tests control_centre_runtime_tests)
+ endif()
+ 
+ add_executable(controller_motion_probe EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ControllerMotionProbe.cpp")
+ target_link_libraries(controller_motion_probe PRIVATE SDL3::SDL3-static)
++
++add_executable(control_centre_audio_tests EXCLUDE_FROM_ALL tests/ControlCentreAudioTests.cpp)
++target_include_directories(control_centre_audio_tests PRIVATE src)
++target_link_libraries(control_centre_audio_tests PRIVATE SDL3::SDL3-static)
++if(BUILD_TESTING)
++    add_test(NAME control_centre_audio COMMAND control_centre_audio_tests)
++    set_tests_properties(control_centre_audio PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
++endif()
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 2af15a3..cfc7c43 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -942,6 +942,7 @@ struct GameStep {
+ };
+ 
+ std::atomic<bool> g_fixed_physics_step {false};
++std::atomic<bool> g_game_step_available {false};
+ 
+ // ASTROHYBRID_GAME_SPEED=1 (default off): Astro Bot advances a fixed 1/FrameRate per frame from one
+ // global (eboot 0x8ff0040: f64 frame rate, f32 1/rate, u64 microseconds per frame; image +0x400000),
+@@ -980,6 +981,7 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 		step.dt    = dt;
+ 		step.us    = reinterpret_cast<uint64_t*>(addr + 16);
+ 		step.ready = true;
++		g_game_step_available.store(true, std::memory_order_release);
+ 		if (const char* speed = std::getenv("ASTROHYBRID_GAME_SPEED_PERCENT"); speed != nullptr) {
+ 			step.scale = std::clamp(std::strtod(speed, nullptr), 25.0, 150.0) / 100.0;
+ 		}
+@@ -1042,6 +1044,8 @@ bool ToggleFixedPhysicsStep() {
+ 	g_fixed_physics_step.store(next, std::memory_order_relaxed);
+ 	return next;
+ }
++bool FixedPhysicsStepAvailable() noexcept { return g_game_step_available.load(std::memory_order_acquire); }
++bool FixedPhysicsStepEnabled() noexcept { return g_fixed_physics_step.load(std::memory_order_relaxed); }
+ 
+ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 	// A 120 Hz timer loop that blocks between vblanks; it presents and fires the flip events the
+diff --git a/src/graphics/presentation/videoOut.h b/src/graphics/presentation/videoOut.h
+index 64a611f..2f28f44 100644
+--- a/src/graphics/presentation/videoOut.h
++++ b/src/graphics/presentation/videoOut.h
+@@ -55,6 +55,8 @@ void                          VideoOutShutdown();
+ [[nodiscard]] const char* FrameLimitLabel();
+ bool CycleFrameLimit();
+ bool ToggleFixedPhysicsStep();
++bool FixedPhysicsStepAvailable() noexcept;
++bool FixedPhysicsStepEnabled() noexcept;
+ 
+ KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);
+ KYTY_SYSV_ABI int  VideoOutClose(int handle);
+diff --git a/src/hybrid/cheats/astroCheatMenu.cpp b/src/hybrid/cheats/astroCheatMenu.cpp
+index fa9f55d..c861604 100644
+--- a/src/hybrid/cheats/astroCheatMenu.cpp
++++ b/src/hybrid/cheats/astroCheatMenu.cpp
+@@ -150,6 +150,7 @@ bool KeyInput(SDL_Keycode key, Input* out) {
+     case SDLK_KP_ENTER:
+     case SDLK_SPACE: *out = Input::Confirm; return true;
+     case SDLK_ESCAPE: *out = Input::Close; return true;
++    case SDLK_TAB: *out = Input::Options; return true;
+     default: return false;
+     }
+ }
+@@ -162,6 +163,7 @@ bool PadInput(int button, Input* out) {
+     case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: *out = Input::Right; return true;
+     case SDL_GAMEPAD_BUTTON_SOUTH: *out = Input::Confirm; return true;
+     case SDL_GAMEPAD_BUTTON_EAST: *out = Input::Close; return true;
++    case SDL_GAMEPAD_BUTTON_START: *out = Input::Options; return true;
+     default: return false;
+     }
+ }
+@@ -267,6 +269,7 @@ void CentreAction(centre::Action action) {
+     case Action::Fps: Libs::Graphics::TogglePerformanceOverlay(); break;
+     case Action::Details: Libs::Graphics::TogglePerformanceOverlayDetails(); break;
+     case Action::FrameLimit: Libs::VideoOut::CycleFrameLimit(); break;
++    case Action::PhysicsStep: (void)Libs::VideoOut::ToggleFixedPhysicsStep(); break;
+     case Action::Fullscreen: g_fullscreen_request.store(true, std::memory_order_release); WakeWindowLoop(); break;
+     case Action::Quit: { SDL_Event quit{}; quit.type = SDL_EVENT_QUIT; SDL_PushEvent(&quit); break; }
+     case Action::None: break;
+@@ -387,8 +390,12 @@ bool ProcessEvent(const SDL_Event& event) {
+         const auto key = value != nullptr ? SDL_GetKeyFromName(value) : SDLK_F9;
+         return key == SDLK_UNKNOWN ? SDLK_F9 : key;
+     }();
++    static const SDL_GamepadButton extra_button=[] {
++        const char* value=std::getenv("ASTROHYBRID_CONTROL_CENTRE_BUTTON");
++        return value?SDL_GetGamepadButtonFromString(value):SDL_GAMEPAD_BUTTON_INVALID;
++    }();
+     if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+-        event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) {
++        (event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE || event.gbutton.button == extra_button)) {
+         if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) ToggleFromKey(true);
+         return true;
+     }
+diff --git a/src/hybrid/cheats/astroControlCentre.cpp b/src/hybrid/cheats/astroControlCentre.cpp
+index c8cdcb8..9c1717f 100644
+--- a/src/hybrid/cheats/astroControlCentre.cpp
++++ b/src/hybrid/cheats/astroControlCentre.cpp
+@@ -1,4 +1,5 @@
+ #include "hybrid/cheats/astroControlCentre.h"
++#include "hybrid/cheats/astroControlCentreAudio.h"
+ #include "hybrid/cheats/astroCheatMenu.h"
+ #include "graphics/presentation/performanceOverlay.h"
+ #include "graphics/presentation/videoOut.h"
+@@ -14,6 +15,8 @@
+ #include <thread>
+ #include <cmath>
+ #include <string>
++#include <cstdlib>
++#include <cstring>
+ 
+ namespace astro::cheats::centre {
+ namespace {
+@@ -23,7 +26,7 @@ ImTextureRef artwork;
+ ImFont* centre_font = nullptr;
+ float card_focus[4] = {1,0,0,0};
+ const auto session_start = std::chrono::steady_clock::now();
+-constexpr const char* titles[] = {"Home", "Accessories", "Performance", "Cheats", "Display", "Preferences", "Power"};
++constexpr const char* titles[] = {"Home", "Accessories", "Performance", "Cheats", "Display", "Preferences", "Power", "Sound", "Microphone"};
+ constexpr ImU32 white = IM_COL32(240, 245, 255, 255);
+ constexpr ImU32 muted = IM_COL32(166, 181, 201, 255);
+ 
+@@ -64,12 +67,27 @@ public:
+     void Play(bool confirm) {select.store(confirm,std::memory_order_relaxed);sequence.fetch_add(1,std::memory_order_release);sequence.notify_one();}
+ };
+ std::unique_ptr<NavigationAudio> audio;
++std::unique_ptr<SystemAudio> system_audio;
+ bool preferences_loaded=false;
+ 
++bool ApplyAudio(Action action,int direction=1) {
++    if(action!=Action::MasterVolume && action!=Action::GameVolume && action!=Action::MasterMute && action!=Action::GameMute && action!=Action::MicrophoneInput && action!=Action::MicrophoneVolume && action!=Action::MicrophoneMute)return false;
++    if(!system_audio)return true;
++    const auto state=system_audio->Read();
++    if(action==Action::MasterVolume && state.master_available)system_audio->Volume(true,state.master+direction*.05f);
++    if(action==Action::GameVolume && state.game_available)system_audio->Volume(false,state.game+direction*.05f);
++    if(action==Action::MasterMute && state.master_available)system_audio->Mute(true,!state.master_muted);
++    if(action==Action::GameMute && state.game_available)system_audio->Mute(false,!state.game_muted);
++    if(action==Action::MicrophoneInput && state.input_count>0)system_audio->MicrophoneInput((state.input_index+direction+state.input_count)%state.input_count);
++    if(action==Action::MicrophoneVolume && state.mic_available)system_audio->MicrophoneVolume(state.mic_volume+direction*.05f);
++    if(action==Action::MicrophoneMute && state.mic_available)system_audio->MicrophoneMute(!state.mic_muted);
++    return true;
++}
++
+ void SavePreferences() {
+     char data[256]{};
+-    const int count=std::snprintf(data,sizeof(data),"1 %d %d %d %u %d %d %d %d %d %d %d\n",model.scale,model.reduced_motion,model.sounds,model.hidden,
+-        static_cast<int>(model.order[0]),static_cast<int>(model.order[1]),static_cast<int>(model.order[2]),static_cast<int>(model.order[3]),static_cast<int>(model.order[4]),static_cast<int>(model.order[5]),static_cast<int>(model.order[6]));
++    const int count=std::snprintf(data,sizeof(data),"3 %d %d %d %u %d %d %d %d %d %d %d %d %d\n",model.scale,model.reduced_motion,model.sounds,model.hidden,
++        static_cast<int>(model.order[0]),static_cast<int>(model.order[1]),static_cast<int>(model.order[2]),static_cast<int>(model.order[3]),static_cast<int>(model.order[4]),static_cast<int>(model.order[5]),static_cast<int>(model.order[6]),static_cast<int>(model.order[7]),static_cast<int>(model.order[8]));
+     const char* base=SDL_GetBasePath();
+     if(!base) return;
+     const std::string path=std::string(base)+"astrohybrid-control-centre.ini";
+@@ -82,13 +100,16 @@ void LoadPreferences() {
+     const std::string path=std::string(base)+"astrohybrid-control-centre.ini";
+     auto* file=SDL_IOFromFile(path.c_str(),"rb");if(!file)return;
+     char data[256]{};SDL_ReadIO(file,data,sizeof(data)-1);SDL_CloseIO(file);
+-    int version=0,scale=100,motion=0,sounds=1,order[7]{};unsigned hidden=0;
+-    if(std::sscanf(data,"%d %d %d %d %u %d %d %d %d %d %d %d",&version,&scale,&motion,&sounds,&hidden,
+-        &order[0],&order[1],&order[2],&order[3],&order[4],&order[5],&order[6])!=12 || version!=1 || scale<85 || scale>125) return;
+-    unsigned found=0;for(int value:order) {if(value<0 || value>=7 || (found&(1u<<value)))return;found|=1u<<value;}
++    int version=0,scale=100,motion=0,sounds=1,order[kPages]{};unsigned hidden=0;
++    const int fields=std::sscanf(data,"%d %d %d %d %u %d %d %d %d %d %d %d %d %d",&version,&scale,&motion,&sounds,&hidden,
++        &order[0],&order[1],&order[2],&order[3],&order[4],&order[5],&order[6],&order[7],&order[8]);
++    if((version<1 || version>3 || fields!=version+11) || scale<85 || scale>125) return;
++    if(version==1)order[7]=static_cast<int>(Page::Sound);
++    if(version<=2)order[8]=static_cast<int>(Page::Microphone);
++    unsigned found=0;for(int value:order) {if(value<0 || value>=kPages || (found&(1u<<value)))return;found|=1u<<value;}
+     model.scale=scale;model.reduced_motion=motion!=0;model.sounds=sounds!=0;
+-    model.hidden=hidden&((1u<<1)|(1u<<2)|(1u<<3)|(1u<<4));
+-    for(int i=0;i<7;++i)model.order[i]=static_cast<Page>(order[i]);
++    model.hidden=hidden&((1u<<1)|(1u<<2)|(1u<<3)|(1u<<4)|(1u<<7)|(1u<<8));
++    for(int i=0;i<kPages;++i)model.order[i]=static_cast<Page>(order[i]);
+ }
+ 
+ const char* ControllerStatus() {
+@@ -154,16 +175,40 @@ void Icon(ImDrawList* draw, ImVec2 at, int icon, float s, ImU32 color) {
+         draw->PathArcTo(at,r, -1.0f,4.14f,24); draw->PathStroke(color,0,2*s);
+         draw->AddLine({at.x,at.y-r*1.4f},{at.x,at.y},color,2*s);
+     }
++    if(icon==7) {
++        draw->AddRectFilled({at.x-r,at.y-r*.35f},{at.x-r*.35f,at.y+r*.35f},color);
++        draw->AddTriangleFilled({at.x-r*.4f,at.y},{at.x+r*.15f,at.y-r},{at.x+r*.15f,at.y+r},color);
++        draw->PathArcTo({at.x-r*.25f,at.y},r*1.05f,-.7f,.7f,12);draw->PathStroke(color,0,2*s);
++        draw->PathArcTo({at.x-r*.25f,at.y},r*1.5f,-.7f,.7f,12);draw->PathStroke(color,0,2*s);
++    }
++    if(icon==8) {
++        draw->AddRectFilled({at.x-r*.35f,at.y-r},{at.x+r*.35f,at.y+r*.3f},color,r*.35f);
++        draw->PathArcTo({at.x,at.y},r*.75f,0,3.14159265f,16);draw->PathStroke(color,0,2*s);
++        draw->AddLine({at.x,at.y+r*.75f},{at.x,at.y+r*1.3f},color,2*s);
++        draw->AddLine({at.x-r*.5f,at.y+r*1.3f},{at.x+r*.5f,at.y+r*1.3f},color,2*s);
++    }
+ }
+ }
+ 
+ 
+-void Open() { LoadPreferences();model.Open(); animation = 0.0f; }
++void Open() {
++    LoadPreferences();model.Open();animation=0.0f;
++    // Developer-only captures enter real panels without injecting desktop/controller input.
++    const char* diagnostic=std::getenv("ASTROHYBRID_CONTROL_CENTRE_START_OPEN");
++    const char* page=std::getenv("ASTROHYBRID_CONTROL_CENTRE_START_PAGE");
++    if(diagnostic && std::strcmp(diagnostic,"1")==0 && page) {
++        if(std::strcmp(page,"sound")==0){model.page=Page::Sound;model.panel=true;}
++        if(std::strcmp(page,"microphone")==0){model.page=Page::Microphone;model.panel=true;}
++        if(std::strcmp(page,"accessories")==0){model.page=Page::Controller;model.panel=true;}
++        if(std::strcmp(page,"preferences")==0){model.page=Page::Preferences;model.panel=true;}
++    }
++}
+ void SetArtwork(const ImTextureRef& texture) { artwork=texture; }
+-void SetFont(ImFont* font) { centre_font=font;if(!font)audio.reset(); }
++void SetFont(ImFont* font) { centre_font=font;if(!font){audio.reset();system_audio.reset();} }
+ Action Navigate(menu::Command command) {
+     const bool preferences_changed=model.customizing || (model.panel && model.page==Page::Preferences);
+-    const auto action=model.Navigate(command);
++    auto action=model.Navigate(command);
++    if(ApplyAudio(action,command==menu::Command::Left?-1:1))action=Action::None;
+     if(model.sounds && command!=menu::Command::None && SDL_WasInit(SDL_INIT_VIDEO)) {if(!audio)audio=std::make_unique<NavigationAudio>();audio->Play(command==menu::Command::Confirm);}
+     if(action==Action::Close || preferences_changed)SavePreferences();
+     return action;
+@@ -189,6 +234,9 @@ Action Draw(bool closing) {
+     ImGui::Begin("##astro_control_centre",nullptr,flags); ImGui::BeginDisabled(closing);
+     auto* draw=ImGui::GetWindowDrawList(); const int first_vertex=draw->VtxBuffer.Size;
+     Action action=Action::None;
++    const bool audio_panel=model.panel && !closing && (model.page==Page::Sound || model.page==Page::Microphone);
++    if(audio_panel && SDL_WasInit(SDL_INIT_VIDEO) && !system_audio)system_audio=std::make_unique<SystemAudio>();
++    if(system_audio)system_audio->Active(audio_panel?(model.page==Page::Microphone?2:1):0);
+     static std::time_t previous_clock=0;
+     static char time[48]{},date[64]{};
+     const std::time_t clock=std::time(nullptr); std::tm local{};
+@@ -201,19 +249,20 @@ Action Draw(bool closing) {
+     std::strftime(time,sizeof(time),"%H:%M",&local);
+     std::strftime(date,sizeof(date),"%a, %d %b %Y",&local);}
+     ImGui::PushFont(centre_font,23*s);
++    draw->AddText({io.DisplaySize.x-41*s-ImGui::CalcTextSize(time).x,29*s},IM_COL32(0,0,0,180),time);
+     draw->AddText({io.DisplaySize.x-42*s-ImGui::CalcTextSize(time).x,28*s},white,time);
+     ImGui::PopFont();
+-    ImGui::PushFont(centre_font,12*s);draw->AddText({io.DisplaySize.x-42*s-ImGui::CalcTextSize(date).x,58*s},muted,date);ImGui::PopFont();
++    ImGui::PushFont(centre_font,12*s);draw->AddText({io.DisplaySize.x-41*s-ImGui::CalcTextSize(date).x,59*s},IM_COL32(0,0,0,210),date);draw->AddText({io.DisplaySize.x-42*s-ImGui::CalcTextSize(date).x,58*s},white,date);ImGui::PopFont();
+     const bool activities=!model.panel || model.page==Page::Resume;
+     if(activities) {
+         constexpr const char* names[]={"Resume game","Performance","Gameplay cheats","Controller"};
+         constexpr const char* notes[]={"Continue your adventure","Frame times and hardware","Available gameplay options","Connection and controls"};
+-        const float bottom=io.DisplaySize.y-130*s+slide;
++        const float bottom=io.DisplaySize.y-123*s+slide;
+         float x=l.left;
+         for(int i=0;i<4;++i) {
+             const bool selected=(model.page==Page::Resume && model.row==i);
+             card_focus[i]+=(static_cast<float>(selected)-card_focus[i])*(model.reduced_motion?1.0f:std::min(1.0f,io.DeltaTime*15.0f));
+-            const float focus=card_focus[i],w=(232+44*focus)*s,h=(258+82*focus)*s;
++            const float focus=card_focus[i],w=(240+54*focus)*s,h=(266+90*focus)*s;
+             const ImVec2 a{x,bottom-h},b{x+w,bottom};
+             draw->AddRectFilled({a.x-2*s,a.y+6*s},{b.x+2*s,b.y+6*s},IM_COL32(0,0,0,65),13*s);
+             draw->AddRectFilled(a,b,IM_COL32(20,25,34,242),12*s);
+@@ -246,15 +295,15 @@ Action Draw(bool closing) {
+             if(ImGui::InvisibleButton("activity",{w,h})) {
+                 model.page=Page::Resume;model.panel=true;model.row=i;action=model.Activate(true);
+             }
+-            ImGui::PopID(); x+=w+13*s;
++            ImGui::PopID(); x+=w+10*s;
+         }
+         ImGui::PushFont(centre_font,13*s);
+         char hint[128]{};
+-        std::snprintf(hint,sizeof(hint),"%s    %s",model.panel?"Down  Control centre":"Up  Activities",menu::NavigationPrompt());
+-        draw->AddText({l.left,io.DisplaySize.y-109*s+slide},white,hint);
++        std::snprintf(hint,sizeof(hint),"%s    %s    Options / Tab: customize",model.panel?"Down  Control centre":"Up  Activities",menu::NavigationPrompt());
++        draw->AddText({l.left,io.DisplaySize.y-101*s+slide},white,hint);
+         ImGui::PopFont();
+     } else {
+-        const float w=470*s,h=(model.page==Page::Controller || model.page==Page::Preferences?366:320)*s;
++        const float w=(model.page==Page::Sound || model.page==Page::Microphone?520:470)*s,h=(model.page==Page::Controller || model.page==Page::Preferences || model.page==Page::Sound || model.page==Page::Microphone || model.page==Page::Performance?366:320)*s;
+         int dock_count=0,selected_slot=0;
+         for(auto page:model.order)if(model.Visible(page)){if(page==model.page)selected_slot=dock_count;++dock_count;}
+         const float dock_width=dock_count*72*s,dock_left=(io.DisplaySize.x-dock_width)*.5f;
+@@ -263,19 +312,45 @@ Action Draw(bool closing) {
+         const float y=l.dock_y-28*s-h+slide;
+         const ImVec2 a{x,y},b{x+w,y+h};
+         draw->AddRectFilled({a.x-2*s,a.y+6*s},{b.x+2*s,b.y+6*s},IM_COL32(0,0,0,55),13*s);
+-        draw->AddRectFilled(a,b,IM_COL32(22,25,31,244),12*s);
++        draw->AddRectFilled(a,b,IM_COL32(22,25,31,232),12*s);
+         ImGui::PushFont(centre_font,18*s);draw->AddText({x+22*s,y+20*s},muted,titles[static_cast<int>(model.page)]);ImGui::PopFont();
+         const char* labels[4]{};const char* values[4]{};char numbers[4][32]{};int rows=0;
++        AudioSnapshot sound=system_audio?system_audio->Read():AudioSnapshot{};
+         if(model.page==Page::Controller) {
+             ImGui::PushFont(centre_font,12*s);draw->AddText({x+22*s,y+51*s},muted,ControllerStatus());ImGui::PopFont();
+             labels[0]="Speaker volume";labels[1]="Vibration";labels[2]="Adaptive triggers";labels[3]="Mouse sensitivity";rows=4;
+             for(int i=0;i<3;++i) {std::snprintf(numbers[i],sizeof(numbers[i]),"%.0f%%",Libs::Controller::GetSettingScale(static_cast<Libs::Controller::Setting>(i))*100);values[i]=numbers[i];}
+             std::snprintf(numbers[3],sizeof(numbers[3]),"%.1fx",Libs::Graphics::HostInputMouseSensitivity());values[3]=numbers[3];
+         } else if(model.page==Page::Performance) {
+-            labels[0]="FPS counter";labels[1]="Detailed monitoring";labels[2]="Frame limit";rows=3;
++            labels[0]="FPS counter";labels[1]="Detailed monitoring";labels[2]="Frame limit";labels[3]="Physics step";rows=4;
+             values[0]=Libs::Graphics::PerformanceOverlayEnabled()?"On":"Off";values[1]="Toggle";
+             values[2]=Libs::VideoOut::FrameLimitLabel();if(!values[2])values[2]="Launch controlled";
++            model.physics_available=Libs::VideoOut::FixedPhysicsStepAvailable();
++            values[3]=model.physics_available?(Libs::VideoOut::FixedPhysicsStepEnabled()?"60 Hz fixed":"Real-time"):"Unavailable";
+         } else if(model.page==Page::Display) {labels[0]="Fullscreen / windowed";values[0]="Toggle";rows=1;}
++        else if(model.page==Page::Sound) {
++            model.audio_master=sound.master_available;model.audio_game=sound.game_available;
++            ImGui::PushFont(centre_font,12*s);draw->PushClipRect({x+22*s,y+48*s},{x+w-22*s,y+73*s},true);draw->AddText({x+22*s,y+51*s},muted,sound.ready?sound.output:"Connecting to audio...");draw->PopClipRect();ImGui::PopFont();
++            labels[0]="System output volume";labels[1]="Game volume";labels[2]="Mute system output";labels[3]="Mute game";rows=4;
++            std::snprintf(numbers[0],sizeof(numbers[0]),"%.0f%%",sound.master*100);std::snprintf(numbers[1],sizeof(numbers[1]),"%.0f%%",sound.game*100);
++            values[0]=sound.master_available?numbers[0]:"Unavailable";values[1]=sound.game_available?numbers[1]:"Unavailable";
++            values[2]=sound.master_available?(sound.master_muted?"On":"Off"):"Unavailable";values[3]=sound.game_available?(sound.game_muted?"On":"Off"):"Unavailable";
++        }
++        else if(model.page==Page::Microphone) {
++            model.microphone=sound.mic_available;model.microphone_input=sound.input_count>0;
++            ImGui::PushFont(centre_font,12*s);draw->PushClipRect({x+22*s,y+48*s},{x+w-22*s,y+73*s},true);draw->AddText({x+22*s,y+51*s},muted,sound.input);draw->PopClipRect();ImGui::PopFont();
++            labels[0]="Input device";labels[1]="Microphone gain";labels[2]="Mute microphone";rows=3;
++            std::snprintf(numbers[0],sizeof(numbers[0]),sound.input_index==0?"Default":"%d / %d",sound.input_index,sound.input_count-1);
++            std::snprintf(numbers[1],sizeof(numbers[1]),"%.0f%%",sound.mic_volume*100);
++            values[0]=sound.input_count>0?numbers[0]:"Unavailable";values[1]=sound.mic_available?numbers[1]:"Unavailable";values[2]=sound.mic_available?(sound.mic_muted?"On":"Off"):"Unavailable";
++            ImGui::PushFont(centre_font,12*s);
++            if(sound.mic_meter && sound.mic_monitoring) {
++                draw->AddText({x+22*s,y+h-75*s},muted,"Input level");
++                draw->AddRectFilled({x+125*s,y+h-69*s},{x+w-25*s,y+h-63*s},IM_COL32(75,80,90,220),3*s);
++                draw->AddRectFilled({x+125*s,y+h-69*s},{x+(125+(w/s-150)*std::clamp(sound.mic_peak,0.0f,1.0f))*s,y+h-63*s},white,3*s);
++            } else draw->AddText({x+22*s,y+h-75*s},muted,"Input meter unavailable (device or OS access)");
++            draw->AddText({x+22*s,y+h-34*s},muted,"Local monitor only; no audio is saved or sent to the game.");ImGui::PopFont();
++        }
+         else if(model.page==Page::Preferences) {
+             labels[0]="Interface scale";labels[1]="Reduced animations";labels[2]="Navigation sounds";labels[3]="Customize control bar";rows=4;
+             std::snprintf(numbers[0],sizeof(numbers[0]),"%d%%",model.scale);values[0]=numbers[0];values[1]=model.reduced_motion?"On":"Off";values[2]=model.sounds?"On":"Off";values[3]="Arrange / hide";
+@@ -284,16 +359,28 @@ Action Draw(bool closing) {
+         for(int i=0;i<rows;++i) {
+             const float top=y+82*s+i*61*s;
+             ImGui::SetCursorScreenPos({x+5*s,top});ImGui::PushID(i);
++            const bool available=model.page==Page::Sound?(i%2==0?sound.master_available:sound.game_available):model.page==Page::Microphone?(i==0?sound.input_count>0:sound.mic_available):model.page==Page::Performance && i==3?model.physics_available:true;
++            ImGui::BeginDisabled(!available);
+             const bool click=ImGui::InvisibleButton("row",{w-10*s,56*s});
++            const bool dragging=ImGui::IsItemActive() && io.MouseDown[0];
++            ImGui::EndDisabled();
+             if(model.row==i || ImGui::IsItemHovered()) {
+                 draw->AddRectFilled({x+5*s,top},{x+w-5*s,top+56*s},IM_COL32(255,255,255,9),3*s);
+                 if(model.row==i)draw->AddRect({x+5*s,top},{x+w-5*s,top+56*s},IM_COL32(234,236,244,225),3*s,0,1.5f*s);
+             }
+             ImGui::PushFont(centre_font,21*s);
+-            draw->AddText({x+24*s,top+16*s},white,labels[i]);
++            draw->AddText({x+24*s,top+16*s},available?white:muted,labels[i]);
+             ImGui::PopFont();
+             if(values[i]) {ImGui::PushFont(centre_font,17*s);draw->AddText({x+w-24*s-ImGui::CalcTextSize(values[i]).x,top+18*s},muted,values[i]);ImGui::PopFont();}
+-            if(click){model.row=i;action=model.Activate(true);if(model.page==Page::Preferences)SavePreferences();}ImGui::PopID();
++            const bool slider=available && ((model.page==Page::Sound && i<2) || (model.page==Page::Microphone && i==1));
++            if(slider) {
++                const float left=x+255*s,right=x+w-85*s,value=model.page==Page::Microphone?sound.mic_volume:i==0?sound.master:sound.game;
++                draw->AddLine({left,top+29*s},{right,top+29*s},IM_COL32(110,115,125,180),3*s);
++                draw->AddLine({left,top+29*s},{left+(right-left)*value,top+29*s},white,3*s);
++                draw->AddCircleFilled({left+(right-left)*value,top+29*s},5*s,white);
++                if((click||dragging) && system_audio && io.MousePos.x>=left) {model.row=i;if(model.page==Page::Microphone)system_audio->MicrophoneVolume((io.MousePos.x-left)/(right-left));else system_audio->Volume(i==0,(io.MousePos.x-left)/(right-left));}
++            } else if(click){model.row=i;action=model.Activate(true);if(model.page==Page::Preferences)SavePreferences();}
++            ImGui::PopID();
+         }
+         if(model.page==Page::Display || model.page==Page::Power) {
+             const char* note=model.page==Page::Power?"Unsaved progress may be lost.":"Resolution, upscaling, lighting and frame generation";
+@@ -321,6 +408,7 @@ Action Draw(bool closing) {
+         ImGui::PopID();
+     }
+     if(model.customizing) {ImGui::PushFont(centre_font,13*s);draw->AddText({l.left,l.dock_y-28*s},white,"Up/Down: choose  Left/Right: move  Confirm: hide/show  Back: done");ImGui::PopFont();}
++    if(ApplyAudio(action))action=Action::None;
+     if(action==Action::Close)SavePreferences();
+     for(int i=first_vertex;i<draw->VtxBuffer.Size;++i) {
+         auto& color=draw->VtxBuffer[i].col;color=(color&0x00ffffffu)|(static_cast<ImU32>((color>>24)*ease)<<24);
+diff --git a/src/hybrid/cheats/astroControlCentre.h b/src/hybrid/cheats/astroControlCentre.h
+index 16546a7..7fbc6d9 100644
+--- a/src/hybrid/cheats/astroControlCentre.h
++++ b/src/hybrid/cheats/astroControlCentre.h
+@@ -5,26 +5,36 @@ struct ImTextureRef;
+ struct ImFont;
+ 
+ namespace astro::cheats::centre {
+-enum class Page { Resume, Controller, Performance, Cheats, Display, Preferences, Power, Count };
+-enum class Action { None, Close, Cheats, Speaker, Vibration, Triggers, MouseSensitivity, Fps, Details, FrameLimit, Fullscreen, Quit };
++enum class Page { Resume, Controller, Performance, Cheats, Display, Preferences, Power, Sound, Microphone, Count };
++inline constexpr int kPages=static_cast<int>(Page::Count);
++enum class Action { None, Close, Cheats, Speaker, Vibration, Triggers, MouseSensitivity, Fps, Details, FrameLimit, Fullscreen, Quit, MasterVolume, GameVolume, MasterMute, GameMute, MicrophoneInput, MicrophoneVolume, MicrophoneMute, PhysicsStep };
+ struct Model {
+     Page page = Page::Resume;
+     bool panel = false;
+     int row = 0;
+     bool customizing = false;
+-    std::array<Page,7> order {Page::Resume,Page::Controller,Page::Performance,Page::Cheats,Page::Display,Page::Preferences,Page::Power};
++    bool custom_from_preferences=false;
++    std::array<Page,kPages> order {Page::Resume,Page::Controller,Page::Performance,Page::Cheats,Page::Display,Page::Sound,Page::Microphone,Page::Preferences,Page::Power};
+     unsigned hidden = 0;
+     int scale = 100;
+     bool reduced_motion = false;
+     bool sounds = true;
+-    int Position() const { for (int i=0;i<7;++i) if (order[i]==page) return i; return 0; }
+-    bool Visible(Page p) const { return customizing || (hidden & (1u<<static_cast<unsigned>(p)))==0; }
++    bool audio_master=false,audio_game=false;
++    bool microphone=false,microphone_input=false;
++    bool physics_available=false;
++    int Position() const { for (int i=0;i<kPages;++i) if (order[i]==page) return i; return 0; }
++    bool Visible(Page p) const {
++#if !defined(_WIN32)
++        if(p==Page::Sound || p==Page::Microphone)return false; // No Linux system-audio backend is connected yet.
++#endif
++        return customizing || (hidden & (1u<<static_cast<unsigned>(p)))==0;
++    }
+     void Step(int direction) {
+         int i=Position();
+-        for(int tries=0;tries<7;++tries) {i=(i+direction+7)%7;if(Visible(order[i])){page=order[i];return;}}
++        for(int tries=0;tries<kPages;++tries) {i=(i+direction+kPages)%kPages;if(Visible(order[i])){page=order[i];return;}}
+     }
+-    void Open() { page = Page::Resume; panel = false; row = 0; customizing = false; }
+-    int Rows() const { return page == Page::Controller || page == Page::Resume || page == Page::Preferences ? 4 : page == Page::Performance ? 3 : page == Page::Power ? 2 : 1; }
++    void Open() { page = Page::Resume; panel = false; row = 0; customizing = false; custom_from_preferences=false; }
++    int Rows() const { return page == Page::Controller || page == Page::Resume || page == Page::Preferences || page == Page::Sound || page == Page::Performance ? 4 : page == Page::Microphone ? 3 : page == Page::Power ? 2 : 1; }
+     Action Activate(bool confirm) {
+         switch (page) {
+         case Page::Resume:
+@@ -34,13 +44,17 @@ struct Model {
+             panel = true; row = 0; return Action::None;
+         case Page::Cheats: return Action::Cheats;
+         case Page::Controller: return row == 0 ? Action::Speaker : row == 1 ? Action::Vibration : row == 2 ? Action::Triggers : Action::MouseSensitivity;
+-        case Page::Performance: return row == 0 ? Action::Fps : row == 1 ? Action::Details : Action::FrameLimit;
++        case Page::Performance: return row == 0 ? Action::Fps : row == 1 ? Action::Details : row == 2 ? Action::FrameLimit : physics_available ? Action::PhysicsStep : Action::None;
+         case Page::Display: return Action::Fullscreen;
++        case Page::Sound:
++            return row==0?(audio_master?Action::MasterVolume:Action::None):row==1?(audio_game?Action::GameVolume:Action::None):row==2?(audio_master?Action::MasterMute:Action::None):(audio_game?Action::GameMute:Action::None);
++        case Page::Microphone:
++            return row==0?(microphone_input?Action::MicrophoneInput:Action::None):row==1?(microphone?Action::MicrophoneVolume:Action::None):(microphone?Action::MicrophoneMute:Action::None);
+         case Page::Preferences:
+             if(row==0) scale=scale>=125?85:scale+5;
+             if(row==1) reduced_motion=!reduced_motion;
+             if(row==2) sounds=!sounds;
+-            if(row==3) {customizing=true;panel=false;}
++            if(row==3) {customizing=true;custom_from_preferences=true;panel=false;}
+             return Action::None;
+         case Page::Power: return confirm ? (row == 0 ? Action::Close : Action::Quit) : Action::None;
+         default: return Action::None;
+@@ -48,12 +62,19 @@ struct Model {
+     }
+     Action Navigate(menu::Command command) {
+         using menu::Command;
++        if(command==Command::Options) {
++            if(customizing) {
++                customizing=false;
++                if(custom_from_preferences){page=Page::Preferences;panel=true;row=3;}
++            } else if(!panel) {customizing=true;custom_from_preferences=false;}
++            return Action::None;
++        }
+         if(customizing) {
+-            if(command==Command::Close) {customizing=false;page=Page::Preferences;panel=true;row=3;}
++            if(command==Command::Close) {customizing=false;if(custom_from_preferences){page=Page::Preferences;panel=true;row=3;}}
+             if(command==Command::Up) Step(-1);
+             if(command==Command::Down) Step(1);
+             if(command==Command::Left || command==Command::Right) {
+-                const int at=Position(),next=(at+(command==Command::Left?-1:1)+7)%7;
++                const int at=Position(),next=(at+(command==Command::Left?-1:1)+kPages)%kPages;
+                 std::swap(order[at],order[next]);
+             }
+             if(command==Command::Confirm && page!=Page::Resume && page!=Page::Power && page!=Page::Preferences)
+@@ -93,8 +114,8 @@ struct Model {
+ struct Layout { float scale, width, left, dock_y, card_y, card_height; };
+ inline Layout ComputeLayout(float width, float height) {
+     const float scale = std::clamp(std::min(width / 1280.0f, height / 720.0f), 0.5f, 3.0f);
+-    const float content = std::min(width - 80.0f * scale, 1200.0f * scale);
+-    const float dock = height - 80.0f * scale;
++    const float content = std::min(width - 106.6667f * scale, 1200.0f * scale);
++    const float dock = height - 72.0f * scale;
+     return {scale, content, (width - content) * 0.5f, dock, height-470.0f*scale, 340.0f * scale};
+ }
+ 
+diff --git a/src/hybrid/cheats/astroControlCentreAudio.h b/src/hybrid/cheats/astroControlCentreAudio.h
+new file mode 100644
+index 0000000..f1efce9
+--- /dev/null
++++ b/src/hybrid/cheats/astroControlCentreAudio.h
+@@ -0,0 +1,286 @@
++#pragma once
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#include <algorithm>
++#include <cstring>
++#include <chrono>
++#include <string>
++#include <cmath>
++
++#if defined(_WIN32)
++#include <windows.h>
++#include <mmdeviceapi.h>
++#include <endpointvolume.h>
++#include <audiopolicy.h>
++#include <audioclient.h>
++#include <functiondiscoverykeys_devpkey.h>
++#endif
++
++namespace astro::cheats::centre {
++struct AudioSnapshot {
++    bool ready=false,master_available=false,game_available=false;
++    float master=1.0f,game=1.0f;
++    bool master_muted=false,game_muted=false;
++    char output[160]="Audio controls unavailable";
++    bool mic_available=false,mic_muted=false,mic_meter=false,mic_monitoring=false;
++    float mic_volume=1.0f,mic_peak=0.0f;
++    int input_count=0,input_index=0;
++    char input[160]="Microphone unavailable";
++};
++
++// The renderer exchanges small values only. All COM/audio-session discovery and writes run
++// on this sleeping worker. Nothing is polled while the sound panel is closed.
++class SystemAudio {
++    std::mutex mutex;
++    std::condition_variable wake;
++    AudioSnapshot snapshot;
++    std::atomic<int> active {0}; // 0=closed, 1=sound, 2=local microphone monitor.
++    std::atomic<float> master_request {-1.0f},game_request {-1.0f};
++    std::atomic<int> master_mute_request {-1},game_mute_request {-1};
++    std::atomic<float> mic_request {-1.0f};
++    std::atomic<int> mic_mute_request {-1},input_request {-1};
++    int selected_input=0; // Worker-owned; never overwrites a newly queued UI request.
++    std::atomic<unsigned> revision {0};
++
++#if defined(_WIN32)
++    template<class T> struct Com {
++        T* value=nullptr;
++        ~Com(){if(value)value->Release();}
++        T** Put(){return &value;}
++        T* operator->() const{return value;}
++        explicit operator bool()const{return value!=nullptr;}
++        void Reset(){if(value)value->Release();value=nullptr;}
++    };
++    std::wstring preferred_input;
++    static std::wstring InputPreferencePath() {
++        wchar_t path[32768]{};
++        const DWORD length=GetModuleFileNameW(nullptr,path,32768);
++        if(length==0 || length>=32768)return {};
++        std::wstring result(path,length);const auto slash=result.find_last_of(L"/\\");
++        return slash==std::wstring::npos?std::wstring{}:result.substr(0,slash+1)+L"astrohybrid-control-centre-input.txt";
++    }
++    void LoadInputPreference() {
++        const auto path=InputPreferencePath();if(path.empty())return;
++        HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
++        if(file==INVALID_HANDLE_VALUE)return;
++        wchar_t data[1024]{};DWORD bytes=0;
++        if(ReadFile(file,data,sizeof(data)-sizeof(wchar_t),&bytes,nullptr) && bytes%sizeof(wchar_t)==0)preferred_input.assign(data,bytes/sizeof(wchar_t));
++        CloseHandle(file);
++        if(preferred_input==L"default")preferred_input.clear();
++    }
++    void SaveInputPreference() {
++        const auto path=InputPreferencePath();if(path.empty())return;
++        const auto temp=path+L".tmp";
++        HANDLE file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
++        if(file==INVALID_HANDLE_VALUE)return;
++        const std::wstring value=preferred_input.empty()?L"default":preferred_input;DWORD bytes=0;
++        const bool written=WriteFile(file,value.data(),static_cast<DWORD>(value.size()*sizeof(wchar_t)),&bytes,nullptr)!=FALSE && bytes==value.size()*sizeof(wchar_t);
++        CloseHandle(file);
++        if(written)MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING);
++        else DeleteFileW(temp.c_str());
++    }
++    struct MicMonitor {
++        Com<IAudioClient> client;
++        Com<IAudioCaptureClient> capture;
++        Com<IAudioMeterInformation> meter;
++        std::wstring id;
++        void Close(){if(client)client->Stop();capture.Reset();meter.Reset();client.Reset();id.clear();}
++        ~MicMonitor(){Close();}
++        void Open(IMMDevice* device,const std::atomic<int>& mode) {
++            LPWSTR device_id=nullptr;
++            if(FAILED(device->GetId(&device_id)))return;
++            std::wstring next(device_id);CoTaskMemFree(device_id);
++            if(next==id && client)return;
++            Close();
++            if(FAILED(device->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(client.Put()))))return;
++            WAVEFORMATEX* format=nullptr;
++            if(FAILED(client->GetMixFormat(&format))){Close();return;}
++            const HRESULT initialized=client->Initialize(AUDCLNT_SHAREMODE_SHARED,0,1000000,0,format,nullptr);
++            CoTaskMemFree(format);
++            if(FAILED(initialized) || mode.load(std::memory_order_acquire)!=2 || FAILED(client->GetService(__uuidof(IAudioCaptureClient),reinterpret_cast<void**>(capture.Put()))) || FAILED(client->Start())){Close();return;}
++            device->Activate(__uuidof(IAudioMeterInformation),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(meter.Put()));
++            id=std::move(next);
++        }
++        bool Peak(float& peak) {
++            if(!client || !capture || !meter)return false;
++            // Discard captured packets immediately. Only the endpoint's normalized peak is read;
++            // microphone samples are never written to disk or transmitted to the game/network.
++            for(int packets=0;packets<64;++packets) {
++                UINT32 size=0;if(FAILED(capture->GetNextPacketSize(&size)) || size==0)break;
++                BYTE* samples=nullptr;UINT32 frames=0;DWORD flags=0;
++                if(FAILED(capture->GetBuffer(&samples,&frames,&flags,nullptr,nullptr)))break;
++                capture->ReleaseBuffer(frames);
++            }
++            return SUCCEEDED(meter->GetPeakValue(&peak)) && std::isfinite(peak) && peak>=0.0f && peak<=1.0f;
++        }
++    };
++    static void DeviceName(IMMDevice* device,char* target,size_t capacity) {
++        Com<IPropertyStore> properties;
++        if(FAILED(device->OpenPropertyStore(STGM_READ,properties.Put())))return;
++        constexpr PROPERTYKEY friendly={ {0xa45c254e,0xdf1c,0x4efd,{0x80,0x20,0x67,0xd1,0x46,0xa8,0x50,0xe0}},14 };
++        PROPVARIANT name{};
++        if(SUCCEEDED(properties->GetValue(friendly,&name))) {
++            if(name.vt==VT_LPWSTR && name.pwszVal)WideCharToMultiByte(CP_UTF8,0,name.pwszVal,-1,target,static_cast<int>(capacity),nullptr,nullptr);
++            PropVariantClear(&name);
++        }
++    }
++    void RefreshMic(IMMDeviceEnumerator* devices,MicMonitor& monitor,bool monitoring) {
++        AudioSnapshot next=Read();next.ready=true;next.mic_available=false;next.mic_meter=false;next.mic_peak=0;next.input_count=0;
++        std::strcpy(next.input,"Microphone unavailable");
++        const float gain=mic_request.exchange(-1.0f);const int mute=mic_mute_request.exchange(-1);
++        Com<IMMDeviceCollection> inputs;
++        Com<IMMDevice> input;
++        if(SUCCEEDED(devices->EnumAudioEndpoints(eCapture,DEVICE_STATE_ACTIVE,inputs.Put()))) {
++            UINT count=0;inputs->GetCount(&count);next.input_count=count>0?static_cast<int>(count)+1:0;
++            const int requested=input_request.exchange(-1);
++            const bool changed=requested>=0;
++            int selected=changed?requested:selected_input;if(selected<0 || selected>static_cast<int>(count))selected=0;
++            if(!changed && !preferred_input.empty()) {
++                selected=0;
++                for(UINT i=0;i<count;++i) {
++                    Com<IMMDevice> candidate;if(FAILED(inputs->Item(i,candidate.Put())))continue;
++                    LPWSTR id=nullptr;if(FAILED(candidate->GetId(&id)))continue;
++                    const bool match=preferred_input==id;CoTaskMemFree(id);
++                    if(match){selected=static_cast<int>(i)+1;break;}
++                }
++            }
++            selected_input=selected;
++            next.input_index=selected;
++            if(selected>0)inputs->Item(static_cast<UINT>(selected-1),input.Put());
++            else devices->GetDefaultAudioEndpoint(eCapture,eConsole,input.Put());
++            if(changed && input) {
++                preferred_input.clear();
++                if(selected>0){LPWSTR id=nullptr;if(SUCCEEDED(input->GetId(&id))){preferred_input=id;CoTaskMemFree(id);}}
++                SaveInputPreference();
++            }
++        }
++        if(input) {
++            DeviceName(input.value,next.input,sizeof(next.input));
++            Com<IAudioEndpointVolume> volume;
++            if(SUCCEEDED(input->Activate(__uuidof(IAudioEndpointVolume),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(volume.Put())))) {
++                if(gain>=0)volume->SetMasterVolumeLevelScalar(std::clamp(gain,0.0f,1.0f),nullptr);
++                if(mute>=0)volume->SetMute(mute!=0,nullptr);
++                BOOL muted=FALSE;
++                next.mic_available=SUCCEEDED(volume->GetMasterVolumeLevelScalar(&next.mic_volume));
++                if(SUCCEEDED(volume->GetMute(&muted)))next.mic_muted=muted!=FALSE;
++            }
++            if(monitoring && active.load(std::memory_order_acquire)==2){monitor.Open(input.value,active);if(active.load(std::memory_order_acquire)==2)next.mic_meter=monitor.Peak(next.mic_peak);else monitor.Close();}
++            else monitor.Close();
++        } else monitor.Close();
++        next.mic_monitoring=static_cast<bool>(monitor.client);
++        std::lock_guard lock(mutex);snapshot=next;
++    }
++    void Refresh(IMMDeviceEnumerator* devices) {
++        const float master=master_request.exchange(-1.0f),game=game_request.exchange(-1.0f);
++        const int master_mute=master_mute_request.exchange(-1),game_mute=game_mute_request.exchange(-1);
++        AudioSnapshot next=Read();
++        next.ready=true;next.master_available=false;next.game_available=false;
++        std::strcpy(next.output,"Audio controls unavailable");
++        Com<IMMDevice> device;
++        if(SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender,eConsole,device.Put()))) {
++            std::strcpy(next.output,"System default output");
++            Com<IAudioEndpointVolume> volume;
++            if(SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(volume.Put())))) {
++                if(master>=0.0f) volume->SetMasterVolumeLevelScalar(std::clamp(master,0.0f,1.0f),nullptr);
++                if(master_mute>=0) volume->SetMute(master_mute!=0,nullptr);
++                BOOL muted=FALSE;
++                next.master_available=SUCCEEDED(volume->GetMasterVolumeLevelScalar(&next.master));
++                if(SUCCEEDED(volume->GetMute(&muted)))next.master_muted=muted!=FALSE;
++            }
++            Com<IPropertyStore> properties;
++            if(SUCCEEDED(device->OpenPropertyStore(STGM_READ,properties.Put()))) {
++                // PKEY_Device_FriendlyName, spelled locally to avoid a new property-system link dependency.
++                constexpr PROPERTYKEY friendly={ {0xa45c254e,0xdf1c,0x4efd,{0x80,0x20,0x67,0xd1,0x46,0xa8,0x50,0xe0}},14 };
++                PROPVARIANT name{};
++                if(SUCCEEDED(properties->GetValue(friendly,&name))) {
++                    if(name.vt==VT_LPWSTR && name.pwszVal)WideCharToMultiByte(CP_UTF8,0,name.pwszVal,-1,next.output,sizeof(next.output),nullptr,nullptr);
++                    PropVariantClear(&name);
++                }
++            }
++        }
++        // AnyPS5 may have more than one output session. Change only sessions belonging to this
++        // game process, across all endpoints; do not change other applications' volume.
++        Com<IMMDeviceCollection> outputs;
++        if(SUCCEEDED(devices->EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,outputs.Put()))) {
++            UINT count=0;outputs->GetCount(&count);
++            for(UINT i=0;i<count;++i) {
++                Com<IMMDevice> output;
++                if(FAILED(outputs->Item(i,output.Put())))continue;
++                Com<IAudioSessionManager2> manager;
++                if(FAILED(output->Activate(__uuidof(IAudioSessionManager2),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(manager.Put()))))continue;
++                Com<IAudioSessionEnumerator> sessions;
++                if(FAILED(manager->GetSessionEnumerator(sessions.Put())))continue;
++                int total=0;sessions->GetCount(&total);
++                for(int j=0;j<total;++j) {
++                    Com<IAudioSessionControl> control;
++                    if(FAILED(sessions->GetSession(j,control.Put())))continue;
++                    Com<IAudioSessionControl2> process;
++                    if(FAILED(control->QueryInterface(__uuidof(IAudioSessionControl2),reinterpret_cast<void**>(process.Put()))))continue;
++                    DWORD pid=0;if(FAILED(process->GetProcessId(&pid))||pid!=GetCurrentProcessId())continue;
++                    Com<ISimpleAudioVolume> session_volume;
++                    if(FAILED(control->QueryInterface(__uuidof(ISimpleAudioVolume),reinterpret_cast<void**>(session_volume.Put()))))continue;
++                    if(game>=0.0f)session_volume->SetMasterVolume(std::clamp(game,0.0f,1.0f),nullptr);
++                    if(game_mute>=0)session_volume->SetMute(game_mute!=0,nullptr);
++                    float gain=1.0f;BOOL muted=FALSE;
++                    if(SUCCEEDED(session_volume->GetMasterVolume(&gain))) {
++                        if(!next.game_available)next.game=gain;
++                        next.game_available=true;
++                    }
++                    if(SUCCEEDED(session_volume->GetMute(&muted)))next.game_muted=muted!=FALSE;
++                }
++            }
++        }
++        std::lock_guard lock(mutex);snapshot=next;
++    }
++#endif
++    std::jthread thread; // Last data member: worker joins before the state it uses is destroyed.
++    void Run(std::stop_token stop) {
++#if defined(_WIN32)
++        const HRESULT initialized=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
++        Com<IMMDeviceEnumerator> devices;
++        MicMonitor microphone;
++        if(SUCCEEDED(initialized))CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,__uuidof(IMMDeviceEnumerator),reinterpret_cast<void**>(devices.Put()));
++        LoadInputPreference();
++#endif
++        unsigned seen=0;
++        while(!stop.stop_requested()) {
++            std::unique_lock lock(mutex);
++            if(active.load(std::memory_order_acquire))wake.wait_for(lock,std::chrono::milliseconds(active.load()==2?50:200),[&]{return stop.stop_requested()||revision.load()!=seen;});
++            else wake.wait(lock,[&]{return stop.stop_requested()||revision.load()!=seen;});
++            seen=revision.load();lock.unlock();
++            if(stop.stop_requested())break;
++            const int mode=active.load(std::memory_order_acquire);
++#if defined(_WIN32)
++            if(mode!=2 && microphone.client){microphone.Close();std::lock_guard guard(mutex);snapshot.mic_monitoring=false;snapshot.mic_peak=0;}
++#endif
++            if(!mode && master_request.load()<0 && game_request.load()<0 && master_mute_request.load()<0 && game_mute_request.load()<0 && mic_request.load()<0 && mic_mute_request.load()<0 && input_request.load()<0)continue;
++#if defined(_WIN32)
++            if(devices) {
++                if(mode==2 || mic_request.load()>=0 || mic_mute_request.load()>=0 || input_request.load()>=0)RefreshMic(devices.value,microphone,mode==2);
++                if(mode==1 || master_request.load()>=0 || game_request.load()>=0 || master_mute_request.load()>=0 || game_mute_request.load()>=0)Refresh(devices.value);
++            }
++            else {std::lock_guard guard(mutex);snapshot.ready=true;}
++#else
++            std::lock_guard guard(mutex);snapshot.ready=true;
++#endif
++        }
++#if defined(_WIN32)
++        microphone.Close();
++        if(devices.value){devices.value->Release();devices.value=nullptr;}
++        if(SUCCEEDED(initialized))CoUninitialize();
++#endif
++    }
++public:
++    SystemAudio():thread([this](std::stop_token stop){Run(stop);}){}
++    ~SystemAudio(){thread.request_stop();revision.fetch_add(1);wake.notify_one();}
++    void Active(int value){if(active.exchange(value)!=value){revision.fetch_add(1);wake.notify_one();}}
++    AudioSnapshot Read(){std::lock_guard lock(mutex);return snapshot;}
++    void Volume(bool master,float value){(master?master_request:game_request).store(std::clamp(value,0.0f,1.0f));revision.fetch_add(1);wake.notify_one();}
++    void Mute(bool master,bool value){(master?master_mute_request:game_mute_request).store(value?1:0);revision.fetch_add(1);wake.notify_one();}
++    void MicrophoneVolume(float value){mic_request.store(std::clamp(value,0.0f,1.0f));revision.fetch_add(1);wake.notify_one();}
++    void MicrophoneMute(bool value){mic_mute_request.store(value?1:0);revision.fetch_add(1);wake.notify_one();}
++    void MicrophoneInput(int value){input_request.store(std::max(0,value));revision.fetch_add(1);wake.notify_one();}
++};
++}
+diff --git a/src/hybrid/cheats/astro_cheat_menu_logic.h b/src/hybrid/cheats/astro_cheat_menu_logic.h
+index fe1f54f..f2e96b5 100644
+--- a/src/hybrid/cheats/astro_cheat_menu_logic.h
++++ b/src/hybrid/cheats/astro_cheat_menu_logic.h
+@@ -152,9 +152,9 @@ inline std::array<char, kPromptLineSize> PromptActionLine(PromptButtons buttons,
+     return line;
+ }
+ 
+-enum class Command : uint8_t { None, Up, Down, Left, Right, Confirm, Close };
+-enum class Input : uint8_t { Up, Down, Left, Right, Confirm, Close };
+-inline constexpr size_t kInputCount = 6;
++enum class Command : uint8_t { None, Up, Down, Left, Right, Confirm, Close, Options };
++enum class Input : uint8_t { Up, Down, Left, Right, Confirm, Close, Options };
++inline constexpr size_t kInputCount = 7;
+ 
+ constexpr Command CommandOf(Input input) {
+     switch (input) {
+@@ -164,6 +164,7 @@ constexpr Command CommandOf(Input input) {
+     case Input::Right: return Command::Right;
+     case Input::Confirm: return Command::Confirm;
+     case Input::Close: return Command::Close;
++    case Input::Options: return Command::Options;
+     }
+     return Command::None;
+ }
+diff --git a/tests/ControlCentreAudioTests.cpp b/tests/ControlCentreAudioTests.cpp
+new file mode 100644
+index 0000000..887a022
+--- /dev/null
++++ b/tests/ControlCentreAudioTests.cpp
+@@ -0,0 +1,61 @@
++#include "hybrid/cheats/astroControlCentreAudio.h"
++#include <SDL3/SDL.h>
++#include <array>
++#include <cstdio>
++#include <cmath>
++
++using astro::cheats::centre::SystemAudio;
++template<class Predicate> bool Wait(SystemAudio& audio,Predicate predicate) {
++    for(int i=0;i<400;++i){if(predicate(audio.Read()))return true;SDL_Delay(20);}
++    return false;
++}
++int main() {
++#if !defined(_WIN32)
++    SystemAudio audio;audio.Active(true);
++    const bool ready=Wait(audio,[](auto state){return state.ready;});
++    const auto state=audio.Read();audio.Active(false);
++    if(!ready || state.master_available || state.game_available)return 1;
++    std::puts("Linux capability fallback exposes no unsupported audio controls");return 0;
++#else
++    if(!SDL_Init(SDL_INIT_AUDIO)){std::puts("SKIP: no audio subsystem");return 77;}
++    SDL_AudioSpec spec{SDL_AUDIO_F32,1,48000};
++    auto* stream=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,nullptr,nullptr);
++    if(!stream){SDL_Quit();std::puts("SKIP: no output device");return 77;}
++    std::array<float,4800> silence{};
++    SDL_PutAudioStreamData(stream,silence.data(),sizeof(silence));SDL_ResumeAudioStreamDevice(stream);
++    int result=0;
++    {
++        SystemAudio audio;audio.Active(true);
++        if(!Wait(audio,[](auto state){return state.ready && state.master_available && state.game_available;})) {
++            std::puts("SKIP: Core Audio endpoint or own-process session unavailable");result=77;
++        } else {
++            const auto prior=audio.Read();
++            std::printf("Endpoint: %s; original game volume %.3f, mute %d\n",prior.output,prior.game,prior.game_muted);
++            audio.Volume(false,.42f);
++            if(!Wait(audio,[](auto state){return std::fabs(state.game-.42f)<.005f;}))result=1;
++            audio.Mute(false,true);
++            if(!Wait(audio,[](auto state){return state.game_muted;}))result=1;
++            audio.Volume(false,prior.game);audio.Mute(false,prior.game_muted);
++            if(!Wait(audio,[&](auto state){return std::fabs(state.game-prior.game)<.005f && state.game_muted==prior.game_muted;}))result=1;
++            std::puts(result?"Own-session volume/mute verification failed":"Real own-process audio volume and mute changed and restored; system volume untouched");
++            audio.Active(2);
++            if(Wait(audio,[](auto state){return state.input_count>0;})) {
++                const auto input=audio.Read();
++                std::printf("Microphone: %s; source controls=%d monitor=%d meter=%d\n",input.input,input.mic_available,input.mic_monitoring,input.mic_meter);
++                if(input.input_count>1) {
++                    audio.MicrophoneInput(1);
++                    if(!Wait(audio,[](auto state){return state.input_index==1;})){std::puts("FAIL: microphone selection timed out");result=1;}
++                    std::printf("Selected microphone: %s\n",audio.Read().input);
++                    audio.MicrophoneInput(input.input_index);
++                    if(!Wait(audio,[&](auto state){return state.input_index==input.input_index;})){std::puts("FAIL: microphone selection restore timed out");result=1;}
++                }
++            } else std::puts("Microphone endpoint unavailable: controls will be disabled");
++            audio.Active(0);
++            if(!Wait(audio,[](auto state){return !state.mic_monitoring;})){std::puts("FAIL: microphone monitoring did not stop");result=1;}
++            std::puts("Local microphone monitoring stopped when its panel closed; input volume and mute were not changed");
++        }
++        audio.Active(false);
++    }
++    SDL_DestroyAudioStream(stream);SDL_Quit();return result;
++#endif
++}
+diff --git a/tests/ControlCentreRuntimeTests.cpp b/tests/ControlCentreRuntimeTests.cpp
+index 1a9c534..e875626 100644
+--- a/tests/ControlCentreRuntimeTests.cpp
++++ b/tests/ControlCentreRuntimeTests.cpp
+@@ -18,6 +18,9 @@ void HostInputCycleMouseSensitivity() {}
+ namespace Libs::VideoOut {
+ const char* FrameLimitLabel() { return "60 FPS"; }
+ bool CycleFrameLimit() { return true; }
++bool ToggleFixedPhysicsStep() { return true; }
++bool FixedPhysicsStepAvailable() noexcept { return true; }
++bool FixedPhysicsStepEnabled() noexcept { return false; }
+ }
+ namespace astro::cheats::runtime {
+ void MenuShown() {}
+@@ -43,6 +46,7 @@ int main() {
+     io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
+     io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+     SDL_Event guide{}; guide.type=SDL_EVENT_GAMEPAD_BUTTON_DOWN; guide.gbutton.button=SDL_GAMEPAD_BUTTON_GUIDE;
++    if(const char* button=std::getenv("ASTROHYBRID_CONTROL_CENTRE_BUTTON")) guide.gbutton.button=SDL_GetGamepadButtonFromString(button);
+     Require(menu::ProcessEvent(guide) && menu::Captures(),"Home/Guide did not open and capture input");
+     guide.type=SDL_EVENT_GAMEPAD_BUTTON_UP;
+     Require(menu::ProcessEvent(guide) && menu::Visible(),"Home release closed the centre");
+diff --git a/tests/ControlCentreTests.cpp b/tests/ControlCentreTests.cpp
+index 4fdeda7..f843084 100644
+--- a/tests/ControlCentreTests.cpp
++++ b/tests/ControlCentreTests.cpp
+@@ -42,7 +42,7 @@ int main() {
+     custom.Navigate(menu::Command::Confirm);
+     Require(custom.customizing && !custom.panel,"customization did not open");
+     const int before=custom.Position();custom.Navigate(menu::Command::Left);
+-    Require(custom.Position()==(before+6)%7,"control bar did not reorder the selected icon");
++    Require(custom.Position()==(before+centre::kPages-1)%centre::kPages,"control bar did not reorder the selected icon");
+     custom.page=centre::Page::Controller;custom.Navigate(menu::Command::Confirm);
+     Require((custom.hidden&(1u<<static_cast<unsigned>(centre::Page::Controller)))!=0,"optional icon did not hide");
+     custom.page=centre::Page::Resume;custom.Navigate(menu::Command::Confirm);
+@@ -55,6 +55,11 @@ int main() {
+     for(int i=0;i<30;++i){custom.Navigate(menu::Command::Confirm);Require(custom.scale>=85&&custom.scale<=125,"interface scale escaped bounds");}
+     custom.row=1;const bool old_motion=custom.reduced_motion;custom.Navigate(menu::Command::Confirm);
+     Require(custom.reduced_motion!=old_motion,"reduced animations did not toggle");
++    centre::Model dock;
++    dock.Navigate(menu::Command::Options);
++    Require(dock.customizing,"Options did not open dock customization");
++    dock.Navigate(menu::Command::Options);
++    Require(!dock.customizing && !dock.panel,"Options did not return to dock");
+     for (const auto size : {std::array<float,2>{1280,720}, {1920,1080}, {2560,1440}, {3840,2160}, {3440,1440}, {5120,1440}, {640,360}}) {
+         const auto l=centre::ComputeLayout(size[0],size[1]);
+         Require(l.left>=0 && l.left+l.width<=size[0],"horizontal layout outside display");
+-- 
+2.55.0.windows.5
+

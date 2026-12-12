@@ -27,7 +27,7 @@ namespace AstroHybrid.App.Tests
         [Theory]
         [InlineData(true, false, "Mailbox")]
         [InlineData(true, true, "Fifo")]
-        [InlineData(false, true, null)]
+        [InlineData(false, true, "Immediate")]
         public void StrictVsyncIsOptInAndOffRemainsImmediate(bool enabled, bool strict, string? expected)
         {
             var root = Path.Combine(Path.GetTempPath(), "astro-vsync-"+Guid.NewGuid().ToString("N"));
@@ -39,6 +39,31 @@ namespace AstroHybrid.App.Tests
                 Assert.Equal(expected,actual);
             }
             finally { if (Directory.Exists(root)) Directory.Delete(root,true); }
+        }
+        [Theory]
+        [InlineData("touchpad", "touchpad")]
+        [InlineData("BACK", "back")]
+        [InlineData("invalid", "guide")]
+        [InlineData(null, "guide")]
+        public void AdditionalPadShortcutIsValidated(string? button,string expected)
+        {
+            var root=Path.Combine(Path.GetTempPath(),"astro-pad-shortcut-"+Guid.NewGuid().ToString("N"));
+            try {
+                Directory.CreateDirectory(root);
+                var env=new LauncherService(root).BuildEnvironmentVariables(new AppSettings{ControlCentreButton=button!},null,"NVIDIA");
+                Assert.Equal(expected,env["ASTROHYBRID_CONTROL_CENTRE_BUTTON"]);
+            } finally {if(Directory.Exists(root))Directory.Delete(root,true);}
+        }
+        [Fact]
+        public void DisabledGraphicsModesOverrideParentLauncherValues()
+        {
+            var root=Path.Combine(Path.GetTempPath(),"astro-graphics-off-"+Guid.NewGuid().ToString("N"));
+            try {
+                Directory.CreateDirectory(root);
+                var env=new LauncherService(root).BuildEnvironmentVariables(new AppSettings{Upscale=0,FrameGenMode=0,FsrFrameGen=false,LowLatency=false,VSync=false},null,"NVIDIA");
+                foreach(var key in new[]{"ASTROHYBRID_DLSSG","ASTROHYBRID_FSRFG","ASTROHYBRID_DLSS","ASTROHYBRID_FSR","ASTROHYBRID_XESS","ASTROHYBRID_LOW_LATENCY"})Assert.Equal("0",env[key]);
+                Assert.Equal("Immediate",env["KYTY_GPU_PRESENT_MODE"]);
+            } finally {if(Directory.Exists(root))Directory.Delete(root,true);}
         }
     }
 }

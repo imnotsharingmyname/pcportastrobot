@@ -152,9 +152,9 @@ inline std::array<char, kPromptLineSize> PromptActionLine(PromptButtons buttons,
     return line;
 }
 
-enum class Command : uint8_t { None, Up, Down, Left, Right, Confirm, Close };
-enum class Input : uint8_t { Up, Down, Left, Right, Confirm, Close };
-inline constexpr size_t kInputCount = 6;
+enum class Command : uint8_t { None, Up, Down, Left, Right, Confirm, Close, Options };
+enum class Input : uint8_t { Up, Down, Left, Right, Confirm, Close, Options };
+inline constexpr size_t kInputCount = 7;
 
 constexpr Command CommandOf(Input input) {
     switch (input) {
@@ -164,6 +164,7 @@ constexpr Command CommandOf(Input input) {
     case Input::Right: return Command::Right;
     case Input::Confirm: return Command::Confirm;
     case Input::Close: return Command::Close;
+    case Input::Options: return Command::Options;
     }
     return Command::None;
 }

@@ -55,6 +55,12 @@
               <TextBlock x:Name="RenderScaleText" Classes="body" Margin="10,0,0,0" VerticalAlignment="Center" />
             </StackPanel>
           </Grid>
+          <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+            <TextBlock Text="Downscaling" Classes="body" Width="150" VerticalAlignment="Center" />
+            <ComboBox x:Name="PresentFilterBox" Width="300" SelectionChanged="OnCommitted" />
+          </StackPanel>
+          <TextBlock Classes="muted" Margin="150,6,0,0" TextWrapping="Wrap"
+                     Text="Presentation filter when shrinking the picture. Bilinear preserves previous visuals; area and box change fine detail. Render resolution is unchanged. Applies on next launch." />
         </StackPanel>
       </Border>
 

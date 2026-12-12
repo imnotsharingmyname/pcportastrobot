@@ -34,6 +34,12 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("ultrawide")]
         public bool Ultrawide { get; set; } = false;
 
+        [JsonPropertyName("presentFilter")]
+        public int PresentFilter { get; set; } = 0;
+
+        [JsonIgnore]
+        public string PresentFilterMode => PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilter)];
+
         [JsonPropertyName("realspeed")]
         public bool RealSpeed { get; set; } = true;
 
@@ -82,6 +88,18 @@ namespace AstroHybrid.App.Models
         // as ASTROHYBRID_DLSS_QUALITY; the game's own dynamic resolution still picks the input size.
         [JsonPropertyName("dlssQuality")]
         public int DlssQuality { get; set; } = 0;
+
+        [JsonPropertyName("dlssPreset")]
+        public int DlssPreset { get; set; } = 0;
+
+        [JsonPropertyName("upscalerViewCache")]
+        public bool UpscalerViewCache { get; set; } = false;
+
+        [JsonPropertyName("dlssgDisplayFit")]
+        public bool DlssgDisplayFit { get; set; } = false;
+
+        [JsonPropertyName("dlssgDisplayCap")]
+        public bool DlssgDisplayCap { get; set; } = false;
 
         [JsonPropertyName("upscaleAuto")]
         public bool UpscaleAuto { get; set; } = false;
@@ -176,6 +194,15 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("cheatCoinMultiplier")]
         public int CheatCoinMultiplier { get; set; } = 0;
 
+        [JsonPropertyName("cheatInfiniteAirJumps")]
+        public int CheatInfiniteAirJumps { get; set; } = 0;
+
+        [JsonPropertyName("cheatNoClip")]
+        public int CheatNoClip { get; set; } = 0;
+
+        [JsonPropertyName("cheatCoinMagnet")]
+        public int CheatCoinMagnet { get; set; } = 0;
+
         public int GetCheat(CheatId id) => id switch
         {
             CheatId.JumpHeight => CheatJumpHeight,
@@ -183,6 +210,9 @@ namespace AstroHybrid.App.Models
             CheatId.InfiniteHealth => CheatInfiniteHealth,
             CheatId.MovementSpeed => CheatMovementSpeed,
             CheatId.CoinMultiplier => CheatCoinMultiplier,
+            CheatId.InfiniteAirJumps => CheatInfiniteAirJumps,
+            CheatId.NoClip => CheatNoClip,
+            CheatId.CoinMagnet => CheatCoinMagnet,
             _ => throw new ArgumentOutOfRangeException(nameof(id))
         };
 
@@ -195,6 +225,9 @@ namespace AstroHybrid.App.Models
                 case CheatId.InfiniteHealth: CheatInfiniteHealth = value; break;
                 case CheatId.MovementSpeed: CheatMovementSpeed = value; break;
                 case CheatId.CoinMultiplier: CheatCoinMultiplier = value; break;
+                case CheatId.InfiniteAirJumps: CheatInfiniteAirJumps = value; break;
+                case CheatId.NoClip: CheatNoClip = value; break;
+                case CheatId.CoinMagnet: CheatCoinMagnet = value; break;
                 default: throw new ArgumentOutOfRangeException(nameof(id));
             }
         }
@@ -209,6 +242,8 @@ namespace AstroHybrid.App.Models
 
         [JsonPropertyName("controlCentreKey")]
         public string ControlCentreKey { get; set; } = "F9";
+        [JsonPropertyName("controlCentreButton")]
+        public string ControlCentreButton { get; set; } = "guide";
 
         // Graphics card the launcher describes and hands to the game: index into the detected
         // adapters, -1 = automatic (the best card, discrete over integrated) - issue #24.
@@ -383,11 +418,16 @@ namespace AstroHybrid.App.Models
             if (FrameGenMode < 0 || FrameGenMode > 4) FrameGenMode = 0;
             if (FrameGenTarget < 0 || FrameGenTarget > 6) FrameGenTarget = 2;
             if (DlssQuality < 0 || DlssQuality > 3) DlssQuality = 0;
+            PresentFilter = PresentationOptions.FilterIndex(PresentFilter);
+            DlssPreset = PresentationOptions.PresetIndex(DlssPreset);
             CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
             CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);
             CheatInfiniteHealth = CheatCatalog.Sanitize(CheatId.InfiniteHealth, CheatInfiniteHealth);
             CheatMovementSpeed = CheatCatalog.Sanitize(CheatId.MovementSpeed, CheatMovementSpeed);
             CheatCoinMultiplier = CheatCatalog.Sanitize(CheatId.CoinMultiplier, CheatCoinMultiplier);
+            CheatInfiniteAirJumps = CheatCatalog.Sanitize(CheatId.InfiniteAirJumps, CheatInfiniteAirJumps);
+            CheatNoClip = CheatCatalog.Sanitize(CheatId.NoClip, CheatNoClip);
+            CheatCoinMagnet = CheatCatalog.Sanitize(CheatId.CoinMagnet, CheatCoinMagnet);
             if (Controller < 0 || Controller > 4) Controller = 0;
             if (ControllerPrompts < 0 || ControllerPrompts > 1) ControllerPrompts = 0;
             DualSenseSpeakerVolume = Math.Max(0, Math.Min(100, DualSenseSpeakerVolume));

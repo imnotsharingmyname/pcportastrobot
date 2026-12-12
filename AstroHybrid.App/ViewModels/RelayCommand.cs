@@ -48,15 +48,27 @@ namespace AstroHybrid.App.ViewModels
 
         public bool CanExecute(object? parameter)
         {
-            if (parameter is T typedParameter)
+            if (TryParameter(parameter, out var typedParameter))
                 return _canExecute?.Invoke(typedParameter) ?? true;
-            return _canExecute == null;
+            return false;
         }
 
         public void Execute(object? parameter)
         {
-            if (parameter is T typedParameter)
+            if (TryParameter(parameter, out var typedParameter))
                 _execute(typedParameter);
+        }
+
+        private static bool TryParameter(object? parameter, out T value)
+        {
+            if (parameter is T typed) { value = typed; return true; }
+            // XAML CommandParameter="Installation" is a string, whereas navigation uses
+            // RelayCommand<LauncherPage>. Radio buttons happened to navigate via their
+            // separate IsChecked binding; the footer Install button silently did nothing.
+            if (typeof(T).IsEnum && parameter is string name && Enum.IsDefined(typeof(T), name)) {
+                value = (T)Enum.Parse(typeof(T), name); return true;
+            }
+            value = default!; return false;
         }
     }
 }

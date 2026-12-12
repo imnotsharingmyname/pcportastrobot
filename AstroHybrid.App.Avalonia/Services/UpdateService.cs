@@ -76,7 +76,8 @@ public sealed class UpdateService
         }
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var releases = await Http.GetFromJsonAsync<List<Release>>(ReleasesApi, cts.Token);
+        var json = await AstroHybrid.App.Services.GitHubReleaseFeed.FetchAsync(Http, "imnotsharingmyname/pcportastrobot", true, cts.Token);
+        var releases = JsonSerializer.Deserialize<List<Release>>(json);
         if (releases is null)
         {
             return null;
@@ -112,6 +113,20 @@ public sealed class UpdateService
         }
 
         return null;
+    }
+
+    public async Task<List<UpdateInfo>> GetReleaseHistoryAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var json = await AstroHybrid.App.Services.GitHubReleaseFeed.HistoryAsync(Http, "imnotsharingmyname/pcportastrobot", cts.Token);
+        var result = new List<UpdateInfo>();
+        foreach (var release in JsonSerializer.Deserialize<List<Release>>(json) ?? new()) {
+            var asset = FindLinuxAsset(release);
+            if (asset is null) continue;
+            result.Add(new UpdateInfo(release.TagName + (release.Prerelease ? " (prerelease)" : ""), release.Body ?? "",
+                new UpdateAsset(asset.Name, asset.Url, asset.Size, AstroHybrid.App.Services.GitHubReleaseFeed.Digest(asset.Digest))));
+        }
+        return result;
     }
 
     /// <summary>

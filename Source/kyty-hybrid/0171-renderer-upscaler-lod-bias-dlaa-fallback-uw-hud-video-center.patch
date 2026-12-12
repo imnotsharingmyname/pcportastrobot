@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Fri, 11 Dec 2026 21:54:56 -0300
 Subject: [PATCH] renderer: upscaler LOD bias, safe DLAA fallback, and
  ultrawide 2D HUD/video centering
 
@@ -46,27 +47,27 @@ index 8c13729..c6a8663 100644
  	sampler_info.maxAnisotropy           = aniso_ratio;
  	sampler_info.compareEnable           = (r.DepthCompareFunc() != 0 ? VK_TRUE : VK_FALSE);
 diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
-index c310d13..6720c6a 100644
+index 7f55b66..749f138 100644
 --- a/src/graphics/host_gpu/renderer/dlss.cpp
 +++ b/src/graphics/host_gpu/renderer/dlss.cpp
-@@ -777,10 +777,13 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+@@ -896,10 +896,13 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  		slot->out_h        = out_h;
  		slot->perf_quality = effective_quality;
  		std::printf("DLSS: Super Resolution feature created, up to %ux%u -> %ux%u, preset family %d%s, "
--		            "depth inverted %d, jitter sign %+.0f\n",
-+		            "depth inverted %d, jitter sign %+.0f, lod bias %.3f\n",
+-		            "render preset %s, depth inverted %d, jitter sign %+.0f\n",
++		            "render preset %s, depth inverted %d, jitter sign %+.0f, lod bias %.3f\n",
  		            max_w, max_h, out_w, out_h, effective_quality,
--		            effective_quality != s.quality ? " (auto-DLAA)" : "", s.depth_inverted ? 1 : 0,
+-		            effective_quality != s.quality ? " (auto-DLAA)" : "", s.preset_name, s.depth_inverted ? 1 : 0,
 -		            static_cast<double>(s.jitter_sign));
 +		            effective_quality != s.quality
 +		                ? (effective_quality == 3 ? " (auto-DLAA)" : " (non-1:1 fallback)")
 +		                : "",
-+		            s.depth_inverted ? 1 : 0, static_cast<double>(s.jitter_sign),
++		            s.preset_name, s.depth_inverted ? 1 : 0, static_cast<double>(s.jitter_sign),
 +		            static_cast<double>(Dlss::TextureLodBias()));
  		std::fflush(stdout);
  	}
  	slot->last_use  = ++s.use_counter;
-@@ -882,4 +885,22 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+@@ -1023,4 +1026,22 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  
  #include "graphics/host_gpu/renderer/fsr.inc"
  
@@ -90,13 +91,13 @@ index c310d13..6720c6a 100644
 +
  } // namespace Libs::Graphics
 diff --git a/src/graphics/host_gpu/renderer/dlss.h b/src/graphics/host_gpu/renderer/dlss.h
-index 27b74a2..5fe716f 100644
+index ec708e2..5f810cc 100644
 --- a/src/graphics/host_gpu/renderer/dlss.h
 +++ b/src/graphics/host_gpu/renderer/dlss.h
-@@ -36,6 +36,8 @@
- namespace Libs::Graphics::Dlss {
- 
- [[nodiscard]] bool Requested();
+@@ -41,6 +41,8 @@ namespace Libs::Graphics::Dlss {
+ // Optional CP-owned early initialization; defaults off.
+ void WarmStart(GraphicContext& graphics);
+ void ShutdownUnusedWarmStart(GraphicContext& graphics);
 +// Extra mip LOD bias applied to mipmapped color samplers when an upscaler (DLSS/FSR/XeSS) is active.
 +[[nodiscard]] float TextureLodBias();
  // Device creation: the extensions NGX needs (empty when not requested or not built in).
@@ -157,10 +158,10 @@ index 58685a1..64a649a 100644
  	s.hud_frame_width    = width;
  	s.hud_frame_height   = height;
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index cc2cca5..c15f13a 100644
+index 5138b4e..91eec97 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
-@@ -1022,6 +1022,7 @@ struct GraphicsDynamicStateShadow {
+@@ -1083,6 +1083,7 @@ struct GraphicsDynamicStateShadow {
  	vk::CommandBuffer command  = nullptr;
  	vk::Pipeline      pipeline = nullptr;
  	bool              valid    = false;
@@ -169,10 +170,10 @@ index cc2cca5..c15f13a 100644
  	std::array<vk::Viewport, MaxViewports> viewports {};
  	std::array<vk::Rect2D, MaxViewports>   scissors {};
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index f6e2c4f..3d6496e 100644
+index 94f3274..6695e60 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
-@@ -41,6 +41,7 @@
+@@ -42,6 +42,7 @@
  #include "graphics/host_gpu/renderer/render.h"
  #include "graphics/host_gpu/renderer/renderContext.h"
  #include "graphics/host_gpu/renderer/resolutionStats.h"
@@ -180,7 +181,7 @@ index f6e2c4f..3d6496e 100644
  #include "graphics/host_gpu/vulkanCommon.h"
  #include "graphics/shader/recompiler/BufferFormat.h"
  #include "graphics/shader/recompiler/CodegenOptions.h"
-@@ -570,13 +571,196 @@ bool DrawPrep::PlanDynamicViewports(const HW::Context& ctx, const vk::PhysicalDe
+@@ -571,13 +572,196 @@ bool DrawPrep::PlanDynamicViewports(const HW::Context& ctx, const vk::PhysicalDe
  	return true;
  }
  
@@ -378,7 +379,7 @@ index f6e2c4f..3d6496e 100644
  	KYTY_PROFILER_FUNCTION();
  	DynamicStateRecorder recorder(shadow, buffer, vk_buffer.Identity());
  
-@@ -642,6 +826,13 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandS
+@@ -643,6 +827,13 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandS
  			}
  		}
  	}
@@ -392,7 +393,7 @@ index f6e2c4f..3d6496e 100644
  	static_assert(viewport_slots <= GraphicsDynamicStateShadow::MaxViewports);
  	// Bitwise comparisons: a skipped command must leave bit-identical state.
  	const bool same_count = recorder.Reuse() && shadow.viewport_count == viewport_count;
-@@ -662,6 +853,7 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandS
+@@ -663,6 +854,7 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandS
  		recorder.Emitted(1);
  	}
  	shadow.viewport_count = viewport_count;
@@ -400,7 +401,7 @@ index f6e2c4f..3d6496e 100644
  
  	float line_width = ctx.GetLineWidth();
  	if (line_width != 1.0f) {
-@@ -4480,10 +4672,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4559,10 +4751,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// vertex program as the previous draw's, which recorded it into this command buffer; the
  	// shadow shows nothing replaced it since (another pipeline bind or command buffer).
  	// A recall records it again: the draws in between left their own.
@@ -416,7 +417,7 @@ index f6e2c4f..3d6496e 100644
  	                         buffer.BoundPipeline(vk::PipelineBindPoint::eGraphics) ==
  	                             m_dynamic_state.pipeline &&
  	                         (!m_context.GetGraphics().attachment_feedback_loop_enabled ||
-@@ -4497,7 +4694,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4576,7 +4773,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		const CommitStats::SubScope dynamic_scope(CommitStats::Sub::Dynamic);
  		SetGraphicsDynamicParams(buffer, vk_buffer, vertex_stages.back(), state.depth_info,
  		                         rendering, m_dynamic_state,
@@ -494,10 +495,10 @@ index e38c9c7..8e0f50f 100644
  // Queries the PE file version (e.g. "310.9.16.0") of an already-loaded DLL via version.dll loaded
  // dynamically, so no extra link dependency is introduced. Returns empty string if unavailable.
 diff --git a/src/graphics/presentation/window/windowFit.h b/src/graphics/presentation/window/windowFit.h
-index 463d526..8e946e3 100644
+index 801587a..49ce5cc 100644
 --- a/src/graphics/presentation/window/windowFit.h
 +++ b/src/graphics/presentation/window/windowFit.h
-@@ -154,23 +154,41 @@ inline Rect Centered16By9Box(uint32_t target_w, uint32_t target_h) noexcept {
+@@ -144,23 +144,41 @@ inline Rect Centered16By9Box(uint32_t target_w, uint32_t target_h) noexcept {
  	return {(static_cast<int>(target_w) - box_w) / 2, 0, box_w, static_cast<int>(target_h)};
  }
  
@@ -547,7 +548,7 @@ index 463d526..8e946e3 100644
  	const double  scale         = static_cast<double>(box.width) / static_cast<double>(target_w);
  	const int32_t left          = box.x + static_cast<int32_t>(std::llround(static_cast<double>(x) * scale));
  	const int32_t right         = box.x + static_cast<int32_t>(std::llround(
-@@ -181,6 +199,22 @@ inline void Center16By9Scissor(int32_t& x, uint32_t& width, uint32_t target_w, u
+@@ -171,6 +189,22 @@ inline void Center16By9Scissor(int32_t& x, uint32_t& width, uint32_t target_w, u
  	width                       = static_cast<uint32_t>(clamped_right - clamped_left);
  }
  
@@ -571,15 +572,15 @@ index 463d526..8e946e3 100644
  
  #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WINDOWFIT_H_
 diff --git a/tests/PresentGeometryTests.cpp b/tests/PresentGeometryTests.cpp
-index bbec910..b289045 100644
+index 8523126..999a2fb 100644
 --- a/tests/PresentGeometryTests.cpp
 +++ b/tests/PresentGeometryTests.cpp
 @@ -1,3 +1,4 @@
 +#include "graphics/host_gpu/renderer/upscalerStats.h"
+ #include "graphics/presentation/window/presentFilterPolicy.h"
  #include "graphics/presentation/window/windowFit.h"
  
- #include <cstdio>
-@@ -153,6 +154,47 @@ int main() {
+@@ -156,6 +157,47 @@ int main() {
  		Check(vx16 == 100.0f && vw16 == 2000.0f, "16:9 viewport untouched");
  	}
  
