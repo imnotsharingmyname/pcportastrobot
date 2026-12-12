@@ -63,8 +63,8 @@ namespace AstroHybrid.App.Tests
         [Theory]
         [InlineData(5, 0, "auto")]
         [InlineData(5, 1, "black")]
-        [InlineData(8, 1, "black")]
-        [InlineData(8, 99, "auto")]
+        [InlineData(6, 1, "black")]
+        [InlineData(6, 99, "auto")]
         public void SideFillOnlyReachesNativeWideVariants(int size, int fill, string expected)
         {
             var runtime = Path.Combine(root, "Build", "RunHybrid");
@@ -75,11 +75,12 @@ namespace AstroHybrid.App.Tests
                 SuperUltrawide = true,
                 UltrawidePatchVersion = NativeUltrawidePatcher.CurrentPatchVersion
             }));
-            var variant = size == 8 ? "SuperUltrawide" : "Ultrawide";
-            File.WriteAllBytes(Path.Combine(runtime, $"AstroBot-NonRT-{variant}-SoftAssert.exe"),
-                NativeUltrawidePatcherTests.CreateNativeVariantFixture(superUltrawide: size == 8));
-            var settings = JsonSerializer.Deserialize<AppSettings>($"{{\"Size\":{size},\"UltrawideSideFill\":{fill}}}")!;
+            var settings = new AppSettings { Size = size, UltrawideSideFill = fill };
             settings.Sanitize();
+            bool superUltrawide = settings.IsSuperUltrawideSize;
+            var variant = superUltrawide ? "SuperUltrawide" : "Ultrawide";
+            File.WriteAllBytes(Path.Combine(runtime, $"AstroBot-NonRT-{variant}-SoftAssert.exe"),
+                NativeUltrawidePatcherTests.CreateNativeVariantFixture(superUltrawide));
             var launcher = new LauncherService(root);
             var env = launcher.BuildEnvironmentVariables(settings, null, "NVIDIA");
             Assert.Equal("1", env["ASTROHYBRID_NATIVE_ULTRAWIDE"]);
