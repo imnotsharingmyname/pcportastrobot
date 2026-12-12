@@ -62,6 +62,11 @@ runs. The profile-only comparison on the same historical Kyty tree gained **+8.8
 control-flow hashes even after a successful path remap. See the per-scene results and variability
 in [Runs 3 and 4](../../../ASTROHYBRID_BENCHMARKS.md#run-3--project-a-command-processor-patches-01240133-for-wide-views-2026-12-08).
 
+A later 1.2.41 gameplay comparison yielded one usable control. The final experimental-profile run
+stopped during graphics startup while the host was releasing a PS5 memory range. A paired FPS
+comparison and a ten-minute stability run are still pending for that revision.
+[1.2.41 review notes](https://github.com/imnotsharingmyname/pcportastrobot/pull/548)
+
 ## Record another profile
 
 1. Build in a separate directory with `-DKYTY_PGO_GENERATE=ON` and `-DKYTY_PGO_USE=`. Use the same
