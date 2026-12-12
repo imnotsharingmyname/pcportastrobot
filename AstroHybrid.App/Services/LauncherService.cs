@@ -778,6 +778,8 @@ namespace AstroHybrid.App.Services
             env["ASTROHYBRID_COMMIT_EPOCH_FASTPATH"] = "read";
             env["KYTY_BUFFER_RANGE_FIXES"] = "1";
             env["APS5_SAVEDATA_TRANSFER_FALLBACK"] = "1";
+            env["APS5_MIMALLOC"] = string.Equals(Environment.GetEnvironmentVariable("ASTROHYBRID_MIMALLOC"), "0", StringComparison.Ordinal)
+                ? string.Empty : "1";
 
             return env;
         }
