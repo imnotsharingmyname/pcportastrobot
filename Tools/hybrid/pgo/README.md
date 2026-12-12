@@ -62,10 +62,46 @@ runs. The profile-only comparison on the same historical Kyty tree gained **+8.8
 control-flow hashes even after a successful path remap. See the per-scene results and variability
 in [Runs 3 and 4](../../../ASTROHYBRID_BENCHMARKS.md#run-3--project-a-command-processor-patches-01240133-for-wide-views-2026-12-08).
 
-A later 1.2.41 gameplay comparison yielded one usable control. The final experimental-profile run
-stopped during graphics startup while the host was releasing a PS5 memory range. A paired FPS
-comparison and a ten-minute stability run are still pending for that revision.
-[1.2.41 review notes](https://github.com/imnotsharingmyname/pcportastrobot/pull/548)
+### 1.2.41 gameplay check
+
+On 2026-12-12 this profile was compared with the 1.2.41 control in Sky Garden on an RTX 5070 Ti at
+3440×1440 and 240 Hz, with DLSS Quality and frame generation off. The control is the 1.2.41 Kyty
+tree (`c01b6d55`) built with `u59-int21-1`. The candidate is the #548 tree (`44450c80`) built with
+this profile after remapping it to that checkout. Its renderer switches stay off by default, so the
+profile is the main difference. Both DLLs were built with LLVM 22.1.8 outside `C:/kyty-src19`. The
+control's profile was not remapped, so its functions in anonymous namespaces got no profile data.
+A build from the reference path keeps that data, so part of the gain below may come from this
+coverage rather than from the wide-view counts. The #548 tree predates the last 0195 revision,
+which only changes capture builds. A pair counts when control and candidate share a repeat, the
+game window keeps the foreground for the whole measured window, and the median SM clocks differ by
+at most 4%. All three pairs qualified, all at 3240 MHz. Values are native FPS.
+
+| Pair | W FPS | W 1% low | S FPS | S 1% low |
+|---|---|---|---|---|
+| 1 | 48.24 → 49.69 (+3.0%) | 37.54 → 36.06 | 49.12 → 50.96 (+3.7%) | 36.45 → 36.54 |
+| 2 | 48.44 → 50.05 (+3.3%) | 37.04 → 36.84 | 50.53 → 50.76 (+0.5%) | 36.63 → 37.47 |
+| 3 | 50.04 → 50.33 (+0.6%) | 38.82 → 36.80 | 51.13 → 52.38 (+2.4%) | 36.46 → 39.12 |
+| Mean | 48.91 → 50.02 (+2.3%) | 37.80 → 36.57 (−3.2%) | 50.26 → 51.37 (+2.2%) | 36.51 → 37.71 (+3.3%) |
+
+The gain is within the run-to-run spread. The three controls ranged from 48.24 to 50.04 FPS in W.
+Each pair ran its control first while the controls drifted upward. Pairing each candidate with the
+next control instead gives +2.6% and 0.0% in W. Read this as no FPS regression and a possible small
+gain, not as a measured speedup. The 1% low in W was lower in all three pairs.
+
+The third candidate launch ran for 800 seconds. Frames continued until 799.9 s, which is 679.8 s
+after the 120-second warmup. The longest frame took 34.8 ms, and no frame reached 100 ms. The game
+kept the foreground and 3240 MHz throughout. It reported no Vulkan errors and did not exit early.
+The last 562 seconds at S averaged 52.24 FPS with a 1% low of 38.98.
+
+Of four candidate launches, one stopped at 95 seconds, before the measurement started. The game's
+own check reported `There are too many objects/batches in this scene`
+(`command_buffer_writer.ppr.cpp:31`) on its *Draw Extra Geometry* thread. The
+[overnight log](../../../Docs/OVERNIGHT.md) records this intermittent assertion in 6 of 27 earlier
+Sky Garden runs, before this profile existed. None of the three controls hit it. That is too few
+launches to tell whether the profile changes how often it happens. The test harness stopped a fifth
+launch, which is not counted. An earlier attempt with the same DLL aborted at graphics startup. The
+host could not release the PS5 system-managed range (`0x200000000 + 0x5ffff0000`). That abort did
+not recur in these five launches, and its cause is unknown.
 
 ## Record another profile
 
