@@ -38,7 +38,7 @@ GENERATED_VARIANTS = (
     "AstroBot-NonRT-SuperUltrawide-SoftAssert",
 )
 
-ULTRAWIDE_PATCH_VERSION = 3
+ULTRAWIDE_PATCH_VERSION = 4
 
 # (name, original hex, patched hex) ported from AstroHybrid.App/Services/GameSetup.cs.
 SOFT_ASSERT = (
@@ -96,6 +96,7 @@ _RET_SWITCH_12_SIG = bytes.fromhex("486304814801C8FFE0C70780090000C70658050000C3
 _JMP_SWITCH_12_SIG = bytes.fromhex("486304814801C8FFE0C70780090000C70658050000EB5D")
 _TIER_WIDTH_TABLE_SIG = bytes.fromhex("800700008009000080090000000D0000000F0000")
 _TIER_HEIGHT_TABLE_SIG = bytes.fromhex("3804000058050000580500005007000070080000")
+_TIER_SIZE16_TABLE_SIG = bytes.fromhex("800780098009000D000F38045805580550077008")
 
 
 LIGHTING = [
@@ -310,6 +311,7 @@ def apply_native_ultrawide(buffer: bytearray, aspect_category: int) -> bool:
         ("jmp_switch_12", _JMP_SWITCH_12_SIG, make_patch(_JMP_SWITCH_12_SIG, [(11, "<I", (w1,)), (17, "<I", (h1,))]), 1),
         ("tier_widths", _TIER_WIDTH_TABLE_SIG, struct.pack("<5I", w0, w1, w2, w3, w4), 3),
         ("tier_heights", _TIER_HEIGHT_TABLE_SIG, struct.pack("<5I", h0, h1, h2, h3, h4), 3),
+        ("tier_size16", _TIER_SIZE16_TABLE_SIG, struct.pack("<10H", w0, w1, w2, w3, w4, h0, h1, h2, h3, h4), 1),
     ]
 
     located: list[tuple[int, bytes]] = []

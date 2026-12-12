@@ -79,6 +79,10 @@ namespace AstroHybrid.App.Tests
             // level/bot name banners never fall back to a solid white rectangle in 3440x1440 or 3840x1080.
             Assert.True(ContainsBytes(fixture, ParseHex("488B054B05F30D41BF000F0000904539EF7D28")));
             Assert.True(ContainsBytes(fixture, ParseHex("488B050105F30D81FB700800007E34")));
+            // 16-bit tier table (GfxSceneParameters.cpp) must match the profile tiers so in_normal_temp
+            // never stays 3840x2160 and causes vertical clamping stripes on wet characters.
+            var profile = NativeUltrawidePatcher.GetProfile(superUltrawide);
+            Assert.True(ContainsBytes(fixture, NativeUltrawidePatcher.BuildTable16(profile.Tiers)));
         }
 
         [Fact]
@@ -111,8 +115,11 @@ namespace AstroHybrid.App.Tests
             byte[] patched = File.ReadAllBytes(Path.Combine(_runtime, fixedName));
             byte[] expectedWidthTable = RepeatInt32(expectedW, 5);
             byte[] expectedHeightTable = RepeatInt32(expectedH, 5);
+            byte[] expectedTable16 = NativeUltrawidePatcher.BuildTable16(
+                new[] { (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH) });
             Assert.True(ContainsBytes(patched, expectedWidthTable));
             Assert.True(ContainsBytes(patched, expectedHeightTable));
+            Assert.True(ContainsBytes(patched, expectedTable16));
         }
 
         [Fact]
@@ -183,6 +190,8 @@ namespace AstroHybrid.App.Tests
             {
                 Assert.True(ContainsBytes(patched, RepeatInt32(expectedRenderW, 5)));
                 Assert.True(ContainsBytes(patched, RepeatInt32(expectedRenderH, 5)));
+                Assert.True(ContainsBytes(patched, NativeUltrawidePatcher.BuildTable16(
+                    new[] { (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH) })));
             }
         }
 
@@ -231,6 +240,7 @@ namespace AstroHybrid.App.Tests
             void WriteCode(byte[] b) => codeMs.Write(b, 0, b.Length);
 
             WriteCode(tierStock);
+            WriteCode(ParseHex("800780098009000D000F38045805580550077008"));
             int taaSharpenInTier = FindPattern(tierStock, ParseHex("B9000F0000BA80090000BE70080000BF58050000"));
             Assert.True(taaSharpenInTier >= 0);
             taaSharpenOffset = elf0Raw + taaSharpenInTier;

@@ -16,7 +16,7 @@ namespace AstroHybrid.App.Services
     /// </summary>
     internal static class NativeUltrawidePatcher
     {
-        internal const int CurrentPatchVersion = 3;
+        internal const int CurrentPatchVersion = 4;
 
         internal sealed class Profile
         {
@@ -524,7 +524,24 @@ namespace AstroHybrid.App.Services
                     BuildTable(sourceTiers, widths: false),
                     BuildTable(targetTiers, widths: false),
                     3),
+                // 16-bit tier table (VA 0x8B14FE8 in GfxSceneParameters.cpp) sizing the A2B10G10R10
+                // GBuffer normal copy (in_normal_temp) used by deferred wetness/water decals.
+                ("tier 16-bit size table",
+                    BuildTable16(sourceTiers),
+                    BuildTable16(targetTiers),
+                    1),
             };
+        }
+
+        internal static byte[] BuildTable16((int Width, int Height)[] tiers)
+        {
+            var b = new byte[20];
+            for (int i = 0; i < 5; i++)
+            {
+                WriteUInt16(b, i * 2, (ushort)tiers[i].Width);
+                WriteUInt16(b, 10 + i * 2, (ushort)tiers[i].Height);
+            }
+            return b;
         }
 
         private static (string Name, byte[] Signature, byte[] Replacement, int ExpectedCount)[] BuildNativeReplacements(Profile profile)
@@ -618,6 +635,9 @@ namespace AstroHybrid.App.Services
             list.AddRange(BuildTierSites(Standard16By9Tiers, profile.Tiers));
             return list.ToArray();
         }
+
+        private static void WriteUInt16(byte[] buf, int offset, ushort value) =>
+            Buffer.BlockCopy(BitConverter.GetBytes(value), 0, buf, offset, 2);
 
         private static void WriteInt32(byte[] buf, int offset, int value) =>
             Buffer.BlockCopy(BitConverter.GetBytes(value), 0, buf, offset, 4);
