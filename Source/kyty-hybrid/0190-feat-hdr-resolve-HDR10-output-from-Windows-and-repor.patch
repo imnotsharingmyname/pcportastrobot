@@ -1,0 +1,952 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] feat(hdr): resolve HDR10 output from Windows and report it to
+ the host
+
+KYTY_GPU_HDR=auto|on asks for native HDR10. HdrPolicy resolves the mode,
+the peak, full-frame peak, black and paper white from the environment and
+from IDXGIOutput6::GetDesc1 of the output the window is on. Auto renders
+HDR10 only when Windows HDR is on for that display. Unset or off keeps
+SDR exactly as before.
+
+The device enables VK_EXT_hdr_metadata when HDR is requested.
+KytyGpuGetHostHdr hands the resolved values to the AnyPS5 host for
+sceSystemServiceGetHdrToneMapLuminance.
+
+hdr_policy_tests covers parsing, the Auto/On/Off decision, the luminance
+defaults (true black on OLED), PQ, the HDR10 metadata, the present path
+and the paper-white curve.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   7 +
+ .../presentation/window/hdrOutput.cpp         | 164 ++++++++++
+ src/graphics/presentation/window/hdrOutput.h  |  35 ++
+ src/graphics/presentation/window/hdrPolicy.h  | 300 ++++++++++++++++++
+ .../presentation/window/vulkanWindow.cpp      |   4 +
+ src/hybrid/kytyGpuApi.h                       |  22 ++
+ src/hybrid/kytyGpuBridge.cpp                  |  29 ++
+ src/hybrid/kyty_gpu.def                       |   1 +
+ tests/HdrPolicyTests.cpp                      | 231 ++++++++++++++
+ tools/hybrid/gen_kyty_gpu_exports.py          |   3 +-
+ 10 files changed, 795 insertions(+), 1 deletion(-)
+ create mode 100644 src/graphics/presentation/window/hdrOutput.cpp
+ create mode 100644 src/graphics/presentation/window/hdrOutput.h
+ create mode 100644 src/graphics/presentation/window/hdrPolicy.h
+ create mode 100644 tests/HdrPolicyTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4e47fee..37935c4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1153,6 +1153,12 @@ add_test(NAME upscaler_camera COMMAND $<TARGET_FILE:upscaler_camera_tests>)
+ add_executable(low_latency_policy_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LowLatencyPolicyTests.cpp")
+ target_include_directories(low_latency_policy_tests PRIVATE ${inc_headers})
+ add_test(NAME low_latency_policy COMMAND $<TARGET_FILE:low_latency_policy_tests>)
++# ASTROHYBRID_HDR (graphics/presentation/window/hdrPolicy.h): settings, luminance, PQ, metadata and
++# the overlay shader's paper-white specialization constant.
++add_executable(hdr_policy_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HdrPolicyTests.cpp"
++               "${gpu_blit_generated_dir}/gpu_imgui_hdr_spv.h")
++target_include_directories(hdr_policy_tests PRIVATE ${inc_headers} "${PROJECT_BINARY_DIR}")
++add_test(NAME hdr_policy COMMAND $<TARGET_FILE:hdr_policy_tests>)
+ add_executable(upscaler_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UpscalerStatsTests.cpp")
+ target_include_directories(upscaler_stats_tests PRIVATE ${inc_headers})
+ add_test(NAME upscaler_stats COMMAND $<TARGET_FILE:upscaler_stats_tests>)
+@@ -2549,6 +2555,7 @@ if(BUILD_TESTING)
+ 		frame_gen_policy_tests
+ 		upscaler_camera_tests
+ 		low_latency_policy_tests
++		hdr_policy_tests
+ 		upscaler_stats_tests
+ 		game_patch_filter_tests
+ 		u59_preset_tests
+diff --git a/src/graphics/presentation/window/hdrOutput.cpp b/src/graphics/presentation/window/hdrOutput.cpp
+new file mode 100644
+index 0000000..13857a0
+--- /dev/null
++++ b/src/graphics/presentation/window/hdrOutput.cpp
+@@ -0,0 +1,164 @@
++#include "graphics/presentation/window/hdrOutput.h"
++
++#include "common/config.h"
++#include "common/logging/log.h"
++#include "common/threads.h"
++
++#include <SDL3/SDL.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <dxgi1_6.h>
++#undef min
++#undef max
++#endif
++
++namespace Libs::Graphics::HdrOutput {
++
++namespace {
++
++HdrPolicy::Settings SettingsFromEnvironment() {
++	HdrPolicy::Settings settings {};
++	settings.mode             = HdrPolicy::ParseMode(std::getenv("KYTY_GPU_HDR"));
++	settings.peak_nits        = HdrPolicy::ParseNits(std::getenv("KYTY_GPU_HDR_PEAK"), 0.0f, 0.0f, HdrPolicy::MaxPeak);
++	settings.full_frame_nits  = HdrPolicy::ParseNits(std::getenv("KYTY_GPU_HDR_FULL_FRAME"), 0.0f, 0.0f, HdrPolicy::MaxPeak);
++	settings.paper_white_nits = HdrPolicy::ParseNits(std::getenv("KYTY_GPU_HDR_PAPER_WHITE"), 0.0f, 0.0f, 1000.0f);
++	settings.black_nits       = HdrPolicy::ParseNits(std::getenv("KYTY_GPU_HDR_BLACK"), -1.0f, 0.0f, HdrPolicy::MaxBlack);
++	return settings;
++}
++
++Common::Mutex     g_mutex;
++Snapshot          g_current {};
++HdrPolicy::Display g_display {};
++
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++template <typename T>
++void Release(T*& object) {
++	if (object != nullptr) {
++		object->Release();
++		object = nullptr;
++	}
++}
++
++std::string Narrow(const wchar_t* text) {
++	std::string out;
++	for (; text != nullptr && *text != L'\0'; text++) {
++		out.push_back(*text < 128 ? static_cast<char>(*text) : '?');
++	}
++	return out;
++}
++
++// dxgi.dll is loaded on demand: kyty_gpu.dll does not link it.
++HdrPolicy::Display DescribeMonitor(HMONITOR monitor, std::string* name) {
++	HdrPolicy::Display display {};
++	using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
++	static HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
++	const auto create = dxgi != nullptr ? reinterpret_cast<CreateFactory>(reinterpret_cast<void*>(
++	                                          GetProcAddress(dxgi, "CreateDXGIFactory1")))
++	                                    : nullptr;
++	IDXGIFactory1* factory = nullptr;
++	if (create == nullptr || monitor == nullptr ||
++	    FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
++		return display;
++	}
++	IDXGIAdapter1* adapter = nullptr;
++	for (UINT a = 0; !display.described && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++) {
++		IDXGIOutput* output = nullptr;
++		for (UINT o = 0; !display.described && adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++) {
++			DXGI_OUTPUT_DESC desc {};
++			IDXGIOutput6*    output6 = nullptr;
++			if (SUCCEEDED(output->GetDesc(&desc)) && desc.Monitor == monitor &&
++			    SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void**>(&output6)))) {
++				DXGI_OUTPUT_DESC1 desc1 {};
++				if (SUCCEEDED(output6->GetDesc1(&desc1))) {
++					display.described                = true;
++					display.hdr                      = desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
++					display.max_luminance            = desc1.MaxLuminance;
++					display.min_luminance            = desc1.MinLuminance;
++					display.max_full_frame_luminance = desc1.MaxFullFrameLuminance;
++					*name                            = Narrow(desc1.DeviceName);
++				}
++				Release(output6);
++			}
++			Release(output);
++		}
++		Release(adapter);
++	}
++	Release(factory);
++	return display;
++}
++#endif
++
++std::string g_display_name;
++
++} // namespace
++
++const HdrPolicy::Settings& UserSettings() {
++	static const HdrPolicy::Settings settings = SettingsFromEnvironment();
++	return settings;
++}
++
++HdrPolicy::Display DescribeDisplay(SDL_Window* window) {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	if (window == nullptr) {
++		return {};
++	}
++	auto* hwnd = static_cast<HWND>(
++	    SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
++	if (hwnd == nullptr) {
++		return {};
++	}
++	std::string name;
++	const auto  display = DescribeMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &name);
++	Common::LockGuard lock(g_mutex);
++	g_display_name = name;
++	return display;
++#else
++	(void)window;
++	return {};
++#endif
++}
++
++void Publish(const HdrPolicy::Output& output, const HdrPolicy::Display& display) {
++	Common::LockGuard lock(g_mutex);
++	const bool display_changed = display.described != g_display.described || display.hdr != g_display.hdr ||
++	                             display.max_luminance != g_display.max_luminance ||
++	                             display.min_luminance != g_display.min_luminance ||
++	                             display.max_full_frame_luminance != g_display.max_full_frame_luminance;
++	if (g_current.generation != 0 && output == g_current.output && !display_changed) {
++		return;
++	}
++	g_display = display;
++	g_current.output = output;
++	g_current.generation++;
++	const auto& settings = UserSettings();
++	if (display.described) {
++		std::printf("HDR: display %s: Windows HDR %s, peak %.1f nits, full frame %.1f nits, black %.4f nits\n",
++		     g_display_name.empty() ? "?" : g_display_name.c_str(), display.hdr ? "on" : "off",
++		     display.max_luminance, display.max_full_frame_luminance, display.min_luminance);
++	} else {
++		std::printf("HDR: the window's display is not described (no DXGI output)\n");
++	}
++	std::printf("HDR: mode %s, surface HDR10 %s -> %s; game peak %.1f nits, full frame %.1f nits, black %.4f nits, "
++	     "paper white %.1f nits (game mid-tones x%.2f)\n",
++	     HdrPolicy::ModeName(settings.mode), output.surface_hdr10 ? "yes" : "no",
++	     output.allowed ? "HDR10 for the game" : "SDR", output.peak, output.full_frame, output.black,
++	     output.paper_white, output.scene_scale);
++}
++
++Snapshot Current() {
++	Common::LockGuard lock(g_mutex);
++	return g_current;
++}
++
++} // namespace Libs::Graphics::HdrOutput
+diff --git a/src/graphics/presentation/window/hdrOutput.h b/src/graphics/presentation/window/hdrOutput.h
+new file mode 100644
+index 0000000..e35d2dd
+--- /dev/null
++++ b/src/graphics/presentation/window/hdrOutput.h
+@@ -0,0 +1,35 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDROUTPUT_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDROUTPUT_H_
++
++// ASTROHYBRID_HDR (hdrPolicy.h): the user's HDR settings, the display the window is on, and the
++// output the swapchain resolved, which kyty_gpu.dll's KytyGpuGetHostHdr hands to the host (the
++// PS5 system service's tone-map luminance comes from it).
++
++#include "graphics/presentation/window/hdrPolicy.h"
++
++#include <cstdint>
++
++struct SDL_Window;
++
++namespace Libs::Graphics::HdrOutput {
++
++// KYTY_GPU_HDR, KYTY_GPU_HDR_PEAK, _FULL_FRAME, _PAPER_WHITE and _BLACK, read once.
++[[nodiscard]] const HdrPolicy::Settings& UserSettings();
++
++// The display `window` is on, as Windows describes it (DXGI); not described on other platforms or
++// when DXGI has no output for it.
++[[nodiscard]] HdrPolicy::Display DescribeDisplay(SDL_Window* window);
++
++// Records the output the swapchain resolved; logs it when it changes.
++void Publish(const HdrPolicy::Output& output, const HdrPolicy::Display& display);
++
++struct Snapshot {
++	HdrPolicy::Output output {};
++	uint64_t          generation = 0; // 0: nothing published; grows with each change
++};
++
++[[nodiscard]] Snapshot Current();
++
++} // namespace Libs::Graphics::HdrOutput
++
++#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDROUTPUT_H_
+diff --git a/src/graphics/presentation/window/hdrPolicy.h b/src/graphics/presentation/window/hdrPolicy.h
+new file mode 100644
+index 0000000..0c57eb9
+--- /dev/null
++++ b/src/graphics/presentation/window/hdrPolicy.h
+@@ -0,0 +1,300 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRPOLICY_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRPOLICY_H_
++
++// ASTROHYBRID_HDR: native HDR10 output. The game renders HDR itself (PQ, BT.2020, the PS5's
++// HDR10 video-out formats) once the video-out reports an HDR display and the system service its
++// tone-map luminance; Kyty presents those frames on an HDR10 swapchain and draws its own overlays
++// at a chosen SDR white. This header holds the decisions, free of Vulkan and Windows, so they can
++// be tested on their own.
++//
++// KYTY_GPU_HDR=auto|on|off (default off: SDR exactly as before). auto renders HDR when Windows HDR
++// is on for the display the window is on and the swapchain surface offers HDR10; on renders HDR
++// whenever the surface offers HDR10. KYTY_GPU_HDR_PEAK, _FULL_FRAME, _PAPER_WHITE and _BLACK (nits)
++// replace the display's peak, full-frame peak, SDR white of the overlays (200 by default) and black.
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <span>
++
++namespace Libs::Graphics::HdrPolicy {
++
++enum class Mode : uint8_t { Off, Auto, On };
++
++[[nodiscard]] inline Mode ParseMode(const char* text) noexcept {
++	if (text == nullptr) {
++		return Mode::Off;
++	}
++	const auto is = [text](const char* a, const char* b) {
++		return std::strcmp(text, a) == 0 || std::strcmp(text, b) == 0;
++	};
++	if (is("auto", "Auto") || std::strcmp(text, "AUTO") == 0) {
++		return Mode::Auto;
++	}
++	if (is("on", "On") || is("1", "ON") || is("yes", "true")) {
++		return Mode::On;
++	}
++	return Mode::Off;
++}
++
++[[nodiscard]] inline const char* ModeName(Mode mode) noexcept {
++	switch (mode) {
++		case Mode::Auto: return "auto";
++		case Mode::On: return "on";
++		case Mode::Off:
++		default: return "off";
++	}
++}
++
++// A luminance setting in nits: `fallback` for unset, empty, malformed or non-finite text, the
++// value clamped to [low, high] otherwise.
++[[nodiscard]] inline float ParseNits(const char* text, float fallback, float low, float high) noexcept {
++	if (text == nullptr || text[0] == '\0') {
++		return fallback;
++	}
++	char*       end   = nullptr;
++	const float value = std::strtof(text, &end);
++	if (end == text || *end != '\0' || !std::isfinite(value)) {
++		return fallback;
++	}
++	return std::clamp(value, low, high);
++}
++
++inline constexpr float DefaultPaperWhite = 200.0f;  // nits of SDR white in an HDR picture
++inline constexpr float UndescribedPeak   = 1000.0f; // an HDR display that reports no peak
++inline constexpr float MinPeak           = 80.0f;
++inline constexpr float MaxPeak           = 10000.0f;
++inline constexpr float MaxBlack          = 5.0f;
++// A display whose reported black is at or below this is treated as true black (OLED).
++inline constexpr float TrueBlack         = 0.01f;
++// Astro Bot's HDR10 picture shows SDR white at this many nits: its shadows and mid-tones are the SDR
++// picture's light times 300 (HDR10 captures against SDR captures of the same scenes, whatever peak
++// the game is told), and only the highlights above it expand towards that peak.
++inline constexpr float GameReferenceWhite = 300.0f;
++// The darkest paper white the game's picture follows (scale 0.25).
++inline constexpr float MinSceneScale = 0.25f;
++
++// Scale of the game's shadows and mid-tones that puts its SDR white at `paper_white` nits. Only
++// darker: at or above GameReferenceWhite the game keeps its own brightness (scale 1).
++[[nodiscard]] inline float SceneScale(float paper_white) noexcept {
++	if (!(paper_white > 0.0f)) {
++		return 1.0f;
++	}
++	return std::clamp(paper_white / GameReferenceWhite, MinSceneScale, 1.0f);
++}
++
++// The brightness curve of HdrPresent (gpu_video_out_hdr.frag, Rebalance), as the factor applied to
++// the light of a pixel whose largest channel is `max_channel` nits: `scale` up to half the peak,
++// then a smoothstep back to 1 at the peak. Black stays black, the peak stays the peak, and the curve
++// rises everywhere (scale <= 1), so the highlights keep their order and their range.
++[[nodiscard]] inline float SceneFactor(float max_channel, float peak, float scale) noexcept {
++	if (!(scale < 1.0f) || !(peak > 0.0f)) {
++		return 1.0f;
++	}
++	const float u = std::clamp(max_channel / peak, 0.0f, 1.0f);
++	const float t = std::clamp((u - 0.5f) / 0.5f, 0.0f, 1.0f);
++	const float s = t * t * (3.0f - 2.0f * t);
++	return scale + (1.0f - scale) * s;
++}
++
++struct Settings {
++	Mode  mode             = Mode::Off;
++	float peak_nits        = 0.0f;  // 0: the display's
++	float full_frame_nits  = 0.0f;  // 0: the display's
++	float paper_white_nits = 0.0f;  // 0: DefaultPaperWhite
++	float black_nits       = -1.0f; // negative: the display's (0 on a true-black display)
++};
++
++// The display the window is on, as Windows describes it (DXGI_OUTPUT_DESC1).
++struct Display {
++	bool  described                = false; // the window's output was found
++	bool  hdr                      = false; // Windows HDR (ST 2084 colour space) is on for it
++	float max_luminance            = 0.0f;
++	float min_luminance            = 0.0f;
++	float max_full_frame_luminance = 0.0f;
++};
++
++struct Output {
++	bool  allowed       = false; // the game may render HDR10 (the video-out reports an HDR display)
++	bool  display_hdr   = false;
++	bool  surface_hdr10 = false;
++	float peak          = 0.0f;  // nits the game tone maps highlights to
++	float full_frame    = 0.0f;  // nits a full-screen white may reach
++	float black         = 0.0f;  // nits of black
++	float paper_white   = 0.0f;  // nits of SDR white in Kyty's overlays and converted SDR pictures
++	float scene_scale   = 1.0f;  // SceneScale(paper_white): the game's mid-tones at paper white
++
++	[[nodiscard]] bool operator==(const Output&) const = default;
++};
++
++[[nodiscard]] inline Output Resolve(const Settings& settings, const Display& display, bool surface_hdr10) noexcept {
++	Output out {};
++	out.surface_hdr10 = surface_hdr10;
++	// Without a description (another platform, or DXGI failed) the surface is the only witness.
++	out.display_hdr = display.described ? display.hdr : surface_hdr10;
++	switch (settings.mode) {
++		case Mode::Auto: out.allowed = surface_hdr10 && out.display_hdr; break;
++		case Mode::On: out.allowed = surface_hdr10; break;
++		case Mode::Off:
++		default: out.allowed = false; break;
++	}
++	const bool  reports_peak = display.described && std::isfinite(display.max_luminance) &&
++	                          display.max_luminance >= MinPeak;
++	const float display_peak = reports_peak ? display.max_luminance : UndescribedPeak;
++	out.peak = std::clamp(settings.peak_nits > 0.0f ? settings.peak_nits : display_peak, MinPeak, MaxPeak);
++
++	const bool reports_full_frame = display.described && std::isfinite(display.max_full_frame_luminance) &&
++	                                display.max_full_frame_luminance >= 1.0f;
++	const float full_frame        = settings.full_frame_nits > 0.0f ? settings.full_frame_nits
++	                                : reports_full_frame             ? display.max_full_frame_luminance
++	                                                                 : out.peak;
++	out.full_frame = std::clamp(full_frame, 1.0f, out.peak);
++
++	const bool  reports_black = display.described && std::isfinite(display.min_luminance) &&
++	                           display.min_luminance > TrueBlack;
++	const float black = settings.black_nits >= 0.0f ? settings.black_nits
++	                    : reports_black             ? display.min_luminance
++	                                                : 0.0f;
++	out.black = std::clamp(black, 0.0f, std::min(MaxBlack, out.full_frame / 10.0f));
++
++	const float paper_white = settings.paper_white_nits > 0.0f ? settings.paper_white_nits : DefaultPaperWhite;
++	out.paper_white         = std::clamp(paper_white, MinPeak, std::min(out.peak, 1000.0f));
++	out.scene_scale         = SceneScale(out.paper_white);
++	return out;
++}
++
++// SMPTE ST 2084 (PQ), normalized to 10,000 nits.
++inline constexpr double PqM1 = 2610.0 / 16384.0;
++inline constexpr double PqM2 = 2523.0 / 4096.0 * 128.0;
++inline constexpr double PqC1 = 3424.0 / 4096.0;
++inline constexpr double PqC2 = 2413.0 / 4096.0 * 32.0;
++inline constexpr double PqC3 = 2392.0 / 4096.0 * 32.0;
++
++[[nodiscard]] inline double PqFromNits(double nits) noexcept {
++	const double y = std::clamp(nits / 10000.0, 0.0, 1.0);
++	const double p = std::pow(y, PqM1);
++	return std::pow((PqC1 + PqC2 * p) / (1.0 + PqC3 * p), PqM2);
++}
++
++[[nodiscard]] inline double NitsFromPq(double code) noexcept {
++	const double e = std::pow(std::clamp(code, 0.0, 1.0), 1.0 / PqM2);
++	return 10000.0 * std::pow(std::max(e - PqC1, 0.0) / (PqC2 - PqC3 * e), 1.0 / PqM1);
++}
++
++[[nodiscard]] inline double LinearFromSrgb(double v) noexcept {
++	v = std::clamp(v, 0.0, 1.0);
++	return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
++}
++
++// BT.709 to BT.2020 primaries (ITU-R BT.2087), rows of the matrix applied to (r, g, b).
++inline constexpr double Bt709ToBt2020[3][3] = {
++    {0.627404, 0.329283, 0.043313},
++    {0.069097, 0.919540, 0.011362},
++    {0.016391, 0.088013, 0.895595},
++};
++
++// The PQ code of an sRGB-encoded SDR value shown with white at `paper_white` nits, channel `c`.
++[[nodiscard]] inline double PqFromSdr(const double (&srgb)[3], int c, double paper_white) noexcept {
++	const double linear[3] = {LinearFromSrgb(srgb[0]), LinearFromSrgb(srgb[1]), LinearFromSrgb(srgb[2])};
++	const double wide = Bt709ToBt2020[c][0] * linear[0] + Bt709ToBt2020[c][1] * linear[1] +
++	                    Bt709ToBt2020[c][2] * linear[2];
++	return PqFromNits(wide * paper_white);
++}
++
++// HDR10 static metadata (VkHdrMetadataEXT, CTA-861.3) for the output.
++struct Metadata {
++	float red[2];
++	float green[2];
++	float blue[2];
++	float white[2];
++	float max_luminance;
++	float min_luminance;
++	float max_content_light_level;
++	float max_frame_average_light_level;
++};
++
++[[nodiscard]] inline Metadata MetadataFor(const Output& out) noexcept {
++	Metadata m {};
++	m.red[0]   = 0.708f;
++	m.red[1]   = 0.292f;
++	m.green[0] = 0.170f;
++	m.green[1] = 0.797f;
++	m.blue[0]  = 0.131f;
++	m.blue[1]  = 0.046f;
++	m.white[0] = 0.3127f;
++	m.white[1] = 0.3290f;
++	m.max_luminance                 = out.peak;
++	m.min_luminance                 = out.black;
++	m.max_content_light_level       = out.peak;
++	m.max_frame_average_light_level = out.full_frame;
++	return m;
++}
++
++// Whether a frame is drawn by the HDR present shader instead of the blit: a PQ frame that is
++// scaled (the blit would interpolate PQ codes, not light), whose mid-tones follow a paper white
++// below the game's own (scene_scale < 1), or that reaches an SDR swapchain.
++[[nodiscard]] inline bool UsesHdrPresent(bool hdr_enabled, bool frame_pq, bool target_hdr, uint32_t source_width,
++                                         uint32_t source_height, int picture_width, int picture_height,
++                                         float scene_scale = 1.0f) noexcept {
++	if (!hdr_enabled || !frame_pq) {
++		return false;
++	}
++	if (!target_hdr || scene_scale < 1.0f) {
++		return true;
++	}
++	return static_cast<int64_t>(source_width) != picture_width ||
++	       static_cast<int64_t>(source_height) != picture_height;
++}
++
++// Sets the default of the 32-bit scalar specialization constant decorated SpecId `spec_id` in a
++// SPIR-V module. Returns false (and leaves the module alone) without exactly one such constant.
++[[nodiscard]] inline bool PatchSpecConstant(std::span<uint32_t> words, uint32_t spec_id, uint32_t bits) noexcept {
++	constexpr uint32_t OpDecorate     = 71;
++	constexpr uint32_t OpSpecConstant = 50;
++	constexpr uint32_t SpecId         = 1;
++	constexpr size_t   Header         = 5;
++	if (words.size() < Header || words[0] != 0x07230203u) {
++		return false;
++	}
++	uint32_t target = 0;
++	for (size_t i = Header; i < words.size();) {
++		const uint32_t count  = words[i] >> 16u;
++		const uint32_t opcode = words[i] & 0xffffu;
++		if (count == 0 || i + count > words.size()) {
++			return false;
++		}
++		if (opcode == OpDecorate && count == 4 && words[i + 2] == SpecId && words[i + 3] == spec_id) {
++			if (target != 0) {
++				return false;
++			}
++			target = words[i + 1];
++		}
++		i += count;
++	}
++	if (target == 0) {
++		return false;
++	}
++	for (size_t i = Header; i < words.size();) {
++		const uint32_t count  = words[i] >> 16u;
++		const uint32_t opcode = words[i] & 0xffffu;
++		if (opcode == OpSpecConstant && count == 4 && words[i + 2] == target) {
++			words[i + 3] = bits;
++			return true;
++		}
++		i += count;
++	}
++	return false;
++}
++
++[[nodiscard]] inline uint32_t FloatBits(float value) noexcept {
++	uint32_t bits = 0;
++	static_assert(sizeof(bits) == sizeof(value));
++	std::memcpy(&bits, &value, sizeof(bits));
++	return bits;
++}
++
++} // namespace Libs::Graphics::HdrPolicy
++
++#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRPOLICY_H_
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 4542a7b..23e9c25 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -2237,6 +2237,10 @@ void WindowContext::CreateVulkan() {
+ 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+ 			graphic_ctx.memory_budget_ext_enabled = true;
+ 		}
++		// ASTROHYBRID_HDR (presentation/window/hdrPolicy.h): the display's HDR10 static metadata.
++		if (Config::HdrEnabled() && HasExtension(available_extensions, VK_EXT_HDR_METADATA_EXTENSION_NAME)) {
++			device_extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
++		}
+ 		// S_MEMREALTIME reads a shader clock (KYTY_REALTIME_CLOCK, default on; VulkanCreateDevice).
+ 		if (ShaderRecompiler::GetCodegenOptions().realtime_clock &&
+ 		    HasExtension(available_extensions, VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
+diff --git a/src/hybrid/kytyGpuApi.h b/src/hybrid/kytyGpuApi.h
+index 8f38671..a5c6260 100644
+--- a/src/hybrid/kytyGpuApi.h
++++ b/src/hybrid/kytyGpuApi.h
+@@ -228,11 +228,33 @@ typedef struct KytyGpuApi {
+ KYTY_GPU_EXPORT const KytyGpuApi* KytyGpuGetApi(uint32_t abi_version);
+ typedef const KytyGpuApi* (*KytyGpuGetApiFn)(uint32_t abi_version);
+ 
++/* ASTROHYBRID_HDR (graphics/presentation/window/hdrPolicy.h): what Kyty resolved for HDR output,
++ * for the host's sceSystemServiceGetHdrToneMapLuminance (AnyPS5 libAstroHybridHost, KytyHostHdr,
++ * looks the export up by name). The caller sets struct_size; an older caller's smaller struct is
++ * refused. With HDR off (KYTY_GPU_HDR unset) every other field is zero: the SDR answer. */
++typedef struct KytyGpuHostHdr {
++	uint32_t struct_size;              /* in: sizeof(KytyGpuHostHdr); out: bytes written */
++	uint32_t available;                /* the game may render HDR10 */
++	uint32_t display_hdr;              /* Windows HDR is on for the window's display */
++	uint32_t surface_hdr10;            /* the Vulkan surface offers HDR10 (ST 2084, BT.2020) */
++	float    max_luminance;            /* nits the game tone maps highlights to */
++	float    min_luminance;            /* nits of black */
++	float    max_full_frame_luminance; /* nits a full-screen white may reach */
++	float    paper_white;              /* nits of SDR white in Kyty's overlays */
++	uint64_t generation;               /* grows whenever a field above changes; 0: not resolved yet */
++} KytyGpuHostHdr;
++
++KYTY_GPU_EXPORT int KytyGpuGetHostHdr(KytyGpuHostHdr* hdr);
++typedef int (*KytyGpuGetHostHdrFn)(KytyGpuHostHdr* hdr);
++
+ #ifdef __cplusplus
+ }
+ #endif
+ 
+ #if defined(__cplusplus)
++static_assert(sizeof(KytyGpuHostHdr) == 40, "KytyGpuHostHdr layout");
++static_assert(offsetof(KytyGpuHostHdr, max_luminance) == 16, "KytyGpuHostHdr layout");
++static_assert(offsetof(KytyGpuHostHdr, generation) == 32, "KytyGpuHostHdr layout");
+ static_assert(sizeof(KytyGpuPadState) == 28, "KytyGpuPadState layout");
+ static_assert(sizeof(KytyGpuTrophyUnlock) == 24, "KytyGpuTrophyUnlock layout");
+ static_assert(offsetof(KytyGpuTrophyUnlock, tick) == 16, "KytyGpuTrophyUnlock layout");
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index e5ccc6d..ac305ec 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -29,6 +29,7 @@
+ #include "common/threads.h"
+ #include "graphics/presentation/window.h"
+ #include "graphics/presentation/videoOut.h"
++#include "graphics/presentation/window/hdrOutput.h"
+ #include "kernel/eventQueue.h"
+ #include "kernel/memory.h"
+ #include "kernel/pthread.h"
+@@ -663,6 +664,9 @@ void RendererThread() {
+ 				options.console_language = static_cast<uint32_t>(value);
+ 			}
+ 		}
++		// KYTY_GPU_HDR=auto|on (ASTROHYBRID_HDR, graphics/presentation/window/hdrPolicy.h): native HDR10
++		// output. Unset or off keeps SDR exactly as before.
++		options.hdr_enabled = Libs::Graphics::HdrOutput::UserSettings().mode != Libs::Graphics::HdrPolicy::Mode::Off;
+ 		if (const char* rumble = std::getenv("ASTROHYBRID_RUMBLE_SCALE"); rumble != nullptr && rumble[0] != '\0') {
+ 			options.controller_vibration_intensity =
+ 			    static_cast<uint32_t>(std::clamp(std::atoi(rumble), 0, 100));
+@@ -1006,6 +1010,31 @@ static int ResolvePadAudioController(bool prefer_ps5) {
+ 	return controller > 0 ? controller : fallback;
+ }
+ 
++// ASTROHYBRID_HDR: the output the swapchain resolved (hdrOutput.h), for the host's tone-map luminance.
++extern "C" KYTY_GPU_EXPORT int KytyGpuGetHostHdr(KytyGpuHostHdr* hdr) {
++	if (hdr == nullptr) {
++		return KYTY_GPU_E_ARGUMENT;
++	}
++	if (hdr->struct_size < sizeof(KytyGpuHostHdr)) {
++		return KYTY_GPU_E_VERSION;
++	}
++	KytyGpuHostHdr answer {};
++	answer.struct_size = sizeof(answer);
++	if (Libs::Graphics::HdrOutput::UserSettings().mode != Libs::Graphics::HdrPolicy::Mode::Off) {
++		const auto current              = Libs::Graphics::HdrOutput::Current();
++		answer.available                = current.output.allowed ? 1u : 0u;
++		answer.display_hdr              = current.output.display_hdr ? 1u : 0u;
++		answer.surface_hdr10            = current.output.surface_hdr10 ? 1u : 0u;
++		answer.max_luminance            = current.output.peak;
++		answer.min_luminance            = current.output.black;
++		answer.max_full_frame_luminance = current.output.full_frame;
++		answer.paper_white              = current.output.paper_white;
++		answer.generation               = current.generation;
++	}
++	*hdr = answer;
++	return KYTY_GPU_OK;
++}
++
+ extern "C" KYTY_GPU_EXPORT uint64_t KytyGpuQueuePadAudio(uint32_t freq, int is_speaker,
+                                                          const void* data, uint32_t frames,
+                                                          uint32_t channels, int is_float,
+diff --git a/src/hybrid/kyty_gpu.def b/src/hybrid/kyty_gpu.def
+index 45dc881..d982952 100644
+--- a/src/hybrid/kyty_gpu.def
++++ b/src/hybrid/kyty_gpu.def
+@@ -2,6 +2,7 @@ LIBRARY kyty_gpu
+ EXPORTS
+     KytyGpuGetApi
+     KytyGpuQueuePadAudio
++    KytyGpuGetHostHdr
+     "+kSrjIVxKFE"=kyty_gpu_nid_0
+     "-HOOCn0JY48"=kyty_gpu_nid_1
+     "-KRzWekV120"=kyty_gpu_nid_2
+diff --git a/tests/HdrPolicyTests.cpp b/tests/HdrPolicyTests.cpp
+new file mode 100644
+index 0000000..02a3e7e
+--- /dev/null
++++ b/tests/HdrPolicyTests.cpp
+@@ -0,0 +1,231 @@
++#include "graphics/presentation/window/hdrPolicy.h"
++
++#include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <iterator>
++#include <vector>
++
++namespace {
++
++using namespace Libs::Graphics::HdrPolicy;
++
++void Require(bool cond, const char* msg) {
++	if (!cond) {
++		std::fprintf(stderr, "FAIL: %s\n", msg);
++		std::exit(1);
++	}
++}
++
++bool Near(double a, double b, double tolerance) {
++	return std::fabs(a - b) <= tolerance;
++}
++
++Display Oled() {
++	Display d {};
++	d.described                = true;
++	d.hdr                      = true;
++	d.max_luminance            = 1013.0f;
++	d.min_luminance            = 0.0005f;
++	d.max_full_frame_luminance = 266.0f;
++	return d;
++}
++
++void TestParse() {
++	Require(ParseMode(nullptr) == Mode::Off, "unset is off");
++	Require(ParseMode("") == Mode::Off && ParseMode("off") == Mode::Off && ParseMode("0") == Mode::Off,
++	        "off spellings");
++	Require(ParseMode("auto") == Mode::Auto && ParseMode("Auto") == Mode::Auto, "auto spellings");
++	Require(ParseMode("on") == Mode::On && ParseMode("1") == Mode::On && ParseMode("On") == Mode::On,
++	        "on spellings");
++	Require(ParseMode("maybe") == Mode::Off, "an unknown mode is off");
++	Require(ParseNits(nullptr, 7.0f, 0.0f, 100.0f) == 7.0f, "unset nits keep the fallback");
++	Require(ParseNits("abc", 7.0f, 0.0f, 100.0f) == 7.0f, "malformed nits keep the fallback");
++	Require(ParseNits("250x", 7.0f, 0.0f, 1000.0f) == 7.0f, "trailing text keeps the fallback");
++	Require(ParseNits("203.5", 7.0f, 0.0f, 1000.0f) == 203.5f, "nits are read");
++	Require(ParseNits("20000", 7.0f, 0.0f, 10000.0f) == 10000.0f, "nits are clamped");
++	Require(ParseNits("0", -1.0f, 0.0f, 5.0f) == 0.0f, "an explicit zero black is kept");
++}
++
++void TestAllowed() {
++	Settings settings {};
++	Require(!Resolve(settings, Oled(), true).allowed, "off never renders HDR");
++	settings.mode = Mode::Auto;
++	Require(Resolve(settings, Oled(), true).allowed, "auto renders HDR with Windows HDR on and an HDR10 surface");
++	Require(!Resolve(settings, Oled(), false).allowed, "auto needs the HDR10 surface");
++	auto sdr_desktop = Oled();
++	sdr_desktop.hdr  = false;
++	Require(!Resolve(settings, sdr_desktop, true).allowed, "auto stays SDR with Windows HDR off");
++	Require(Resolve(settings, Display {}, true).allowed, "an undescribed display trusts the surface");
++	Require(!Resolve(settings, Display {}, false).allowed, "an undescribed display without HDR10 stays SDR");
++	settings.mode = Mode::On;
++	Require(Resolve(settings, sdr_desktop, true).allowed, "on renders HDR on an HDR10 surface");
++	Require(!Resolve(settings, Oled(), false).allowed, "on still needs the HDR10 surface");
++	const auto out = Resolve(settings, sdr_desktop, true);
++	Require(!out.display_hdr && out.surface_hdr10, "the output reports what it saw");
++}
++
++void TestLuminance() {
++	Settings settings {};
++	settings.mode = Mode::Auto;
++	const auto oled = Resolve(settings, Oled(), true);
++	Require(oled.peak == 1013.0f, "the peak is the display's");
++	Require(oled.full_frame == 266.0f, "the full-frame peak is the display's");
++	Require(oled.black == 0.0f, "a true-black display gets black at 0 nits");
++	Require(oled.paper_white == DefaultPaperWhite, "the overlays' white defaults to 200 nits");
++
++	auto lcd           = Oled();
++	lcd.min_luminance  = 0.05f;
++	const auto lcd_out = Resolve(settings, lcd, true);
++	Require(Near(lcd_out.black, 0.05, 1e-6), "a display with a raised black keeps it");
++
++	const auto undescribed = Resolve(settings, Display {}, true);
++	Require(undescribed.peak == UndescribedPeak && undescribed.full_frame == UndescribedPeak,
++	        "an undescribed display gets the default peak");
++
++	settings.peak_nits        = 800.0f;
++	settings.full_frame_nits  = 300.0f;
++	settings.paper_white_nits = 240.0f;
++	settings.black_nits       = 0.02f;
++	const auto user           = Resolve(settings, Oled(), true);
++	Require(user.peak == 800.0f && user.full_frame == 300.0f && user.paper_white == 240.0f &&
++	            Near(user.black, 0.02, 1e-7),
++	        "the user's calibration replaces the display's values");
++
++	settings.peak_nits        = 10.0f;
++	settings.full_frame_nits  = 5000.0f;
++	settings.paper_white_nits = 900.0f;
++	settings.black_nits       = 4.0f;
++	const auto clamped        = Resolve(settings, Oled(), true);
++	Require(clamped.peak == MinPeak, "the peak is at least 80 nits");
++	Require(clamped.full_frame == clamped.peak, "the full-frame peak is at most the peak");
++	Require(clamped.paper_white == clamped.peak, "the overlays' white is at most the peak");
++	Require(clamped.black <= clamped.full_frame / 10.0f, "black stays far below white");
++	Require(Resolve(settings, Oled(), true) == clamped, "resolving is deterministic");
++}
++
++void TestPq() {
++	Require(PqFromNits(0.0) < 1e-6, "0 nits is PQ 0");
++	Require(Near(PqFromNits(10000.0), 1.0, 1e-9), "10,000 nits is PQ 1");
++	Require(Near(PqFromNits(100.0), 0.508078, 1e-5), "100 nits");
++	Require(Near(PqFromNits(203.0), 0.580690, 1e-5), "203 nits (BT.2408 reference white)");
++	Require(Near(PqFromNits(1000.0), 0.751827, 1e-5), "1,000 nits");
++	for (double nits: {0.0005, 0.01, 0.1, 1.0, 48.0, 200.0, 600.0, 1013.0, 4000.0}) {
++		Require(Near(NitsFromPq(PqFromNits(nits)), nits, nits * 1e-6 + 1e-9), "PQ round trip");
++	}
++	Require(NitsFromPq(0.0) == 0.0, "PQ 0 is true black");
++	// Ten-bit codes are monotonic and distinct across the range the game uses.
++	double previous = -1.0;
++	for (int code = 0; code < 1024; code++) {
++		const double nits = NitsFromPq(code / 1023.0);
++		Require(nits > previous, "ten-bit PQ codes are strictly increasing");
++		previous = nits;
++	}
++	Require(Near(LinearFromSrgb(1.0), 1.0, 1e-12) && LinearFromSrgb(0.0) == 0.0, "sRGB ends");
++	Require(Near(LinearFromSrgb(0.5), 0.214041, 1e-6), "sRGB mid grey");
++	const double white[3] = {1.0, 1.0, 1.0};
++	for (int c = 0; c < 3; c++) {
++		Require(Near(PqFromSdr(white, c, 200.0), PqFromNits(200.0), 1e-5), "SDR white lands on paper white");
++	}
++	const double black[3] = {0.0, 0.0, 0.0};
++	Require(PqFromSdr(black, 0, 200.0) < 1e-6, "SDR black stays black");
++	const double red[3] = {1.0, 0.0, 0.0};
++	Require(PqFromSdr(red, 0, 200.0) > PqFromSdr(red, 1, 200.0) && PqFromSdr(red, 1, 200.0) > 0.0,
++	        "BT.709 red is a less saturated BT.2020 red");
++}
++
++void TestMetadata() {
++	Settings settings {};
++	settings.mode = Mode::Auto;
++	const auto out = Resolve(settings, Oled(), true);
++	const auto m   = MetadataFor(out);
++	Require(m.red[0] == 0.708f && m.red[1] == 0.292f && m.green[0] == 0.170f && m.green[1] == 0.797f &&
++	            m.blue[0] == 0.131f && m.blue[1] == 0.046f,
++	        "BT.2020 primaries");
++	Require(m.white[0] == 0.3127f && m.white[1] == 0.3290f, "D65 white");
++	Require(m.max_luminance == 1013.0f && m.min_luminance == 0.0f, "display luminance range");
++	Require(m.max_content_light_level == 1013.0f && m.max_frame_average_light_level == 266.0f, "MaxCLL and MaxFALL");
++}
++
++void TestPresentPath() {
++	Require(!UsesHdrPresent(false, true, false, 3840, 2160, 3440, 1440), "HDR off never takes the HDR path");
++	Require(!UsesHdrPresent(true, false, true, 3840, 2160, 3440, 1440), "SDR frames keep the blit");
++	Require(!UsesHdrPresent(true, true, true, 3440, 1440, 3440, 1440), "a 1:1 PQ frame is copied");
++	Require(UsesHdrPresent(true, true, true, 3840, 2160, 3440, 1440), "a scaled PQ frame is filtered in light");
++	Require(UsesHdrPresent(true, true, true, 1920, 1080, 3440, 1440), "an enlarged PQ frame is filtered in light");
++	Require(UsesHdrPresent(true, true, false, 3440, 1440, 3440, 1440), "a PQ frame on SDR is converted");
++	Require(UsesHdrPresent(true, true, true, 3440, 1440, 3440, 1440, 0.67f), "a darker paper white draws 1:1 frames too");
++	Require(!UsesHdrPresent(false, true, true, 3440, 1440, 3440, 1440, 0.67f), "HDR off ignores the paper white");
++	Require(!UsesHdrPresent(true, false, true, 3440, 1440, 3440, 1440, 0.67f), "SDR frames ignore the paper white");
++}
++
++void TestSceneScale() {
++	Require(Near(SceneScale(200.0f), 200.0 / 300.0, 1e-6), "paper white 200 puts the game's SDR white at 200 nits");
++	Require(SceneScale(300.0f) == 1.0f && SceneScale(500.0f) == 1.0f, "the game is never brightened");
++	Require(SceneScale(20.0f) == MinSceneScale && SceneScale(0.0f) == 1.0f, "scale range");
++	Settings settings {};
++	settings.mode = Mode::Auto;
++	Require(Near(Resolve(settings, Oled(), true).scene_scale, 200.0 / 300.0, 1e-6), "the default paper white darkens");
++	settings.paper_white_nits = 300.0f;
++	Require(Resolve(settings, Oled(), true).scene_scale == 1.0f, "300 nits keeps the game's own brightness");
++
++	const float peak  = 390.0f;
++	const float scale = 200.0f / 300.0f;
++	Require(SceneFactor(0.0f, peak, scale) == scale, "black stays black (and shadows scale)");
++	Require(SceneFactor(peak * 0.5f, peak, scale) == scale, "mid-tones up to half the peak scale exactly");
++	Require(SceneFactor(peak, peak, scale) == 1.0f && SceneFactor(peak * 2.0f, peak, scale) == 1.0f,
++	        "the peak stays the peak");
++	Require(SceneFactor(100.0f, peak, 1.0f) == 1.0f, "scale 1 is the identity");
++	float previous = 0.0f;
++	for (int i = 1; i <= 1000; i++) {
++		const float m   = peak * static_cast<float>(i) / 1000.0f;
++		const float out = m * SceneFactor(m, peak, MinSceneScale);
++		Require(out >= previous, "the curve rises everywhere");
++		previous = out;
++	}
++	Require(Near(previous, peak, 1e-3), "and ends at the peak");
++}
++
++void TestSpecConstant() {
++	// OpDecorate %7 SpecId 0; OpSpecConstant %float %7 250.0
++	std::vector<uint32_t> module = {0x07230203u, 0x00010000u, 0u, 16u, 0u,
++	                                (4u << 16u) | 71u, 7u, 1u, 0u,
++	                                (4u << 16u) | 50u, 6u, 7u, FloatBits(250.0f)};
++	Require(PatchSpecConstant(module, 0, FloatBits(200.0f)), "the constant is patched");
++	Require(module.back() == FloatBits(200.0f), "the default is replaced");
++	Require(!PatchSpecConstant(module, 1, FloatBits(1.0f)), "a missing SpecId is reported");
++	std::vector<uint32_t> broken = module;
++	broken[0]                    = 0u;
++	Require(!PatchSpecConstant(broken, 0, FloatBits(1.0f)), "a module without the SPIR-V magic is refused");
++
++	// The overlay shader the system overlay uses on an HDR10 swapchain.
++	std::vector<uint32_t> imgui(std::begin(GPU_IMGUI_HDR_SPV), std::end(GPU_IMGUI_HDR_SPV));
++	const auto            original = imgui;
++	Require(PatchSpecConstant(imgui, 0, FloatBits(200.0f)), "the HDR overlay shader has its paper-white constant");
++	size_t changed = 0;
++	for (size_t i = 0; i < imgui.size(); i++) {
++		if (imgui[i] != original[i]) {
++			Require(original[i] == FloatBits(250.0f) && imgui[i] == FloatBits(200.0f),
++			        "only the 250-nit default changes");
++			changed++;
++		}
++	}
++	Require(changed == 1, "exactly one word changes");
++}
++
++} // namespace
++
++int main() {
++	TestParse();
++	TestAllowed();
++	TestLuminance();
++	TestPq();
++	TestMetadata();
++	TestPresentPath();
++	TestSceneScale();
++	TestSpecConstant();
++	std::printf("hdr policy tests passed\n");
++	return 0;
++}
+diff --git a/tools/hybrid/gen_kyty_gpu_exports.py b/tools/hybrid/gen_kyty_gpu_exports.py
+index 0522828..d53f955 100644
+--- a/tools/hybrid/gen_kyty_gpu_exports.py
++++ b/tools/hybrid/gen_kyty_gpu_exports.py
+@@ -84,7 +84,8 @@ def main():
+     inc = ["// Generated by tools/hybrid/gen_kyty_gpu_exports.py from AstroBot.registry.json. Do not edit."]
+     inc += [f'KYTY_GPU_NID({i}, "{nid}", "{library}", "{function}", {binding})' for i, (nid, library, function, binding) in enumerate(rows)]
+     (ROOT / "src/hybrid/kytyGpuNids.inc").write_text("\n".join(inc) + "\n", encoding="utf-8")
+-    exports = ["LIBRARY kyty_gpu", "EXPORTS", "    KytyGpuGetApi"]
++    # The bridge's named C exports, then one thunk per NID.
++    exports = ["LIBRARY kyty_gpu", "EXPORTS", "    KytyGpuGetApi", "    KytyGpuQueuePadAudio", "    KytyGpuGetHostHdr"]
+     exports += [f'    "{nid}"=kyty_gpu_nid_{i}' for i, (nid, *_rest) in enumerate(rows)]
+     (ROOT / "src/hybrid/kyty_gpu.def").write_text("\n".join(exports) + "\n", encoding="ascii")
+     counts = collections.Counter(binding for *_rest, binding in rows)
+-- 
+2.56.1.windows.2
+
