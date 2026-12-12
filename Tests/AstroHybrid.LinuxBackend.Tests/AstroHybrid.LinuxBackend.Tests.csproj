@@ -13,6 +13,7 @@
     <Compile Include="../../AstroHybrid.App/Services/Trophies/TrophyNotificationOptions.cs" Link="TrophyNotificationOptions.cs" />
     <Compile Include="../../AstroHybrid.App/Services/ControllerPrompts.cs" Link="ControllerPrompts.cs" />
     <Compile Include="../../AstroHybrid.App/Services/RenderResolutionPatcher.cs" Link="RenderResolutionPatcher.cs" />
+    <Compile Include="../../AstroHybrid.App/Services/NativeUltrawidePatcher.cs" Link="NativeUltrawidePatcher.cs" />
     <Compile Include="../Fixtures/RenderResolutionFixture.cs" Link="RenderResolutionFixture.cs" />
     <EmbeddedResource Include="../../AstroHybrid.App/Resources/controller-prompts.bin" Link="Resources/controller-prompts.bin">
       <LogicalName>AstroHybrid.App.Resources.controller-prompts.bin</LogicalName>

@@ -26,14 +26,20 @@
             <TextBlock Grid.Row="3" Grid.Column="1" x:Name="WindowSizeNote" Classes="muted" TextWrapping="Wrap" />
 
             <CheckBox Grid.Row="4" Grid.Column="1" x:Name="UltrawideBox"
-                      Content="Ultrawide 21:9 rendering" IsCheckedChanged="OnCheckCommitted" />
-            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" />
+                      Content="Ultrawide 21:9 rendering (experimental, has bugs)" IsCheckedChanged="OnCheckCommitted" />
+            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" TextWrapping="Wrap" />
 
-            <TextBlock Grid.Row="6" Grid.Column="0" Text="Graphics card" Classes="body"
+            <TextBlock Grid.Row="6" Grid.Column="0" Text="Costados de pantallas 16:9"
+                       Classes="body" TextWrapping="Wrap" VerticalAlignment="Center" />
+            <ComboBox Grid.Row="6" Grid.Column="1" x:Name="UltrawideSideFillBox" Width="300"
+                      HorizontalAlignment="Left" SelectionChanged="OnCommitted"
+                      AutomationProperties.Name="Costados de pantallas 16:9" />
+
+            <TextBlock Grid.Row="7" Grid.Column="0" Text="Graphics card" Classes="body"
                        VerticalAlignment="Center" />
-            <ComboBox Grid.Row="6" Grid.Column="1" x:Name="GpuBox" Width="400"
+            <ComboBox Grid.Row="7" Grid.Column="1" x:Name="GpuBox" Width="400"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
-            <TextBlock Grid.Row="7" Grid.Column="1" x:Name="GpuNote" Classes="muted" />
+            <TextBlock Grid.Row="8" Grid.Column="1" x:Name="GpuNote" Classes="muted" />
 
             <CheckBox Grid.Row="10" Grid.Column="1" x:Name="VsyncBox"
                       Content="VSync (no tearing; may add a little input delay)"
