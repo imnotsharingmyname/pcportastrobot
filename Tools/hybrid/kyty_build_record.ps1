@@ -180,7 +180,7 @@ function Assert-BuildOutputDirectory([string]$Dir) {
 
 # Run before the compiler: verifies the source and removes what an earlier build left in the output, so a
 # record can only describe a DLL linked after this point.
-function Start-KytyBuildRecord([string]$OutDir) {
+function Start-KytyBuildRecord([string]$OutDir, $PgoInputs = $null) {
     $out = Assert-BuildOutputDirectory $OutDir
     $inputs = Get-KytyBuildInputs
     New-Item -ItemType Directory -Force $out | Out-Null
@@ -190,6 +190,7 @@ function Start-KytyBuildRecord([string]$OutDir) {
     }
     $begin = [ordered]@{ startedUtcTicks = [DateTime]::UtcNow.Ticks }
     foreach ($key in $inputs.Keys) { $begin[$key] = $inputs[$key] }
+    if ($PgoInputs) { $begin.pgoInputs = $PgoInputs }
     $begin | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out $KytyBuildBeginName) -Encoding UTF8
     return $inputs
 }
@@ -251,9 +252,19 @@ function Write-KytyBuildRecord([string]$Path, $Record) {
     Move-Item -LiteralPath $temp -Destination $Path -Force -ErrorAction Stop
 }
 
-function Complete-KytyBuildRecord([string]$OutDir) {
+function Complete-KytyBuildRecord([string]$OutDir, $PgoInputs = $null) {
     $record = Confirm-KytyBuild $OutDir
     $out = Assert-BuildOutputDirectory $OutDir
+    $begin = Read-KytyBuildBegin $out
+    $recordedPgo = $begin.PSObject.Properties['pgoInputs']
+    if ($PgoInputs -or $recordedPgo) {
+        if (!$PgoInputs -or !$recordedPgo -or
+            $PgoInputs.compilerSha256 -ne $recordedPgo.Value.compilerSha256 -or
+            $PgoInputs.indexedProfileSha256 -ne $recordedPgo.Value.indexedProfileSha256) {
+            Stop-Kyty 'The compiler or indexed profile changed while the build was running.'
+        }
+        $record.pgoInputs = $PgoInputs
+    }
     Write-KytyBuildRecord (Join-Path $out $KytyBuildRecordName) $record
     Remove-Item -LiteralPath (Join-Path $out $KytyBuildBeginName) -Force
     return $record

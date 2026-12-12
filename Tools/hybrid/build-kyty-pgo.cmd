@@ -51,8 +51,8 @@ if defined KYTY_WINDOWS_PGO_PROFILE (
 )
 if "%1"=="configure" exit /b 0
 :build
-%RECORD% -Command Begin -Source "%SRC%" -Out "%GPU%" || exit /b 13
+%RECORD% -Command Begin -Source "%SRC%" -Out "%GPU%" -Build "%OUT%" || exit /b 13
 cmake --build "%OUT%" --target kyty_emulator --parallel 10 || exit /b 12
 python -I "%SRC%\tools\hybrid\build_kyty_gpu.py" "%OUT%" "%GPU%" || exit /b 14
-%RECORD% -Command Finish -Source "%SRC%" -Out "%GPU%" || exit /b 15
+%RECORD% -Command Finish -Source "%SRC%" -Out "%GPU%" -Build "%OUT%" || exit /b 15
 exit /b 0
