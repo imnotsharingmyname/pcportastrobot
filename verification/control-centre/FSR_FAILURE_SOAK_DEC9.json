@@ -1,0 +1,38 @@
+{
+  "success": false,
+  "started_utc": "2026-12-09T23:51:11.092209+00:00",
+  "scene": "Sky Garden automatic entry; stationary, no input",
+  "duration_after_level_target_s": 615,
+  "frame_generation": false,
+  "upscaling": "FSR requested; fallback after injected context creation failure",
+  "output": "2560x1440",
+  "gpu_sha256": "80ce6a13341413dbf1609a7fd7217ece4df83a33be86368703f14a6aa8b79f3b",
+  "host_sha256": {
+    "libc": "5607efe944c1ae7255b1662ad43d4e3d55395d356bf1258d33a918409c6b922b",
+    "libkernel": "5a3fb4bb73ba38dd42534c4a3dbca07f2abea3f18788cbcda16c4ec5815c5234",
+    "libScePad": "9403d2ad06b59668f1f5e5b500d39b2df8edc856926f875ba2374bf5700a3b41"
+  },
+  "level_ready_elapsed_s": 16.39,
+  "launcher_exit_code": 0,
+  "error": "Game exited before soak completed",
+  "timings": {
+    "frames": 28044,
+    "measured_seconds": 580.371477,
+    "native_fps": 48.320775764105996,
+    "mean_ms": 20.695031985451436,
+    "p99_ms": 47.086,
+    "one_percent_low_fps": 13.716816998898588,
+    "worst_ms": 1010.503
+  },
+  "finished_utc": "2026-12-10T00:00:55.961251+00:00",
+  "manual_close_confirmed_by_user": true,
+  "extended_protocol_completed": false,
+  "normal_window_close": true,
+  "observed_level_seconds_approx": 568.48,
+  "retired_cached_contexts": 1,
+  "retirement_callbacks_after_gpu_completion": 1,
+  "local_evidence": "review/dec9/soak-fsr-failure-20261209-235105",
+  "limits": "Injected context-creation failure on this PC. Confirms cleanup and continued rendering, not universal code-321 recovery or the original reporter hardware reproduction.",
+  "classification": "User-confirmed manual window close, exit 0; the 615-second protocol was interrupted, not a reproduced code-321 crash.",
+  "performance_limits": "User-controlled gameplay and level changes; timing data are not a controlled stationary performance comparison."
+}

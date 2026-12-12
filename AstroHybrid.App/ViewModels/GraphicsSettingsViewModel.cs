@@ -40,7 +40,9 @@ namespace AstroHybrid.App.ViewModels
         // while keeping underlying AppSettings.Size storage indices unchanged for saved configs.
         private static readonly int[] ResolutionDisplayOrder = { 10, 0, 1, 2, 3, 9, 4, 5, 8, 6, 7 };
 
-        public string[] ResolutionLabels => ResolutionDisplayOrder.Select(i => AppSettings.ResolutionPresets[i].Label).ToArray();
+        public string[] ResolutionLabels => ResolutionDisplayOrder.Select(i =>
+            AppSettings.ResolutionPresets[i].Label +
+            (HardwareDetector.ResolutionExceedsDisplay(_mainViewModel.HardwareInfo, i) ? " — exceeds display" : "")).ToArray();
 
         public int ResolutionIndex
         {
@@ -564,6 +566,41 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // DLSS quality (#156), shown under Advanced while DLSS is the upscaler.
+        public string[] PresentFilterLabels => PresentationOptions.FilterLabels;
+        public int PresentFilterIndex
+        {
+            get => PresentationOptions.FilterIndex(_mainViewModel.Settings.PresentFilter);
+            set { _mainViewModel.Settings.PresentFilter = PresentationOptions.FilterIndex(value); GraphicsChoiceChanged(); }
+        }
+        public string[] DlssPresetLabels => PresentationOptions.DlssPresetLabels;
+        public int DlssPresetIndex
+        {
+            get => PresentationOptions.PresetIndex(_mainViewModel.Settings.DlssPreset);
+            set { _mainViewModel.Settings.DlssPreset = PresentationOptions.PresetIndex(value); GraphicsChoiceChanged(); }
+        }
+        public bool UpscalerViewCache
+        {
+            get => _mainViewModel.Settings.UpscalerViewCache;
+            set { _mainViewModel.Settings.UpscalerViewCache = value; GraphicsChoiceChanged(); }
+        }
+        public bool DlssgDisplayFit
+        {
+            get => _mainViewModel.Settings.DlssgDisplayFit;
+            set { _mainViewModel.Settings.DlssgDisplayFit = value; GraphicsChoiceChanged(); }
+        }
+        public bool DlssgDisplayCap
+        {
+            get => _mainViewModel.Settings.DlssgDisplayCap;
+            set { _mainViewModel.Settings.DlssgDisplayCap = value; GraphicsChoiceChanged(); }
+        }
+        public bool ShowUpscalerViewCache => (_mainViewModel.Settings.Upscale == 1 && HasDlss) || _mainViewModel.EffectiveUpscale == 3;
+        public bool IsDisplayFitAvailable => IsFrameGenAvailable && _mainViewModel.Settings.FrameGenMode >= 2 && _mainViewModel.Settings.FrameGenTarget == 0;
+        private void GraphicsChoiceChanged()
+        {
+            OnPropertyChanged(string.Empty);
+            _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+        }
+
         public string[] DlssQualityLabels => new[] { "Quality (default)", "Balanced", "Performance", "DLAA - native resolution, sharpest" };
 
         public int DlssQualityIndex

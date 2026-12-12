@@ -39,6 +39,18 @@ namespace AstroHybrid.App.ViewModels
         public string[] PromptLabels => new[] { ControllerPrompts.PlayStationLabel, ControllerPrompts.XboxLabel };
 
         public string[] CentreShortcutOptions => new[] { "F9", "Home", "F12", "Insert" };
+        public string[] CentreButtonOptions => new[] { "Home / PS / Xbox only", "Touchpad press", "Back / View / Create", "Start / Menu / Options" };
+        private static readonly string[] CentreButtonValues = { "guide", "touchpad", "back", "start" };
+        public int CentreButtonIndex
+        {
+            get => Math.Max(0, Array.IndexOf(CentreButtonValues, _mainViewModel.Settings.ControlCentreButton));
+            set
+            {
+                if(value<0 || value>=CentreButtonValues.Length)return;
+                _mainViewModel.Settings.ControlCentreButton=CentreButtonValues[value];
+                OnPropertyChanged();_mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
         public int CentreShortcutIndex
         {
             get => Math.Max(0, Array.IndexOf(CentreShortcutOptions, _mainViewModel.Settings.ControlCentreKey));
@@ -278,7 +290,7 @@ namespace AstroHybrid.App.ViewModels
             ? "Motion sensors (shake/tilt) work on DualSense and Switch Pro controllers. Xbox and generic pads: press View/Back to tilt with the right stick, press it again to get the camera back."
             : "Motion sensors (shake/tilt) work on DualSense and Switch Pro controllers. Xbox and generic pads: hold View/Back and move the right stick to tilt; release it to get the camera back.";
 
-        public string VibrationNote => "Vibration sets Xbox, Switch and other pads; a DualSense keeps its own haptics. " +
+        public string VibrationNote => "Vibration adjusts controller rumble and DualSense haptics. Adaptive trigger resistance has its own setting. " +
                                       "Pick Custom to type any strength from 0 to 200%. A very light setting can be too weak for a third-party Switch-style pad, which then needs 'Stronger vibration' or a higher strength.";
 
         public string TriggerNote => "DualSense adaptive triggers are supported. Trigger effect state is sent to the game so L2/R2 work correctly.";

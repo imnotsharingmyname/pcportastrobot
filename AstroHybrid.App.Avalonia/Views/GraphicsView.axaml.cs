@@ -44,6 +44,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
 
         FpsBox.ItemsSource = FpsLabels;
         OverlayBox.ItemsSource = OverlayLabels;
+        PresentFilterBox.ItemsSource = PresentationOptions.FilterLabels;
         RenderResolutionBox.ItemsSource = new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
 
         // Windows-only rows keep the WPF labels and values so the page reads the
@@ -131,6 +132,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
 
         var overlayIndex = Array.IndexOf(OverlayValues, _settings.OverlayMode ?? "");
         OverlayBox.SelectedIndex = overlayIndex >= 0 ? overlayIndex : 0;
+        PresentFilterBox.SelectedIndex = Array.IndexOf(PresentationOptions.FilterValues, PresentationOptions.Filter(_settings.PresentFilter));
 
         FullscreenBox.IsChecked = _settings.Fullscreen;
         RefreshWindowSize();
@@ -284,6 +286,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
             };
         }
         _settings.OverlayMode = OverlayBox.SelectedIndex >= 0 ? OverlayValues[OverlayBox.SelectedIndex] : "";
+        _settings.PresentFilter = PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilterBox.SelectedIndex)];
 
         RayTracingNote.Text = _settings.Lighting == 1
             ? "ON: the base build. Kyty's software ray tracing runs the game's tiled lighting and GI passes (KYTY_RT_SOFTWARE)."

@@ -6,6 +6,12 @@ using System.Threading.Tasks;
 using AstroHybrid.App.Avalonia.Services;
 using AstroHybrid.Tests;
 
+if (new AppSettings().PresentFilter != "bilinear" ||
+    AstroHybrid.App.Models.PresentationOptions.Filter("area") != "area" ||
+    AstroHybrid.App.Models.PresentationOptions.Filter("box") != "box" ||
+    AstroHybrid.App.Models.PresentationOptions.Filter("invalid") != "bilinear")
+    throw new Exception("Presentation filter did not preserve safe defaults and supported options");
+
 foreach (bool fullscreen in new[] { false, true })
 {
     var display = Backend.DisplayArguments(new AppSettings { Width = 3440, Height = 1440, Fullscreen = fullscreen });
@@ -29,10 +35,15 @@ try
     var scripts = Path.Combine(root, "Tools", "linux");
     Directory.CreateDirectory(scripts);
     var backend = new Backend(root);
+    if (!backend.TryBeginBuildChange() || backend.TryBeginBuildChange()) throw new Exception("Build change gate is not exclusive");
+    backend.StartGame(new AppSettings { GamePath = root });
+    if (backend.GameRunning || !backend.StatusMessage.Contains("build installation")) throw new Exception("Game launch was not blocked during build replacement");
+    backend.EndBuildChange();
+    if (backend.BuildChangeInProgress) throw new Exception("Build change gate was not released");
     Directory.CreateDirectory(Path.Combine(backend.HybridDirectory, "libs"));
     foreach (var name in new[] { "AstroBot", "libs/kyty_gpu.so", "libs/libAstroHybridHost.prx" })
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");
-    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3 };
+    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3, ControlCentreButton = "touchpad", PresentFilter = "area" };
     backend.StartGame(settings);
     if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
         throw new Exception("An unsupported game executable should report the fixed resolution mismatch");
@@ -51,6 +62,7 @@ def emit(stream, prefix):
         print(f"{prefix}{n}", file=stream, flush=True)
 
 if sys.argv[1] == "run":
+    assert sys.argv[sys.argv.index("ASTROHYBRID_PRESENT_FILTER") + 1] == "area"
     assert sys.argv[sys.argv.index("KYTY_GPU_FULLSCREEN") + 1] == "0"
     assert sys.argv[sys.argv.index("--exe") + 1] == "AstroBot-Fixed1080p"
     i = sys.argv.index("ASTROHYBRID_DS_SPEAKER_VOLUME")
@@ -59,6 +71,8 @@ if sys.argv[1] == "run":
     assert sys.argv[sys.argv.index("KYTY_GPU_WINDOW_WIDTH")+1] == "1280"
     assert sys.argv[sys.argv.index("KYTY_GPU_WINDOW_HEIGHT")+1] == "720"
     assert sys.argv[sys.argv.index("APS5_PAD_TRIGGER_STATE")+1] == "1"
+    assert sys.argv[sys.argv.index("ASTROHYBRID_PAD_MOTION")+1] == "1"
+    assert sys.argv[sys.argv.index("ASTROHYBRID_CONTROL_CENTRE_BUTTON")+1] == "touchpad"
     print("final stdout", flush=True)
     print("final stderr", file=sys.stderr, flush=True)
     sys.exit(17)

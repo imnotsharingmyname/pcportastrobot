@@ -23,6 +23,17 @@
 
     <!-- Home is deliberately minimal: the key art, the title and a few facts. Everything else lives on its own page. -->
     <Grid>
+        <Border HorizontalAlignment="Right" VerticalAlignment="Top" Padding="16" Background="#DD101827" CornerRadius="12" MaxWidth="350">
+            <StackPanel>
+                <TextBlock Text="Previous builds" Foreground="White" FontSize="16" Margin="0,0,0,8"/>
+                <Button Content="Load release history" Command="{Binding DataContext.LoadReleaseHistoryCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                <ComboBox Margin="0,8" MaxDropDownHeight="280" DisplayMemberPath="ReleaseName"
+                    ItemsSource="{Binding DataContext.ReleaseHistory, RelativeSource={RelativeSource AncestorType=Window}}"
+                    SelectedItem="{Binding DataContext.SelectedRelease, RelativeSource={RelativeSource AncestorType=Window}, Mode=TwoWay}"/>
+                <Button Content="Install selected build" Command="{Binding DataContext.InstallSelectedReleaseCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                <TextBlock Text="Back up saves before downgrading. Restart the launcher to finish installation." Foreground="#FFB8C4D4" TextWrapping="Wrap" Margin="0,8,0,0"/>
+            </StackPanel>
+        </Border>
         <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Left" MaxWidth="560" Margin="0,0,0,8">
             <TextBlock Text="ASTRO BOT" Style="{StaticResource HeroTitleStyle}" FontSize="64">
                 <TextBlock.Effect>

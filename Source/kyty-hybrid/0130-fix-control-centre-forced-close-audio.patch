@@ -1,0 +1,128 @@
+From 8b3c1c0b267e1e1c4dc4980861ed92c70454de94 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Tue, 8 Dec 2026 21:04:05 +0000
+Subject: [PATCH] fix(overlay): stop local microphone monitoring after forced
+ close
+
+---
+ src/hybrid/cheats/astroCheatMenu.cpp        | 1 +
+ src/hybrid/cheats/astroControlCentre.cpp    | 5 ++++-
+ src/hybrid/cheats/astroControlCentre.h      | 1 +
+ src/hybrid/cheats/astroControlCentreAudio.h | 4 +++-
+ tests/ControlCentreAudioTests.cpp           | 5 +++--
+ 5 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/src/hybrid/cheats/astroCheatMenu.cpp b/src/hybrid/cheats/astroCheatMenu.cpp
+index c861604..bd5b033 100644
+--- a/src/hybrid/cheats/astroCheatMenu.cpp
++++ b/src/hybrid/cheats/astroCheatMenu.cpp
+@@ -374,6 +374,7 @@ const char* NavigationPrompt() {
+ void ForceClose(const char* reason) {
+     std::lock_guard lock(g_mutex);
+     if (!g_life.ForceClose()) return;
++    centre::DeactivateAudio();
+     g_held.Clear();
+     g_events.clear();
+     PublishState();
+diff --git a/src/hybrid/cheats/astroControlCentre.cpp b/src/hybrid/cheats/astroControlCentre.cpp
+index 9c1717f..fd62a68 100644
+--- a/src/hybrid/cheats/astroControlCentre.cpp
++++ b/src/hybrid/cheats/astroControlCentre.cpp
+@@ -67,6 +67,7 @@ public:
+     void Play(bool confirm) {select.store(confirm,std::memory_order_relaxed);sequence.fetch_add(1,std::memory_order_release);sequence.notify_one();}
+ };
+ std::unique_ptr<NavigationAudio> audio;
++std::atomic<bool> audio_forced_closed {false};
+ std::unique_ptr<SystemAudio> system_audio;
+ bool preferences_loaded=false;
+ 
+@@ -192,6 +193,7 @@ void Icon(ImDrawList* draw, ImVec2 at, int icon, float s, ImU32 color) {
+ 
+ 
+ void Open() {
++    audio_forced_closed.store(false,std::memory_order_release);
+     LoadPreferences();model.Open();animation=0.0f;
+     // Developer-only captures enter real panels without injecting desktop/controller input.
+     const char* diagnostic=std::getenv("ASTROHYBRID_CONTROL_CENTRE_START_OPEN");
+@@ -205,6 +207,7 @@ void Open() {
+ }
+ void SetArtwork(const ImTextureRef& texture) { artwork=texture; }
+ void SetFont(ImFont* font) { centre_font=font;if(!font){audio.reset();system_audio.reset();} }
++void DeactivateAudio() { audio_forced_closed.store(true,std::memory_order_release); }
+ Action Navigate(menu::Command command) {
+     const bool preferences_changed=model.customizing || (model.panel && model.page==Page::Preferences);
+     auto action=model.Navigate(command);
+@@ -235,7 +238,7 @@ Action Draw(bool closing) {
+     auto* draw=ImGui::GetWindowDrawList(); const int first_vertex=draw->VtxBuffer.Size;
+     Action action=Action::None;
+     const bool audio_panel=model.panel && !closing && (model.page==Page::Sound || model.page==Page::Microphone);
+-    if(audio_panel && SDL_WasInit(SDL_INIT_VIDEO) && !system_audio)system_audio=std::make_unique<SystemAudio>();
++    if(audio_panel && SDL_WasInit(SDL_INIT_VIDEO) && !system_audio)system_audio=std::make_unique<SystemAudio>(&audio_forced_closed);
+     if(system_audio)system_audio->Active(audio_panel?(model.page==Page::Microphone?2:1):0);
+     static std::time_t previous_clock=0;
+     static char time[48]{},date[64]{};
+diff --git a/src/hybrid/cheats/astroControlCentre.h b/src/hybrid/cheats/astroControlCentre.h
+index 7fbc6d9..726d804 100644
+--- a/src/hybrid/cheats/astroControlCentre.h
++++ b/src/hybrid/cheats/astroControlCentre.h
+@@ -126,4 +126,5 @@ Action Draw(bool closing = false);
+ // Supplied by the existing overlay texture owner; never owns or destroys a GPU resource.
+ void SetArtwork(const ImTextureRef& texture);
+ void SetFont(ImFont* font);
++void DeactivateAudio();
+ } // namespace astro::cheats::centre
+diff --git a/src/hybrid/cheats/astroControlCentreAudio.h b/src/hybrid/cheats/astroControlCentreAudio.h
+index f1efce9..55cd029 100644
+--- a/src/hybrid/cheats/astroControlCentreAudio.h
++++ b/src/hybrid/cheats/astroControlCentreAudio.h
+@@ -235,6 +235,7 @@ class SystemAudio {
+         std::lock_guard lock(mutex);snapshot=next;
+     }
+ #endif
++    const std::atomic<bool>* forced_closed=nullptr;
+     std::jthread thread; // Last data member: worker joins before the state it uses is destroyed.
+     void Run(std::stop_token stop) {
+ #if defined(_WIN32)
+@@ -251,6 +252,7 @@ class SystemAudio {
+             else wake.wait(lock,[&]{return stop.stop_requested()||revision.load()!=seen;});
+             seen=revision.load();lock.unlock();
+             if(stop.stop_requested())break;
++            if(forced_closed && forced_closed->load(std::memory_order_acquire))active.store(0,std::memory_order_release);
+             const int mode=active.load(std::memory_order_acquire);
+ #if defined(_WIN32)
+             if(mode!=2 && microphone.client){microphone.Close();std::lock_guard guard(mutex);snapshot.mic_monitoring=false;snapshot.mic_peak=0;}
+@@ -273,7 +275,7 @@ class SystemAudio {
+ #endif
+     }
+ public:
+-    SystemAudio():thread([this](std::stop_token stop){Run(stop);}){}
++    explicit SystemAudio(const std::atomic<bool>* closed=nullptr):forced_closed(closed),thread([this](std::stop_token stop){Run(stop);}){}
+     ~SystemAudio(){thread.request_stop();revision.fetch_add(1);wake.notify_one();}
+     void Active(int value){if(active.exchange(value)!=value){revision.fetch_add(1);wake.notify_one();}}
+     AudioSnapshot Read(){std::lock_guard lock(mutex);return snapshot;}
+diff --git a/tests/ControlCentreAudioTests.cpp b/tests/ControlCentreAudioTests.cpp
+index 887a022..13feadf 100644
+--- a/tests/ControlCentreAudioTests.cpp
++++ b/tests/ControlCentreAudioTests.cpp
+@@ -25,7 +25,8 @@ int main() {
+     SDL_PutAudioStreamData(stream,silence.data(),sizeof(silence));SDL_ResumeAudioStreamDevice(stream);
+     int result=0;
+     {
+-        SystemAudio audio;audio.Active(true);
++        std::atomic<bool> forced_closed {false};
++        SystemAudio audio(&forced_closed);audio.Active(true);
+         if(!Wait(audio,[](auto state){return state.ready && state.master_available && state.game_available;})) {
+             std::puts("SKIP: Core Audio endpoint or own-process session unavailable");result=77;
+         } else {
+@@ -50,7 +51,7 @@ int main() {
+                     if(!Wait(audio,[&](auto state){return state.input_index==input.input_index;})){std::puts("FAIL: microphone selection restore timed out");result=1;}
+                 }
+             } else std::puts("Microphone endpoint unavailable: controls will be disabled");
+-            audio.Active(0);
++            forced_closed.store(true);
+             if(!Wait(audio,[](auto state){return !state.mic_monitoring;})){std::puts("FAIL: microphone monitoring did not stop");result=1;}
+             std::puts("Local microphone monitoring stopped when its panel closed; input volume and mute were not changed");
+         }
+-- 
+2.55.0.windows.5
+

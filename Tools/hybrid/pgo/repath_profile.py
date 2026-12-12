@@ -2,7 +2,7 @@
 
 clang-cl names a function in an anonymous namespace after a hash of the compiled .cpp file's path as
 written on the command line (?A0x<hash>), so a profile recorded from sources at path A loses those
-functions in a build from path B. The official build compiles from C:\\kyty-src19 (build-kyty-pgo.cmd).
+functions in a build from path B. The archived wide-view profile uses C:\\kyty-src19.
 This script asks clang for both hashes of every C++ translation unit a build lists: it compiles a tiny
 probe under a VFS overlay at each path (nothing is read or written at either path), then rewrites the
 ?A0x tokens in the text form of the profile.

@@ -15,7 +15,7 @@ on:
       version:
         description: "Package version string (e.g. 1.2.25)"
         required: false
-        default: "1.2.38"
+        default: "1.2.41"
 
 permissions:
   contents: write
@@ -36,6 +36,17 @@ jobs:
           dotnet run --project Tests/AstroHybrid.LinuxUpdater.Tests -c Release
           dotnet run --project Tests/AstroHybrid.LinuxWatchdog.Tests -c Release
           python3 -m unittest discover -s Tests -p 'test_linux*.py'
+      - name: Publish launcher UI when running launcher-only validation
+        if: ${{ inputs.tests_only }}
+        env:
+          ASTROHYBRID_PACKAGE_VERSION: ${{ inputs.version }}
+        run: bash Tools/linux/publish-gui.sh
+      - name: Upload validated launcher-only build
+        if: ${{ inputs.tests_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: astrohybrid-gui-linux-x64-incremental
+          path: dist/astrohybrid-gui/
 
   build-anyps5:
     if: ${{ !inputs.tests_only }}
@@ -142,8 +153,8 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S Tools/KytyPS5-jetsku -B Build/kyty-clang -DBUILD_TESTING=ON
-          cmake --build Build/kyty-clang --parallel 2 --target controller_settings_tests swapchain_acquire_tests frame_gen_policy_tests upscaler_camera_tests low_latency_policy_tests upscaler_stats_tests vram_budget_tests host_input_tests latency_interval_tests upscaler_paths_tests control_centre_tests control_centre_runtime_tests
-          ctest --test-dir Build/kyty-clang --output-on-failure --timeout 30 -R '^(controller_settings|controller_auto_switch|controller_prefer_family|host_input|vram_budget|swapchain_acquire|frame_gen_policy|upscaler_camera|low_latency_policy|upscaler_stats|latency_interval|upscaler_paths|control_centre|control_centre_runtime)$'
+          cmake --build Build/kyty-clang --parallel 2 --target controller_settings_tests swapchain_acquire_tests frame_gen_policy_tests upscaler_camera_tests low_latency_policy_tests upscaler_stats_tests vram_budget_tests host_input_tests latency_interval_tests upscaler_paths_tests control_centre_tests control_centre_runtime_tests control_centre_audio_tests pop_ready_fast_tests cp_draw_hotpath_tests dma_barrier_batch_tests
+          ctest --test-dir Build/kyty-clang --output-on-failure --timeout 30 -R '^(controller_settings|controller_auto_switch|controller_prefer_family|host_input|vram_budget|swapchain_acquire|frame_gen_policy|upscaler_camera|low_latency_policy|upscaler_stats|latency_interval|upscaler_paths|control_centre|control_centre_runtime|control_centre_touchpad|control_centre_audio|pop_ready_fast|cp_draw_hotpath|dma_barrier_batch)$'
 
       - name: Upload kyty_gpu.so
         uses: actions/upload-artifact@v4

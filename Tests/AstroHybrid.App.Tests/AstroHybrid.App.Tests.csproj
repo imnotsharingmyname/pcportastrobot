@@ -28,6 +28,7 @@
     <Reference Include="System" />
     <Reference Include="System.Core" />
     <Reference Include="System.Net.Http" />
+    <Reference Include="System.IO.Compression" />
     <Reference Include="System.Runtime" />
     <Reference Include="System.Runtime.Extensions" />
     <Reference Include="WindowsBase" />
@@ -48,12 +49,14 @@
     <Compile Include="ArchiveSetupTests.cs" />
     <Compile Include="..\Fixtures\RenderResolutionFixture.cs" Link="RenderResolutionFixture.cs" />
     <Compile Include="RenderResolutionPatcherTests.cs" />
+    <Compile Include="GameFilePathLengthTests.cs" />
     <Compile Include="BuildManagerTests.cs" />
     <Compile Include="InstallationManagerTests.cs" />
     <Compile Include="CrashLogTests.cs" />
     <Compile Include="GameSetupPatchTests.cs" />
     <Compile Include="ShaderPrepTests.cs" />
     <Compile Include="FrameGenLaunchTests.cs" />
+    <Compile Include="PresentationSettingsTests.cs" />
     <Compile Include="HardwareDetectorTests.cs" />
     <Compile Include="XessRuntimeTests.cs" />
     <Compile Include="ControllerDetectorTests.cs" />
@@ -62,6 +65,9 @@
     <Compile Include="AsyncStagingTests.cs" />
     <Compile Include="UpscalerRecommendationTests.cs" />
     <Compile Include="SettingsPersistenceTests.cs" />
+    <Compile Include="UpdateFeedTests.cs" />
+    <Compile Include="ReleaseInstallTests.cs" />
+    <Compile Include="NavigationCommandTests.cs" />
     <Compile Include="WindowSizeTests.cs" />
     <Compile Include="Batch2MaintenanceTests.cs" />
     <Compile Include="ControlCentreSettingsTests.cs" />

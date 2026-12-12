@@ -48,6 +48,12 @@ namespace AstroHybrid.App.Services
                 throw new FileNotFoundException("AstroBot.exe not found in RunHybrid", runHybridPath);
             }
 
+            // An installation moved into a deeper folder after its setup: the game would stop at the first of its
+            // files whose path Windows refuses (GameSetup.MaxGameFilePath), so say where to move the folder instead.
+            var tooLongPath = GameSetup.DescribeTooLongGameFilePath(_rootDirectory);
+            if (tooLongPath != null)
+                throw new InvalidOperationException(tooLongPath + ".");
+
             // Auto-heal any 01.007.000 AstroBot-NonRT*.exe created by v1.2.15-1.2.22 with the shifted .ahpat header.
             Patch0107.RepairCorruptedHeaderIfNeeded(runHybridPath);
 
@@ -567,20 +573,26 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_GAME_TITLE_ID"] = settings.GameTitleId!;
             if (!string.IsNullOrWhiteSpace(settings.GameVersion))
                 env["ASTROHYBRID_GAME_VERSION"] = settings.GameVersion!;
-            env[CheatCatalog.Get(CheatId.JumpHeight).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.JumpHeight, CheatCatalog.Sanitize(CheatId.JumpHeight, settings.CheatJumpHeight));
-            env[CheatCatalog.Get(CheatId.InfiniteGlide).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.InfiniteGlide, CheatCatalog.Sanitize(CheatId.InfiniteGlide, settings.CheatInfiniteGlide));
-            env[CheatCatalog.Get(CheatId.InfiniteHealth).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.InfiniteHealth, CheatCatalog.Sanitize(CheatId.InfiniteHealth, settings.CheatInfiniteHealth));
-            env[CheatCatalog.Get(CheatId.MovementSpeed).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.MovementSpeed, CheatCatalog.Sanitize(CheatId.MovementSpeed, settings.CheatMovementSpeed));
-            env[CheatCatalog.Get(CheatId.CoinMultiplier).EnvironmentVariable] =
-                CheatCatalog.SavedText(CheatId.CoinMultiplier, CheatCatalog.Sanitize(CheatId.CoinMultiplier, settings.CheatCoinMultiplier));
+            foreach (var info in CheatCatalog.All)
+            {
+                env[info.EnvironmentVariable] =
+                    CheatCatalog.SavedText(info.Id, CheatCatalog.Sanitize(info.Id, settings.GetCheat(info.Id)));
+            }
 
             // NVIDIA options, as AstroBotLauncher.cs: DLSS and frame generation need the CUDA address
             // window and the NVIDIA runtime files next to the game.
             bool dlssFrameGen = settings.FrameGenMode != 0 && DlssFrameGenRuntimeAvailable(_rootDirectory);
+            // The launcher's choice is authoritative even when a parent launcher configured a
+            // different session. Missing "off" values otherwise leave inherited upscalers/FG active.
+            env["ASTROHYBRID_DLSSG"] = dlssFrameGen ? "1" : "0";
+            env["ASTROHYBRID_DLSS"] = settings.Upscale == 1 ? "1" : "0";
+            env["ASTROHYBRID_FSR"] = settings.Upscale == 2 ? "1" : "0";
+            env["ASTROHYBRID_XESS"] = "0";
+            env["ASTROHYBRID_PRESENT_FILTER"] = settings.PresentFilterMode;
+            env["ASTROHYBRID_DLSS_PRESET"] = PresentationOptions.DlssPresets[PresentationOptions.PresetIndex(settings.DlssPreset)];
+            env["ASTROHYBRID_UPSCALER_VIEW_CACHE"] = settings.UpscalerViewCache ? "1" : "0";
+            env["ASTROHYBRID_DLSSG_DISPLAY_FIT"] = dlssFrameGen && settings.DlssgDisplayFit ? "1" : "0";
+            env["ASTROHYBRID_DLSSG_DISPLAY_CAP"] = dlssFrameGen && settings.DlssgDisplayCap ? "1" : "0";
             if (settings.FrameGenMode != 0)
             {
                 env["ASTROHYBRID_DLSSG"] = dlssFrameGen ? "1" : "0";
@@ -647,6 +659,7 @@ namespace AstroHybrid.App.Services
             }
 
             // NVIDIA Reflex
+            env["ASTROHYBRID_LOW_LATENCY"] = settings.LowLatency ? "1" : "0";
             if (settings.LowLatency)
             {
                 env["ASTROHYBRID_LOW_LATENCY"] = "1";
@@ -727,8 +740,11 @@ namespace AstroHybrid.App.Services
             // wait for refreshes of high-refresh monitors (60/40 fps swings at 144 Hz, CPU and GPU idle); the
             // renderer falls back to FIFO when a driver offers no mailbox mode. It also applies with DLSS Frame
             // Generation: the generated frames go through the same swapchain (#15).
-            if (settings.VSync) env["KYTY_GPU_PRESENT_MODE"] = settings.StrictVSync ? "Fifo" : "Mailbox";
+            env["KYTY_GPU_PRESENT_MODE"] = settings.VSync ? (settings.StrictVSync ? "Fifo" : "Mailbox") : "Immediate";
             env["ASTROHYBRID_CONTROL_CENTRE_KEY"] = string.IsNullOrWhiteSpace(settings.ControlCentreKey) ? "F9" : settings.ControlCentreKey.Trim();
+            var centreButtons = new[] { "guide", "touchpad", "back", "start" };
+            var centreButton = (settings.ControlCentreButton ?? "guide").Trim().ToLowerInvariant();
+            env["ASTROHYBRID_CONTROL_CENTRE_BUTTON"] = Array.IndexOf(centreButtons, centreButton) >= 0 ? centreButton : "guide";
 
             // Advanced page: the variables Run-AstroHybrid.bat reads (it keeps its defaults when unset).
             if (settings.HangWatchdog) env["ASTROHYBRID_HANG_WATCHDOG"] = "1";

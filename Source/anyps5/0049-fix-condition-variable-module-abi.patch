@@ -1,0 +1,185 @@
+From 319e0dd67546d22777b7c29b833942fa88ee99a3 Mon Sep 17 00:00:00 2001
+From: imnotsharingmyname <imnotsharingmyname@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 06:50:21 +0000
+Subject: [PATCH] Fix TimedWait Condition ABI without weakening timed-wait
+ delivery
+
+---
+ core/libs/prx/libkernel/Time/TimedWait.cpp    | 16 ++---
+ .../prx/libkernel/Time/include/TimedWait.hpp  |  3 +-
+ .../libs/tests/GuestPthreadCondContention.cpp | 62 +++++++++++++++++++
+ 3 files changed, 72 insertions(+), 9 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Time/TimedWait.cpp b/core/libs/prx/libkernel/Time/TimedWait.cpp
+index bc2e5cae9f..06efb93ddd 100644
+--- a/core/libs/prx/libkernel/Time/TimedWait.cpp
++++ b/core/libs/prx/libkernel/Time/TimedWait.cpp
+@@ -231,21 +231,19 @@ Waiter* Condition::enqueue() {
+     waiter->next = nullptr;
+     waiter->previous = tail;
+     if (tail) tail->next = waiter;
+-    else head = waiter;
++    else std::atomic_ref<Waiter*>(head).store(waiter, std::memory_order_seq_cst);
+     tail = waiter;
+-    queuedCount.fetch_add(1, std::memory_order_seq_cst);
+     return waiter;
+ }
+ 
+ void Condition::unlink(Waiter* waiter) {
+     if (waiter->previous) waiter->previous->next = waiter->next;
+-    else head = waiter->next;
++    else std::atomic_ref<Waiter*>(head).store(waiter->next, std::memory_order_release);
+     if (waiter->next) waiter->next->previous = waiter->previous;
+     else tail = waiter->previous;
+     waiter->previous = nullptr;
+     waiter->next = nullptr;
+     waiter->queued = false;
+-    queuedCount.fetch_sub(1, std::memory_order_release);
+ }
+ 
+ void Condition::waitSignal(Waiter* waiter) {
+@@ -273,11 +271,13 @@ void Condition::NotifyOne() {
+         coarse.notify_one();
+         return;
+     }
+-    if (queuedCount.load(std::memory_order_seq_cst) == 0) return;
++    if (std::atomic_ref<Waiter*>(head).load(std::memory_order_seq_cst) == nullptr) return;
+     std::lock_guard lock(queueLock);
+-    Waiter* waiter = head;
++    Waiter* waiter = std::atomic_ref<Waiter*>(head).load(std::memory_order_relaxed);
+     if (!waiter) return;
+     unlink(waiter);
++    // Keep delivery under queueLock. A timed-out waiter observes queued=false
++    // under this lock before reusing/destroying its per-thread event handle.
+     SetEvent(waiter->event);
+ }
+ 
+@@ -286,9 +286,9 @@ void Condition::NotifyAll() {
+         coarse.notify_all();
+         return;
+     }
+-    if (queuedCount.load(std::memory_order_seq_cst) == 0) return;
++    if (std::atomic_ref<Waiter*>(head).load(std::memory_order_seq_cst) == nullptr) return;
+     std::lock_guard lock(queueLock);
+-    while (Waiter* waiter = head) {
++    while (Waiter* waiter = std::atomic_ref<Waiter*>(head).load(std::memory_order_relaxed)) {
+         unlink(waiter);
+         SetEvent(waiter->event);
+     }
+diff --git a/core/libs/prx/libkernel/Time/include/TimedWait.hpp b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+index 765b3aa053..7186fc9dd0 100644
+--- a/core/libs/prx/libkernel/Time/include/TimedWait.hpp
++++ b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+@@ -133,9 +133,10 @@ private:
+     bool waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos);
+ 
+     std::mutex queueLock;
++    // Precompiled PRXs embed Condition by value. Keep this original layout;
++    // the empty-queue fast path publishes head through atomic_ref in the DLL.
+     Waiter* head = nullptr;
+     Waiter* tail = nullptr;
+-    std::atomic<std::uint32_t> queuedCount{0};
+ #endif
+     std::condition_variable_any coarse;
+ };
+diff --git a/core/libs/tests/GuestPthreadCondContention.cpp b/core/libs/tests/GuestPthreadCondContention.cpp
+index 97da6b21ee..8e03897842 100644
+--- a/core/libs/tests/GuestPthreadCondContention.cpp
++++ b/core/libs/tests/GuestPthreadCondContention.cpp
+@@ -3,17 +3,39 @@
+ #include "prx/libkernel/Pthread/include/Cond.hpp"
+ #include "prx/libkernel/Pthread/include/Mutex.hpp"
+ #include "prx/libkernel/Pthread/include/Pthread.hpp"
++#include "prx/libkernel/Time/include/TimedWait.hpp"
+ #include "SceTypes.hpp"
+ 
+ #include <atomic>
++#include <array>
+ #include <chrono>
++#include <cstddef>
+ #include <cstdio>
+ #include <cstdlib>
++#include <new>
+ #include <thread>
+ #include <vector>
+ 
+ namespace {
+ 
++// Layout used by already-built libSceAvPlayer/libSceRudp/libSceZlib. This mirror
++// deliberately does not follow Condition's future members: adding queuedCount
++// before `coarse` once moved the embedded object's boundary and corrupted PRXs.
++struct LegacyConditionLayout {
++#ifdef _WIN32
++    std::mutex queueLock;
++    TimedWait::Waiter* head = nullptr;
++    TimedWait::Waiter* tail = nullptr;
++#endif
++    std::condition_variable_any coarse;
++};
++static_assert(sizeof(TimedWait::Condition) == sizeof(LegacyConditionLayout),
++              "Condition must retain the layout embedded in precompiled PRXs");
++static_assert(alignof(TimedWait::Condition) == alignof(LegacyConditionLayout));
++#ifdef _WIN32
++static_assert(std::atomic_ref<TimedWait::Waiter*>::required_alignment <= alignof(TimedWait::Waiter*));
++#endif
++
+ void Require(bool ok, const char* msg) {
+     if (!ok) {
+         std::fprintf(stderr, "GuestPthreadCondContention FAILED: %s\n", msg);
+@@ -22,6 +44,45 @@ void Require(bool ok, const char* msg) {
+     }
+ }
+ 
++void TestLegacyConditionStorage() {
++    struct Embedded {
++        alignas(LegacyConditionLayout) std::byte storage[sizeof(LegacyConditionLayout)];
++        std::array<std::uint64_t, 4> after;
++    } embedded{};
++    constexpr std::uint64_t sentinel = 0xa57b19d3c46e082fULL;
++    embedded.after.fill(sentinel);
++    auto* condition = new (embedded.storage) TimedWait::Condition();
++    condition->NotifyOne();
++    condition->NotifyAll();
++    std::mutex mutex;
++    for (int round = 0; round < 100; ++round) {
++        bool ready = false;
++        std::atomic<bool> entered{false};
++        std::thread waiter([&] {
++            std::unique_lock lock(mutex);
++            entered.store(true, std::memory_order_release);
++            Require(condition->WaitUntil(lock, TimedWait::DeadlineNanos(2'000'000), [&] { return ready; }),
++                    "old-sized condition must wake its waiter");
++        });
++        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
++        while (!entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
++            std::this_thread::yield();
++        Require(entered.load(std::memory_order_acquire), "bounded old-sized waiter startup");
++        {
++            std::lock_guard lock(mutex);
++            ready = true;
++            if ((round & 1) == 0) condition->NotifyOne();
++            else condition->NotifyAll();
++        }
++        waiter.join();
++        std::unique_lock lock(mutex);
++        Require(!condition->WaitUntil(lock, TimedWait::DeadlineNanos(50)),
++                "reused waiter must time out without a stale signal");
++    }
++    condition->~Condition();
++    for (auto value : embedded.after) Require(value == sentinel, "old-sized embedded condition canary");
++}
++
+ void TestSignaltoIntrusiveWaiters() {
+     PthreadMutex mutex = nullptr;
+     PthreadCond cond = nullptr;
+@@ -156,6 +217,7 @@ void TestLazyInitAndDestroy() {
+ } // namespace
+ 
+ int main() {
++    TestLegacyConditionStorage();
+     TestSignaltoIntrusiveWaiters();
+     TestConcurrentShardedPingPong();
+     TestLazyInitAndDestroy();
+-- 
+2.55.0.windows.5
+

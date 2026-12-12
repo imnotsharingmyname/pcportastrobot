@@ -20,8 +20,11 @@ enum class Cheat : uint8_t {
     InfiniteHealth,
     MovementSpeed,
     CoinMultiplier,
+    InfiniteAirJumps,
+    NoClip,
+    CoinMagnet,
 };
-inline constexpr size_t kCheatCount = 5;
+inline constexpr size_t kCheatCount = 8;
 
 constexpr size_t Index(Cheat cheat) {
     return static_cast<size_t>(cheat);
@@ -72,6 +75,15 @@ inline constexpr CheatInfo kCheats[] = {
     {Cheat::CoinMultiplier, "cheatCoinMultiplier", "Coin Multiplier",
      "Multiply coins gained from legitimate pickups. Existing balances, spending and saves are untouched.",
      kCoinChoices, "ASTROHYBRID_CHEAT_COIN_MULTIPLIER"},
+    {Cheat::InfiniteAirJumps, "cheatInfiniteAirJumps", "Infinite Air Jumps",
+     "Jump again in mid-air with every new press. Keep holding the button to hover or glide as usual.",
+     kOffOn, "ASTROHYBRID_CHEAT_INFINITE_AIR_JUMPS"},
+    {Cheat::NoClip, "cheatNoClip", "No Clip",
+     "Walk through walls, closed doors and side obstacles. Floors, slopes, gravity and jumps stay normal; Off restores the game's collision.",
+     kOffOn, "ASTROHYBRID_CHEAT_NO_CLIP"},
+    {Cheat::CoinMagnet, "cheatCoinMagnet", "Coin Magnet",
+     "Nearby coins fly to Astro and are collected by the game's own pickup. Each coin still counts once.",
+     kOffOn, "ASTROHYBRID_CHEAT_COIN_MAGNET"},
 };
 static_assert(std::size(kCheats) == kCheatCount);
 
@@ -90,6 +102,9 @@ inline constexpr std::array<Cheat, kCheatCount> kDisplayOrder = {
     Cheat::JumpHeight,
     Cheat::MovementSpeed,
     Cheat::CoinMultiplier,
+    Cheat::InfiniteAirJumps,
+    Cheat::NoClip,
+    Cheat::CoinMagnet,
 };
 
 constexpr Cheat CheatAtRow(size_t row) {
@@ -217,11 +232,12 @@ struct BuildSupport {
     uint32_t mask;
 };
 
-// PPSA21567 01.019.000 is the build with verified parameter blocks and the coin counter.
-// PPSA21564 01.007.000 is recognised but not verified; its cheats stay Off.
+inline constexpr uint32_t kAllCheats = (uint32_t{1} << kCheatCount) - 1u;
+
+// Each build has its own verified profile (astro_hooks.h); any other build keeps every cheat Off.
 inline constexpr BuildSupport kBuilds[] = {
-    {"PPSA21567", "01.019", (uint32_t{1} << kCheatCount) - 1u},
-    {"PPSA21564", "01.007", 0u},
+    {"PPSA21567", "01.019", kAllCheats},
+    {"PPSA21564", "01.007", kAllCheats},
 };
 
 constexpr uint32_t SupportedForBuild(std::string_view title, std::string_view version) {
@@ -294,9 +310,16 @@ inline constexpr uint32_t kMaxDurationHash = ParamHash("MaxDuration");
 inline constexpr uint32_t kContinuousHash = ParamHash("Continuous");
 inline constexpr uint32_t kDebugHash = ParamHash("Debug");
 inline constexpr uint32_t kInvincibleHash = ParamHash("Invincible");
+inline constexpr uint32_t kSecondJumpHash = ParamHash("SecondJump");
+inline constexpr uint32_t kTypeHash = ParamHash("Type");
+inline constexpr uint32_t kOnlyOnceHash = ParamHash("OnlyOnce");
 
-// Code of PPSA21567 01.019.000 (PE image base 0x3f0000) that must be present before any global
-// is read: the stores/loads of the parameter roots, the coin counter access and the param getter.
+// HeroSecondJumpType: kNone, kHover, kDoubleJump, kFlipJump.
+inline constexpr int32_t kSecondJumpDoubleJump = 2;
+
+// Code that must be present before any global is read: the stores/loads of the parameter roots, the
+// coin counter access and the param getter. RVAs are from the image base (0x3f0000), which is the same
+// on the relinked PE and ELF: the guest code segment starts 0x10000 above it on both.
 struct ImageBytes {
     const char* name;
     uint32_t rva;
@@ -334,12 +357,37 @@ inline constexpr uint8_t kInvincibleChain[] = {0x48, 0x8b, 0x80, 0x08, 0x31, 0x0
 inline constexpr uint8_t kGameFnv1a[] = {0xb8, 0xc5, 0x9d, 0x1c, 0x81, 0x48, 0x85, 0xf6, 0x74, 0x1a, 0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00, 0x0f, 0xb6, 0x14, 0x0f, 0x48, 0xff, 0xc1, 0x31, 0xc2, 0x69, 0xc2, 0x93, 0x01, 0x00, 0x01, 0x48, 0x39, 0xce, 0x75, 0xec, 0xc3};
 inline constexpr uint8_t kNodeIdAndHash[] = {0x89, 0x43, 0x18, 0xe8, 0xde, 0x0d, 0xd8, 0xff, 0x89, 0x43, 0x1c, 0x5b, 0x41, 0x5c};
 inline constexpr uint8_t kNodeKindStore[] = {0x88, 0x4f, 0x22, 0x44, 0x88, 0x47, 0x23, 0xc6, 0x47, 0x24, 0x00, 0x80};
+inline constexpr uint8_t kLeaMember50[] = {0x4c, 0x8d, 0x73, 0x50};
+inline constexpr uint8_t kEnumNodeKind[] = {0xb9, 0x05, 0x00, 0x00, 0x00, 0x41, 0xb8, 0x08, 0x00, 0x00, 0x00};
+inline constexpr uint8_t kSecondJumpTypeGetter[] = {0x48, 0x8b, 0x05, 0xfc, 0x36, 0x16, 0x09, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
+inline constexpr uint8_t kEnumValueLoad[] = {0x8b, 0x43, 0x28};
+inline constexpr uint8_t kSecondJumpOnlyOnceGetter[] = {0x48, 0x8b, 0x05, 0x2c, 0x1a, 0xdd, 0x0a, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
+// if (OnlyOnce() && used) return; ... used = 1; switch (Type()) { 3 flip, 2 double jump, 1 hover }
+inline constexpr uint8_t kSecondJumpOnceGate[] = {
+    0xe8, 0x99, 0x20, 0x39, 0xfe, 0x84, 0xc0, 0x74, 0x26, 0x80, 0xbb, 0x58, 0x01, 0x00, 0x00, 0x00, 0x74, 0x1d};
+inline constexpr uint8_t kSecondJumpTypeSwitch[] = {
+    0xc6, 0x83, 0x58, 0x01, 0x00, 0x00, 0x01, 0xe8, 0x7a, 0x03, 0x00, 0x00, 0x41, 0x89, 0xc6, 0xe8,
+    0x92, 0x01, 0x00, 0x00, 0x84, 0xc0, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x44, 0xc6, 0x83,
+    0xf8, 0x03, 0x74, 0x2e, 0x83, 0xf8, 0x02, 0x74, 0x33, 0x83, 0xf8, 0x01, 0x75, 0x9c};
+inline constexpr uint8_t kDoubleJumpStateId[] = {0x41, 0xc7, 0x44, 0x24, 0x7c, 0x25, 0x00, 0x00, 0x00};
 inline constexpr uint32_t kHeroRva = 0x0f2a8488u;
 inline constexpr uint32_t kHeroMoveRva = 0x0f2a85e8u;
 inline constexpr uint32_t kHeroSpeedRva = 0x0f2a8628u;
 inline constexpr uint32_t kHeroJumpRva = 0x0f2a8828u;
 inline constexpr uint32_t kHoverRva = 0x0f2a8918u;
 inline constexpr uint32_t kGameManagerRva = 0x0f363078u;
+inline constexpr uint32_t kSecondJumpRva = 0x0f2a8908u;
+
+// The globals a build publishes its parameter roots and game manager in.
+struct BuildGlobals {
+    uint32_t hero;
+    uint32_t move;
+    uint32_t speed;
+    uint32_t jump;
+    uint32_t hover;
+    uint32_t game_manager;
+    uint32_t second_jump;
+};
 
 inline constexpr ImageBytes kImageChecks[] = {
     {"Hero global store", 0x01d14e26u, kStoreRbx, kHeroRva},
@@ -374,7 +422,87 @@ inline constexpr ImageBytes kImageChecks[] = {
     {"Jump.HeightMax getter", 0x044964e5u, kJumpHeightMaxGetter, 0},
     {"Jump.MaxSpeedY getter", 0x06189685u, kJumpMaxSpeedYGetter, 0},
     {"IsInvincible slot chain", 0x04d4fbf4u, kInvincibleChain, 0},
+    {"SecondJump global store", 0x01d23479u, kStoreR14, kSecondJumpRva},
+    {"SecondJump.Type member", 0x01d48554u, kLeaMember50, 0},
+    {"SecondJump.Type enum node", 0x01d48a4au, kEnumNodeKind, 0},
+    {"SecondJump.OnlyOnce member", 0x01d48716u, kStoreMember60, 0},
+    {"SecondJump.OnlyOnce bool node", 0x01d486eeu, kBoolNodeKind, 0},
+    {"SecondJump.Type getter", 0x06145205u, kSecondJumpTypeGetter, 0},
+    {"Enum value at +0x28", 0x06145251u, kEnumValueLoad, 0},
+    {"SecondJump.OnlyOnce getter", 0x044d6ed5u, kSecondJumpOnlyOnceGetter, 0},
+    {"Second jump OnlyOnce gate", 0x06144e22u, kSecondJumpOnceGate, 0},
+    {"Second jump type switch", 0x06144e6au, kSecondJumpTypeSwitch, 0},
+    {"DoubleJump state id", 0x06145744u, kDoubleJumpStateId, 0},
 };
+
+inline constexpr BuildGlobals kGlobals21567{kHeroRva, kHeroMoveRva, kHeroSpeedRva, kHeroJumpRva,
+                                            kHoverRva, kGameManagerRva, kSecondJumpRva};
+
+// PPSA21564 01.007.000: the same code and object layouts, compiled at other addresses. Only the
+// windows whose bytes differ (call and RIP displacements, vtable slots, struct offsets) are its own.
+inline constexpr uint8_t kNodeIdAndHash21564[] = {0x89, 0x43, 0x18, 0xe8, 0x5e, 0x10, 0xd8, 0xff, 0x89, 0x43, 0x1c, 0x5b, 0x41, 0x5c};
+inline constexpr uint8_t kHoverDurationGetter21564[] = {0x48, 0x8b, 0x05, 0xf4, 0x87, 0xa0, 0x08, 0x48, 0x8b, 0x40, 0x70};
+inline constexpr uint8_t kHoverContinuousGetter21564[] = {0x48, 0x8b, 0x05, 0x04, 0x87, 0xa0, 0x08, 0x48, 0x8b, 0x40, 0x50};
+inline constexpr uint8_t kSpeedBaseGetter21564[] = {0x48, 0x8b, 0x05, 0x74, 0xc9, 0x85, 0x0a, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
+inline constexpr uint8_t kSpeedMaxGetter21564[] = {0x48, 0x8b, 0x05, 0x64, 0xd0, 0xab, 0x08, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
+inline constexpr uint8_t kJumpHeightMinGetter21564[] = {0x48, 0x8b, 0x05, 0x64, 0xcf, 0x75, 0x0a, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
+inline constexpr uint8_t kJumpHeightMaxGetter21564[] = {0x48, 0x8b, 0x05, 0x74, 0xce, 0x75, 0x0a, 0x48, 0x8b, 0x40, 0x70, 0xf6, 0x40, 0x25, 0x01};
+inline constexpr uint8_t kJumpMaxSpeedYGetter21564[] = {0x48, 0x8b, 0x05, 0x94, 0xa2, 0xa2, 0x08, 0x48, 0x8b, 0x80, 0x80, 0x00, 0x00, 0x00, 0xf6};
+inline constexpr uint8_t kInvincibleChain21564[] = {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00, 0x48, 0x8b, 0x80, 0xa0, 0x02, 0x00, 0x00, 0xf6, 0x40, 0x25, 0x01};
+inline constexpr uint8_t kSecondJumpTypeGetter21564[] = {0x48, 0x8b, 0x05, 0x24, 0xe5, 0xa6, 0x08, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
+inline constexpr uint8_t kSecondJumpOnlyOnceGetter21564[] = {0x48, 0x8b, 0x05, 0xd4, 0xc6, 0x71, 0x0a, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
+inline constexpr uint8_t kSecondJumpOnceGate21564[] = {
+    0xe8, 0x19, 0x22, 0x35, 0xfe, 0x84, 0xc0, 0x74, 0x26, 0x80, 0xbb, 0x58, 0x01, 0x00, 0x00, 0x00, 0x74, 0x1d};
+
+inline constexpr BuildGlobals kGlobals21564{0x0ebe0030u, 0x0ebe0260u, 0x0ebe02a0u, 0x0ebe04a0u,
+                                            0x0ebe0570u, 0x0ec8a1c8u, 0x0ebe0560u};
+
+inline constexpr ImageBytes kImageChecks21564[] = {
+    {"Hero global store", 0x02114449u, kStoreRbx, kGlobals21564.hero},
+    {"Hero Move global store", 0x02123146u, kStoreR14, kGlobals21564.move},
+    {"Hero Speed global store", 0x02133bd0u, kStoreR14, kGlobals21564.speed},
+    {"Hero Jump global store", 0x02123187u, kStoreR14, kGlobals21564.jump},
+    {"Hover global store", 0x04616631u, kStoreR14, kGlobals21564.hover},
+    {"GameManager global load", 0x05d3ccecu, kLoadRax, kGlobals21564.game_manager},
+    {"CoinCounter manager offset", 0x05d3ccf3u, kCoinCounterLoad, 0},
+    {"CoinCounter StoreCoins", 0x05988ed0u, kStoreCoins, 0},
+    {"Param getter", 0x0663f033u, kParamGetter, 0},
+    {"Game hash is FNV-1a 32", 0x00010140u, kGameFnv1a, 0},
+    {"Node id at +0x18, hash at +0x1c", 0x0028f0dau, kNodeIdAndHash21564, 0},
+    {"Node kind at +0x22", 0x0028efafu, kNodeKindStore, 0},
+    {"Speed.BaseSpeed member", 0x0213555au, kStoreMember50, 0},
+    {"Speed.MaxSpeed member", 0x021355d9u, kStoreMember60, 0},
+    {"Jump.HeightMin member", 0x02142739u, kStoreMember60, 0},
+    {"Jump.HeightMax member", 0x021427b4u, kStoreMember70, 0},
+    {"Jump.MaxSpeedY member", 0x0214282fu, kStoreMember80, 0},
+    {"Hover.Continuous member", 0x0214734au, kStoreMember50, 0},
+    {"Hover.MaxDuration member", 0x02147440u, kStoreMember70, 0},
+    {"Debug.Invincible member", 0x02124962u, kStoreMember78, 0},
+    {"Speed.BaseSpeed float node", 0x02135523u, kFloatNodeKind, 0},
+    {"Jump.HeightMin float node", 0x02142702u, kFloatNodeKind, 0},
+    {"Hover.Continuous bool node", 0x02147322u, kBoolNodeKind, 0},
+    {"Debug.Invincible bool node", 0x02124945u, kBoolNodeKind, 0},
+    {"Hover.MaxDuration getter", 0x061d7d75u, kHoverDurationGetter21564, 0},
+    {"Hover.Continuous getter", 0x061d7e65u, kHoverContinuousGetter21564, 0},
+    {"Speed.BaseSpeed getter", 0x04383925u, kSpeedBaseGetter21564, 0},
+    {"Speed.MaxSpeed getter", 0x06123235u, kSpeedMaxGetter21564, 0},
+    {"Jump.HeightMin getter", 0x04483535u, kJumpHeightMinGetter21564, 0},
+    {"Jump.HeightMax getter", 0x04483625u, kJumpHeightMaxGetter21564, 0},
+    {"Jump.MaxSpeedY getter", 0x061b6205u, kJumpMaxSpeedYGetter21564, 0},
+    {"IsInvincible slot chain", 0x04d5e584u, kInvincibleChain21564, 0},
+    {"SecondJump global store", 0x02123209u, kStoreR14, kGlobals21564.second_jump},
+    {"SecondJump.Type member", 0x021469e4u, kLeaMember50, 0},
+    {"SecondJump.Type enum node", 0x02146edau, kEnumNodeKind, 0},
+    {"SecondJump.OnlyOnce member", 0x02146ba6u, kStoreMember60, 0},
+    {"SecondJump.OnlyOnce bool node", 0x02146b7eu, kBoolNodeKind, 0},
+    {"SecondJump.Type getter", 0x06172035u, kSecondJumpTypeGetter21564, 0},
+    {"Enum value at +0x28", 0x06172081u, kEnumValueLoad, 0},
+    {"SecondJump.OnlyOnce getter", 0x044c3e85u, kSecondJumpOnlyOnceGetter21564, 0},
+    {"Second jump OnlyOnce gate", 0x06171c52u, kSecondJumpOnceGate21564, 0},
+    {"Second jump type switch", 0x06171c9au, kSecondJumpTypeSwitch, 0},
+    {"DoubleJump state id", 0x06172574u, kDoubleJumpStateId, 0},
+};
+static_assert(std::size(kImageChecks21564) == std::size(kImageChecks));
 
 // Checks one entry against image bytes; `code` holds at least bytes.size() (7 for a global).
 constexpr bool ImageBytesMatch(const ImageBytes& check, const uint8_t* code, size_t size) {
@@ -422,9 +550,11 @@ constexpr const ImageSection* SectionHolding(std::span<const ImageSection> secti
 // The relinker appends its own sections after the game's, and adds .amdstub only when it converts
 // AMD-only instructions for Intel CPUs, so SizeOfImage depends on the CPU that ran setup. The game's
 // code and globals keep their RVAs; what must hold is that each sits in a section with its protection.
-constexpr ImageProblem ImageLayoutProblem(std::span<const ImageSection> sections, uint32_t size_of_image) {
+// On Linux the sections are the executable's PT_LOAD segments.
+constexpr ImageProblem ImageLayoutProblem(std::span<const ImageSection> sections, uint32_t size_of_image,
+                                          std::span<const ImageBytes> checks = kImageChecks) {
     if (sections.empty()) return {"no section table", ""};
-    for (const ImageBytes& check : kImageChecks) {
+    for (const ImageBytes& check : checks) {
         const ImageSection* code = SectionHolding(sections, check.rva, CheckLength(check), size_of_image);
         if (code == nullptr || (code->characteristics & (kSectionExecute | kSectionRead)) != (kSectionExecute | kSectionRead)) {
             return {"code outside an executable section", check.name};
@@ -469,10 +599,10 @@ constexpr const char* AvailabilityName(Availability availability) {
 
 constexpr Availability AvailabilityFor(uint32_t mask) {
     if (mask == 0) return Availability::TreeNotReady;
-    return mask == (uint32_t{1} << kCheatCount) - 1u ? Availability::Ready : Availability::Partial;
+    return mask == kAllCheats ? Availability::Ready : Availability::Partial;
 }
 
-inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/6";
+inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/7";
 inline constexpr char kMenuTitle[] = "CHEATS";
 inline constexpr char kMenuNote[] = "Not saved to the launcher";
 inline constexpr char kMenuHelp[] = "Changes apply only to this session. F10 closes.";

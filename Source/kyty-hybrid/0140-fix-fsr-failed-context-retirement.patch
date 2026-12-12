@@ -1,0 +1,99 @@
+From 8bab01d2358404ecc88df1d8edbdeb1deae0a9fb Mon Sep 17 00:00:00 2001
+From: AstroHybrid-contributors <noreply@localhost>
+Date: Wed, 9 Dec 2026 23:38:48 +0000
+Subject: [PATCH] fix(fsr): retire abandoned contexts after creation failure
+
+---
+ src/graphics/host_gpu/renderer/fsr.inc | 39 ++++++++++++++++++++++++--
+ 1 file changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/fsr.inc b/src/graphics/host_gpu/renderer/fsr.inc
+index 1c8f0fd..fbee33a 100644
+--- a/src/graphics/host_gpu/renderer/fsr.inc
++++ b/src/graphics/host_gpu/renderer/fsr.inc
+@@ -46,6 +46,8 @@ struct FsrState {
+ 	ffxFunctions             api {};
+ 	std::array<FsrSlot, 4>   slots {};
+ 	uint64_t                 use_counter = 0;
++	uint64_t                 contexts_created = 0;
++	int64_t                  debug_fail_create_after = -1;
+ 	std::vector<uint64_t>    version_ids;
+ 	std::vector<std::string> version_names;
+ 	size_t                   version_index = 0;
+@@ -64,6 +66,13 @@ struct FsrState {
+ FsrState& GetFsr() {
+ 	static FsrState state = [] {
+ 		FsrState s;
++#if KYTY_FFX
++		// Test only: fail a new context after N successful creations, including while earlier
++		// contexts still have GPU work in flight. Unset leaves the SDK path unchanged.
++		if (const char* value = std::getenv("KYTY_DEBUG_FAIL_FSR_CREATE_AFTER"); value != nullptr) {
++			s.debug_fail_create_after = std::strtoll(value, nullptr, 10);
++		}
++#endif
+ 		if (const char* value = std::getenv("ASTROHYBRID_FSR_VERSION"); value != nullptr && value[0] != '\0') {
+ 			s.wanted = value;
+ 		}
+@@ -269,8 +278,13 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 		if (old.context != nullptr) {
+ 			ffxContext old_context = old.context;
+ 			auto       destroy     = s.api.DestroyContext;
+-			m_context.GetCommandScheduler().DeferOperation([old_context, destroy]() mutable {
++			const bool diagnostic = s.debug_fail_create_after >= 0;
++			m_context.GetCommandScheduler().DeferOperation([old_context, destroy, diagnostic]() mutable {
+ 				destroy(&old_context, nullptr);
++				if (diagnostic) {
++					std::printf("FSR test: retired cached context after GPU completion\n");
++					std::fflush(stdout);
++				}
+ 			});
+ 		}
+ 		old = FsrSlot {};
+@@ -307,7 +321,14 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 			}
+ 		}
+ 		ffxContext created = nullptr;
+-		while (created == nullptr && s.version_index < s.version_ids.size()) {
++		const bool force_failure = s.debug_fail_create_after >= 0 &&
++		    s.contexts_created >= static_cast<uint64_t>(s.debug_fail_create_after);
++		if (force_failure) {
++			std::printf("FSR test: forcing context creation failure after %llu successful creation(s)\n",
++			            static_cast<unsigned long long>(s.contexts_created));
++			std::fflush(stdout);
++		}
++		while (!force_failure && created == nullptr && s.version_index < s.version_ids.size()) {
+ 			ffxCreateBackendVKDesc backend {};
+ 			backend.header.type   = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+ 			backend.deviceContext = s.device_context;
+@@ -337,6 +358,7 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 				continue;
+ 			}
+ 			s.version_used = "FSR " + s.version_names[s.version_index];
++			++s.contexts_created;
+ 			std::printf("FSR: %s created, up to %ux%u -> %ux%u, depth inverted %d, jitter sign %+.0f\n",
+ 			            s.version_used.c_str(), max_w, max_h, out_w, out_h, d.depth_inverted ? 1 : 0,
+ 			            static_cast<double>(d.jitter_sign));
+@@ -344,7 +366,20 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 		}
+ 		buffer.ForgetBoundState();
+ 		if (created == nullptr) {
++			// No later dispatch can use these cached contexts once ready is cleared. Keeping
++			// them here retains their SDK allocations permanently after an OOM, increasing the
++			// pressure that can make the following guest buffer allocation fatal (#544).
++			// Reuse the normal retirement path: even a disabled upscaler may have dispatches
++			// already recorded in this command buffer, so immediate destruction is unsafe.
++			size_t retired = 0;
++			for (auto& cached: s.slots) {
++				retired += cached.context != nullptr;
++				retire(cached);
++			}
+ 			s.ready = false;
++			std::printf("FSR: disabled after context creation failure; retiring %zu cached context(s) after GPU completion\n",
++			            retired);
++			std::fflush(stdout);
+ 			return FsrFail(s, Fallback::CreateFailed);
+ 		}
+ 		slot->context = created;
+-- 
+2.55.0.windows.5
+

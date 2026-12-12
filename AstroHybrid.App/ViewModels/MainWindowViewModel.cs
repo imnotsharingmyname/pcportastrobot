@@ -81,7 +81,7 @@ namespace AstroHybrid.App.ViewModels
             _updateService.StatusChanged += msg => StatusMessage = msg;
 
             NavigateCommand = new RelayCommand<LauncherPage>(page => CurrentPage = page);
-            LaunchGameCommand = new RelayCommand(async () => await LaunchGameAsync(), () => !IsLaunching);
+            LaunchGameCommand = new RelayCommand(async () => await LaunchGameAsync(), () => !IsLaunching && !IsBuildChangeActive);
             ApplyBestSettingsCommand = new RelayCommand(ApplyBestSettings);
             OpenSupportCommand = new RelayCommand(() => OpenLink(SupportUrl));
             OpenContributeCommand = new RelayCommand(() => OpenLink(ContributeUrl));
@@ -100,6 +100,8 @@ namespace AstroHybrid.App.ViewModels
             IgnoreUpdateCommand = new RelayCommand(IgnoreUpdate);
             DismissUpdateNotificationCommand = new RelayCommand(() => ShowUpdateNotification = false);
             RestartToUpdateCommand = new RelayCommand(async () => await RestartToUpdateAsync(), () => UpdateState.IsReadyToRestart);
+            LoadReleaseHistoryCommand = new RelayCommand(async () => await LoadReleaseHistoryAsync());
+            InstallSelectedReleaseCommand = new RelayCommand(async () => await InstallSelectedReleaseAsync());
 
             _ = InitializeAsync();
         }
@@ -378,14 +380,16 @@ namespace AstroHybrid.App.ViewModels
 
         private async Task LaunchGameAsync()
         {
+            if (IsLaunching || IsBuildChangeActive)
+            {
+                StatusMessage = "Finish changing builds and restart the launcher before playing";
+                return;
+            }
             if (InstallationState?.IsInstalled != true)
             {
                 MessageBox.Show("Please complete the setup first.", "AstroHybrid", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-
-            if (!await EnsureGameLinkAsync())
-                return;
 
             IsLaunching = true;
             StatusMessage = "Launching Astro Bot...";
@@ -395,6 +399,8 @@ namespace AstroHybrid.App.ViewModels
 
             try
             {
+                if (!await EnsureGameLinkAsync())
+                    return;
                 // Determine which launcher to use based on settings
                 int exitCode;
                 if (Settings.FrameGenMode != 0)
@@ -493,6 +499,11 @@ namespace AstroHybrid.App.ViewModels
             Settings.VSync = defaults.VSync;
             Settings.Overlay = defaults.Overlay;
             Settings.DlssQuality = defaults.DlssQuality;
+            Settings.PresentFilter = defaults.PresentFilter;
+            Settings.DlssPreset = defaults.DlssPreset;
+            Settings.UpscalerViewCache = defaults.UpscalerViewCache;
+            Settings.DlssgDisplayFit = defaults.DlssgDisplayFit;
+            Settings.DlssgDisplayCap = defaults.DlssgDisplayCap;
             Settings.Gpu = -1;
             HardwareInfo.SelectGpu(-1);
             best = PickBestSettings(HardwareInfo);
@@ -735,39 +746,9 @@ namespace AstroHybrid.App.ViewModels
         // Best settings logic (ported from AstroBotLauncher.cs)
         private (int Size, bool Ultrawide, int Upscale, int FrameGen, int Target, bool LowLatency) PickBestSettings(HardwareInfo pc)
         {
-            var best = (Size: 2, Ultrawide: false, Upscale: 0, FrameGen: 0, Target: 2, LowLatency: false);
-
-            var displayAspect = pc.ScreenHeight > 0 ? (double)pc.ScreenWidth / pc.ScreenHeight : 16.0 / 9.0;
-            if (displayAspect >= 3.2)
-            {
-                best.Ultrawide = true;
-                best.Size = pc.ScreenWidth >= 5120 && pc.ScreenHeight >= 1440 ? 6
-                          : pc.ScreenWidth >= 3840 && pc.ScreenHeight >= 1080 ? 7 : 4;
-            }
-            else if (displayAspect >= 2.1)
-            {
-                best.Ultrawide = true;
-                best.Size = pc.ScreenWidth >= 5120 && pc.ScreenHeight >= 2160 ? 8
-                          : pc.ScreenWidth >= 3440 && pc.ScreenHeight >= 1440 ? 5 : 4;
-            }
-            else
-            {
-                foreach (var i in new[] { 0, 1, 2, 3, 9 })
-                {
-                    var preset = AppSettings.ResolutionPresets[i];
-                    if (preset.Width <= pc.ScreenWidth && preset.Height <= pc.ScreenHeight)
-                        best.Size = i;
-                }
-            }
-
-            // Cards with less than 11 GB of video memory run out at 4K and 5K (#155, #170: 8 GB cards at 4K
-            // ended with ErrorOutOfDeviceMemory; #161: an 8 GB laptop GPU was offered 4K). Stay at 1440p there.
-            int vramMb = pc.SelectedGpu?.VramMb ?? 0;
-            if (vramMb > 0 && vramMb < 11 * 1024)
-            {
-                if (best.Size == 9) best.Size = 3;   // 3840x2160 -> 2560x1440
-                if (best.Size == 8) best.Size = 5;   // 5120x2160 -> 3440x1440
-            }
+            int size = HardwareDetector.RecommendResolution(pc);
+            var best = (Size: size, Ultrawide: AppSettings.GetAspectRatio(size) != 16,
+                        Upscale: 0, FrameGen: 0, Target: 2, LowLatency: false);
 
             best.Upscale = HardwareDetector.RecommendUpscaler(pc, best.Size, XessRuntimeInstalled);
             best.LowLatency = pc.RtxSeries >= 20;
@@ -786,6 +767,12 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // Update service event handlers
+        internal static bool BuildChangeBlocksLaunch(UpdateState state) =>
+            state.IsDownloading || state.IsInstalling || state.IsReadyToRestart;
+
+        private bool IsBuildChangeActive => _releaseOperation || BuildChangeBlocksLaunch(UpdateState) ||
+            _updateService?.HasPendingUpdate == true;
+
         private void OnUpdateStateChanged(UpdateState state)
         {
             UpdateState = state;
@@ -816,6 +803,7 @@ namespace AstroHybrid.App.ViewModels
             OnPropertyChanged(nameof(IsUpdateReady));
             (DownloadUpdateCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (RestartToUpdateCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (LaunchGameCommand as RelayCommand)?.RaiseCanExecuteChanged();
         }
 
         private async Task CheckForUpdatesAsync(bool forceCheck = false)
@@ -832,30 +820,72 @@ namespace AstroHybrid.App.ViewModels
 
         private async Task DownloadAndInstallUpdateAsync()
         {
-            if (_updateService == null || UpdateState.LatestUpdate == null) return;
+            if (_releaseOperation || _updateService == null || UpdateState.IsDownloading || UpdateState.IsInstalling || UpdateState.IsReadyToRestart) return;
+            if (IsLaunching || _launcherService.IsGameRunning()) { StatusMessage = "Close Astro Bot before updating"; return; }
 
             var updateInfo = UpdateState.LatestUpdate ?? UpdateState.IgnoredUpdate;
             if (updateInfo == null) return;
             ShowUpdateNotification = true;
 
-            // Download the update
-            var downloadSuccess = await _updateService.DownloadUpdateAsync(updateInfo);
-            if (!downloadSuccess)
+            _releaseOperation = true;
+            try
             {
-                return;
-            }
+                // Download the update
+                var downloadSuccess = await _updateService.DownloadUpdateAsync(updateInfo);
+                if (!downloadSuccess)
+                {
+                    return;
+                }
 
-            // Install the update
-            var installSuccess = await _updateService.InstallUpdateAsync(updateInfo);
-            if (installSuccess)
-            {
-                // The banner now shows "Restart launcher" (RestartToUpdateAsync finishes the update).
-                // Clear ignored version since we updated
-                var settings = _settingsManager.Load();
-                settings.IgnoredUpdateVersion = null;
-                _settingsManager.Save(settings);
-
+                // Install the update
+                var installSuccess = await _updateService.InstallUpdateAsync(updateInfo);
+                if (installSuccess)
+                {
+                    // The banner now shows "Restart launcher" (RestartToUpdateAsync finishes the update).
+                    // Clear ignored version since we updated
+                    var settings = _settingsManager.Load();
+                    settings.IgnoredUpdateVersion = null;
+                    _settingsManager.Save(settings);
+                }
             }
+            finally { _releaseOperation = false; }
+        }
+
+        public ObservableCollection<UpdateInfo> ReleaseHistory { get; } = new();
+        private UpdateInfo? _selectedRelease;
+        public UpdateInfo? SelectedRelease { get => _selectedRelease; set => SetProperty(ref _selectedRelease, value); }
+        public ICommand LoadReleaseHistoryCommand { get; }
+        public ICommand InstallSelectedReleaseCommand { get; }
+        private bool _releaseOperation;
+
+        private async Task LoadReleaseHistoryAsync()
+        {
+            if (_releaseOperation || _updateService == null) return;
+            _releaseOperation = true;
+            try {
+                StatusMessage = "Loading previous releases...";
+                var releases = await _updateService.GetReleaseHistoryAsync();
+                ReleaseHistory.Clear();
+                foreach (var release in releases) ReleaseHistory.Add(release);
+                SelectedRelease = ReleaseHistory.FirstOrDefault();
+                StatusMessage = releases.Count == 0 ? "No Windows releases found" : "Choose a release, then install it";
+            } catch (Exception error) { StatusMessage = "Release list failed: " + error.Message; }
+            finally { _releaseOperation = false; }
+        }
+
+        private async Task InstallSelectedReleaseAsync()
+        {
+            var release = SelectedRelease;
+            if (_releaseOperation || _updateService == null || release == null || UpdateState.IsDownloading || UpdateState.IsInstalling || UpdateState.IsReadyToRestart) return;
+            if (IsLaunching || _launcherService.IsGameRunning()) { StatusMessage = "Close Astro Bot before changing builds"; return; }
+            if (UpdateService.IsManagedByRecompLauncher()) { StatusMessage = "Change builds through RecompLauncher for this managed installation"; return; }
+            if (MessageBox.Show($"Install {release.ReleaseName}?\n\nThis replaces the launcher and runtime after restart. Your game dump and saves are retained. Older builds may not support your current settings or saves. Back up saves before downgrading.",
+                "Change AstroHybrid build", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            _releaseOperation = true;
+            try {
+                ShowUpdateNotification = true;
+                if (await _updateService.DownloadUpdateAsync(release)) await _updateService.InstallUpdateAsync(release);
+            } finally { _releaseOperation = false; }
         }
 
         private async Task RestartToUpdateAsync()
@@ -943,7 +973,7 @@ namespace AstroHybrid.App.ViewModels
         internal static string DescribeKnownExitCode(int exitCode, string? runHybridPath = null)
         {
             if (exitCode == 321)
-                return "Renderer initialization or runtime failure (code 321). Make sure your GPU supports Vulkan VK_EXT_mesh_shader and drivers are up to date.";
+                return "AstroHybrid runtime failure (code 321). This code alone does not identify the cause. Check Logs\\hybrid-run.out.log and Logs\\hybrid-run.err.log for the first error.";
             if (exitCode == -1073741819)
                 return "Access violation (0xC0000005). Try 'Repair Installation' or 'Rebuild Installation' on the Installation page.";
             if (exitCode == -1073740791)
@@ -1035,17 +1065,19 @@ namespace AstroHybrid.App.ViewModels
         {
             wholeMessage = false;
             bool Has(string s) => text.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (Has("could not reserve") && Has("guest direct memory")) {
+                wholeMessage = true;
+                return "Windows could not allocate the guest's direct-memory backing store. This is system commit/page-file pressure, not GPU VRAM. Enable a system-managed paging file on a drive with enough free space, close memory-heavy applications, then restart the game. Do not delete game files or saves.";
+            }
+            if (Has("VK_ERROR_DEVICE_LOST") || Has("ErrorDeviceLost"))
+                return "Vulkan reported device loss. This can come from a driver reset or an invalid GPU workload; the exit code does not prove VRAM exhaustion. Please attach both run logs. Try Frame Generation off and disable third-party GPU overlays when reproducing.";
+            if (Has("ErrorOutOfDeviceMemory") || Has("failed to create image") || Has("allocate sparse image memory failed"))
+                return "Vulkan could not allocate GPU resources. This can involve the device budget, allocation limits or system backing memory even when Task Manager shows free VRAM. Try a lower resolution and Frame Generation off; attach both run logs if it persists.";
             if (Has("VK_EXT_mesh_shader") || Has("meshShader"))
             {
                 wholeMessage = true;
                 return "Your GPU or Vulkan driver does not support VK_EXT_mesh_shader (required by Astro Bot's NGG mesh shaders).\n\nIf you have an RTX 20+, RX 6000+, or Intel Arc GPU, update your GPU drivers or select your discrete GPU in Graphics Settings.\n(Older GPUs such as GTX 10/16 or RX 5000/RDNA1 lack hardware mesh shader support.)";
             }
-            // Kyty prints Vulkan results by their vk::Result names ("ErrorDeviceLost"), not VK_ERROR_* (#66).
-            if (Has("VK_ERROR_DEVICE_LOST") || Has("ErrorDeviceLost"))
-                return "The graphics driver reset the GPU (Vulkan device lost). Update the GPU driver, close GPU overlays and recording tools, and try a lower resolution or Frame Generation off. If it keeps happening at the same spot, please report it with the logs.";
-            // Video memory ran out (#107, #6): Kyty stops when an image or sparse image can't be allocated.
-            if (Has("ErrorOutOfDeviceMemory") || Has("failed to create image") || Has("allocate sparse image memory failed"))
-                return "The GPU ran out of video memory. Lower the resolution, use 'Ray Tracing OFF' (faster lighting), turn Frame Generation off, and close other programs that use the GPU (browsers, recording, overlays). Cards with 8 GB or less are the most affected.";
             // A PS5 system function the runtime does not provide yet (#73, #53): name it so it can be reported.
             var notImplemented = System.Text.RegularExpressions.Regex.Match(text, @"what\(\):\s+(\S[^\r\n]*?) not implemented");
             if (notImplemented.Success)

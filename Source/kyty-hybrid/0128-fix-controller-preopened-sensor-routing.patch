@@ -1,0 +1,105 @@
+From e931d90751c7cf1f9c4e7a56788462cdb36f3f94 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Mon, 7 Dec 2026 20:21:42 +0000
+Subject: [PATCH] fix(controller): attach preopened DualSense devices and
+ enable sensor routing at startup
+
+---
+ CMakeLists.txt                              |  3 ++
+ src/graphics/presentation/window/window.cpp | 16 +++++++++-
+ tests/ControllerMotionProbe.cpp             | 35 +++++++++++++++++++++
+ 3 files changed, 53 insertions(+), 1 deletion(-)
+ create mode 100644 tests/ControllerMotionProbe.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4e47fee..0081d35 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2786,3 +2786,6 @@ if(BUILD_TESTING)
+   set_tests_properties(control_centre_runtime PROPERTIES TIMEOUT 60)
+   add_dependencies(kyty_tests control_centre_runtime_tests)
+ endif()
++
++add_executable(controller_motion_probe EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ControllerMotionProbe.cpp")
++target_link_libraries(controller_motion_probe PRIVATE SDL3::SDL3-static)
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index a81710d..d704acd 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -349,7 +349,8 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
+ #endif
+ 
+ 	if (f.added) {
+-		auto* pad = SDL_OpenGamepad(f.id);
++		auto* pad = SDL_GetGamepadFromID(f.id);
++		if (pad == nullptr) pad = SDL_OpenGamepad(f.id);
+ 		if (pad == nullptr) {
+ 			LOGF("Controller: ignoring gamepad %d that could not be opened: %s\n", f.id,
+ 			     SDL_GetError());
+@@ -1011,9 +1012,22 @@ static void WindowCreate(WindowContext& context) {
+ 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
+ 	}
+ #endif
++	// A controller may already have been opened by the audio bridge. Do not rely solely on
++	// the initial ADDED event to attach it to the input router and enable its real sensors.
++	SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1", SDL_HINT_DEFAULT);
++	SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "1", SDL_HINT_DEFAULT);
+ 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+ 		EXIT("%s\n", SDL_GetError());
+ 	}
++	int connected_count = 0;
++	if (auto* ids = SDL_GetGamepads(&connected_count)) {
++		for (int i = 0; i < connected_count; ++i) {
++			auto* pad = SDL_GetGamepadFromID(ids[i]);
++			if (pad == nullptr) pad = SDL_OpenGamepad(ids[i]);
++			if (pad != nullptr) Controller::Connect(static_cast<int>(ids[i]));
++		}
++		SDL_free(ids);
++	}
+ 
+ 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
+ 
+diff --git a/tests/ControllerMotionProbe.cpp b/tests/ControllerMotionProbe.cpp
+new file mode 100644
+index 0000000..24b385d
+--- /dev/null
++++ b/tests/ControllerMotionProbe.cpp
+@@ -0,0 +1,35 @@
++#include <SDL3/SDL.h>
++#include <cstdio>
++#include <cmath>
++#include <algorithm>
++#include <initializer_list>
++
++int main() {
++    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI,"1");
++    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5,"1");
++    SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS,"1");
++    if(!SDL_Init(SDL_INIT_GAMEPAD|SDL_INIT_SENSOR)) {std::printf("SDL error: %s\n",SDL_GetError());return 1;}
++    int count=0;auto* ids=SDL_GetGamepads(&count);
++    std::printf("Detected %d controllers\n",count);
++    for(int i=0;i<count;++i) {
++        auto* pad=SDL_OpenGamepad(ids[i]);if(!pad)continue;
++        std::printf("id=%u name=%s type=%s vendor=%04x product=%04x connection=%d path=%s\n",ids[i],SDL_GetGamepadName(pad),SDL_GetGamepadStringForType(SDL_GetGamepadType(pad)),SDL_GetGamepadVendor(pad),SDL_GetGamepadProduct(pad),static_cast<int>(SDL_GetGamepadConnectionState(pad)),SDL_GetGamepadPath(pad));
++        for(auto sensor:{SDL_SENSOR_GYRO,SDL_SENSOR_ACCEL}) {
++            const bool has=SDL_GamepadHasSensor(pad,sensor);
++            const bool enabled=has&&SDL_SetGamepadSensorEnabled(pad,sensor,true);
++            std::printf("sensor=%d supported=%d enabled=%d rate=%.1f error=%s\n",static_cast<int>(sensor),has,enabled,SDL_GetGamepadSensorDataRate(pad,sensor),enabled?"none":SDL_GetError());
++        }
++    }
++    SDL_free(ids);std::fflush(stdout);
++    unsigned gyro=0,accel=0;float peak=0;const auto end=SDL_GetTicks()+20000;
++    while(SDL_GetTicks()<end) {
++        SDL_Event event{};
++        while(SDL_PollEvent(&event)) if(event.type==SDL_EVENT_GAMEPAD_SENSOR_UPDATE) {
++            if(event.gsensor.sensor==SDL_SENSOR_GYRO) {++gyro;for(float v:event.gsensor.data)peak=std::max(peak,std::fabs(v));}
++            if(event.gsensor.sensor==SDL_SENSOR_ACCEL)++accel;
++        }
++        SDL_Delay(2);
++    }
++    std::printf("Sensor reports: gyro=%u accel=%u peak_angular_velocity=%.6f rad/s\n",gyro,accel,peak);
++    SDL_Quit();return count>0?0:2;
++}
+-- 
+2.55.0.windows.5
+

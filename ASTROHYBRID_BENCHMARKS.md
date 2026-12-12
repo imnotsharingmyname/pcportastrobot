@@ -54,8 +54,9 @@
 
 ### Run 3 — Project A: command-processor patches 0124–0133 for wide views (2026-12-08)
 
-Runs 3 and 4 record the original experimental branch. The corrected #548 uses the 1.2.41
-defaults, patches 0193–0195 and explicit opt-in for the Windows wide-view profile.
+Runs 3 and 4 record the original Project A builds. The Windows wide-view profile is an
+[opt-in build input](Tools/hybrid/pgo/README.md) for the 1.2.41-based patch series. The results
+below were measured before that adaptation.
 - **Machine**: Ryzen 7 9700X, RTX 5070 Ti, game on a secondary 3440×1440 120 Hz monitor (window not focused).
 - **Builds**: main `c523566` (Kyty `744705e` + main's series) against the same plus patches 0124–0133 (eight int22 backports from PRs #458–#475, a two-way read-binding memo, and the measured switches on by default; `KYTY_CP_DEFAULTS=0` turns them all off).
 - **Method**: user configuration U (3440×1440, DLSS Quality, DLSS-G 3× requested, low latency, area filter, `AstroBot-Ultrawide.exe`). One fresh start per run; main and candidate back to back in each pair, first side alternated. W and S come from the same run (W 80–135 s, then the player walks to S, measured 155–199 s; split at the CP's own timestamps). H and M: last 60 s of 135 s runs.
@@ -73,9 +74,9 @@ defaults, patches 0193–0195 and explicit opt-in for the Windows wide-view prof
 - **Stability**: a 31-minute candidate session through W, S and the world map: no hang or crash, no Vulkan errors, no pipeline or shader build failures. W 50.38 FPS, S 52.39 and the map 89.06 across ~9–10 minutes each, with no drift.
 
 ### Run 4 — Project A: a PGO profile recorded in the wide views, patches 0134–0135 (2026-12-09)
-- **Machine and method**: as in Run 3 (configuration U, secondary monitor, alternated back-to-back pairs). The Run 3 series is now 0127–0133: main merged three of its backports (#459, #460, #475) as 0124–0126, with the switches off by default. 0133 turns them on.
-- **Change**: `Tools/hybrid/build-kyty-pgo.cmd` optimizes with `Tools/hybrid/pgo/kyty-wide-views-1.proftext` instead of Kyty's `u59-int21-1`. The new profile was recorded with Project A's series in W, S, the world map and Hoover Beach, with `u59-int21-1` added at 15%. With the old profile, 4–12% of the functions in each hot CP file had no data. Patch 0135 stops the recorder thread from hashing every replayed command when verification is off; 0134 lets an instrumented `kyty_gpu.dll` write its profile.
-- **Source path**: clang-cl names functions in anonymous namespaces after a hash of the .cpp path, so a profile only reaches them in a build from the path it was recorded at. Both sides of each A/B below use their profile at their own build path (`Tools/hybrid/pgo/repath_profile.py`); the shipped profile is moved to `C:\kyty-src19`, the official build's path.
+- **Machine and method**: as in Run 3 (configuration U, secondary monitor, alternated back-to-back pairs). The Run 3 series became 0127–0133: main merged three of its backports (#459, #460, #475) as 0124–0126, with the switches off by default. 0133 turns them on.
+- **Change**: The experimental build used `kyty-wide-views-1.proftext` in place of Kyty's `u59-int21-1`. The new profile was recorded with Project A's series in W, S, the world map and Hoover Beach, with `u59-int21-1` added at 15%. With the old profile, 4–12% of the functions in each hot CP file had no data. Patch 0135 stops the recorder thread from hashing every replayed command when verification is off; 0134 lets an instrumented `kyty_gpu.dll` write its profile.
+- **Source path**: clang-cl names functions in anonymous namespaces after a hash of the .cpp path, so a profile only reaches them in a build from the path it was recorded at. Both sides of each A/B below use their profile at their own build path (`Tools/hybrid/pgo/repath_profile.py`); the archived profile uses `C:\kyty-src19`.
 - **Main against the final build** (main `0ece09f`: Kyty 0001–0126 with `u59-int21-1` at its build path; final: 0001–0135 with the new profile at its build path):
 
 | Scene | Pairs | FPS main | FPS final | Δ FPS | 1% low main | 1% low final | Δ 1% low | p99 ms | CP commit ms | Draws / frame |

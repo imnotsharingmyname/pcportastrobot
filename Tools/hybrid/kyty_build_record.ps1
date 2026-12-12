@@ -20,7 +20,15 @@ function Get-StringHash([string]$Text) {
 }
 
 function Get-FileSha([string]$Path) {
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).ProviderPath)
+        try {
+            return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+        }
+        finally { $stream.Dispose() }
+    }
+    finally { $sha.Dispose() }
 }
 
 function Get-PatchList([string]$Dir = $PatchDir) {
