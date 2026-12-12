@@ -36,6 +36,8 @@ namespace AstroHybrid.App.Models
 
         [JsonPropertyName("presentFilter")]
         public int PresentFilter { get; set; } = 0;
+
+        [JsonPropertyName("ultrawideSideFill")]
         public int UltrawideSideFill { get; set; }
 
         [JsonIgnore]

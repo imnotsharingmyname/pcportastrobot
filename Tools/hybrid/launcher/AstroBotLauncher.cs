@@ -358,7 +358,7 @@ static class AstroBotLauncher
         form.Controls.Add(ultrawide);
         y += 34;
         var sideFill = AddRow(form, "Costados 16:9", new[] { "Automático", "Negro" },
-            ReadInt(json, "ultrawidesidefill", 0, 2), ref y);
+            ReadInt(json, "ultrawideSideFill", 0, 2), ref y);
         sideFill.Enabled = ultrawide.Checked;
         ultrawide.CheckedChanged += (s, e) => sideFill.Enabled = ultrawide.Checked;
         form.Controls.Add(new Label { Text = "Upscaling and NVIDIA RTX", Font = new Font("Segoe UI", 9f, FontStyle.Bold), AutoSize = true, Location = new Point(18, y) });
@@ -481,7 +481,7 @@ static class AstroBotLauncher
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(settingsPath));
                 File.WriteAllText(settingsPath, string.Format(
-                    "{{\r\n    \"lighting\":  {0},\r\n    \"fps\":  {1},\r\n    \"size\":  {2},\r\n    \"fullscreen\":  {3},\r\n    \"ultrawide\":  {4},\r\n    \"realspeed\":  {5},\r\n    \"speed\":  {6},\r\n    \"overlay\":  {7},\r\n    \"upscale\":  {8},\r\n    \"fgmode\":  {9},\r\n    \"lowlatency\":  {10},\r\n    \"fgtarget\":  {11},\r\n    \"pad\":  {12},\r\n    \"rumble\":  {13},\r\n    \"rumblepct\":  {14},\r\n    \"switchboost\":  {15},\r\n    \"ultrawidesidefill\":  {16},\r\n    \"fpsv\":  2\r\n}}",
+                    "{{\r\n    \"lighting\":  {0},\r\n    \"fps\":  {1},\r\n    \"size\":  {2},\r\n    \"fullscreen\":  {3},\r\n    \"ultrawide\":  {4},\r\n    \"realspeed\":  {5},\r\n    \"speed\":  {6},\r\n    \"overlay\":  {7},\r\n    \"upscale\":  {8},\r\n    \"fgmode\":  {9},\r\n    \"lowlatency\":  {10},\r\n    \"fgtarget\":  {11},\r\n    \"pad\":  {12},\r\n    \"rumble\":  {13},\r\n    \"rumblepct\":  {14},\r\n    \"switchboost\":  {15},\r\n    \"ultrawideSideFill\":  {16},\r\n    \"fpsv\":  2\r\n}}",
                     lighting.SelectedIndex, fps.SelectedIndex, size.SelectedIndex,
                     fullscreen.Checked ? "true" : "false", ultrawide.Checked ? "true" : "false", "true", speed.SelectedIndex, overlay.SelectedIndex,
                     upscale.SelectedIndex, framegen.SelectedIndex, lowlat.Checked ? "true" : "false",
