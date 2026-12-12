@@ -13,6 +13,7 @@ python -I repath_profile.py <in.profdata|.proftext> <out.proftext> --from <root 
 """
 import argparse
 import json
+import ntpath
 import re
 import shutil
 import subprocess
@@ -23,6 +24,30 @@ from pathlib import Path
 PROBE = ("namespace { __declspec(noinline) int kyty_repath_probe(int x) { return x + 1; } }\n"
          "int kyty_repath_use(int x) { return kyty_repath_probe(x); }\n")
 SYMBOL = re.compile(r"\?kyty_repath_probe@\?A0x([0-9A-F]+)@@")
+NINJA_TOKEN = re.compile(r"(?:\$[ $:]|[^ \t$]|\$(?![ $:]))+")
+NINJA_ESCAPE = re.compile(r"\$([ $:])")
+
+
+def windows_root(argument):
+    root = ntpath.normpath(argument)
+    drive, tail = ntpath.splitdrive(root)
+    if not drive or not (tail.startswith("\\") or drive.startswith("\\\\")):
+        raise argparse.ArgumentTypeError(f"expected an absolute Windows path: {argument!r}")
+    return root
+
+
+def translation_units(ninja, root):
+    """Find absolute C++ inputs under the root, decoding Ninja path escapes first."""
+    prefix = root.rstrip("\\") + "\\"
+    prefix_key = ntpath.normcase(prefix)
+    sources = set()
+    for line in ninja.splitlines():
+        if line.startswith("build ") and ".obj:" in line:
+            for token in NINJA_TOKEN.findall(line):
+                path = ntpath.normpath(NINJA_ESCAPE.sub(r"\1", token))
+                if ntpath.normcase(path).startswith(prefix_key) and path.lower().endswith((".cpp", ".cc", ".cxx")):
+                    sources.add(path[len(prefix):])
+    return sorted(sources)
 
 
 def anon_hash(llvm, path, work, index):
@@ -52,37 +77,32 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("input")
     parser.add_argument("output")
-    parser.add_argument("--from", dest="src_from", required=True)
-    parser.add_argument("--to", dest="src_to", required=True)
+    parser.add_argument("--from", dest="src_from", required=True, type=windows_root)
+    parser.add_argument("--to", dest="src_to", required=True, type=windows_root)
     parser.add_argument("--ninja", required=True)
-    parser.add_argument("--ninja-root")
+    parser.add_argument("--ninja-root", type=windows_root)
     parser.add_argument("--llvm")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+
+    ninja_root = args.ninja_root or args.src_from
+    sources = translation_units(Path(args.ninja).read_text(encoding="utf-8"), ninja_root)
+    if not sources:
+        parser.error(f"zero C++ translation units below {ninja_root!r} in {args.ninja}")
+    print(f"{len(sources)} C++ translation units")
 
     clang = shutil.which("clang-cl.exe")
     llvm = Path(args.llvm) if args.llvm else Path(clang).parent if clang else None
     if llvm is None:
         raise SystemExit("clang-cl.exe is not on PATH; pass --llvm")
-    src_from = args.src_from.rstrip("\\")
-    src_to = args.src_to.rstrip("\\")
-    ninja_root = (args.ninja_root or src_from).rstrip("\\")
-    # Every C++ source the build compiles under its root (ninja writes ':' as '$:'), spelled under --from.
-    sources = set()
-    for line in Path(args.ninja).read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.startswith("build ") and ".obj:" in line:
-            for token in line.split(" "):
-                token = token.replace("$:", ":")
-                if token.lower().startswith(ninja_root.lower() + "\\") and token.lower().endswith((".cpp", ".cc", ".cxx")):
-                    sources.add(src_from + token[len(ninja_root):])
-    sources = sorted(sources)
-    print(f"{len(sources)} C++ translation units")
-
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         with ThreadPoolExecutor(args.jobs) as pool:
-            old = list(pool.map(lambda item: anon_hash(llvm, item[1], work, item[0]), enumerate(sources)))
-            new = list(pool.map(lambda item: anon_hash(llvm, src_to + item[1][len(src_from):], work,
+            old = list(pool.map(lambda item: anon_hash(llvm, ntpath.join(args.src_from, item[1]), work, item[0]),
+                                enumerate(sources)))
+            new = list(pool.map(lambda item: anon_hash(llvm, ntpath.join(args.src_to, item[1]), work,
                                                        len(sources) + item[0]), enumerate(sources)))
         mapping = {}
         for source, a, b in zip(sources, old, new):
@@ -100,7 +120,9 @@ def main():
 
         body = re.sub(r"\?A0x([0-9A-F]+)@", swap, body)
         moved = sum(1 for h in seen if h in mapping)
-        print(f"moved {moved} anonymous-namespace hashes; {len(seen) - moved} others already belong elsewhere")
+        if moved == 0:
+            raise SystemExit("zero anonymous-namespace hashes from the source root matched the profile")
+        print(f"moved {moved} anonymous-namespace hashes; {len(seen) - moved} others had no translation-unit match")
         text.write_text(body, encoding="utf-8", errors="surrogateescape")
         # Through the indexed format, so records that now share a name are merged.
         indexed = work / "profile.profdata"
