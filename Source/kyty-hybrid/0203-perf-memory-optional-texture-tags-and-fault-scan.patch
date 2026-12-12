@@ -3,16 +3,31 @@ From: AstroHybrid contributors <noreply@localhost>
 Subject: [PATCH] Test and gate texture page tags and batched fault scans
 
 ---
- .../host_gpu/renderer/cache/faultManager.cpp  |  17 ++-
- .../renderer/cache/taggedImagePageBucket.h    |  91 ++++++++++++
- .../host_gpu/renderer/cache/textureCache.cpp  | 128 +++++++++--------
+ CMakeLists.txt                                |   3 +
+ .../host_gpu/renderer/cache/faultManager.cpp  |  17 +-
+ .../renderer/cache/taggedImagePageBucket.h    |  91 +++++++++++
+ .../host_gpu/renderer/cache/textureCache.cpp  | 152 +++++++++++-------
  .../host_gpu/renderer/cache/textureCache.h    |  31 ++++
- .../renderer/pipeline/textureBindingMemo.cpp  | 132 +++++++++++++-----
- .../shaders/fault_buffer_process.comp         |  49 ++++++-
+ .../renderer/pipeline/textureBindingMemo.cpp  | 132 ++++++++++-----
+ .../shaders/fault_buffer_process.comp         |  49 +++++-
  tests/ImagePageTableTests.cpp                 |  29 ++++
- 7 files changed, 379 insertions(+), 98 deletions(-)
+ 8 files changed, 407 insertions(+), 97 deletions(-)
  create mode 100644 src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h
 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8d347cf..004aaf3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2530,6 +2530,9 @@ if(BUILD_TESTING)
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
+ 	add_test(NAME texture_cache_htile_clear
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
++	add_test(NAME texture_cache_htile_clear_tagged
++		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
++	set_tests_properties(texture_cache_htile_clear_tagged PROPERTIES ENVIRONMENT "KYTY_TEXTURE_PAGE_TAGS=1")
+ 	add_test(NAME buffer_cache_ranges
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
+ 	add_cp_recorder_variants(texture_cache_image_overlap --image-overlap-only)
 diff --git a/src/graphics/host_gpu/renderer/cache/faultManager.cpp b/src/graphics/host_gpu/renderer/cache/faultManager.cpp
 index 822cc46..55b578b 100644
 --- a/src/graphics/host_gpu/renderer/cache/faultManager.cpp
@@ -160,7 +175,7 @@ index 0000000..51ea0e7
 +
 +#endif
 diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
-index 1bd6f82..dc663b0 100644
+index 1bd6f82..4fbe228 100644
 --- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 @@ -405,6 +405,9 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
@@ -210,20 +225,7 @@ index 1bd6f82..dc663b0 100644
  			EXIT("TextureCache: image missing from page owner index\n");
  		}
  		// After UntrackImage above: the image no longer watches these pages.
-@@ -1840,12 +1854,6 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
- 		return {};
- 	}
- 
--	uint32_t query_epoch = ++m_image_query_epoch;
--	if (query_epoch == 0) {
--		m_slot_images.ForEach([](ImageId, const Image& image) { image.query_epoch = 0; });
--		query_epoch = ++m_image_query_epoch;
--	}
--
- 	ImageIds result;
- 	const bool track_mem = MemTrackStats::Enabled();
- 	if (track_mem) [[unlikely]] {
-@@ -1853,24 +1861,25 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
+@@ -1853,24 +1867,45 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
  		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionPages,
  		                            pages.last_exclusive - pages.first);
  	}
@@ -231,36 +233,61 @@ index 1bd6f82..dc663b0 100644
 -		owners.ForEach([&](ImageId id) {
 -			auto* image = m_slot_images.try_get(id);
 -			if (image == nullptr) {
-+	const uint64_t first_page = pages.first;
-+	for (uint64_t page = pages.first; page < pages.last_exclusive; ++page) {
-+		ForEachImagePageEntry(page, [&](const ImagePageEntry& entry, const Image* known) {
-+			const uint64_t base_page = entry.address >> ImagePageTable::kPageBits;
-+			if (page != std::max(first_page, base_page)) {
- 				return;
- 			}
+-				return;
+-			}
 -			if (image->query_epoch == query_epoch) {
 -				return;
 -			}
 -			image->query_epoch = query_epoch;
- 			if (track_mem) [[unlikely]] {
- 				MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionCandidates);
- 			}
+-			if (track_mem) [[unlikely]] {
+-				MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionCandidates);
+-			}
 -			if (image->Overlaps(address, size, page_overlap)) {
 -				result.push_back(id);
-+			if (!(page_overlap ? ImagePageRangesOverlap(entry.address, entry.size, address, size)
-+			                   : ImageRangeOverlaps(entry.address, entry.size, address, size))) {
-+				return;
-+			}
-+			if (known != nullptr || m_slot_images.try_get(entry.id) != nullptr) {
-+				result.push_back(entry.id);
++	if (m_tagged_image_pages) {
++		for (uint64_t page = pages.first; page < pages.last_exclusive; ++page) {
++			const auto* owners = m_tagged_image_pages->Find(page);
++			if (owners == nullptr) {
++				continue;
  			}
++			owners->ForEach([&](const ImagePageEntry& entry) {
++				const uint64_t base_page = entry.address >> ImagePageTable::kPageBits;
++				if (page != std::max(pages.first, base_page)) {
++					return;
++				}
++				if (track_mem) [[unlikely]] {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionCandidates);
++				}
++				const bool overlaps = page_overlap
++				                          ? ImagePageRangesOverlap(entry.address, entry.size, address, size)
++				                          : ImageRangeOverlaps(entry.address, entry.size, address, size);
++				if (overlaps && m_slot_images.try_get(entry.id) != nullptr) {
++					result.push_back(entry.id);
++				}
++			});
++		}
++	} else {
++		TexelImageLookup::ForEachOwnerList(m_image_page_table, address, size, [&](const ImageIds& owners) {
++			owners.ForEach([&](ImageId id) {
++				const auto* image = m_slot_images.try_get(id);
++				if (image == nullptr || image->query_epoch == query_epoch) {
++					return;
++				}
++				image->query_epoch = query_epoch;
++				if (track_mem) [[unlikely]] {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionCandidates);
++				}
++				if (image->Overlaps(address, size, page_overlap)) {
++					result.push_back(id);
++				}
++			});
  		});
 -	});
 +	}
  	if (track_mem && !result.empty()) [[unlikely]] {
  		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionHits, result.size());
  	}
-@@ -1883,21 +1892,20 @@ ImageId TextureCache::FindImageWithSameBacking(const ImageInfo& requested,
+@@ -1883,21 +1918,20 @@ ImageId TextureCache::FindImageWithSameBacking(const ImageInfo& requested,
  	if (!ImagePageTable::TryGetPageRange(requested.data.address, requested.data.size, pages)) {
  		return {};
  	}
@@ -288,7 +315,7 @@ index 1bd6f82..dc663b0 100644
  		}
  	});
  	return result;
-@@ -4816,16 +4824,17 @@ static bool SameAliasGrid(const ImageInfo& a, const ImageInfo& b) {
+@@ -4816,16 +4850,17 @@ static bool SameAliasGrid(const ImageInfo& a, const ImageInfo& b) {
  
  bool TextureCache::HasAliasPartner(uint64_t page, ImageId found, const Image& image) const {
  	bool partner = false;
@@ -312,7 +339,7 @@ index 1bd6f82..dc663b0 100644
  	return partner;
  }
  
-@@ -6385,20 +6394,30 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
+@@ -6385,20 +6420,30 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
  			return false;
  		}
  		Profiler::CountFrameEvent(Profiler::FrameEvent::TextureCleanProofMisses);
@@ -353,7 +380,7 @@ index 1bd6f82..dc663b0 100644
  		if (!page_modified) {
  			proof = {page, m_clean_image_epoch};
  			Profiler::CountFrameEvent(Profiler::FrameEvent::TextureCleanProofStores);
-@@ -6413,18 +6432,17 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
+@@ -6413,18 +6458,17 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
  		// Scalar SRT reads stay within one page. Keep multi-page queries on the
  		// deduplicated path so large clean ranges cannot revisit every owner.
  		if (pages.last_exclusive - pages.first == 1) {
