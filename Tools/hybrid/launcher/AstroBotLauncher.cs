@@ -513,6 +513,11 @@ static class AstroBotLauncher
         if (lighting.SelectedIndex == 0 && !File.Exists(Path.Combine(runHybrid, exeName)))
             exeName = useUltrawide ? "AstroBot-NonRT-Ultrawide.exe" : "AstroBot-NonRT.exe";
         psi.EnvironmentVariables["ASTROHYBRID_EXE"] = File.Exists(Path.Combine(runHybrid, exeName)) ? exeName : "AstroBot.exe";
+        if (useUltrawide && File.Exists(Path.Combine(runHybrid, exeName)) &&
+            ReadIntRange(features, "UltrawidePatchVersion", 0, 0, int.MaxValue) >= 2)
+        {
+            psi.EnvironmentVariables["ASTROHYBRID_NATIVE_ULTRAWIDE"] = "1";
+        }
         psi.EnvironmentVariables["ASTROHYBRID_FPS_LIMIT"] = FpsValues[fps.SelectedIndex];
         psi.EnvironmentVariables["KYTY_GPU_WIDTH"] = SizeValues[size.SelectedIndex, 0].ToString();
         psi.EnvironmentVariables["KYTY_GPU_HEIGHT"] = SizeValues[size.SelectedIndex, 1].ToString();

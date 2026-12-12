@@ -514,6 +514,12 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_EXE"] = chosen ?? "AstroBot.exe";
             }
 
+            if (useUltrawide && GameFeatures.Load(runHybrid) is { UltrawidePatchVersion: >= 2 } nativeFeatures &&
+                (useSuperUltrawide ? nativeFeatures.SuperUltrawide : nativeFeatures.Ultrawide))
+            {
+                env["ASTROHYBRID_NATIVE_ULTRAWIDE"] = "1";
+            }
+
             // Bigger worker command buffers (#159): an install set up by 1.1.0 - 1.2.5 has 8 MiB, which
             // ran out in booster_construction. Raised to 16 MiB once per executable; a failure here only
             // keeps the old size, it never stops the game from starting.

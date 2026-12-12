@@ -1,20 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
-Date: Fri, 11 Dec 2026 21:54:56 -0300
-Subject: [PATCH] renderer: upscaler LOD bias, safe DLAA fallback, and
- ultrawide 2D HUD/video centering
+Subject: [PATCH] Scope ultrawide HUD and temporal upscaler corrections to
+ native mode
 
 ---
  .../host_gpu/renderer/cache/samplerCache.cpp  |  14 +-
- src/graphics/host_gpu/renderer/dlss.cpp       |  27 ++-
- src/graphics/host_gpu/renderer/dlss.h         |   2 +
- src/graphics/host_gpu/renderer/fsr.cpp        |  26 ++-
- src/graphics/host_gpu/renderer/render.h       |   1 +
- src/graphics/host_gpu/renderer/renderDraw.cpp | 202 +++++++++++++++++-
- .../host_gpu/renderer/upscalerStats.h         |  42 +++-
- src/graphics/presentation/window/windowFit.h  |  50 ++++-
- tests/PresentGeometryTests.cpp                |  42 ++++
- 9 files changed, 383 insertions(+), 23 deletions(-)
+ src/graphics/host_gpu/renderer/dlss.cpp       |  30 ++-
+ src/graphics/host_gpu/renderer/dlss.h         |   1 +
+ src/graphics/host_gpu/renderer/fsr.cpp        |  27 ++-
+ src/graphics/host_gpu/renderer/render.h       |   2 +
+ src/graphics/host_gpu/renderer/renderDraw.cpp | 204 +++++++++++++++++-
+ .../host_gpu/renderer/upscalerStats.h         |  46 +++-
+ src/graphics/presentation/window/windowFit.h  |  45 ++++
+ tests/PresentGeometryTests.cpp                |  17 ++
+ tests/UpscalerStatsTests.cpp                  |  20 +-
+ 10 files changed, 390 insertions(+), 16 deletions(-)
 
 diff --git a/src/graphics/host_gpu/renderer/cache/samplerCache.cpp b/src/graphics/host_gpu/renderer/cache/samplerCache.cpp
 index 8c13729..c6a8663 100644
@@ -47,27 +47,40 @@ index 8c13729..c6a8663 100644
  	sampler_info.maxAnisotropy           = aniso_ratio;
  	sampler_info.compareEnable           = (r.DepthCompareFunc() != 0 ? VK_TRUE : VK_FALSE);
 diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
-index 7f55b66..749f138 100644
+index 7f55b66..7d7fe54 100644
 --- a/src/graphics/host_gpu/renderer/dlss.cpp
 +++ b/src/graphics/host_gpu/renderer/dlss.cpp
-@@ -896,10 +896,13 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
- 		slot->out_h        = out_h;
- 		slot->perf_quality = effective_quality;
+@@ -15,6 +15,7 @@
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/presentation/window/windowFit.h"
+ 
+ #if KYTY_FFX
+ #ifndef _WINDOWS
+@@ -828,7 +829,8 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		old = State::Slot {};
+ 	};
+ 	const int effective_quality =
+-	    UpscalerStats::EffectiveDlssQuality(s.quality, s.auto_dlaa, in_w, in_h, out_w, out_h);
++	    UpscalerStats::EffectiveDlssQuality(s.quality, s.auto_dlaa, in_w, in_h, out_w, out_h,
++	                                        WindowFit::NativeUltrawideEnabled());
+ 	State::Slot* slot = nullptr;
+ 	for (auto& candidate: s.slots) {
+ 		if (candidate.feature != nullptr && candidate.out_w == out_w && candidate.out_h == out_h &&
+@@ -898,7 +900,10 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  		std::printf("DLSS: Super Resolution feature created, up to %ux%u -> %ux%u, preset family %d%s, "
--		            "render preset %s, depth inverted %d, jitter sign %+.0f\n",
-+		            "render preset %s, depth inverted %d, jitter sign %+.0f, lod bias %.3f\n",
+ 		            "render preset %s, depth inverted %d, jitter sign %+.0f\n",
  		            max_w, max_h, out_w, out_h, effective_quality,
 -		            effective_quality != s.quality ? " (auto-DLAA)" : "", s.preset_name, s.depth_inverted ? 1 : 0,
--		            static_cast<double>(s.jitter_sign));
-+		            effective_quality != s.quality
-+		                ? (effective_quality == 3 ? " (auto-DLAA)" : " (non-1:1 fallback)")
-+		                : "",
-+		            s.preset_name, s.depth_inverted ? 1 : 0, static_cast<double>(s.jitter_sign),
-+		            static_cast<double>(Dlss::TextureLodBias()));
++		            effective_quality == s.quality ? ""
++		            : effective_quality == 3       ? " (auto-DLAA)"
++		                                           : " (non-1:1 fallback)",
++		            s.preset_name, s.depth_inverted ? 1 : 0,
+ 		            static_cast<double>(s.jitter_sign));
  		std::fflush(stdout);
  	}
- 	slot->last_use  = ++s.use_counter;
-@@ -1023,4 +1026,22 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+@@ -1023,4 +1028,25 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
  
  #include "graphics/host_gpu/renderer/fsr.inc"
  
@@ -75,11 +88,14 @@ index 7f55b66..749f138 100644
 +
 +float TextureLodBias() {
 +	static const float bias = [] {
++		if (!WindowFit::NativeUltrawideEnabled()) {
++			return 0.0f;
++		}
 +		const float value = UpscalerStats::ComputeUpscalerLodBias(
 +		    Get().quality, Requested(), Fsr::Requested(), Xess::Requested(),
 +		    std::getenv("ASTROHYBRID_UPSCALER_LOD_BIAS"));
 +		if (value != 0.0f) {
-+			std::printf("Upscaler: texture mip LOD bias %.3f\n", static_cast<double>(value));
++			std::printf("Upscaler: native ultrawide texture mip LOD bias %.3f\n", static_cast<double>(value));
 +			std::fflush(stdout);
 +		}
 +		return value;
@@ -91,20 +107,19 @@ index 7f55b66..749f138 100644
 +
  } // namespace Libs::Graphics
 diff --git a/src/graphics/host_gpu/renderer/dlss.h b/src/graphics/host_gpu/renderer/dlss.h
-index ec708e2..5f810cc 100644
+index ec708e2..bd504e0 100644
 --- a/src/graphics/host_gpu/renderer/dlss.h
 +++ b/src/graphics/host_gpu/renderer/dlss.h
-@@ -41,6 +41,8 @@ namespace Libs::Graphics::Dlss {
+@@ -38,6 +38,7 @@ namespace Libs::Graphics { struct GraphicContext; }
+ namespace Libs::Graphics::Dlss {
+ 
+ [[nodiscard]] bool Requested();
++[[nodiscard]] float TextureLodBias();
  // Optional CP-owned early initialization; defaults off.
  void WarmStart(GraphicContext& graphics);
  void ShutdownUnusedWarmStart(GraphicContext& graphics);
-+// Extra mip LOD bias applied to mipmapped color samplers when an upscaler (DLSS/FSR/XeSS) is active.
-+[[nodiscard]] float TextureLodBias();
- // Device creation: the extensions NGX needs (empty when not requested or not built in).
- void RequiredExtensions(std::vector<const char*>& instance, std::vector<const char*>& device);
- // ASTROHYBRID_DLSS_PROBE=1: whether a device with VK_NVX_binary_import can be created now.
 diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
-index 58685a1..64a649a 100644
+index 2ea0f10..3ccdf80 100644
 --- a/src/graphics/host_gpu/renderer/fsr.cpp
 +++ b/src/graphics/host_gpu/renderer/fsr.cpp
 @@ -99,14 +99,28 @@ VkResult AcquireNextImage(VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32
@@ -120,7 +135,7 @@ index 58685a1..64a649a 100644
 +} // namespace
 +
 +uint64_t NoteDisplayFrame(uint64_t address, VkFormat, uint32_t, uint32_t) {
-+	if (address != 0 &&
++	if (WindowFit::NativeUltrawideEnabled() && address != 0 &&
 +	    std::find(g_stub_display_addresses.begin(), g_stub_display_addresses.end(), address) ==
 +	        g_stub_display_addresses.end()) {
 +		g_stub_display_addresses[g_stub_display_next++ % g_stub_display_addresses.size()] = address;
@@ -139,38 +154,40 @@ index 58685a1..64a649a 100644
  }
  void CaptureHudless(VkCommandBuffer, VkImage, VkFormat, uint32_t, uint32_t, VkImageLayout, VkAccessFlags, uint64_t) {}
  void HudlessUnavailable() {}
-@@ -1525,12 +1539,16 @@ void DestroySwapchain(VkSwapchainKHR swapchain) {
+@@ -1528,12 +1542,17 @@ void DestroySwapchain(VkSwapchainKHR swapchain) {
  
  uint64_t NoteDisplayFrame(uint64_t address, VkFormat frame_format, uint32_t width, uint32_t height) {
  	auto& s = Get();
 -	if (!s.hud_enabled || !FrameGenActive() || address == 0) {
-+	if (address == 0) {
++	const bool capture_hudless = s.hud_enabled && FrameGenActive();
++	if (address == 0 || (!capture_hudless && !WindowFit::NativeUltrawideEnabled())) {
  		return 0;
  	}
-+	// Always record presented display buffer addresses so DisplayAddress() works even when FSR FG is off.
++	// Keep the native ultrawide compositor's display tracking independent of FSR frame generation.
  	if (std::find(s.hud_addresses.begin(), s.hud_addresses.end(), address) == s.hud_addresses.end()) {
  		s.hud_addresses[s.hud_address_next++ % s.hud_addresses.size()] = address;
  	}
-+	if (!s.hud_enabled || !FrameGenActive()) {
++	if (!capture_hudless) {
 +		return 0;
 +	}
  	s.hud_frame_format   = frame_format;
  	s.hud_frame_width    = width;
  	s.hud_frame_height   = height;
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 5138b4e..91eec97 100644
+index 5138b4e..dfa18a4 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
-@@ -1083,6 +1083,7 @@ struct GraphicsDynamicStateShadow {
+@@ -1083,6 +1083,8 @@ struct GraphicsDynamicStateShadow {
  	vk::CommandBuffer command  = nullptr;
  	vk::Pipeline      pipeline = nullptr;
  	bool              valid    = false;
-+	bool              uw_centered = false;
++	int32_t           uw_hud_x = 0;
++	int32_t           uw_hud_width = 0;
  	uint32_t          viewport_count = 0;
  	std::array<vk::Viewport, MaxViewports> viewports {};
  	std::array<vk::Rect2D, MaxViewports>   scissors {};
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 94f3274..6695e60 100644
+index 94f3274..a557b34 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
 @@ -42,6 +42,7 @@
@@ -181,17 +198,16 @@ index 94f3274..6695e60 100644
  #include "graphics/host_gpu/vulkanCommon.h"
  #include "graphics/shader/recompiler/BufferFormat.h"
  #include "graphics/shader/recompiler/CodegenOptions.h"
-@@ -571,13 +572,196 @@ bool DrawPrep::PlanDynamicViewports(const HW::Context& ctx, const vk::PhysicalDe
+@@ -571,13 +572,195 @@ bool DrawPrep::PlanDynamicViewports(const HW::Context& ctx, const vk::PhysicalDe
  	return true;
  }
  
-+// ASTROHYBRID_UW_HUD_CENTER (default 1; =0 disables): centers 2D HUD overlays and 16:9
-+// pre-rendered videos drawn onto an ultrawide display buffer into a 16:9 viewport box so icons,
-+// fonts, and videos keep their exact 1:1 aspect ratio. Never activates on 16:9 targets.
++// In the native ultrawide mode, fit recognized 2D HUD and video passes to their source aspect.
++// ASTROHYBRID_UW_HUD_CENTER=0 keeps the game's original placement.
 +static bool UltrawideHudCenterEnabled() {
 +	static const bool enabled = [] {
 +		const char* value = std::getenv("ASTROHYBRID_UW_HUD_CENTER");
-+		return value == nullptr || std::strcmp(value, "0") != 0;
++		return WindowFit::NativeUltrawideEnabled() && (value == nullptr || std::strcmp(value, "0") != 0);
 +	}();
 +	return enabled;
 +}
@@ -268,7 +284,7 @@ index 94f3274..6695e60 100644
 +                                              const RenderColorInfo* colors, uint32_t color_count,
 +                                              const RenderDepthInfo& depth, const PreparedBindings* pixel) {
 +	const WindowFit::Rect full {0, 0, static_cast<int>(rendering.width), static_cast<int>(rendering.height)};
-+	if (!UltrawideHudCenterEnabled() || color_count != 1 || rendering.num_color_attachments != 1) {
++	if (color_count != 1 || rendering.num_color_attachments != 1) {
 +		return full;
 +	}
 +	const uint64_t target_addr = colors[0].desc.info.data.address;
@@ -379,7 +395,7 @@ index 94f3274..6695e60 100644
  	KYTY_PROFILER_FUNCTION();
  	DynamicStateRecorder recorder(shadow, buffer, vk_buffer.Identity());
  
-@@ -643,6 +827,13 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandS
+@@ -643,6 +826,13 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandS
  			}
  		}
  	}
@@ -393,31 +409,34 @@ index 94f3274..6695e60 100644
  	static_assert(viewport_slots <= GraphicsDynamicStateShadow::MaxViewports);
  	// Bitwise comparisons: a skipped command must leave bit-identical state.
  	const bool same_count = recorder.Reuse() && shadow.viewport_count == viewport_count;
-@@ -663,6 +854,7 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandS
+@@ -663,6 +853,8 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandS
  		recorder.Emitted(1);
  	}
  	shadow.viewport_count = viewport_count;
-+	shadow.uw_centered    = uw_center_hud;
++	shadow.uw_hud_x       = uw_center_hud ? uw_hud_box.x : 0;
++	shadow.uw_hud_width   = uw_center_hud ? uw_hud_box.width : 0;
  
  	float line_width = ctx.GetLineWidth();
  	if (line_width != 1.0f) {
-@@ -4559,10 +4751,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4559,10 +4751,17 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// vertex program as the previous draw's, which recorded it into this command buffer; the
  	// shadow shows nothing replaced it since (another pipeline bind or command buffer).
  	// A recall records it again: the draws in between left their own.
-+	const WindowFit::Rect uw_hud_box = ComputeUltrawideHudBox(
-+	    buffer, rendering, state.color_info, state.color_count, state.depth_info,
-+	    state.ps_active && bindings.pixel.has_value() ? &*bindings.pixel : nullptr);
++	const WindowFit::Rect uw_hud_box = UltrawideHudCenterEnabled()
++	    ? ComputeUltrawideHudBox(buffer, rendering, state.color_info, state.color_count, state.depth_info,
++	                             state.ps_active && bindings.pixel.has_value() ? &*bindings.pixel : nullptr)
++	    : WindowFit::Rect {};
 +	const bool uw_center_hud = uw_hud_box.width > 0 && uw_hud_box.width < static_cast<int>(rendering.width);
  	const bool run_dynamic = (m_run_active || m_run_verify) && !m_run_recall && !m_run_pipeswap &&
  	                         DynamicStateShadowEnabled() &&
  	                         m_dynamic_state.valid && m_dynamic_state.command == vk_buffer.Identity() &&
  	                         m_dynamic_state.pipeline != nullptr &&
-+	                         m_dynamic_state.uw_centered == uw_center_hud &&
++	                         m_dynamic_state.uw_hud_width == (uw_center_hud ? uw_hud_box.width : 0) &&
++	                         m_dynamic_state.uw_hud_x == (uw_center_hud ? uw_hud_box.x : 0) &&
  	                         buffer.BoundPipeline(vk::PipelineBindPoint::eGraphics) ==
  	                             m_dynamic_state.pipeline &&
  	                         (!m_context.GetGraphics().attachment_feedback_loop_enabled ||
-@@ -4576,7 +4773,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4576,7 +4775,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		const CommitStats::SubScope dynamic_scope(CommitStats::Sub::Dynamic);
  		SetGraphicsDynamicParams(buffer, vk_buffer, vertex_stages.back(), state.depth_info,
  		                         rendering, m_dynamic_state,
@@ -428,32 +447,37 @@ index 94f3274..6695e60 100644
  			// Declared dynamic by every renderer pipeline; the shadow (valid for this command
  			// buffer and bound pipeline, established just above) covers it too.
 diff --git a/src/graphics/host_gpu/renderer/upscalerStats.h b/src/graphics/host_gpu/renderer/upscalerStats.h
-index e38c9c7..8e0f50f 100644
+index e38c9c7..ab4ac16 100644
 --- a/src/graphics/host_gpu/renderer/upscalerStats.h
 +++ b/src/graphics/host_gpu/renderer/upscalerStats.h
-@@ -5,6 +5,7 @@
+@@ -3,8 +3,10 @@
+ 
+ #include <algorithm>
  #include <array>
++#include <cmath>
  #include <cstdint>
  #include <cstdio>
 +#include <cstdlib>
  #include <string>
  #include <vector>
  
-@@ -99,15 +100,52 @@ struct ResolutionHistogram {
+@@ -99,15 +101,53 @@ struct ResolutionHistogram {
  }
  
  // Effective DLSS perf/quality family: promotes 1:1 frames (in == out) to DLAA (3) when opt-in
 -// ASTROHYBRID_DLSS_AUTO_DLAA=1 is active, without perturbing scaled frames.
-+// ASTROHYBRID_DLSS_AUTO_DLAA=1 is active, and falls back from DLAA (3) to Quality (0) if the game
-+// drops below 1:1 (NGX rejects DLAA with 0xbad00005 whenever in != out).
++// ASTROHYBRID_DLSS_AUTO_DLAA=1 is active. Native ultrawide can fall back to Quality (0) when
++// an explicit DLAA configuration reaches a scaled pass, which NGX cannot evaluate as DLAA.
  [[nodiscard]] inline int EffectiveDlssQuality(int configured_quality, bool auto_dlaa, uint32_t in_w,
-                                               uint32_t in_h, uint32_t out_w, uint32_t out_h) noexcept {
+-                                              uint32_t in_h, uint32_t out_w, uint32_t out_h) noexcept {
 -	if (auto_dlaa && in_w != 0 && in_h != 0 && in_w == out_w && in_h == out_h) {
++                                              uint32_t in_h, uint32_t out_w, uint32_t out_h,
++                                              bool native_ultrawide = false) noexcept {
 +	const bool is_native = in_w != 0 && in_h != 0 && in_w == out_w && in_h == out_h;
 +	if (auto_dlaa && is_native) {
  		return 3; // NVSDK_NGX_PerfQuality_Value_DLAA
  	}
-+	if (configured_quality == 3 && !is_native) {
++	if (native_ultrawide && configured_quality == 3 && !is_native) {
 +		return 0; // NVSDK_NGX_PerfQuality_Value_MaxQuality
 +	}
  	return configured_quality;
@@ -484,7 +508,7 @@ index e38c9c7..8e0f50f 100644
 +	if (env_override != nullptr && env_override[0] != '\0') {
 +		char*       end   = nullptr;
 +		const float value = std::strtof(env_override, &end);
-+		if (end != env_override) {
++		if (end != env_override && *end == '\0' && std::isfinite(value)) {
 +			return std::clamp(value, -3.0f, 3.0f);
 +		}
 +	}
@@ -495,139 +519,136 @@ index e38c9c7..8e0f50f 100644
  // Queries the PE file version (e.g. "310.9.16.0") of an already-loaded DLL via version.dll loaded
  // dynamically, so no extra link dependency is introduced. Returns empty string if unavailable.
 diff --git a/src/graphics/presentation/window/windowFit.h b/src/graphics/presentation/window/windowFit.h
-index 801587a..49ce5cc 100644
+index 3665d73..6a85603 100644
 --- a/src/graphics/presentation/window/windowFit.h
 +++ b/src/graphics/presentation/window/windowFit.h
-@@ -144,23 +144,41 @@ inline Rect Centered16By9Box(uint32_t target_w, uint32_t target_h) noexcept {
- 	return {(static_cast<int>(target_w) - box_w) / 2, 0, box_w, static_cast<int>(target_h)};
+@@ -117,6 +117,51 @@ inline bool ShouldUseBorderlessForDisplay(int requested_w, int requested_h, int
+ 	return display_w > 0 && display_h > 0 && requested_w >= display_w && requested_h >= display_h;
  }
  
--// Remaps horizontal viewport coordinates from [0, target_w] into the centered 16:9 box.
--inline void Center16By9Viewport(float& x, float& width, uint32_t target_w, uint32_t target_h) noexcept {
--	if (!IsUltrawideExtent(target_w, target_h)) {
-+// Centered horizontal sub-box inside an offscreen 16:9 UI target (target_w x target_h) that will be
-+// stretched across an ultrawide display target (display_w x display_h) during final composition,
-+// pre-compressing X so 2D icons, symbols, and fonts present with 1:1 square pixels.
-+inline Rect CenteredOverlayBox(uint32_t target_w, uint32_t target_h,
-+                               uint32_t display_w, uint32_t display_h) noexcept {
++inline bool IsUltrawideExtent(uint32_t width, uint32_t height) noexcept {
++	return height > 0 && static_cast<uint64_t>(width) * 9 > static_cast<uint64_t>(height) * 16 + 16;
++}
++
++inline Rect Centered16By9Box(uint32_t target_w, uint32_t target_h) {
++	return FitPicture(16, 9, static_cast<int>(target_w), static_cast<int>(target_h), 0);
++}
++
++// The compositor expands the offscreen overlay to the output aspect. Pre-compress its draw
++// coordinates by the inverse horizontal scale to carry square pixels through that expansion.
++inline Rect CenteredOverlayBox(uint32_t target_w, uint32_t target_h, uint32_t display_w,
++                               uint32_t display_h) noexcept {
 +	const Rect full {0, 0, static_cast<int>(target_w), static_cast<int>(target_h)};
 +	if (target_w == 0 || target_h == 0 || !IsUltrawideExtent(display_w, display_h)) {
 +		return full;
 +	}
-+	const double target_aspect  = static_cast<double>(target_w) / static_cast<double>(target_h);
-+	const double display_aspect = static_cast<double>(display_w) / static_cast<double>(display_h);
++	const double target_aspect = static_cast<double>(target_w) / target_h;
++	const double display_aspect = static_cast<double>(display_w) / display_h;
 +	if (display_aspect <= target_aspect) {
 +		return full;
 +	}
-+	const int box_w = std::clamp(
-+	    static_cast<int>(std::llround(static_cast<double>(target_w) * (target_aspect / display_aspect))),
-+	    1, static_cast<int>(target_w));
-+	return {(static_cast<int>(target_w) - box_w) / 2, 0, box_w, static_cast<int>(target_h)};
++	const int width = std::clamp(static_cast<int>(std::lround(target_w * target_aspect / display_aspect)),
++	                             1, static_cast<int>(target_w));
++	return {(static_cast<int>(target_w) - width) / 2, 0, width, static_cast<int>(target_h)};
 +}
 +
-+// Remaps horizontal viewport coordinates from [0, target_w] into the given horizontal sub-box.
 +inline void RemapViewportToBox(float& x, float& width, uint32_t target_w, Rect box) noexcept {
-+	if (target_w == 0 || box.width <= 0 || box.width >= static_cast<int>(target_w)) {
- 		return;
- 	}
--	const auto   box   = Centered16By9Box(target_w, target_h);
- 	const double scale = static_cast<double>(box.width) / static_cast<double>(target_w);
- 	x                  = static_cast<float>(static_cast<double>(box.x) + static_cast<double>(x) * scale);
- 	width              = static_cast<float>(static_cast<double>(width) * scale);
- }
- 
--// Remaps horizontal scissor coordinates from [0, target_w] into the centered 16:9 box.
--inline void Center16By9Scissor(int32_t& x, uint32_t& width, uint32_t target_w, uint32_t target_h) noexcept {
--	if (!IsUltrawideExtent(target_w, target_h) || width == 0) {
-+// Remaps horizontal scissor coordinates from [0, target_w] into the given horizontal sub-box.
-+inline void RemapScissorToBox(int32_t& x, uint32_t& width, uint32_t target_w, Rect box) noexcept {
-+	if (target_w == 0 || width == 0 || box.width <= 0 || box.width >= static_cast<int>(target_w)) {
- 		return;
- 	}
--	const auto    box           = Centered16By9Box(target_w, target_h);
- 	const double  scale         = static_cast<double>(box.width) / static_cast<double>(target_w);
- 	const int32_t left          = box.x + static_cast<int32_t>(std::llround(static_cast<double>(x) * scale));
- 	const int32_t right         = box.x + static_cast<int32_t>(std::llround(
-@@ -171,6 +189,22 @@ inline void Center16By9Scissor(int32_t& x, uint32_t& width, uint32_t target_w, u
- 	width                       = static_cast<uint32_t>(clamped_right - clamped_left);
- }
- 
-+// Remaps horizontal viewport coordinates from [0, target_w] into the centered 16:9 box.
-+inline void Center16By9Viewport(float& x, float& width, uint32_t target_w, uint32_t target_h) noexcept {
-+	if (!IsUltrawideExtent(target_w, target_h)) {
-+		return;
-+	}
-+	RemapViewportToBox(x, width, target_w, Centered16By9Box(target_w, target_h));
++	const float scale = static_cast<float>(box.width) / static_cast<float>(target_w);
++	x = static_cast<float>(box.x) + x * scale;
++	width *= scale;
 +}
 +
-+// Remaps horizontal scissor coordinates from [0, target_w] into the centered 16:9 box.
-+inline void Center16By9Scissor(int32_t& x, uint32_t& width, uint32_t target_w, uint32_t target_h) noexcept {
-+	if (!IsUltrawideExtent(target_w, target_h) || width == 0) {
-+		return;
-+	}
-+	RemapScissorToBox(x, width, target_w, Centered16By9Box(target_w, target_h));
++inline void RemapScissorToBox(int32_t& x, uint32_t& width, uint32_t target_w, Rect box) noexcept {
++	const double scale = static_cast<double>(box.width) / target_w;
++	const auto remap = [&](double offset) {
++		return std::clamp(static_cast<int64_t>(box.x) + static_cast<int64_t>(std::llround(offset * scale)),
++		                  int64_t {box.x},
++		                  static_cast<int64_t>(box.x) + box.width);
++	};
++	const auto left  = remap(x);
++	const auto right = remap(static_cast<double>(x) + width);
++	x = static_cast<int32_t>(left);
++	width = static_cast<uint32_t>(right - left);
 +}
 +
  } // namespace Libs::Graphics::WindowFit
  
  #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WINDOWFIT_H_
 diff --git a/tests/PresentGeometryTests.cpp b/tests/PresentGeometryTests.cpp
-index 8523126..999a2fb 100644
+index 88162ae..449faad 100644
 --- a/tests/PresentGeometryTests.cpp
 +++ b/tests/PresentGeometryTests.cpp
-@@ -1,3 +1,4 @@
-+#include "graphics/host_gpu/renderer/upscalerStats.h"
- #include "graphics/presentation/window/presentFilterPolicy.h"
- #include "graphics/presentation/window/windowFit.h"
+@@ -64,11 +64,28 @@ void TestBorderlessFit() {
+ 	Check(!Fit::ShouldUseBorderlessForDisplay(3440, 1440, 0, 0), "unknown display keeps borders");
+ }
  
-@@ -156,6 +157,47 @@ int main() {
- 		Check(vx16 == 100.0f && vw16 == 2000.0f, "16:9 viewport untouched");
- 	}
++void TestOverlayFit() {
++	const auto box = Fit::CenteredOverlayBox(3840, 2160, 3440, 1440);
++	Check(box == Fit::Rect {491, 0, 2858, 2160}, "21:9 overlay inverse scale");
++	Check(Fit::CenteredOverlayBox(3840, 2160, 5120, 1440) == Fit::Rect {960, 0, 1920, 2160},
++	      "32:9 overlay inverse scale");
++	Check(Fit::CenteredOverlayBox(3840, 2160, 2560, 1440) == Fit::Rect {0, 0, 3840, 2160},
++	      "16:9 overlay uses its full width");
++	float viewport_x = 0.0f, viewport_width = 3840.0f;
++	Fit::RemapViewportToBox(viewport_x, viewport_width, 3840, box);
++	Check(viewport_x == 491.0f && viewport_width == 2858.0f, "remap viewport to the overlay rectangle");
++	int32_t scissor_x = 0;
++	uint32_t scissor_width = 3840;
++	Fit::RemapScissorToBox(scissor_x, scissor_width, 3840, box);
++	Check(scissor_x == 491 && scissor_width == 2858, "remap scissor to the overlay rectangle");
++}
++
+ } // namespace
  
-+	// Upscaler DLAA safe fallback and negative mip LOD bias.
-+	{
-+		using namespace Libs::Graphics::UpscalerStats;
-+		Check(EffectiveDlssQuality(3, false, 3440, 1440, 3440, 1440) == 3, "DLAA stays DLAA at 1:1");
-+		Check(EffectiveDlssQuality(3, false, 2176, 912, 2432, 1016) == 0, "DLAA falls back to Quality when in != out");
-+		Check(EffectiveDlssQuality(0, true, 3440, 1440, 3440, 1440) == 3, "auto-DLAA promotes 1:1 to DLAA");
-+		Check(EffectiveDlssQuality(1, false, 1984, 832, 3440, 1440) == 1, "Balanced stays Balanced");
-+
-+		Check(std::fabs(ComputeUpscalerLodBias(0, false, false, false, nullptr) - 0.0f) < 1e-5f,
-+		      "No upscaler -> 0.0 LOD bias");
-+		Check(std::fabs(ComputeUpscalerLodBias(3, true, false, false, nullptr) - 0.0f) < 1e-5f,
-+		      "DLAA -> 0.0 LOD bias");
-+		Check(std::fabs(ComputeUpscalerLodBias(0, true, false, false, nullptr) - (-0.585f)) < 1e-5f,
-+		      "DLSS Quality -> -0.585 LOD bias");
-+		Check(std::fabs(ComputeUpscalerLodBias(1, true, false, false, nullptr) - (-0.786f)) < 1e-5f,
-+		      "DLSS Balanced -> -0.786 LOD bias");
-+		Check(std::fabs(ComputeUpscalerLodBias(2, true, false, false, nullptr) - (-1.000f)) < 1e-5f,
-+		      "DLSS Performance -> -1.000 LOD bias");
-+		Check(std::fabs(ComputeUpscalerLodBias(0, false, true, false, nullptr) - (-0.585f)) < 1e-5f,
-+		      "FSR -> -0.585 LOD bias");
-+		Check(std::fabs(ComputeUpscalerLodBias(0, true, false, false, "-0.42") - (-0.42f)) < 1e-5f,
-+		      "Env override applies exact LOD bias");
-+	}
-+
-+	// Offscreen 16:9 HUD target pre-compression when composited onto an ultrawide display.
-+	{
-+		const auto box21 = CenteredOverlayBox(3840, 2160, 3440, 1440);
-+		Check(box21.x == 491 && box21.width == 2858 && box21.height == 2160,
-+		      "3840x2160 HUD overlay onto 3440x1440 pre-compresses to centered 2858px");
-+		float vx = 0.0f, vw = 3840.0f;
-+		RemapViewportToBox(vx, vw, 3840, box21);
-+		Check(std::fabs(vx - 491.0f) < 1e-3f && std::fabs(vw - 2858.0f) < 1e-3f,
-+		      "Viewport remaps into centered overlay box");
-+		const auto box32 = CenteredOverlayBox(3840, 2160, 3840, 1080);
-+		Check(box32.x == 960 && box32.width == 1920 && box32.height == 2160,
-+		      "3840x2160 HUD overlay onto 3840x1080 pre-compresses to centered 1920px");
-+		const auto box16 = CenteredOverlayBox(3840, 2160, 2560, 1440);
-+		Check(box16.x == 0 && box16.width == 3840 && box16.height == 2160,
-+		      "16:9 display leaves 3840x2160 HUD overlay untouched");
-+	}
-+
- 	std::printf("PresentGeometryTests: all checks passed\n");
+ int main() {
+ 	TestFit();
+ 	TestLetterboxedFilterChoice();
+ 	TestBorderlessFit();
++	TestOverlayFit();
  	return 0;
  }
--- 
-2.56.1.windows.2
-
+diff --git a/tests/UpscalerStatsTests.cpp b/tests/UpscalerStatsTests.cpp
+index 49bf8d7..46c5fae 100644
+--- a/tests/UpscalerStatsTests.cpp
++++ b/tests/UpscalerStatsTests.cpp
+@@ -18,7 +18,7 @@ void ExpectStr(const std::string& actual, const std::string& expected, const cha
+ }
+ 
+ void ExpectFloatNear(float actual, float expected, float eps, const char* label) {
+-	if (std::fabs(actual - expected) > eps) {
++	if (!std::isfinite(actual) || std::fabs(actual - expected) > eps) {
+ 		std::fprintf(stderr, "FAIL %s: expected %.3f, got %.3f\n", label,
+ 		             static_cast<double>(expected), static_cast<double>(actual));
+ 		std::exit(1);
+@@ -79,6 +79,23 @@ void TestAutoDlaa() {
+ 	ExpectInt(EffectiveDlssQuality(1, true, 3328, 1872, 3840, 2160), 1,
+ 	          "auto-dlaa on keeps balanced for scaled frames");
+ 	ExpectInt(EffectiveDlssQuality(2, true, 0, 0, 0, 0), 2, "zero size does not promote");
++	ExpectInt(EffectiveDlssQuality(3, false, 2304, 968, 3440, 1440, true), 0,
++	          "native ultrawide DLAA falls back during a scaled pass");
++	ExpectInt(EffectiveDlssQuality(3, false, 3440, 1440, 3440, 1440, true), 3,
++	          "native ultrawide keeps DLAA at 1:1");
++	ExpectInt(EffectiveDlssQuality(3, false, 1920, 1080, 2432, 1368), 3,
++	          "legacy DLAA selection is unchanged");
++}
++
++void TestUltrawideLodBias() {
++	ExpectFloatNear(ComputeUpscalerLodBias(0, true, false, false, nullptr), -0.585f, 1e-4f,
++	                "quality bias");
++	ExpectFloatNear(ComputeUpscalerLodBias(3, true, false, false, nullptr), 0.0f, 1e-4f,
++	                "DLAA keeps the guest bias");
++	ExpectFloatNear(ComputeUpscalerLodBias(0, false, true, false, "-0.42"), -0.42f, 1e-4f,
++	                "override the FSR bias");
++	ExpectFloatNear(ComputeUpscalerLodBias(0, false, false, true, "nan"), -0.585f, 1e-4f,
++	                "reject non-finite bias");
+ }
+ 
+ } // namespace
+@@ -87,6 +104,7 @@ int main() {
+ 	TestHistogram();
+ 	TestFrameTimeDelta();
+ 	TestAutoDlaa();
++	TestUltrawideLodBias();
+ #if defined(_WIN32)
+ 	const auto k32 = QueryLoadedDllVersion(L"kernel32.dll");
+ 	if (k32.empty()) {

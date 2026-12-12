@@ -390,6 +390,10 @@ public sealed class Backend
         arguments.Add("DISABLE_VK_LAYER_VALVE_steam_fossilize_1");
         arguments.Add("1");
         arguments.AddRange(DisplayArguments(settings));
+        if (settings.Ultrawide)
+        {
+            arguments.AddRange(["--env", "ASTROHYBRID_NATIVE_ULTRAWIDE", "1"]);
+        }
         WindowSizeOptions.RuntimeSize(settings.WindowSize, settings.Width, settings.Height,
             out var windowWidth, out var windowHeight);
         arguments.Add("--env");
