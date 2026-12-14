@@ -1,0 +1,614 @@
+From d63d6736efb6d2817217f38a171753f8c2cb0292 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 9 Dec 2026 06:40:56 +0000
+Subject: [PATCH] Adapt PR481 Wine literal lookup and same-call missing-leaf
+ reuse; keep experimental paths off by default
+
+Source: PR #481. Windows guest_path_case and pad_command_file tests pass. Wine runtime validation pending; experimental literal/missing-leaf switches remain opt-in.
+---
+ core/libs/prx/libc/src/General.cpp         | 183 +++++++++++++++++++--
+ core/libs/prx/libkernel/File/src/Open.cpp  |  57 ++++++-
+ core/libs/prx/libkernel/File/src/Stdio.cpp |  14 --
+ core/libs/tests/GuestPathCase.cpp          | 125 +++++++++++++-
+ docs/dev/ENVIRONMENT.md                    |   2 +
+ 5 files changed, 349 insertions(+), 32 deletions(-)
+
+diff --git a/core/libs/prx/libc/src/General.cpp b/core/libs/prx/libc/src/General.cpp
+index 21c5e363ce..38e566edf2 100644
+--- a/core/libs/prx/libc/src/General.cpp
++++ b/core/libs/prx/libc/src/General.cpp
+@@ -2,6 +2,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <array>
++#include <cstddef>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <mutex>
+@@ -28,6 +29,7 @@
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
++#include <winternl.h>
+ #include <io.h>
+ #else
+ #include <ctime>
+@@ -194,6 +196,111 @@ bool SameRelinkedStem(std::string_view filename, std::string_view name) {
+ }
+ 
+ #ifdef _WIN32
++using QueryDirectory = NTSTATUS (NTAPI*)(HANDLE, HANDLE, PIO_APC_ROUTINE, void*, PIO_STATUS_BLOCK,
++    void*, ULONG, FILE_INFORMATION_CLASS, BOOLEAN, PUNICODE_STRING, BOOLEAN);
++
++QueryDirectory WineDirectoryQuery() {
++    static const auto query = []() -> QueryDirectory {
++        const auto* flag = std::getenv("APS5_WINE_LITERAL_NAMES");
++        if (!flag || std::strcmp(flag, "1") != 0) return nullptr;
++        const auto ntdll = GetModuleHandleW(L"ntdll.dll");
++        if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return nullptr;
++        return reinterpret_cast<QueryDirectory>(GetProcAddress(ntdll, "NtQueryDirectoryFile"));
++    }();
++    return query;
++}
++
++bool WineLiteralName(std::string_view name) {
++    if (name.empty() || name.back() == '.' || name.back() == ' ') return false;
++    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
++        return c >= 0x20 && c < 0x7f && std::string_view("\\/:*?\"<>|").find(c) == std::string_view::npos;
++    });
++}
++
++bool WineLiteralParent(const std::filesystem::path& parent) {
++    // DOS normalization trims all trailing spaces and dots from a standalone path.
++    // The same component can retain those characters when followed by the leaf.
++    const auto name = parent.filename().native();
++    return name.empty() || (name.back() != L' ' && name.back() != L'.');
++}
++
++struct WineNameRecord {
++    ULONG nextOffset;
++    ULONG fileIndex;
++    ULONG nameLength;
++};
++
++enum class WineNameQueryMode { Literal, Prefix };
++
++bool QueryWineName(QueryDirectory query, const std::filesystem::path& directory, NameMatch& match,
++    bool& foundNativeName, WineNameQueryMode mode = WineNameQueryMode::Literal) {
++    const auto handle = CreateFileW(directory.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
++        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
++        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
++    if (handle == INVALID_HANDLE_VALUE) return false;
++    const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
++    auto maskText = std::filesystem::path(match.name).wstring();
++    const bool prefix = mode == WineNameQueryMode::Prefix;
++    if (prefix) maskText += L'*';
++    const auto bytes = maskText.size() * sizeof(WCHAR);
++    if (bytes > std::numeric_limits<USHORT>::max() - sizeof(WCHAR)) return false;
++    UNICODE_STRING mask{static_cast<USHORT>(bytes), static_cast<USHORT>(bytes + sizeof(WCHAR)), maskText.data()};
++    alignas(WineNameRecord) std::array<std::byte, 4096> data;
++    constexpr auto namesInformation = static_cast<FILE_INFORMATION_CLASS>(12);
++    constexpr ULONG noMoreFiles = 0x80000006;
++    constexpr ULONG noSuchFile = 0xC000000F;
++    constexpr auto headerSize = sizeof(WineNameRecord);
++    // Read every batch for a literal search. Wine can still shortcut an exact
++    // spelling to a single stat result; the caller checks for that separately.
++    for (bool first = true;; first = false) {
++        IO_STATUS_BLOCK io{};
++        const auto status = static_cast<ULONG>(query(handle, nullptr, nullptr, nullptr, &io,
++            data.data(), static_cast<ULONG>(data.size()), namesInformation, prefix ? TRUE : FALSE,
++            first ? &mask : nullptr, first));
++        if (status == noMoreFiles || (first && status == noSuchFile)) return true;
++        if (status != 0 || io.Information < headerSize || io.Information > data.size()) return false;
++        for (std::size_t offset = 0;;) {
++            const auto remaining = io.Information - offset;
++            if (remaining < headerSize) return false;
++            WineNameRecord record{};
++            std::memcpy(&record, data.data() + offset, headerSize);
++            if (record.nameLength == 0 || record.nameLength > remaining - headerSize ||
++                record.nameLength % sizeof(WCHAR) != 0)
++                return false;
++            foundNativeName = true; // Windows may also match a short-name alias.
++            if (prefix) return true;
++            std::wstring fileName(record.nameLength / sizeof(WCHAR), L'\0');
++            std::memcpy(fileName.data(), data.data() + offset + headerSize, record.nameLength);
++            const std::filesystem::path filename(fileName);
++            if (SameName(filename.string(), match.name)) {
++                match.ambiguous = match.ambiguous || match.path.has_value();
++                match.path = directory / filename;
++            }
++            if (record.nextOffset == 0) break;
++            if (record.nextOffset < headerSize + record.nameLength || record.nextOffset >= remaining ||
++                record.nextOffset % alignof(WineNameRecord) != 0) return false;
++            offset += record.nextOffset;
++        }
++    }
++}
++
++bool MatchWineLiteralNames(const std::filesystem::path& directory, std::span<NameMatch> names) {
++    const auto query = WineDirectoryQuery();
++    if (!query || !std::all_of(names.begin(), names.end(), [](const NameMatch& item) {
++        return !item.stem && WineLiteralName(item.name);
++    })) return false;
++    std::vector<NameMatch> results(names.begin(), names.end());
++    for (auto& name : results) {
++        bool foundNativeName = false;
++        if (!QueryWineName(query, directory, name, foundNativeName)) return false;
++        // Wine's exact-name stat shortcut can omit case variants on a
++        // case-sensitive host. Keep the original ambiguity check for that hit.
++        if (name.path && name.path->filename().string() == name.name) return false;
++    }
++    std::move(results.begin(), results.end(), names.begin());
++    return true;
++}
++
+ bool CaseInsensitiveDirectoryWindows(const std::filesystem::path& directory) {
+     const auto handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
+         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+@@ -231,6 +338,7 @@ std::error_code MatchNamesWindows(const std::filesystem::path& directory, std::s
+ 
+ std::error_code MatchNames(const std::filesystem::path& directory, std::span<NameMatch> names) {
+ #ifdef _WIN32
++    if (MatchWineLiteralNames(directory, names)) return {};
+     bool stem = false;
+     for (const auto& name : names) stem = stem || name.stem;
+     if (!stem && CaseInsensitiveDirectoryWindows(directory)) return MatchNamesWindows(directory, names);
+@@ -293,7 +401,8 @@ std::filesystem::path Child(std::filesystem::path parent, const std::string& nam
+     return parent;
+ }
+ 
+-std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vector<std::string>& relative, bool module = false) {
++std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vector<std::string>& relative, bool module = false,
++    bool* missingLeaf = nullptr) {
+     const auto direct = Child(root, JoinNames(relative));
+     std::error_code error;
+     auto first = relative.begin();
+@@ -302,6 +411,51 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
+     if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return direct;
+     const auto failure = GetLastError();
+     const bool missing = attributes == INVALID_FILE_ATTRIBUTES && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND);
++    if (missing && failure == ERROR_FILE_NOT_FOUND && !relative.empty() && WineLiteralName(relative.back())) {
++        // A successful lookup of the parent plus a complete negative for every possible
++        // leaf name avoids repeating Wine's case-insensitive fallback in symlink_status.
++        // Leave create/open/error handling to the caller and retain the existing resolver
++        // for matched names, alternate short names, and unrecognized filesystem behavior.
++        const auto parent = direct.parent_path();
++        if (const auto query = WineDirectoryQuery(); query && WineLiteralParent(parent)) {
++            const auto resolvedMissing = [&] {
++                if (missingLeaf && direct.native().size() < MAX_PATH) {
++                    using IsDosDeviceName = ULONG (NTAPI*)(PCWSTR);
++                    static const auto isDosDeviceName = []() -> IsDosDeviceName {
++                        const auto* flag = std::getenv("APS5_WINE_REUSE_MISSING_LEAF");
++                        if (!flag || std::strcmp(flag, "1") != 0) return nullptr;
++                        return reinterpret_cast<IsDosDeviceName>(
++                            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlIsDosDeviceName_U"));
++                    }();
++                    *missingLeaf = isDosDeviceName && isDosDeviceName(direct.c_str()) == 0;
++                }
++                return direct;
++            };
++            NameMatch name{relative.back()};
++            bool foundNativeName = false;
++            if (!module) {
++                if (QueryWineName(query, parent, name, foundNativeName) && !foundNativeName) return resolvedMissing();
++            } else {
++                const auto alternate = RelinkedModuleName(direct);
++                NameMatch relinked{alternate.filename().string()};
++                // Both names match leaf*. A prefix hit or failed query needs the
++                // literal checks because another file can share the prefix.
++                bool absent = QueryWineName(query, parent, name, foundNativeName, WineNameQueryMode::Prefix) &&
++                    !foundNativeName;
++                if (!absent) {
++                    foundNativeName = false;
++                    absent = QueryWineName(query, parent, name, foundNativeName) && !foundNativeName &&
++                        WineLiteralName(relinked.name) &&
++                        QueryWineName(query, parent, relinked, foundNativeName) && !foundNativeName;
++                }
++                // Wine can report a partial directory read as a completed scan.
++                // Preserve the original direct test for the relinked sibling.
++                std::error_code exactError;
++                if (absent && !std::filesystem::is_regular_file(alternate, exactError) &&
++                    (!exactError || exactError == std::errc::no_such_file_or_directory)) return resolvedMissing();
++            }
++        }
++    }
+     if (!missing && std::filesystem::exists(direct, error)) return direct;
+     for (auto last = relative.end(); last != relative.begin();) {
+         const auto parent = Child(root, JoinNames(std::vector<std::string>(relative.begin(), std::prev(last))));
+@@ -349,7 +503,7 @@ std::optional<std::filesystem::path> ResolveOverlay(const std::string& guestPath
+     return std::nullopt;
+ }
+ 
+-std::optional<std::filesystem::path> ResolveAlias(const std::string& guestPath, bool module) {
++std::optional<std::filesystem::path> ResolveAlias(const std::string& guestPath, bool module, bool* missingLeaf) {
+     const auto relative = TrimSlashes(guestPath.c_str());
+     auto& aliases = Aliases();
+     std::lock_guard lock(aliases.mutex);
+@@ -368,7 +522,7 @@ std::optional<std::filesystem::path> ResolveAlias(const std::string& guestPath,
+             result /= "";
+             return module ? PathOrRelinkedModule(result) : result;
+         }
+-        return ResolveHostPath(host, SplitNames(std::string_view(relative).substr(prefix.size() + 1)), module).make_preferred();
++        return ResolveHostPath(host, SplitNames(std::string_view(relative).substr(prefix.size() + 1)), module, missingLeaf).make_preferred();
+     }
+     return std::nullopt;
+ }
+@@ -400,13 +554,14 @@ std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state,
+     if (provided.empty()) return std::nullopt;
+     return provided.make_preferred();
+ }
+-std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::string>& names, bool module = false) {
++std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::string>& names, bool module = false,
++    bool* missingLeaf = nullptr) {
+     if (!module) {
+         if (auto overlaid = ResolveOverlay(JoinNames(names))) return *overlaid;
+     }
+-    if (auto aliased = ResolveAlias(JoinNames(names), module)) return *aliased;
++    if (auto aliased = ResolveAlias(JoinNames(names), module, missingLeaf)) return *aliased;
+     if (auto provided = ProvidedPath(state, names)) return *provided;
+-    return ResolveHostPath(state.root, names, module).make_preferred();
++    return ResolveHostPath(state.root, names, module, missingLeaf).make_preferred();
+ }
+ void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names) {
+     const auto host = HostPath(state, names);
+@@ -439,7 +594,8 @@ std::vector<std::string> WithTrailingSeparator(std::vector<std::string> names, b
+     if (trailing && !names.empty()) names.emplace_back();
+     return names;
+ }
+-std::filesystem::path Resolve(WorkingDirectory& state, const char* path, bool module = false, bool archived = false) {
++std::filesystem::path Resolve(WorkingDirectory& state, const char* path, bool module = false,
++    bool archived = false, bool* missingLeaf = nullptr) {
+     std::string text(path);
+     constexpr std::size_t MaxPath = 1024;
+     constexpr std::size_t MaxName = 255;
+@@ -478,7 +634,7 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, bool mo
+     }
+     if (endsWithDot && !names.empty() && !(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, names);
+     const bool directory = trailing && !names.empty();
+-    auto resolved = HostPath(state, WithTrailingSeparator(std::move(names), trailing), module);
++    auto resolved = HostPath(state, WithTrailingSeparator(std::move(names), trailing), module, missingLeaf);
+     if (directory) RejectNonDirectory(resolved);
+     return resolved;
+ }
+@@ -854,12 +1010,12 @@ extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
+     aliases.blocked.push_back(prefix);
+ }
+ 
+-static std::filesystem::path ResolveLocked(const char* path, bool module, bool archived) {
++static std::filesystem::path ResolveLocked(const char* path, bool module, bool archived, bool* missingLeaf = nullptr) {
+     if (!path) { APS5_INVALID_ARG_EX; }
+     if (archived) AppArchiveReady_nid_no_patch();
+     auto& state = Directories();
+     std::lock_guard lock(state.mutex);
+-    return Resolve(state, path, module, archived);
++    return Resolve(state, path, module, archived, missingLeaf);
+ }
+ 
+ extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) {
+@@ -870,6 +1026,13 @@ extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* pa
+     return ResolveLocked(path, module, true);
+ }
+ 
++#ifdef _WIN32
++extern "C" std::filesystem::path zAnyPS5ResolveArchivedReadPath_nid_no_patch(const char* path, bool module, bool& missingLeaf) {
++    missingLeaf = false;
++    return ResolveLocked(path, module, true, &missingLeaf);
++}
++#endif
++
+ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source, std::size_t bytes) {
+     if (bytes == 0) return true;
+     const auto start = reinterpret_cast<std::uintptr_t>(destination);
+diff --git a/core/libs/prx/libkernel/File/src/Open.cpp b/core/libs/prx/libkernel/File/src/Open.cpp
+index 2168700bbb..2f1bbdd7f7 100644
+--- a/core/libs/prx/libkernel/File/src/Open.cpp
++++ b/core/libs/prx/libkernel/File/src/Open.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <cerrno>
+ #include <cstdarg>
++#include <cstring>
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
+@@ -203,7 +204,28 @@ static int SceIoErrorFromErrno(int error) {
+     return static_cast<int>(0x80020000u | static_cast<unsigned>(guest));
+ }
+ 
+-static int OpenNative(const std::filesystem::path& native, int flags, std::uint16_t mode) {
++static int ResolveArchivedReadPath(const char* path, std::filesystem::path& native, bool& missingLeaf) {
++    missingLeaf = false;
++#ifdef _WIN32
++    using Resolve = std::filesystem::path (*)(const char*, bool, bool&);
++    static const auto resolve = []() -> Resolve {
++        const auto libc = GetModuleHandleW(L"libc.prx");
++        return libc ? reinterpret_cast<Resolve>(GetProcAddress(libc, "zAnyPS5ResolveArchivedReadPath_nid_no_patch")) : nullptr;
++    }();
++    if (resolve) {
++        try {
++            native = resolve(path, true, missingLeaf);
++            return 0;
++        } catch (const std::filesystem::filesystem_error& error) {
++            if (error.code() == std::errc::illegal_byte_sequence) return 2;
++            return FilesystemError(error.code());
++        }
++    }
++#endif
++    return ResolvePathError_nid_no_patch(path, native, true, true);
++}
++
++static int OpenNative(const std::filesystem::path& native, int flags, std::uint16_t mode, bool missingLeaf = false) {
+     if (AppArchiveHasDirectory_nid_no_patch(native)) {
+         std::error_code error;
+         const auto status = std::filesystem::status(native, error);
+@@ -222,6 +244,7 @@ static int OpenNative(const std::filesystem::path& native, int flags, std::uint1
+         File::RememberDescriptor(*archived, flags);
+         return *archived;
+     }
++    if (missingLeaf) return SceErrorFromErrno(ENOENT);
+ #ifdef _WIN32
+     if ((flags & (SCE_KERNEL_O_DIRECTORY | SCE_KERNEL_O_CREAT)) == SCE_KERNEL_O_DIRECTORY) {
+         std::error_code error;
+@@ -305,12 +328,16 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
+     }
+     std::filesystem::path native;
+     const bool module = (flags & (SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_CREAT)) == SCE_KERNEL_O_RDONLY;
+-    if (const int error = ResolvePathError_nid_no_patch(path, native, module, true)) {
++    bool missingLeaf = false;
++    const int resolveError = flags == SCE_KERNEL_O_RDONLY
++        ? ResolveArchivedReadPath(path, native, missingLeaf)
++        : ResolvePathError_nid_no_patch(path, native, module, true);
++    if (const int error = resolveError) {
+         const int result = SceKernelError(error);
+         APS5_LOG_ERR("open failed path=%s resolveError=%d result=0x%08X", path != nullptr ? path : "<null>", error, static_cast<unsigned>(result));
+         return result;
+     }
+-    const int result = OpenNative(native, flags, mode);
++    const int result = OpenNative(native, flags, mode, missingLeaf);
+     if (result < 0) {
+         const auto resolved = native.u8string();
+         APS5_LOG_ERR("open failed path=%s resolvedPath=%s result=0x%08X", path != nullptr ? path : "<null>", reinterpret_cast<const char*>(resolved.c_str()), static_cast<unsigned>(result));
+@@ -420,7 +447,7 @@ std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
+ 
+ constexpr int GuestEfault = 14;
+ 
+-static int StatNative(const std::filesystem::path& native, bool directory, FileStat* sb) {
++static int StatNative(const std::filesystem::path& native, bool directory, FileStat* sb, bool missingLeaf = false) {
+     std::error_code error;
+     constexpr int GuestEnotdir = 20;
+     FileStat archived{};
+@@ -430,6 +457,7 @@ static int StatNative(const std::filesystem::path& native, bool directory, FileS
+         *sb = archived;
+         return 0;
+     }
++    if (missingLeaf) return SceErrorFromErrno(ENOENT);
+     auto metadataPath = native;
+ #ifdef _WIN32
+     metadataPath = NativeMetadataPath(native, error);
+@@ -458,8 +486,25 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
+     path = copy.c_str();
+     if (copy.empty()) return SceErrorFromErrno(2);
+     std::filesystem::path native;
+-    if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return SceKernelError(error);
+-    return StatNative(native, std::string_view(path).back() == '/', sb);
++    bool missingLeaf = false;
++    if (const int error = ResolveArchivedReadPath(path, native, missingLeaf)) return SceKernelError(error);
++    return StatNative(native, std::string_view(path).back() == '/', sb, missingLeaf);
++}
++
++int APS5_VABI sceKernelCheckReachability(const char* path) {
++    if (path == nullptr) return SCE_KERNEL_ERROR_EINVAL;
++    std::string copy;
++    if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
++    path = copy.c_str();
++    if (copy.empty()) return SCE_KERNEL_ERROR_ENOENT;
++    if (std::strlen(path) > 255) return SCE_KERNEL_ERROR_ENAMETOOLONG;
++    std::filesystem::path native;
++    bool missingLeaf = false;
++    if (const int error = ResolveArchivedReadPath(path, native, missingLeaf)) return SceKernelError(error);
++    if (AppArchiveOnly_nid_no_patch(native)) return 0;
++    if (missingLeaf) return SCE_KERNEL_ERROR_ENOENT;
++    std::error_code error;
++    return std::filesystem::exists(native, error) ? 0 : SCE_KERNEL_ERROR_ENOENT;
+ }
+ 
+ int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, bool follow) {
+diff --git a/core/libs/prx/libkernel/File/src/Stdio.cpp b/core/libs/prx/libkernel/File/src/Stdio.cpp
+index 809e6a27da..b4eca30aa5 100644
+--- a/core/libs/prx/libkernel/File/src/Stdio.cpp
++++ b/core/libs/prx/libkernel/File/src/Stdio.cpp
+@@ -1230,20 +1230,6 @@ int APS5_VABI unlink_nid_postfix(const char* path) {
+     return PosixResult(sceKernelUnlink(path));
+ }
+ 
+-int APS5_VABI sceKernelCheckReachability(const char* path) {
+-    if (path == nullptr) return SCE_KERNEL_ERROR_EINVAL;
+-    std::string copy;
+-    if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
+-    path = copy.c_str();
+-    if (copy.empty()) return SCE_KERNEL_ERROR_ENOENT;
+-    if (std::strlen(path) > 255) return SCE_KERNEL_ERROR_ENAMETOOLONG;
+-    std::filesystem::path native;
+-    if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return SceKernelError(error);
+-    if (AppArchiveOnly_nid_no_patch(native)) return 0;
+-    std::error_code error;
+-    return std::filesystem::exists(native, error) ? 0 : SCE_KERNEL_ERROR_ENOENT;
+-}
+-
+ int APS5_VABI sceKernelFstat(int d, FileStat* sb) {
+     if (sb == nullptr) {
+         FileStat ignored{};
+diff --git a/core/libs/tests/GuestPathCase.cpp b/core/libs/tests/GuestPathCase.cpp
+index 675bd28809..beff6c3885 100644
+--- a/core/libs/tests/GuestPathCase.cpp
++++ b/core/libs/tests/GuestPathCase.cpp
+@@ -1,14 +1,17 @@
++#include "prx/libkernel/include/Api.hpp"
+ #include "prx/libkernel/File/include/File.hpp"
+ #include "prx/libc/include/Api.hpp"
+ #include "prx/libc/include/General.hpp"
+ #include "prx/libc/include/FileStream.hpp"
+ #include "prx/libkernel/File/include/FileFlags.hpp"
++#include "prx/libkernel/KernelErrors.hpp"
+ #include "SceTypes.hpp"
+ 
+ #include <chrono>
+ #include <cstdlib>
+ #include <fstream>
+ #include <stdexcept>
++#include <string_view>
+ 
+ static void Require(bool value) { if (!value) std::abort(); }
+ 
+@@ -20,7 +23,121 @@ static void CheckRead(const std::string& path, char expected) {
+     Require(sceKernelClose(fd) == 0);
+ }
+ 
+-int main() {
++static void CheckMiss(const std::string& path) {
++    Require(sceKernelOpen(path.c_str(), SCE_KERNEL_O_RDONLY, 0) == static_cast<int>(0x80020002u));
++}
++
++static void CheckLiveNames(const std::filesystem::path& directory) {
++    constexpr const char* path = "Data/Later.bin";
++    const auto checkMissing = [path] {
++        FileStat status{};
++        CheckMiss(path);
++        Require(sceKernelStat(path, &status) == SCE_KERNEL_ERROR_ENOENT);
++        Require(sceKernelCheckReachability(path) == SCE_KERNEL_ERROR_ENOENT);
++    };
++    checkMissing();
++    { std::ofstream file(directory / "Data" / "LATER.BIN"); file << 'l'; }
++    CheckRead(path, 'l');
++    FileStat status{};
++    Require(sceKernelStat(path, &status) == 0 && status.st_size == 1);
++    Require(sceKernelCheckReachability(path) == 0);
++    std::filesystem::rename(directory / "Data" / "LATER.BIN", directory / "Data" / "RENAMED.BIN");
++    checkMissing();
++    CheckRead("Data/Renamed.bin", 'l');
++    Require(std::filesystem::remove(directory / "Data" / "RENAMED.BIN"));
++    CheckMiss("Data/Renamed.bin");
++
++    // A native filename mask must never turn these into another entry in the directory.
++    Require(ResolveDiskPath_nid_no_patch("Data/Sett*.ini").filename() == "Sett*.ini");
++    Require(ResolveDiskPath_nid_no_patch("Data/Settin?s.ini").filename() == "Settin?s.ini");
++
++    const auto moduleDir = directory / "Modules";
++    Require(std::filesystem::create_directories(moduleDir / "prx"));
++    { std::ofstream file(moduleDir / "prx" / "Lookup.prx.guest.prx"); file << 'm'; }
++    const auto resolved = RelinkedModulePath_nid_no_patch(moduleDir / "lOoKuP.prx");
++    Require(resolved.parent_path() == moduleDir / "prx");
++    Require(resolved.filename() == "Lookup.prx.guest.prx");
++    Require(std::filesystem::remove(resolved));
++    Require(RelinkedModulePath_nid_no_patch(moduleDir / "lOoKuP.prx") == moduleDir / "lOoKuP.prx");
++}
++
++static void CheckModulePrefixes(const std::filesystem::path& directory) {
++    const auto modules = directory / "PrefixModules";
++    Require(std::filesystem::create_directory(modules));
++    { std::ofstream file(modules / "Sibling.prx.backup"); file << 'b'; }
++    { std::ofstream file(modules / "Lookup.prx.backup"); file << 'b'; }
++    { std::ofstream file(modules / "Lookup.prx.guest.prx"); file << 'r'; }
++    { std::ofstream file(modules / "plain.prx"); file << 'p'; }
++    { std::ofstream file(modules / "plain.prx.guest.prx"); file << 'r'; }
++
++    CheckMiss("PrefixModules/Sibling.prx");
++    CheckRead("PrefixModules/Lookup.prx", 'r');
++    CheckRead("PrefixModules/lOoKuP.prx", 'r');
++    CheckRead("PrefixModules/plain.prx", 'p');
++
++    AddPathAlias_nid_no_patch("prefix-module-mount", modules.string().c_str());
++    CheckRead("/PREFIX-MODULE-MOUNT/lookup.prx", 'r');
++    CheckMiss("/prefix-module-mount/Sibling.prx");
++    RemovePathAlias_nid_no_patch("prefix-module-mount");
++}
++
++static void CheckCollision(const std::filesystem::path& directory) {
++    const auto first = directory / "prx" / "Alpha.prx.guest.prx";
++    const auto second = directory / "prx" / "ALPHA.PRX.GUEST.PRX";
++    Require(std::filesystem::is_regular_file(first));
++    Require(std::filesystem::is_regular_file(second));
++    Require(!std::filesystem::equivalent(first, second));
++    for (const char* name : {"aLpHa.prx", "Alpha.prx"}) {
++        bool ambiguous = false;
++        try { (void)RelinkedModulePath_nid_no_patch(directory / name); }
++        catch (const std::runtime_error&) { ambiguous = true; }
++        Require(ambiguous);
++    }
++    Require(RelinkedModulePath_nid_no_patch(directory / "Exact.prx") == directory / "Exact.prx.guest.prx");
++}
++
++static void Benchmark(const std::filesystem::path& directory, int entries, int iterations) {
++    const auto modules = directory / "Bench";
++    const auto local = modules / "prx";
++    Require(std::filesystem::create_directories(local));
++    for (int i = 0; i < entries - 1; ++i) {
++        std::ofstream file(local / ("DirectoryEntry" + std::to_string(i) + ".BIN"));
++        Require(static_cast<bool>(file));
++    }
++    const auto module = local / "Lookup.prx.guest.prx";
++    { std::ofstream file(module); Require(static_cast<bool>(file)); }
++    const auto measure = [entries, iterations](const char* name, auto evaluate) {
++        evaluate();
++        const auto start = std::chrono::steady_clock::now();
++        for (int i = 0; i < iterations; ++i) evaluate();
++        const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
++        std::printf("%s: %.1f us/lookup (%d directory entries, %d lookups)\n", name,
++            elapsed.count() / iterations, entries, iterations);
++    };
++    measure("missing", [] { CheckMiss("Bench/prx/MissingEntry.bin"); });
++    measure("case mismatch", [] {
++        FileStat status{};
++        Require(sceKernelStat("Bench/prx/dIRECTORYeNTRY1017.bin", &status) == 0);
++    });
++    measure("nested module case fallback", [&] {
++        Require(RelinkedModulePath_nid_no_patch(modules / "lOoKuP.prx") == module);
++    });
++}
++
++int main(int argc, char** argv) {
++    if (argc == 2 && std::string_view(argv[1]) == "--parent-normalization-fixture") {
++        // Run inside an externally seeded directory with empty "Pack" and
++        // "Pack /Leaf.prx.guest.prx" containing 'm'. The leaf itself is absent.
++        CheckRead("/Pack /Leaf.prx", 'm');
++        return 0;
++    }
++    if (argc == 3 && std::string_view(argv[1]) == "--collision-fixture") {
++        CheckCollision(std::filesystem::path(argv[2]));
++        return 0;
++    }
++    const bool benchmark = argc == 2 && std::string_view(argv[1]) == "--benchmark";
++    const bool benchmarkLarge = argc == 2 && std::string_view(argv[1]) == "--benchmark-large";
++    Require(argc == 1 || benchmark || benchmarkLarge);
+     const auto host = std::filesystem::canonical(std::filesystem::current_path());
+     const auto name = "AnyPS5-Case-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+     const auto directory = host / name;
+@@ -47,7 +164,11 @@ int main() {
+     Require(sceKernelOpen("data/nested/NEW.dat", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_WRONLY, 0600) == static_cast<int>(0x80020011u));
+     Require(rename_nid_postfix("DATA/NESTED/new.dat", "data/nested/Moved.DAT") == 0);
+     Require(remove_nid_postfix("DATA/NESTED/moved.dat") == 0);
+-    Require(sceKernelOpen("data/nested/missing", SCE_KERNEL_O_RDONLY, 0) == static_cast<int>(0x80020002u));
++    CheckMiss("data/nested/missing");
++    CheckLiveNames(directory);
++    CheckModulePrefixes(directory);
++    if (benchmark) Benchmark(directory, 1024, 200);
++    if (benchmarkLarge) Benchmark(directory, 12288, 40);
+     AddPathAlias_nid_no_patch("case-mount", (directory / "Data").string().c_str());
+     CheckRead("/CASE-MOUNT/settings.INI", 'x');
+     Require(access_nid_postfix("/case-mount-other/Settings.ini", 0) == -1);
+diff --git a/docs/dev/ENVIRONMENT.md b/docs/dev/ENVIRONMENT.md
+index 150e2ac0f6..8a46bc1990 100644
+--- a/docs/dev/ENVIRONMENT.md
++++ b/docs/dev/ENVIRONMENT.md
+@@ -620,6 +620,8 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
+ | `APS5_VERIFY_DIRECT_COLLECT` | presence | `core/libs/prx/libc/include/WindowsMappings.hpp` |  | queries the regions of each private-memory collect read from the allocation map and throws when that collect succeeded over memory that is no longer committed private |
+ | `APS5_WATCH_ADDR` | integer | `core/libs/prx/libc/src/specifics/windows/CrashReport.cpp` |  | absolute hex address whose writes are reported after its page is committed |
+ | `APS5_WATCH_WRITE` | integer | `core/libs/prx/libc/src/specifics/windows/CrashReport.cpp` |  | guest ELF vaddr whose 8-byte writes are reported by single-stepping the protected page |
++| `APS5_WINE_REUSE_MISSING_LEAF` | string | `core/libs/prx/libc/src/General.cpp` | disabled | set to 1 to reuse same-call Wine missing-leaf results; requires APS5_WINE_LITERAL_NAMES=1 |
++| `APS5_WINE_LITERAL_NAMES` | string | `core/libs/prx/libc/src/General.cpp` | disabled | set to 1 for filtered literal-name lookup on Wine; normal resolver remains the fallback |
+ 
+ ### libkernel
+ 
+-- 
+2.55.0.windows.5
+

@@ -4,9 +4,12 @@
 # Nothing from the game is included: no executable, no game files, no saves, no pipeline cache. Each
 # player's own dump is converted by the app's setup (Services\GameSetup.cs).
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File Tools\release\make_release.ps1 [-Out E:\...] [-Version 1.0.0]
+# -AllowStaleRuntime <SHA-256> packs a kyty_gpu.dll that was not built from this source tree's patch series,
+# only the one with that SHA-256.
 param(
     [string]$Out = 'E:\AstroHybrid-Work\release',
-    [string]$Version = '1.0.0'
+    [string]$Version = '1.0.0',
+    [string]$AllowStaleRuntime = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
@@ -41,12 +44,14 @@ foreach ($node in $redirects) {
 # Reject stale dependency DLLs before they reach a release. Package upgrades can otherwise leave the old copies in bin\Release.
 & (Join-Path $root 'Tests\test_managed_dependencies.ps1') -AppDir $stage
 Copy-Item (Join-Path $root 'Run-AstroHybrid.bat') $stage
+if (Test-Path (Join-Path $root 'Play-AstroBot.bat')) { Copy-Item (Join-Path $root 'Play-AstroBot.bat') $stage }
 # RecompLauncher reads it from the top of the zip, next to AstroHybrid.exe.
 Copy-Item (Join-Path $root 'recomplauncher.json') $stage
 $noticePath = Join-Path $root 'NOTICE'
 if (Test-Path $noticePath) { Copy-Item $noticePath $stage }
 $zstdLicense = Join-Path $root 'licenses\ZstdSharp.license.txt'
 if (Test-Path $zstdLicense) { Copy-Item $zstdLicense (Join-Path $stage 'licenses') }
+Copy-Item (Join-Path $root 'licenses\ps5pkg.license.txt') (Join-Path $stage 'licenses')
 foreach ($extraBat in 'Run-AstroHybrid-DLSS.bat', 'Run-AstroHybrid-FG.bat') {
     $batPath = Join-Path $root $extraBat
     if (Test-Path $batPath) { Copy-Item $batPath $stage }
@@ -61,6 +66,8 @@ if (Test-Path $linuxSh) {
 
 # AnyPS5's relinker (needs only the Universal C runtime that ships with Windows 10/11).
 Copy-Item (Join-Path $root 'Build\anyps5\core\relinker\relinker.exe') (Join-Path $stage 'tools')
+# The PS5 package/image reader setup uses for .pkg, .ffpfsc, .ffpfs, .ffpkg and .exfat sources (far-ps5pkg's GPL-2.0 core, statically linked).
+Copy-Item (Join-Path $root 'Build\anyps5\3rdparty\ps5pkg\ps5pkgx.exe') (Join-Path $stage 'tools')
 
 # Runtime next to the game, taken from the working install (hard links resolve to real copies).
 $src = Join-Path $root 'Build\RunHybrid'
@@ -82,6 +89,17 @@ $runtime = 'kyty_gpu.dll', 'astrohybrid_host.dll', 'u59-preset.cmd', 'u59-preset
            'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll',
            'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll', 'amd_fidelityfx_framegeneration_vk.dll'
 foreach ($f in $runtime) { Copy-Item (Join-Path $src $f) $run }
+. (Join-Path $PSScriptRoot 'kyty_runtime_check.ps1')
+$stagedKyty = Join-Path $run 'kyty_gpu.dll'
+$runtimeProblems = @(Get-KytyRuntimeProblems $stagedKyty $root (Join-Path $src '.astrobot-kyty.json'))
+if ($runtimeProblems.Count -gt 0) {
+    $runtimeProblems | ForEach-Object { Write-Host "  $_" }
+    $stagedSha = (Get-FileHash -LiteralPath $stagedKyty -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($AllowStaleRuntime.ToLowerInvariant() -ne $stagedSha) {
+        throw "Build\RunHybrid\kyty_gpu.dll ($stagedSha) was not built from this source tree: rebuild it from Source\kyty-hybrid"
+    }
+    Write-Warning "packing kyty_gpu.dll $stagedSha, which was not built from this source tree (-AllowStaleRuntime)"
+}
 foreach ($f in 'nvngx_dlss.license.txt', 'streamline.license.txt', 'reflex.license.txt', 'amd_fsr.license.txt') {
     Copy-Item (Join-Path $src $f) $run
     Copy-Item (Join-Path $src $f) (Join-Path $stage 'licenses')
@@ -94,6 +112,10 @@ $lists = @(Get-ChildItem $pl -Filter '*.kyplst' -File -ErrorAction SilentlyConti
 if (-not ($lists | Where-Object Name -eq 'PPSA21567.kyplst')) { throw "Build\RunHybrid\PipelineLists\PPSA21567.kyplst is missing: fresh installs would compile every shader during play" }
 New-Item -ItemType Directory -Force (Join-Path $run 'PipelineLists') | Out-Null
 $lists | Copy-Item -Destination (Join-Path $run 'PipelineLists')
+# The list recorded with this port's own build (Tools\hybrid\record_pipeline_list.ps1), kept in the repository: its
+# graphics pipelines are the ones the game creates; the launcher prepares it after the shipped list.
+Get-ChildItem (Join-Path $root 'Source\pipeline-lists') -Filter '*.kyplst' -File -ErrorAction SilentlyContinue |
+    Copy-Item -Destination (Join-Path $run 'PipelineLists')
 # Intel XeSS Super Resolution (ASTROHYBRID_XESS): libxess.dll from the XeSS SDK's bin folder
 # (https://github.com/intel/xess), redistributable unmodified under the Intel Simplified Software
 # License; put it and that licence (as xess.license.txt) in Build\RunHybrid. Optional: without it
@@ -104,7 +126,7 @@ if (Test-Path (Join-Path $src 'libxess.dll')) {
     Copy-Item (Join-Path $src 'xess.license.txt') $run
     Copy-Item (Join-Path $src 'xess.license.txt') (Join-Path $stage 'licenses')
 } else {
-    Write-Warning 'Build\RunHybrid\libxess.dll missing: the download will have no XeSS runtime'
+    throw 'Build\RunHybrid\libxess.dll missing: run Tools\release\get_xess.ps1 before packaging'
 }
 
 # System fonts: the game lays out its menu and prompt text in the console's system fonts. The Noto

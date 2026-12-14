@@ -41,6 +41,23 @@ try
         catch (FileNotFoundException) { }
         if (!File.ReadAllBytes(current).AsSpan().SequenceEqual(File.ReadAllBytes(incoming)))
             throw new Exception("Failed update modified executable");
+
+        // Verify sibling package files (runtime libs, scripts, manifests) are staged and updated cleanly
+        // without touching the running launcher binary.
+        var pkgRoot = Path.Combine(dir, "pkg");
+        Directory.CreateDirectory(Path.Combine(pkgRoot, "Tools", "linux"));
+        File.WriteAllText(Path.Combine(pkgRoot, "recomplauncher.json"), "{\"format\":1}");
+        var scriptSrc = Path.Combine(pkgRoot, "Tools", "linux", "helper.sh");
+        File.WriteAllText(scriptSrc, "#!/bin/sh\nexit 0\n");
+        File.SetUnixFileMode(scriptSrc, mode);
+        File.Copy(incoming, Path.Combine(pkgRoot, "AstroHybrid"));
+
+        UpdateService.ApplyPackageFiles(pkgRoot, dir, current);
+        if (!File.Exists(Path.Combine(dir, "recomplauncher.json")))
+            throw new Exception("Sibling manifest was not copied during Linux update");
+        var scriptDst = Path.Combine(dir, "Tools", "linux", "helper.sh");
+        if (!File.Exists(scriptDst) || File.GetUnixFileMode(scriptDst) != mode)
+            throw new Exception("Sibling script or executable mode was not preserved during Linux update");
     }
     finally
     {

@@ -36,18 +36,20 @@ namespace AstroHybrid.App.ViewModels
             set { RayTracingIndex = value; OnPropertyChanged(); OnPropertyChanged(nameof(ActiveSummary)); }
         }
 
-        // Resolution: group 16:9 presets first (including 4K) before 21:9/32:9 ultrawide options,
+        // Resolution: group 16:9 presets first (including 540p and 4K) before 21:9/32:9 ultrawide options,
         // while keeping underlying AppSettings.Size storage indices unchanged for saved configs.
-        private static readonly int[] ResolutionDisplayOrder = { 0, 1, 2, 3, 9, 4, 5, 8, 6, 7 };
+        private static readonly int[] ResolutionDisplayOrder = { 10, 0, 1, 2, 3, 9, 4, 5, 8, 6, 7 };
 
-        public string[] ResolutionLabels => ResolutionDisplayOrder.Select(i => AppSettings.ResolutionPresets[i].Label).ToArray();
+        public string[] ResolutionLabels => ResolutionDisplayOrder.Select(i =>
+            AppSettings.ResolutionPresets[i].Label +
+            (HardwareDetector.ResolutionExceedsDisplay(_mainViewModel.HardwareInfo, i) ? " — exceeds display" : "")).ToArray();
 
         public int ResolutionIndex
         {
             get
             {
                 int displayIndex = Array.IndexOf(ResolutionDisplayOrder, _mainViewModel.Settings.Size);
-                return displayIndex >= 0 ? displayIndex : 2;
+                return displayIndex >= 0 ? displayIndex : Array.IndexOf(ResolutionDisplayOrder, AppSettings.DefaultResolutionIndex);
             }
             set
             {
@@ -63,6 +65,7 @@ namespace AstroHybrid.App.ViewModels
                         _mainViewModel.Settings.Ultrawide = wantsUltrawide;
                         OnPropertyChanged(nameof(Ultrawide));
                     }
+                    RefreshWindowSizeChoices();
                     OnPropertyChanged();
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
@@ -105,13 +108,16 @@ namespace AstroHybrid.App.ViewModels
                     _mainViewModel.Settings.Upscale = 0;
                 if (!hardware.SupportsXess && _mainViewModel.Settings.Upscale == 3)
                     _mainViewModel.Settings.Upscale = 0;
-                if (!hardware.SupportsFrameGeneration && _mainViewModel.Settings.FrameGenMode != 0)
+                if (!hardware.SupportsFrameGeneration && !_mainViewModel.Settings.AllowRtx30FgOverride && _mainViewModel.Settings.FrameGenMode != 0)
                     _mainViewModel.Settings.FrameGenMode = 0;
 
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(GpuNote));
                 OnPropertyChanged(nameof(HardwareNote));
+                OnPropertyChanged(nameof(UpscaleLabels));
                 OnPropertyChanged(nameof(UpscaleIndex));
+                OnPropertyChanged(nameof(ShowXessNote));
+                OnPropertyChanged(nameof(XessNote));
                 OnPropertyChanged(nameof(FrameGenIndex));
                 OnPropertyChanged(nameof(SupportsDlss));
                 OnPropertyChanged(nameof(SupportsReflex));
@@ -145,9 +151,8 @@ namespace AstroHybrid.App.ViewModels
                     text += " DLSS, Reflex and frame generation use this card.";
                 else if (hardware.Gpus.Any(g => g.RtxSeries >= 20))
                     text += " The NVIDIA options need the RTX card: pick it, or Automatic, to use them.";
-                var selected = hardware.SelectedGpu;
-                if (selected != null && selected.SupportsXess && selected.RtxSeries < 20)
-                    text += selected.XessXmx ? " Intel XeSS runs on this card's XMX engines." : " Intel XeSS runs on this card.";
+                if (HasXess && hardware.RtxSeries < 20)
+                    text += HasXessXmx ? " Intel XeSS runs on this card's XMX engines." : " Intel XeSS runs on this card.";
                 return text;
             }
         }
@@ -162,9 +167,46 @@ namespace AstroHybrid.App.ViewModels
                 {
                     _mainViewModel.Settings.Fullscreen = value;
                     OnPropertyChanged();
+                    OnPropertyChanged(nameof(IsWindowSizeEnabled));
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
             }
+        }
+
+        // Window size: the windowed size only. The choices follow the shape of the Resolution; the saved choice stays
+        // while Start in fullscreen disables the row.
+        public string[] WindowSizeLabels
+        {
+            get
+            {
+                _mainViewModel.Settings.ResolutionSize(out int width, out int height);
+                return WindowSizeOptions.Labels(width, height);
+            }
+        }
+
+        public int WindowSizeIndex
+        {
+            get => WindowSizeOptions.Normalize(_mainViewModel.Settings.WindowSize);
+            set
+            {
+                if (value < 0 || value >= WindowSizeOptions.Count) return;
+                if (_mainViewModel.Settings.WindowSize != value)
+                {
+                    _mainViewModel.Settings.WindowSize = value;
+                    OnPropertyChanged();
+                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+        }
+
+        public bool IsWindowSizeEnabled => !Fullscreen;
+
+        public string WindowSizeNote => WindowSizeOptions.Description;
+
+        private void RefreshWindowSizeChoices()
+        {
+            OnPropertyChanged(nameof(WindowSizeLabels));
+            OnPropertyChanged(nameof(WindowSizeIndex));
         }
 
         // Ultrawide render-space patch (issue #29/#33/#58).
@@ -187,24 +229,53 @@ namespace AstroHybrid.App.ViewModels
                     _mainViewModel.ResolveAutoGraphics();
                     OnPropertyChanged();
                     OnPropertyChanged(nameof(ResolutionIndex));
+                    RefreshWindowSizeChoices();
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
             }
         }
 
-        public string UltrawideNote => "Uses the matching 21:9 or 32:9 game patch and window dimensions (2560x1080 / 3440x1440 / 5120x2160 / 3840x1080 / 5120x1440) when enabled; 16:9 remains unchanged.";
+        public string UltrawideNote => "Uses the matching 21:9 or 32:9 game patch and render resolution (2560x1080 / 3440x1440 / 5120x2160 / 3840x1080 / 5120x1440) when enabled; 16:9 remains unchanged. The window size is set separately under Window size.";
 
-        public bool Fixed1080p
+        public string[] RenderResolutionLabels => new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
+
+        public int RenderResolutionIndex
         {
-            get => _mainViewModel.Settings.Fixed1080p;
+            get => _mainViewModel.Settings.Fixed4K ? 2 : _mainViewModel.Settings.Fixed1080p ? 1 : 0;
             set
             {
-                if (_mainViewModel.Settings.Fixed1080p != value)
+                if (value >= 0 && value < 3 && value != RenderResolutionIndex)
                 {
-                    _mainViewModel.Settings.Fixed1080p = value;
+                    _mainViewModel.Settings.Fixed1080p = value == 1;
+                    _mainViewModel.Settings.Fixed4K = value == 2;
                     OnPropertyChanged();
+                    OnPropertyChanged(nameof(ShowRenderScale));
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
+            }
+        }
+
+        public bool ShowRenderScale => _mainViewModel.Settings.Fixed4K;
+
+        public int RenderScalePercent
+        {
+            get => Math.Min(100, Math.Max(50, _mainViewModel.Settings.RenderScalePercent));
+            set
+            {
+                if (value < 50 || value > 100 || _mainViewModel.Settings.RenderScalePercent == value) return;
+                _mainViewModel.Settings.RenderScalePercent = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(RenderScaleText));
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
+
+        public string RenderScaleText
+        {
+            get
+            {
+                var size = Services.RenderResolutionPatcher.Scaled4KRenderSize(RenderScalePercent);
+                return $"{RenderScalePercent}% ({size.Width} × {size.Height})";
             }
         }
 
@@ -235,6 +306,18 @@ namespace AstroHybrid.App.ViewModels
         public string VSyncNote => _mainViewModel.Settings.FrameGenMode == 0 && !FsrFrameGen
             ? "Locks presentation to your screen's refresh (no tearing)."
             : "Locks presentation to your screen's refresh (no tearing), generated frames included. Keep the frame generation target at or below your screen's refresh rate; with a G-Sync / FreeSync screen you can also leave VSync off.";
+
+        public bool StrictVSync
+        {
+            get => _mainViewModel.Settings.StrictVSync;
+            set
+            {
+                if (_mainViewModel.Settings.StrictVSync == value) return;
+                _mainViewModel.Settings.StrictVSync = value;
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
 
         // VSync
         public bool VSync
@@ -281,7 +364,8 @@ namespace AstroHybrid.App.ViewModels
 
         // Upscaling: Auto, Off and only the upscalers this card supports.
         private bool HasDlss => _mainViewModel.HardwareInfo?.SupportsDlss == true;
-        private bool HasXess => _mainViewModel.HardwareInfo?.SupportsXess == true;
+        private bool SupportsXess => _mainViewModel.HardwareInfo?.SupportsXess == true;
+        private bool HasXess => SupportsXess && _mainViewModel.XessRuntimeInstalled;
         private bool HasXessXmx => _mainViewModel.HardwareInfo?.XessXmx == true;
 
         public string[] UpscaleLabels
@@ -289,7 +373,9 @@ namespace AstroHybrid.App.ViewModels
             get
             {
                 var hw = _mainViewModel.HardwareInfo;
-                var bestUpscale = hw != null ? HardwareDetector.RecommendUpscaler(hw, _mainViewModel.Settings.Size) : 0;
+                var bestUpscale = hw != null
+                    ? HardwareDetector.RecommendUpscaler(hw, _mainViewModel.Settings.Size, _mainViewModel.XessRuntimeInstalled)
+                    : 0;
                 var labels = new List<string> { "Auto - " + UpscalerName(bestUpscale) };
                 labels.Add("Off - the game's own upscaling");
                 if (HasDlss) labels.Add("NVIDIA DLSS - sharper image");
@@ -315,11 +401,12 @@ namespace AstroHybrid.App.ViewModels
         private static string UpscalerName(int value) =>
             value == 1 ? "NVIDIA DLSS" : value == 2 ? "AMD FSR" : value == 3 ? "Intel XeSS" : "the game's own upscaling";
 
-        // Shown under the upscaler choice while XeSS is picked.
-        public bool ShowXessNote => _mainViewModel.Settings.Upscale == 3 && HasXess;
-        public string XessNote => HasXessXmx
-            ? "XeSS replaces the game's temporal upscale pass with Intel's, on this GPU's XMX engines. It builds its shaders while the game starts; until then the game's own upscaling shows. Intel's frame generation (XeSS-FG) is D3D12-only; AMD FSR frame generation (below) works together with XeSS."
-            : "XeSS replaces the game's temporal upscale pass with Intel's (DP4a path on this GPU). It builds its shaders while the game starts; until then the game's own upscaling shows.";
+        public bool ShowXessNote => SupportsXess && (!_mainViewModel.XessRuntimeInstalled || _mainViewModel.Settings.Upscale == 3);
+        public string XessNote => !_mainViewModel.XessRuntimeInstalled
+            ? "XeSS needs the Intel SDK's libxess.dll next to the game or AstroHybrid.exe."
+            : HasXessXmx
+                ? "XeSS replaces the game's temporal upscale pass with Intel's, on this GPU's XMX engines. It builds its shaders while the game starts; until then the game's own upscaling shows. Intel's frame generation (XeSS-FG) is D3D12-only; AMD FSR frame generation (below) works together with XeSS."
+                : "XeSS replaces the game's temporal upscale pass with Intel's (DP4a path on this GPU). It builds its shaders while the game starts; until then the game's own upscaling shows.";
 
         // FSR 4.1.2 (machine learning) runs on Radeon RX 9000 cards and, through the AMD FSR SDK 2.4 runtime's
         // INT8 model, on RX 6000 / RX 7000 (verified on an RX 6800 XT); the renderer falls back to FSR 3.1 elsewhere.
@@ -479,6 +566,41 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // DLSS quality (#156), shown under Advanced while DLSS is the upscaler.
+        public string[] PresentFilterLabels => PresentationOptions.FilterLabels;
+        public int PresentFilterIndex
+        {
+            get => PresentationOptions.FilterIndex(_mainViewModel.Settings.PresentFilter);
+            set { _mainViewModel.Settings.PresentFilter = PresentationOptions.FilterIndex(value); GraphicsChoiceChanged(); }
+        }
+        public string[] DlssPresetLabels => PresentationOptions.DlssPresetLabels;
+        public int DlssPresetIndex
+        {
+            get => PresentationOptions.PresetIndex(_mainViewModel.Settings.DlssPreset);
+            set { _mainViewModel.Settings.DlssPreset = PresentationOptions.PresetIndex(value); GraphicsChoiceChanged(); }
+        }
+        public bool UpscalerViewCache
+        {
+            get => _mainViewModel.Settings.UpscalerViewCache;
+            set { _mainViewModel.Settings.UpscalerViewCache = value; GraphicsChoiceChanged(); }
+        }
+        public bool DlssgDisplayFit
+        {
+            get => _mainViewModel.Settings.DlssgDisplayFit;
+            set { _mainViewModel.Settings.DlssgDisplayFit = value; GraphicsChoiceChanged(); }
+        }
+        public bool DlssgDisplayCap
+        {
+            get => _mainViewModel.Settings.DlssgDisplayCap;
+            set { _mainViewModel.Settings.DlssgDisplayCap = value; GraphicsChoiceChanged(); }
+        }
+        public bool ShowUpscalerViewCache => (_mainViewModel.Settings.Upscale == 1 && HasDlss) || _mainViewModel.EffectiveUpscale == 3;
+        public bool IsDisplayFitAvailable => IsFrameGenAvailable && _mainViewModel.Settings.FrameGenMode >= 2 && _mainViewModel.Settings.FrameGenTarget == 0;
+        private void GraphicsChoiceChanged()
+        {
+            OnPropertyChanged(string.Empty);
+            _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+        }
+
         public string[] DlssQualityLabels => new[] { "Quality (default)", "Balanced", "Performance", "DLAA - native resolution, sharpest" };
 
         public int DlssQualityIndex
@@ -495,7 +617,8 @@ namespace AstroHybrid.App.ViewModels
 
         public bool ShowDlssQuality => _mainViewModel.Settings.Upscale == 1 && HasDlss;
 
-        public bool ShowFrameGen => _mainViewModel.HardwareInfo?.SupportsFrameGeneration == true;
+        public bool ShowFrameGen => _mainViewModel.HardwareInfo?.SupportsFrameGeneration == true
+            || (_mainViewModel.Settings.AllowRtx30FgOverride && _mainViewModel.HardwareInfo?.SupportsDlss == true);
         public bool ShowFrameGenUnavailable => !ShowFrameGen;
         public string FrameGenUnavailableNote => "NVIDIA frame generation needs an RTX 40 or newer card, so it is not offered on this graphics card."
             + (IsFsrFrameGenInstalled ? " AMD FSR frame generation (below) works on this card." : "");
@@ -508,7 +631,8 @@ namespace AstroHybrid.App.ViewModels
                 var st = _mainViewModel.Settings;
                 var parts = new List<string>();
                 parts.Add(st.Lighting == 1 ? "ray-traced lighting" : "faster lighting");
-                parts.Add(st.Upscale == 1 ? "DLSS upscaling" : st.Upscale == 2 ? "AMD FSR upscaling" : st.Upscale == 3 ? "Intel XeSS upscaling" : "the game's own upscaling");
+                var upscale = _mainViewModel.EffectiveUpscale;
+                parts.Add(upscale != 0 ? UpscalerName(upscale) + " upscaling" : "the game's own upscaling");
                 if (st.FrameGenMode != 0)
                 {
                     var targetValues = new[] { 0, 50, 60, 90, 120, 144, 165 };
@@ -579,7 +703,7 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // Computed properties for UI state
-        public bool IsFrameGenAvailable => _mainViewModel.HardwareInfo?.SupportsFrameGeneration == true && _mainViewModel.Settings.Upscale == 1;
+        public bool IsFrameGenAvailable => ShowFrameGen && _mainViewModel.Settings.Upscale == 1;
 
         public bool IsFrameGenTargetEnabled => _mainViewModel.Settings.FrameGenMode != 0;
 
@@ -632,7 +756,7 @@ namespace AstroHybrid.App.ViewModels
                 else if (_mainViewModel.HardwareInfo.RtxSeries >= 20)
                     return $"{gpu}: DLSS + Reflex available (NVIDIA Frame Gen needs RTX 40+" +
                            (IsFsrFrameGenInstalled ? "; AMD FSR frame generation works on this card)" : ")");
-                else if (_mainViewModel.HardwareInfo.GpuVendor == "Intel" && _mainViewModel.HardwareInfo.SupportsXess)
+                else if (_mainViewModel.HardwareInfo.GpuVendor == "Intel" && HasXess)
                     return $"{gpu}: Intel XeSS{(_mainViewModel.HardwareInfo.XessXmx ? " (XMX)" : "")} and AMD FSR upscaling" +
                            (IsFsrFrameGenInstalled ? ", AMD FSR frame generation" : "") + " available (Reflex needs an NVIDIA RTX card)";
                 else
