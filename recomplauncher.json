@@ -41,9 +41,10 @@
     {
       "id": "resolution",
       "label": "Resolution",
-      "help": "The window and output size. 8 GB graphics cards are best at 2560 x 1440 or lower.",
+      "help": "The output size; the window follows it unless Window size is set. 8 GB graphics cards are best at 2560 x 1440 or lower.",
       "group": "Graphics",
       "choices": [
+        { "label": "960 x 540 (540p)", "set": { "size": "10", "ultrawide": "false" } },
         { "label": "1280 x 720", "set": { "size": "0", "ultrawide": "false" } },
         { "label": "1600 x 900", "set": { "size": "1", "ultrawide": "false" } },
         { "label": "1920 x 1080", "set": { "size": "2", "ultrawide": "false" } },
@@ -204,7 +205,7 @@
     {
       "id": "vibration",
       "label": "Vibration strength",
-      "help": "Rumble strength in percent for Xbox, Switch Pro and generic controllers (DualSense keeps its own haptics).",
+      "help": "Vibration strength in percent for controller rumble and DualSense haptics. Adaptive trigger resistance has its own setting.",
       "group": "Controls",
       "slider": { "key": "rumblepct", "min": 0, "max": 200, "step": 10, "format": "%.0f" },
       "defaults": { "rumblepct": "70" }
@@ -256,9 +257,79 @@
         { "label": "Arabic", "set": { "language": "21" } }
       ],
       "defaults": { "language": "-1" }
+    },
+    {
+      "id": "cheat-invincibility",
+      "label": "Invincibility",
+      "help": "Become invulnerable to normal enemy damage. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatInfiniteHealth": "0" } },
+        { "label": "On", "set": { "cheatInfiniteHealth": "1" } }
+      ],
+      "defaults": { "cheatInfiniteHealth": "0" }
+    },
+    {
+      "id": "cheat-infinite-glide",
+      "label": "Infinite Glide",
+      "help": "Keep hovering or gliding while the button is held. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatInfiniteGlide": "0" } },
+        { "label": "On", "set": { "cheatInfiniteGlide": "1" } }
+      ],
+      "defaults": { "cheatInfiniteGlide": "0" }
+    },
+    {
+      "id": "cheat-jump-height",
+      "label": "Jump Height",
+      "help": "Jump higher while keeping gravity unchanged. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatJumpHeight": "0" } },
+        { "label": "1.5x", "set": { "cheatJumpHeight": "15" } },
+        { "label": "2x", "set": { "cheatJumpHeight": "20" } },
+        { "label": "3x", "set": { "cheatJumpHeight": "30" } },
+        { "label": "4x", "set": { "cheatJumpHeight": "40" } },
+        { "label": "6x", "set": { "cheatJumpHeight": "60" } },
+        { "label": "10x", "set": { "cheatJumpHeight": "100" } }
+      ],
+      "defaults": { "cheatJumpHeight": "0" }
+    },
+    {
+      "id": "cheat-movement-speed",
+      "label": "Movement Speed",
+      "help": "Move faster on the ground and in the air. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatMovementSpeed": "0" } },
+        { "label": "1.5x", "set": { "cheatMovementSpeed": "15" } },
+        { "label": "2x", "set": { "cheatMovementSpeed": "20" } },
+        { "label": "3x", "set": { "cheatMovementSpeed": "30" } },
+        { "label": "4x", "set": { "cheatMovementSpeed": "40" } }
+      ],
+      "defaults": { "cheatMovementSpeed": "0" }
+    },
+    {
+      "id": "cheat-coin-multiplier",
+      "label": "Coin Multiplier",
+      "help": "Multiply coins gained from legitimate pickups. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatCoinMultiplier": "0" } },
+        { "label": "2x", "set": { "cheatCoinMultiplier": "2" } },
+        { "label": "5x", "set": { "cheatCoinMultiplier": "5" } },
+        { "label": "10x", "set": { "cheatCoinMultiplier": "10" } },
+        { "label": "50x", "set": { "cheatCoinMultiplier": "50" } },
+        { "label": "100x", "set": { "cheatCoinMultiplier": "100" } }
+      ],
+      "defaults": { "cheatCoinMultiplier": "0" }
     }
   ],
-  "groups": [{ "id": "Advanced", "advanced": true }],
+  "groups": [
+    { "id": "Advanced", "advanced": true },
+    { "id": "Cheats", "advanced": true }
+  ],
   "saves": [
     "{install}/Build/RunHybrid/_sd",
     "{install}/Build/RunHybrid/_sd_mem",
@@ -288,8 +359,10 @@
     "3221226505": "The game stopped after a fatal error (0xC0000409). Make sure you are on the latest AstroHybrid and send hybrid-run.err.log + hybrid-run.out.log from the game's page.",
     "-1073741819": "Memory access violation (0xC0000005). Update to the latest AstroHybrid, verify your PS5 dump is complete, and send hybrid-run.err.log + hybrid-run.out.log if it repeats.",
     "3221225477": "Memory access violation (0xC0000005). Update to the latest AstroHybrid, verify your PS5 dump is complete, and send hybrid-run.err.log + hybrid-run.out.log if it repeats.",
-    "-1073741515": "A required DLL is missing (0xC0000135). Reinstall AstroHybrid from RecompLauncher.",
-    "3221225781": "A required DLL is missing (0xC0000135). Reinstall AstroHybrid from RecompLauncher."
+    "-1073741515": "A required DLL is missing (0xC0000135). Reinstall AstroHybrid from RecompLauncher and install the Microsoft Visual C++ 2015-2022 Redistributable (x64).",
+    "3221225781": "A required DLL is missing (0xC0000135). Reinstall AstroHybrid from RecompLauncher and install the Microsoft Visual C++ 2015-2022 Redistributable (x64).",
+    "-1073741511": "A DLL entry point was not found (0xC0000139). Reinstall AstroHybrid cleanly from RecompLauncher and update the Microsoft Visual C++ 2015-2022 Redistributable (x64).",
+    "3221225785": "A DLL entry point was not found (0xC0000139). Reinstall AstroHybrid cleanly from RecompLauncher and update the Microsoft Visual C++ 2015-2022 Redistributable (x64)."
   },
   "system": {
     "windows": { "version": "10", "graphics": { "vulkan": "1.3" } }

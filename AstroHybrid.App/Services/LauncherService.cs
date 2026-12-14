@@ -48,6 +48,12 @@ namespace AstroHybrid.App.Services
                 throw new FileNotFoundException("AstroBot.exe not found in RunHybrid", runHybridPath);
             }
 
+            // An installation moved into a deeper folder after its setup: the game would stop at the first of its
+            // files whose path Windows refuses (GameSetup.MaxGameFilePath), so say where to move the folder instead.
+            var tooLongPath = GameSetup.DescribeTooLongGameFilePath(_rootDirectory);
+            if (tooLongPath != null)
+                throw new InvalidOperationException(tooLongPath + ".");
+
             // Auto-heal any 01.007.000 AstroBot-NonRT*.exe created by v1.2.15-1.2.22 with the shifted .ahpat header.
             Patch0107.RepairCorruptedHeaderIfNeeded(runHybridPath);
 
@@ -60,7 +66,7 @@ namespace AstroHybrid.App.Services
             var selectedGpuName = hardware?.SelectedGpu?.Name;
             var envVars = await Task.Run(() => BuildEnvironmentVariables(launchSettings, selectedGpuName, hardware?.SelectedGpu?.Vendor));
 
-            if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars)))
+            if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))))
             {
                 bool proceed = true;
                 var app = Application.Current;
@@ -123,9 +129,46 @@ namespace AstroHybrid.App.Services
         {
             var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
             var exePath = ShaderPrep.ExecutablePath(runHybridPath, variables);
-            if (exePath == null || !File.Exists(ShaderPrep.ListPath(runHybridPath)))
+            var launchEnvironment = await Task.Run(() => ReadLaunchEnvironment(variables));
+            var lists = ShaderPrep.ListSettings(runHybridPath);
+            if (exePath == null || lists.Count == 0)
                 return ShaderPrep.Result.NoList;
 
+            // One helper run per list (the shipped list, then a hybrid-recorded one, ShaderPrep.ListSettings); the
+            // program and driver caches build up across the runs. The marker is written once every list is prepared.
+            // A failed run (the helper can end before it saves its caches) does not skip the next list: each
+            // run saves its own caches. Without the marker the next start prepares again.
+            var prepared = 0;
+            var failed = false;
+            for (var pass = 0; pass < lists.Count; pass++)
+            {
+                var passStatus = lists.Count == 1 || status == null ? status : new PassProgress(status, pass + 1, lists.Count);
+                var result = await RunShaderPrepPassAsync(runHybridPath, exePath, lists[pass], variables, launchEnvironment, passStatus, ct);
+                if (result == ShaderPrep.Result.Cancelled) return result;
+                if (result == ShaderPrep.Result.Failed) failed = true;
+                else if (result == ShaderPrep.Result.Done) prepared++;
+                else AppendDebugLog($"Shader preparation: {lists[pass]} is not a usable pipeline list for this game; skipped.");
+            }
+            if (failed) return ShaderPrep.Result.Failed;
+            if (prepared == 0) return ShaderPrep.Result.NoList;
+            ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
+            return ShaderPrep.Result.Done;
+        }
+
+        // "(2 of 2)" after each step of a preparation pass, reported synchronously.
+        private sealed class PassProgress : IProgress<string>
+        {
+            private readonly IProgress<string> _inner;
+            private readonly int _pass;
+            private readonly int _passes;
+            public PassProgress(IProgress<string> inner, int pass, int passes) { _inner = inner; _pass = pass; _passes = passes; }
+            public void Report(string value) => _inner.Report($"{value} ({_pass} of {_passes})");
+        }
+
+        // One run of the preparation helper for the list KYTY_PIPELINE_LIST names.
+        private async Task<ShaderPrep.Result> RunShaderPrepPassAsync(string runHybridPath, string exePath, string listSetting,
+            Dictionary<string, string> variables, Dictionary<string, string>? launchEnvironment, IProgress<string>? status, CancellationToken ct)
+        {
             var psi = new ProcessStartInfo
             {
                 FileName = exePath,
@@ -135,8 +178,126 @@ namespace AstroHybrid.App.Services
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            // Apply the same runtime preset as Run-AstroHybrid.bat (u59-preset.json) so precompiled
-            // shaders and pipelines match the gameplay SPIR-V codegen hash (issue #254).
+            // Prepare with the environment the game starts with, so precompiled shaders and pipelines
+            // match the gameplay SPIR-V codegen (issue #254): Kyty keys its program cache on every KYTY_*
+            // codegen switch, including defaults that only Run-AstroHybrid.bat sets.
+            if (launchEnvironment != null)
+            {
+                foreach (var kvp in launchEnvironment)
+                {
+                    psi.EnvironmentVariables[kvp.Key] = kvp.Value;
+                }
+            }
+            else
+            {
+                AppendDebugLog("Shader preparation: could not read the environment of Run-AstroHybrid.bat; using u59-preset.json and the launcher settings.");
+                ApplyPresetEnvironment(psi, runHybridPath, variables);
+            }
+            var package = GameSetup.ReadApp0Image(runHybridPath);
+            if (!psi.EnvironmentVariables.ContainsKey("APS5_APP0_IMAGE") && package != null)
+                psi.EnvironmentVariables["APS5_APP0_IMAGE"] = package;
+            var aliasesPath = Path.Combine(runHybridPath, "app0-aliases.txt");
+            if (!psi.EnvironmentVariables.ContainsKey("APS5_PATH_ALIASES") && File.Exists(aliasesPath))
+                psi.EnvironmentVariables["APS5_PATH_ALIASES"] = aliasesPath;
+            psi.EnvironmentVariables["APS5_GPU_ENGINE"] = "kyty";
+            psi.EnvironmentVariables["KYTY_GPU_HOST_MODULE"] = "astrohybrid_host.dll";
+            psi.EnvironmentVariables["KYTY_HANG_WATCHDOG"] = "0";
+            psi.EnvironmentVariables["KYTY_PIPELINE_LIST"] = listSetting;
+            psi.EnvironmentVariables["KYTY_PIPELINE_LIST_CROSS"] = "1";
+            psi.EnvironmentVariables["KYTY_PIPELINE_LIST_PREPARE"] = "1";
+            psi.EnvironmentVariables["ASTROHYBRID_CACHE_TITLE_ID"] = "PPSA21567";
+            // Disable OBS's implicit Vulkan capture layer and Steam's Fossilize shader-cache layer
+            // during headless shader preparation so they cannot abort or slow down pipeline builds (#456).
+            psi.EnvironmentVariables["DISABLE_VULKAN_OBS_CAPTURE"] = "1";
+            psi.EnvironmentVariables["DISABLE_VK_LAYER_VALVE_steam_fossilize_1"] = "1";
+
+            using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            var sawDone = false;
+            var sawNoList = false;
+            process.OutputDataReceived += (s, e) =>
+            {
+                if (string.IsNullOrEmpty(e.Data)) return;
+                var step = ShaderPrep.Step(e.Data);
+                if (step != null) status?.Report(step);
+                if (ShaderPrep.IsDone(e.Data)) sawDone = true;
+                if (ShaderPrep.IsNoList(e.Data)) sawNoList = true;
+            };
+            process.ErrorDataReceived += (s, e) => { };
+
+            if (!process.Start()) return ShaderPrep.Result.Failed;
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+
+            using (ct.Register(() => { try { if (!process.HasExited) process.Kill(); } catch { } }))
+            {
+                await Task.Run(() => process.WaitForExit());
+            }
+            if (ct.IsCancellationRequested) return ShaderPrep.Result.Cancelled;
+            if (sawNoList) return ShaderPrep.Result.NoList;
+            if (sawDone)
+            {
+                // The helper prints its done line only after every pipeline is compiled and saved, so the
+                // cache is complete even when the process then fails during teardown (seen: 0xC0000409).
+                if (process.ExitCode != 0)
+                    AppendDebugLog($"Shader preparation finished but the helper exited with {process.ExitCode} while closing; cache kept.");
+                return ShaderPrep.Result.Done;
+            }
+            AppendDebugLog($"Shader preparation of {listSetting} did not complete (exit {process.ExitCode}, done={sawDone}).");
+            return ShaderPrep.Result.Failed;
+        }
+
+        // The environment Run-AstroHybrid.bat starts the game with: its defaults and u59-preset.cmd applied
+        // over these variables (ShaderPrep.PrintEnvironmentVariable). Null when the batch file is missing,
+        // fails or takes longer than 15 s. cmd /u writes "set" as UTF-16, so paths keep every character.
+        internal Dictionary<string, string>? ReadLaunchEnvironment(IReadOnlyDictionary<string, string> variables)
+        {
+            var batPath = Path.Combine(_rootDirectory, "Run-AstroHybrid.bat");
+            try
+            {
+                // A batch file without the print switch (older or edited) would start the game instead.
+                if (!File.Exists(batPath) || !File.ReadAllText(batPath).Contains(ShaderPrep.PrintEnvironmentVariable))
+                    return null;
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/u /c \"{batPath}\"",
+                    WorkingDirectory = _rootDirectory,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = System.Text.Encoding.Unicode
+                };
+                foreach (var kvp in variables)
+                {
+                    psi.EnvironmentVariables[kvp.Key] = kvp.Value;
+                }
+                psi.EnvironmentVariables[ShaderPrep.PrintEnvironmentVariable] = "1";
+                using var process = new Process { StartInfo = psi };
+                if (!process.Start()) return null;
+                process.ErrorDataReceived += (s, e) => { };
+                process.BeginErrorReadLine();
+                var output = process.StandardOutput.ReadToEndAsync();
+                if (!output.Wait(TimeSpan.FromSeconds(15)) || !process.WaitForExit(15000))
+                {
+                    try { process.Kill(); } catch { }
+                    return null;
+                }
+                if (process.ExitCode != 0) return null;
+                var environment = ShaderPrep.ParseEnvironment(output.Result.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None));
+                // The batch file sets KYTY_GPU_HOST_MODULE before it prints: without it the print ran too early.
+                return environment.ContainsKey("KYTY_GPU_HOST_MODULE") ? environment : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // Fallback when the batch file's environment cannot be read: the runtime preset (u59-preset.json,
+        // the source of u59-preset.cmd), the path aliases and the launcher's variables.
+        private static void ApplyPresetEnvironment(ProcessStartInfo psi, string runHybridPath, IReadOnlyDictionary<string, string> variables)
+        {
             var presetPath = Path.Combine(runHybridPath, "u59-preset.json");
             if (File.Exists(presetPath))
             {
@@ -168,48 +329,6 @@ namespace AstroHybrid.App.Services
             {
                 psi.EnvironmentVariables[kvp.Key] = kvp.Value;
             }
-            psi.EnvironmentVariables["APS5_GPU_ENGINE"] = "kyty";
-            psi.EnvironmentVariables["KYTY_GPU_HOST_MODULE"] = "astrohybrid_host.dll";
-            psi.EnvironmentVariables["KYTY_HANG_WATCHDOG"] = "0";
-            psi.EnvironmentVariables["KYTY_PIPELINE_LIST"] = "1";
-            psi.EnvironmentVariables["KYTY_PIPELINE_LIST_CROSS"] = "1";
-            psi.EnvironmentVariables["KYTY_PIPELINE_LIST_PREPARE"] = "1";
-            psi.EnvironmentVariables["ASTROHYBRID_CACHE_TITLE_ID"] = "PPSA21567";
-
-            using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            var sawDone = false;
-            var sawNoList = false;
-            process.OutputDataReceived += (s, e) =>
-            {
-                if (string.IsNullOrEmpty(e.Data)) return;
-                var step = ShaderPrep.Step(e.Data);
-                if (step != null) status?.Report(step);
-                if (ShaderPrep.IsDone(e.Data)) sawDone = true;
-                if (ShaderPrep.IsNoList(e.Data)) sawNoList = true;
-            };
-            process.ErrorDataReceived += (s, e) => { };
-
-            if (!process.Start()) return ShaderPrep.Result.Failed;
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-
-            using (ct.Register(() => { try { if (!process.HasExited) process.Kill(); } catch { } }))
-            {
-                await Task.Run(() => process.WaitForExit());
-            }
-            if (ct.IsCancellationRequested) return ShaderPrep.Result.Cancelled;
-            if (sawNoList) return ShaderPrep.Result.NoList;
-            if (sawDone)
-            {
-                // The helper prints its done line only after every pipeline is compiled and saved, so the
-                // cache is complete even when the process then fails during teardown (seen: 0xC0000409).
-                if (process.ExitCode != 0)
-                    AppendDebugLog($"Shader preparation finished but the helper exited with {process.ExitCode} while closing; cache kept.");
-                ShaderPrep.MarkDone(runHybridPath, variables);
-                return ShaderPrep.Result.Done;
-            }
-            AppendDebugLog($"Shader preparation did not complete (exit {process.ExitCode}, done={sawDone}).");
-            return ShaderPrep.Result.Failed;
         }
 
         public async Task<int> LaunchGameWithDlssAsync(AppSettings settings, HardwareInfo? hardware = null)
@@ -291,7 +410,7 @@ namespace AstroHybrid.App.Services
             var selectedGpuName = hardware?.SelectedGpu?.Name;
             var envVars = await Task.Run(() => BuildEnvironmentVariables(launchSettings, selectedGpuName, hardware?.SelectedGpu?.Vendor));
             // Frame Gen specific overrides
-            envVars["ASTROHYBRID_DLSSG"] = "1";
+            envVars["ASTROHYBRID_DLSSG"] = DlssFrameGenRuntimeAvailable(_rootDirectory) ? "1" : "0";
             envVars["ASTROHYBRID_CUDA_HOLE"] = "1";
             envVars["ASTROHYBRID_DLSS"] = "1";
 
@@ -323,8 +442,29 @@ namespace AstroHybrid.App.Services
             return await tcs.Task;
         }
 
-        private Dictionary<string, string> BuildEnvironmentVariables(AppSettings settings, string? selectedGpuName, string? selectedGpuVendor)
+        // Output resolution, Window size and Fullscreen. The window variables are always written, so a value
+        // inherited from the environment never overrides the launcher's choice.
+        internal static void AddDisplayEnvironment(Dictionary<string, string> env, AppSettings settings)
         {
+            // Indices 0..3,9 = 16:9 (9 = 4K), indices 4,5,8 = 21:9, indices 6,7 = 32:9 (#58, #98)
+            if (settings.Size >= 0 && settings.Size < AppSettings.ResolutionPresets.Length)
+            {
+                settings.ResolutionSize(out int width, out int height);
+                env["KYTY_GPU_WIDTH"] = width.ToString();
+                env["KYTY_GPU_HEIGHT"] = height.ToString();
+            }
+
+            settings.WindowSizeRequest(out int windowWidth, out int windowHeight);
+            env[WindowSizeOptions.WidthVariable] = windowWidth.ToString();
+            env[WindowSizeOptions.HeightVariable] = windowHeight.ToString();
+
+            env["KYTY_GPU_FULLSCREEN"] = settings.Fullscreen ? "1" : "0";
+        }
+
+        internal Dictionary<string, string> BuildEnvironmentVariables(AppSettings settings, string? selectedGpuName, string? selectedGpuVendor)
+        {
+            ApplyControllerPrompts(settings);
+
             var env = new Dictionary<string, string>();
 
             // Graphics card (issue #24): an explicit choice names the card, for kyty_gpu.dll (Kyty patch
@@ -369,7 +509,8 @@ namespace AstroHybrid.App.Services
                 {
                     setup.UpgradeCommandBufferTable(candidate);
                     setup.UpgradeHavokContactShapeGuard(candidate);
-                    setup.SetFixed1080pCap(candidate, settings.Fixed1080p);
+                    // Undo the old controller patch in run-time copies created by earlier releases.
+                    setup.SetFixed1080pCap(candidate, false);
                 }
             }
             catch (Exception ex)
@@ -391,6 +532,15 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_EXE"] = chosen;
             }
 
+            if (settings.Fixed4K || settings.Fixed1080p)
+            {
+                var source = env.TryGetValue("ASTROHYBRID_EXE", out string chosen) ? chosen : "AstroBot.exe";
+                string path = Path.Combine(runHybrid, source);
+                env["ASTROHYBRID_EXE"] = settings.Fixed4K
+                    ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
+                    : RenderResolutionPatcher.CreateFixed1080pVariant(path);
+            }
+
             // FPS limit
             var fpsValues = new[] { "30", "35", "45", "50", "55", "60", "unlimited" };
             if (settings.Fps >= 0 && settings.Fps < fpsValues.Length)
@@ -398,24 +548,7 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_FPS_LIMIT"] = fpsValues[settings.Fps];
             }
 
-            // Window size
-            // Indices 0..3,9 = 16:9 (9 = 4K), indices 4,5,8 = 21:9, indices 6,7 = 32:9 (#58, #98)
-            if (settings.Size >= 0 && settings.Size < AppSettings.ResolutionPresets.Length)
-            {
-                var preset = AppSettings.ResolutionPresets[settings.Size];
-                int width = preset.Width;
-                int height = preset.Height;
-                if (settings.Ultrawide && !settings.IsUltrawideSize)
-                {
-                    width = settings.Size == 9 ? 5120 : settings.Size == 3 ? 3440 : 2560;
-                    height = settings.Size == 9 ? 2160 : settings.Size == 3 ? 1440 : 1080;
-                }
-                env["KYTY_GPU_WIDTH"] = width.ToString();
-                env["KYTY_GPU_HEIGHT"] = height.ToString();
-            }
-
-            // Fullscreen
-            env["KYTY_GPU_FULLSCREEN"] = settings.Fullscreen ? "1" : "0";
+            AddDisplayEnvironment(env, settings);
 
             // Game speed
             // Real-time game speed when enabled and supported by this game version.
@@ -435,9 +568,38 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_OVERLAY"] = overlayValues[settings.Overlay];
             }
 
+            // Gameplay cheats: saved values are the session defaults; F10 only changes this session.
+            if (!string.IsNullOrWhiteSpace(settings.GameTitleId))
+                env["ASTROHYBRID_GAME_TITLE_ID"] = settings.GameTitleId!;
+            if (!string.IsNullOrWhiteSpace(settings.GameVersion))
+                env["ASTROHYBRID_GAME_VERSION"] = settings.GameVersion!;
+            foreach (var info in CheatCatalog.All)
+            {
+                env[info.EnvironmentVariable] =
+                    CheatCatalog.SavedText(info.Id, CheatCatalog.Sanitize(info.Id, settings.GetCheat(info.Id)));
+            }
+
             // NVIDIA options, as AstroBotLauncher.cs: DLSS and frame generation need the CUDA address
             // window and the NVIDIA runtime files next to the game.
-            if (settings.Upscale == 1 || settings.FrameGenMode != 0)
+            bool dlssFrameGen = settings.FrameGenMode != 0 && DlssFrameGenRuntimeAvailable(_rootDirectory);
+            // The launcher's choice is authoritative even when a parent launcher configured a
+            // different session. Missing "off" values otherwise leave inherited upscalers/FG active.
+            env["ASTROHYBRID_DLSSG"] = dlssFrameGen ? "1" : "0";
+            env["ASTROHYBRID_DLSS"] = settings.Upscale == 1 ? "1" : "0";
+            env["ASTROHYBRID_FSR"] = settings.Upscale == 2 ? "1" : "0";
+            env["ASTROHYBRID_XESS"] = "0";
+            env["ASTROHYBRID_PRESENT_FILTER"] = settings.PresentFilterMode;
+            env["ASTROHYBRID_DLSS_PRESET"] = PresentationOptions.DlssPresets[PresentationOptions.PresetIndex(settings.DlssPreset)];
+            env["ASTROHYBRID_UPSCALER_VIEW_CACHE"] = settings.UpscalerViewCache ? "1" : "0";
+            env["ASTROHYBRID_DLSSG_DISPLAY_FIT"] = dlssFrameGen && settings.DlssgDisplayFit ? "1" : "0";
+            env["ASTROHYBRID_DLSSG_DISPLAY_CAP"] = dlssFrameGen && settings.DlssgDisplayCap ? "1" : "0";
+            if (settings.FrameGenMode != 0)
+            {
+                env["ASTROHYBRID_DLSSG"] = dlssFrameGen ? "1" : "0";
+                if (!dlssFrameGen)
+                    AppendDebugLog("DLSS Frame Generation runtime incomplete. Using the configured game FPS limit.");
+            }
+            if (settings.Upscale == 1 || dlssFrameGen)
             {
                 env["ASTROHYBRID_CUDA_HOLE"] = "1";
                 env["ASTROHYBRID_DLSS_PATH"] = Path.Combine(_rootDirectory, "Build", "RunHybrid");
@@ -454,8 +616,10 @@ namespace AstroHybrid.App.Services
             // upscaling while XeSS builds its shaders and whenever it cannot start.
             if (settings.Upscale == 3)
             {
-                env["ASTROHYBRID_XESS"] = "1";
-                env["ASTROHYBRID_XESS_PATH"] = XessFolder(_rootDirectory);
+                var xessFolder = XessFolder(_rootDirectory);
+                env["ASTROHYBRID_XESS"] = xessFolder != null ? "1" : "0";
+                if (xessFolder != null)
+                    env["ASTROHYBRID_XESS_PATH"] = xessFolder;
             }
             if (settings.Upscale == 1)
             {
@@ -478,14 +642,13 @@ namespace AstroHybrid.App.Services
             // Frame generation plan (AstroBotLauncher.FrameGenPlan): the game is never capped below 30.
             // Auto with a target starts at 2x with the game capped at half the target and lets the game
             // raise the multiplier; fixed modes cap the game at target / multiplier; no lock = uncapped.
-            if (settings.FrameGenMode != 0)
+            if (dlssFrameGen)
             {
                 var targetValues = new[] { 0, 50, 60, 90, 120, 144, 165 };
                 int goal = settings.FrameGenTarget >= 0 && settings.FrameGenTarget < targetValues.Length
                     ? targetValues[settings.FrameGenTarget] : 60;
                 int mult = settings.FrameGenMode == 1 ? 2 : Math.Min(Math.Max(settings.FrameGenMode, 2), 4);
                 int limit = goal == 0 ? 0 : Math.Max(30, goal / mult);
-                env["ASTROHYBRID_DLSSG"] = "1";
                 env["ASTROHYBRID_DLSSG_FRAMES"] = (mult - 1).ToString();
                 if (settings.FrameGenMode == 1 && goal != 0)
                 {
@@ -496,6 +659,7 @@ namespace AstroHybrid.App.Services
             }
 
             // NVIDIA Reflex
+            env["ASTROHYBRID_LOW_LATENCY"] = settings.LowLatency ? "1" : "0";
             if (settings.LowLatency)
             {
                 env["ASTROHYBRID_LOW_LATENCY"] = "1";
@@ -507,12 +671,62 @@ namespace AstroHybrid.App.Services
             {
                 env["ASTROHYBRID_PAD_PREFER"] = padValues[settings.Controller];
             }
+            // Keyboard & Mouse: the keyboard is player 1 and pads are ignored; the mouse turns the camera.
+            if (settings.Controller == KeyBindings.KeyboardControllerIndex)
+            {
+                env["KYTY_HOST_INPUT_ONLY"] = "1";
+                env["ASTROHYBRID_MOUSE_CAMERA"] = "1";
+            }
+            // Key bindings in every mode (the keyboard also works next to a pad). Relative: the game runs in
+            // Build\RunHybrid (Run-AstroHybrid.bat), and Kyty opens the name with the narrow C runtime.
+            try
+            {
+                KeyBindings.WriteFile(Path.Combine(_rootDirectory, "Build", "RunHybrid"), settings);
+                env["ASTROHYBRID_KEYMAP"] = KeyBindings.FileName;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                // Without the file Kyty keeps its built-in keyboard layout.
+            }
+            // Button prompts with the bound keys: Kyty swaps them in when the keyboard or mouse was used
+            // last (always in Keyboard & Mouse mode) and gives the game's back after pad input.
+            ZArchiveReader? archive = null;
+            try
+            {
+                // The player's own textures: from the setup's app0 folder, else from its app0.zar (read only).
+                byte[]? ReadGameFile(string guestPath)
+                {
+                    var loose = Path.Combine(runHybrid, "app0", guestPath.Replace('/', Path.DirectorySeparatorChar));
+                    if (File.Exists(loose)) return File.ReadAllBytes(loose);
+                    var archivePath = Path.Combine(runHybrid, "app0.zar");
+                    if (!File.Exists(archivePath)) return null;
+                    archive ??= ZArchiveReader.Open(archivePath);
+                    return archive.Entries.TryGetValue(guestPath, out var entry) ? archive.ReadEntry(entry, CancellationToken.None) : null;
+                }
+                if (KeyboardPrompts.WriteTable(runHybrid, ReadGameFile, KeyBindings.Effective(settings), AppendDebugLog) > 0)
+                {
+                    env["ASTROHYBRID_PROMPTS"] = KeyboardPrompts.FileName;
+                    env["ASTROHYBRID_PROMPTS_MODE"] = settings.Controller == KeyBindings.KeyboardControllerIndex ? "keyboard" : "auto";
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)
+            {
+                AppendDebugLog($"button prompts skipped: {ex.Message}");
+            }
+            finally
+            {
+                archive?.Dispose();
+            }
 
             // Vibration strength in percent (0-200); the Switch boost follows it instead of being a flat
             // 96 of 255, which made low strengths louder than the setting itself (#36).
             int rumblePercent = settings.EffectiveRumblePercent;
             env["ASTROHYBRID_RUMBLE_SCALE"] = rumblePercent.ToString();
             env["ASTROHYBRID_RUMBLE_SWITCH_FLOOR"] = RumbleSetting.SwitchFloor(rumblePercent, settings.SwitchBoost).ToString();
+
+            // Steam's Fossilize Vulkan layer double-serializes every Kyty pipeline on top of _PipelineCache
+            // when launched through Steam, causing 10x slower startup and heavy shader stutter.
+            env["DISABLE_VK_LAYER_VALVE_steam_fossilize_1"] = "1";
 
             // Window title
             env["ASTROHYBRID_WINDOW_TITLE"] = "Astro Bot";
@@ -526,7 +740,11 @@ namespace AstroHybrid.App.Services
             // wait for refreshes of high-refresh monitors (60/40 fps swings at 144 Hz, CPU and GPU idle); the
             // renderer falls back to FIFO when a driver offers no mailbox mode. It also applies with DLSS Frame
             // Generation: the generated frames go through the same swapchain (#15).
-            if (settings.VSync) env["KYTY_GPU_PRESENT_MODE"] = "Mailbox";
+            env["KYTY_GPU_PRESENT_MODE"] = settings.VSync ? (settings.StrictVSync ? "Fifo" : "Mailbox") : "Immediate";
+            env["ASTROHYBRID_CONTROL_CENTRE_KEY"] = string.IsNullOrWhiteSpace(settings.ControlCentreKey) ? "F9" : settings.ControlCentreKey.Trim();
+            var centreButtons = new[] { "guide", "touchpad", "back", "start" };
+            var centreButton = (settings.ControlCentreButton ?? "guide").Trim().ToLowerInvariant();
+            env["ASTROHYBRID_CONTROL_CENTRE_BUTTON"] = Array.IndexOf(centreButtons, centreButton) >= 0 ? centreButton : "guide";
 
             // Advanced page: the variables Run-AstroHybrid.bat reads (it keeps its defaults when unset).
             if (settings.HangWatchdog) env["ASTROHYBRID_HANG_WATCHDOG"] = "1";
@@ -548,8 +766,11 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_DS_SPEAKER"] = "0";
                 env["ASTROHYBRID_DS_WIRELESS_SPEAKER"] = "0";
             }
-            if (!settings.TriggerState) env["APS5_PAD_TRIGGER_STATE"] = "0";
+            env["APS5_PAD_TRIGGER_STATE"] = settings.TriggerState ? "1" : "0";
             if (settings.SkipIntro) env["ASTROHYBRID_SKIP_INTRO"] = "1";
+            foreach (var pair in Trophies.TrophyNotificationOptions.Environment(settings.TrophyNotifications, settings.TrophyNotificationPosition,
+                         settings.TrophyNotificationDuration, settings.TrophyNotificationSize, settings.TrophyNotificationSound, settings.TrophyNotificationVolume))
+                env[pair.Key] = pair.Value;
             env["KYTY_SUBMIT_WAIT_BEFORE_SIGNAL"] = settings.EffectiveAsyncVulkanStaging(selectedGpuVendor) ? "1" : "0";
 
             // Cloth/blanket/bubble stability (#30, #35): the commit epoch fast path only for read-only
@@ -559,6 +780,49 @@ namespace AstroHybrid.App.Services
             env["APS5_SAVEDATA_TRANSFER_FALLBACK"] = "1";
 
             return env;
+        }
+
+        // Vulkan Frame Generation loads Streamline, DLSS-G, Reflex and PC Latency from the game directory.
+        private static bool DlssFrameGenRuntimeAvailable(string rootDirectory)
+        {
+            var folder = Path.Combine(rootDirectory, "Build", "RunHybrid");
+            return File.Exists(Path.Combine(folder, "sl.interposer.dll")) &&
+                   File.Exists(Path.Combine(folder, "sl.common.dll")) &&
+                   File.Exists(Path.Combine(folder, "sl.dlss_g.dll")) &&
+                   File.Exists(Path.Combine(folder, "sl.reflex.dll")) &&
+                   File.Exists(Path.Combine(folder, "sl.pcl.dll")) &&
+                   File.Exists(Path.Combine(folder, "nvngx_dlssg.dll"));
+        }
+
+        // Xbox prompts: patch the game's own icons and text into mods/; the dump and user mods are never modified.
+        private void ApplyControllerPrompts(AppSettings settings)
+        {
+            var archivePath = Path.Combine(_rootDirectory, "Build", "RunHybrid", "app0.zar");
+            ZArchiveReader? archive = null;
+            try
+            {
+                Func<string, byte[]?>? reader = null;
+                if (File.Exists(archivePath))
+                {
+                    reader = guest =>
+                    {
+                        archive ??= ZArchiveReader.Open(archivePath);
+                        return archive.Entries.TryGetValue(guest, out var entry)
+                            ? archive.ReadEntry(entry, CancellationToken.None)
+                            : null;
+                    };
+                }
+                ControllerPrompts.Sync(_rootDirectory, settings.ControllerPrompts, reader,
+                    new[] { settings.GameDumpPath }, AppendDebugLog);
+            }
+            catch (Exception ex)
+            {
+                AppendDebugLog($"controller prompts skipped: {ex.Message}");
+            }
+            finally
+            {
+                archive?.Dispose();
+            }
         }
 
         // AMD's FSR frame generation runtime next to the game (the loader the FSR upscaler uses as well, and
@@ -572,12 +836,12 @@ namespace AstroHybrid.App.Services
 
         // Where libxess.dll is: next to the game (Build\RunHybrid, where the release puts it), else the
         // install folder next to AstroHybrid.exe (where a player drops the XeSS SDK's DLL by hand).
-        public static string XessFolder(string rootDirectory)
+        public static string? XessFolder(string rootDirectory)
         {
             var runHybrid = Path.Combine(rootDirectory, "Build", "RunHybrid");
             if (File.Exists(Path.Combine(runHybrid, "libxess.dll"))) return runHybrid;
             if (File.Exists(Path.Combine(rootDirectory, "libxess.dll"))) return rootDirectory;
-            return runHybrid;
+            return null;
         }
 
         // The renderer selects a card by name (ANYPS5_GPU, a case-insensitive substring of the Vulkan

@@ -10,11 +10,17 @@ rerunning game setup with an older download. See [the ZAR guide](../Docs/ZAR.md)
 |---|---|
 | `Build\RunHybrid\kyty_gpu.dll` | KytyPS5 (Jetsku), tag `u59-windows-20261024-int21` (commit `744705ee1df4b0acb1af382ff5c32ca4a20aa5f7`) + `Source/kyty-hybrid/*.patch` (64 patches; 0062 is not in this release line) |
 | `Build\RunHybrid\libs\*.prx`, `astrohybrid_host.dll`, `tools\relinker.exe` | AnyPS5, upstream `main` commit `319621ba2e578bd053b0baba2877fe70520e0737` + `Source/anyps5/*.patch` (32 patches) |
+| `tools\ps5pkgx.exe` | far-ps5pkg (`3rdparty/ps5pkg` in AnyPS5, added by patch 0041), its GPL-2.0-or-later package and image core; `licenses\ps5pkg.license.txt` |
 | `AstroHybrid.exe` | `AstroHybrid.App/` in this repository |
 | `nvngx_dlss.dll`, `nvngx_dlssg.dll`, `sl.*.dll`, `NvLowLatencyVk.dll` | NVIDIA runtime files, unmodified (DLSS SDK / Streamline 2.14.16), under the licences in `licenses/` |
 | `Build\RunHybrid\anyps5-fonts\*` | Noto fonts, unmodified (SIL Open Font License) |
 
 The game executable (`AstroBot*.exe`) is not in the download: the setup converts each player's own dump.
+
+The 64-patch count and tree hash below describe the shipped 1.2.33 download. The current
+development series in `Source/kyty-hybrid` has 98 patches (including the optional cheats and
+F10 menu), applied to the same tag as described below. The older hybrid commits that
+are not part of that series are not a supported build base.
 
 ## Kyty GPU runtime (`kyty_gpu.dll`)
 
@@ -52,6 +58,15 @@ Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clan
 4. `python -I tools/hybrid/build_kyty_gpu.py <build> <out>` links `<out>\kyty_gpu.dll` from the
    emulator's objects and the bridge.
 
+`Tools/hybrid/build-kyty-pgo.cmd build` runs steps 3 and 4 and wraps them in
+`Tools/hybrid/record_kyty_build.ps1`: `Begin` refuses a Kyty checkout that is not the pinned commit
+plus `Source/kyty-hybrid` and clears the old `kyty_gpu.dll`, PDB and record from `<out>`; `Finish`,
+after a successful link, writes `<out>\.astrobot-kyty.json` (DLL SHA-256, runtime id, pinned commit,
+patch fingerprint and count, source tree). A build that skips the wrapper has no record, and
+`Tools/hybrid/make_run_hybrid.py` and `Tools/release/make_release.ps1` refuse its DLL.
+`make_run_hybrid.py` copies the DLL, PDB and record together from one build folder after checking the
+SHA-256 (`--stage-runtime <build>` does only that).
+
 ## AnyPS5 system libraries and relinker
 
 Base: https://github.com/boykopovar/AnyPS5, commit `319621ba2e578bd053b0baba2877fe70520e0737` (on `main`).
@@ -60,6 +75,13 @@ The original download used patches 0001–0027. Build the current runtime with a
 
 - `0028-fix-app0-archive-odx-fallback.patch`: root-relative archive lookup and exact-first `.odxb` fallback.
 - `0029-feat-libc-archive-stdio-streams.patch`: read-only libc archive streams and regression tests.
+- `0041-feat-libc-read-app0-from-a-PS5-package-or-image.patch`: a second `/app0` archive backend that reads PS5
+  fake packages and .ffpfsc/.ffpfs/.ffpkg/exFAT images in place ([Docs/PKG.md](../Docs/PKG.md)).
+  - **Submodule:** the patch adds `3rdparty/ps5pkg`, [far-ps5pkg](https://github.com/danzig666/far-ps5pkg).
+    Its package-reading core is GPL-2.0-or-later, built with `PS5PKG_GPL2_ONLY`.
+  - **`ps5pkgx.exe`:** the setup tool shipped in `tools\` is built from the same submodule.
+  - **Before building:** run `git submodule update --init --recursive` after `git am`, so the submodule is
+    fetched.
 
 ```
 git clone https://github.com/boykopovar/AnyPS5.git anyps5

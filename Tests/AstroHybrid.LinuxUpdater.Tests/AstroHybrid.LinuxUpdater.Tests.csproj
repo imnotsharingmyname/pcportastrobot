@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../AstroHybrid.App.Avalonia/Services/UpdateService.cs" Link="UpdateService.cs" />
+    <Compile Include="../../AstroHybrid.App/Services/GitHubReleaseFeed.cs" Link="GitHubReleaseFeed.cs" />
   </ItemGroup>
 </Project>

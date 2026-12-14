@@ -1,0 +1,177 @@
+From 26218ca41b664eb41f2b1fe0521c1a36ecd292fa Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.com>
+Date: Mon, 7 Dec 2026 06:37:48 +0000
+Subject: [PATCH] test(input): exercise tilt deadzone and auto versus explicit
+ controller routing
+
+---
+ CMakeLists.txt                    |  4 ++
+ tests/ControllerSettingsTests.cpp | 83 ++++++++++++++++++++++++++++++-
+ tests/HostInputTests.cpp          |  3 ++
+ 3 files changed, 88 insertions(+), 2 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6a53f8f..fdc502c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1398,6 +1398,10 @@ if(BUILD_TESTING)
+ 	add_test(NAME unresolved_import_log COMMAND $<TARGET_FILE:unresolved_import_log_tests>)
+ 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
+ 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
++    add_test(NAME controller_auto_switch COMMAND $<TARGET_FILE:controller_settings_tests> --auto)
++    set_tests_properties(controller_auto_switch PROPERTIES ENVIRONMENT "ASTROHYBRID_PAD_PREFER=auto" TIMEOUT 30)
++    add_test(NAME controller_prefer_family COMMAND $<TARGET_FILE:controller_settings_tests> --prefer)
++    set_tests_properties(controller_prefer_family PROPERTIES ENVIRONMENT "ASTROHYBRID_PAD_PREFER=ps5" TIMEOUT 30)
+ 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
+ 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
+ 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
+diff --git a/tests/ControllerSettingsTests.cpp b/tests/ControllerSettingsTests.cpp
+index 3d072e0..720f307 100644
+--- a/tests/ControllerSettingsTests.cpp
++++ b/tests/ControllerSettingsTests.cpp
+@@ -20,6 +20,7 @@ struct Rumble {
+ 	Uint16 large, small;
+ 	Uint32 duration;
+ };
++bool prefer_test = false;
+ Uint64                             now = 1000;
+ std::vector<Rumble>                rumble;
+ std::vector<Rumble>                haptics;
+@@ -38,9 +39,19 @@ SDL_Gamepad* GetGamepadFromID(SDL_JoystickID id) {
+ 	return id >= 1 && id <= 5 ? reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(id))
+ 	                          : nullptr;
+ }
+-SDL_GamepadType GetGamepadType(SDL_Gamepad*) {
++SDL_GamepadType GetGamepadType(SDL_Gamepad* pad) {
++    if (prefer_test && reinterpret_cast<uintptr_t>(pad) == 2) return SDL_GAMEPAD_TYPE_XBOXONE;
+ 	return SDL_GAMEPAD_TYPE_PS5;
+ }
++SDL_GamepadType GetGamepadTypeForID(SDL_JoystickID id) {
++    return GetGamepadType(reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(id)));
++}
++SDL_PropertiesID GetGamepadProperties(SDL_Gamepad* pad) {
++    return static_cast<SDL_PropertiesID>(reinterpret_cast<uintptr_t>(pad));
++}
++bool GetBooleanProperty(SDL_PropertiesID id, const char* name, bool fallback) {
++    return id >= 1 && id <= 5 && std::strcmp(name, SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN) == 0 ? true : fallback;
++}
+ bool RumbleGamepad(SDL_Gamepad* pad, Uint16 large, Uint16 small, Uint32 duration) {
+ 	rumble.push_back({large, small, duration});
+ 	pad_rumble[reinterpret_cast<uintptr_t>(pad)] = rumble.back();
+@@ -72,6 +83,9 @@ void Delay(Uint32) {}
+ #define SDL_GetTicks                Fake::GetTicks
+ #define SDL_GetGamepadFromID        Fake::GetGamepadFromID
+ #define SDL_GetGamepadType          Fake::GetGamepadType
++#define SDL_GetGamepadTypeForID     Fake::GetGamepadTypeForID
++#define SDL_GetGamepadProperties    Fake::GetGamepadProperties
++#define SDL_GetBooleanProperty      Fake::GetBooleanProperty
+ #define SDL_RumbleGamepad           Fake::RumbleGamepad
+ #define SDL_SendGamepadEffect       Fake::SendGamepadEffect
+ #define SDL_SetGamepadLED           Fake::SetGamepadLED
+@@ -83,6 +97,9 @@ void Delay(Uint32) {}
+ #undef SDL_GetTicks
+ #undef SDL_GetGamepadFromID
+ #undef SDL_GetGamepadType
++#undef SDL_GetGamepadTypeForID
++#undef SDL_GetGamepadProperties
++#undef SDL_GetBooleanProperty
+ #undef SDL_RumbleGamepad
+ #undef SDL_SendGamepadEffect
+ #undef SDL_SetGamepadLED
+@@ -636,9 +653,71 @@ void TestQuitHold() {
+     Check(!hold.Update(true, true, chord, 8000), "quit was sent twice");
+ }
+ 
+-int main() {
++void TestAutomaticSwitching() {
++    Controller controller;
++    Connect(2);
++    Check(GetActiveControllerId() == 2, "auto hotplug did not select the new pad");
++    now += 1499;
++    PadPressed(1);
++    Check(GetActiveControllerId() == 2, "noise stole player one during cooldown");
++    now += 1;
++    PadPressed(1);
++    Check(GetActiveControllerId() == 1, "idle pad could not be replaced after cooldown");
++    now += 1499;
++    PadPressed(1);
++    now += 1;
++    PadPressed(2);
++    Check(GetActiveControllerId() == 1, "owner activity did not refresh cooldown");
++    now += 1500;
++    PadPressed(2);
++    Check(GetActiveControllerId() == 2, "auto switching stayed locked after activity stopped");
++}
++
++void TestExplicitPreference() {
++    Controller controller;
++    Connect(2); // Xbox must not replace the connected preferred PlayStation.
++    Check(GetActiveControllerId() == 1, "non-preferred hotplug stole player one");
++    Connect(3); // A second preferred controller may be deliberately selected.
++    Check(GetActiveControllerId() == 3, "preferred hotplug was not selected");
++    PadPressed(1);
++    Check(GetActiveControllerId() == 1, "auto cooldown blocked explicit preferred-family switching");
++    now += 2000;
++    PadPressed(2);
++    Check(GetActiveControllerId() == 1, "non-preferred press replaced a connected preferred pad");
++}
++
++void TestTiltDeadzone() {
++    Controller controller;
++    const auto read = [] { PadData data{}; Check(PadReadState(1, &data) == 0, "tilt pad read"); return data; };
++    SetGyroEmulation(1, true);
++    SetRightStick(1, 140, 128);
++    auto data = read();
++    Check(std::fabs(data.orientation_x) < 1e-6f && std::fabs(data.orientation_z) < 1e-6f,
++          "rest drift escaped the emulated tilt deadzone");
++    SetRightStick(1, 141, 128);
++    data = read();
++    Check(std::fabs(data.orientation_z) > 0.0f && std::fabs(data.orientation_z) < 0.01f,
++          "tilt did not leave the deadzone continuously");
++    SetRightStick(1, 255, 128);
++    Check(read().orientation_z < -0.09f, "deadzone lost full positive stick range");
++    SetRightStick(1, 0, 128);
++    Check(read().orientation_z > 0.09f, "deadzone lost full negative stick range");
++    SetGyroEmulation(1, false);
++    SetRightStick(1, 141, 128);
++    Check(read().right_stick_x == 141, "tilt deadzone altered ordinary camera input");
++}
++
++int main(int argc, char** argv) {
++    if (argc > 1) {
++        Config::Initialize();
++        prefer_test = std::strcmp(argv[1], "--prefer") == 0;
++        if (prefer_test) TestExplicitPreference(); else TestAutomaticSwitching();
++        Config::Shutdown();
++        return 0;
++    }
+     TestQuitHold();
+ 	Config::Initialize();
++    TestTiltDeadzone();
+ 	TestPlayerUserIds();
+ 	TestPadPortOwnership();
+ 	TestSettingCycles();
+diff --git a/tests/HostInputTests.cpp b/tests/HostInputTests.cpp
+index 44b3c7b..47edc4e 100644
+--- a/tests/HostInputTests.cpp
++++ b/tests/HostInputTests.cpp
+@@ -55,6 +55,8 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
+ #undef SDL_ShowCursor
+ #undef SDL_GetMouseState
+ 
++namespace Libs::Graphics::ButtonPrompts { void NoteDevice(bool) {} }
++
+ namespace Libs::Controller {
+ void SetButton(int id, uint32_t button, bool down) {
+ 	if (id == 1) {
+@@ -73,6 +75,7 @@ void SetTouchPad(int id, int finger, bool down, float, float) {
+ }
+ void SetRightStick(int, int, int) {}
+ void ToggleGyroEmulation(int) {}
++void SetGyroEmulation(int, bool) {}
+ void CycleSetting(Setting) {}
+ } // namespace Libs::Controller
+ 
+-- 
+2.55.0.windows.5
+
