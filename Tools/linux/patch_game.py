@@ -38,7 +38,7 @@ GENERATED_VARIANTS = (
     "AstroBot-NonRT-SuperUltrawide-SoftAssert",
 )
 
-ULTRAWIDE_PATCH_VERSION = 4
+ULTRAWIDE_PATCH_VERSION = 5
 
 # (name, original hex, patched hex) ported from AstroHybrid.App/Services/GameSetup.cs.
 SOFT_ASSERT = (
@@ -97,6 +97,8 @@ _JMP_SWITCH_12_SIG = bytes.fromhex("486304814801C8FFE0C70780090000C70658050000EB
 _TIER_WIDTH_TABLE_SIG = bytes.fromhex("800700008009000080090000000D0000000F0000")
 _TIER_HEIGHT_TABLE_SIG = bytes.fromhex("3804000058050000580500005007000070080000")
 _TIER_SIZE16_TABLE_SIG = bytes.fromhex("800780098009000D000F38045805580550077008")
+# 16x16 light-tile rows, then columns, per tier (VA 0x8BEDB8C); see BuildLightTileSite in NativeUltrawidePatcher.cs.
+_LIGHT_TILE_TABLES_SIG = struct.pack("<10I", 68, 86, 86, 117, 135, 120, 152, 152, 208, 240)
 
 
 LIGHTING = [
@@ -312,6 +314,8 @@ def apply_native_ultrawide(buffer: bytearray, aspect_category: int) -> bool:
         ("tier_widths", _TIER_WIDTH_TABLE_SIG, struct.pack("<5I", w0, w1, w2, w3, w4), 3),
         ("tier_heights", _TIER_HEIGHT_TABLE_SIG, struct.pack("<5I", h0, h1, h2, h3, h4), 3),
         ("tier_size16", _TIER_SIZE16_TABLE_SIG, struct.pack("<10H", w0, w1, w2, w3, w4, h0, h1, h2, h3, h4), 1),
+        ("light_tiles", _LIGHT_TILE_TABLES_SIG,
+         struct.pack("<10I", *((h + 15) // 16 for _, h in tiers), *((w + 15) // 16 for w, _ in tiers)), 1),
     ]
 
     located: list[tuple[int, bytes]] = []

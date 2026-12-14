@@ -83,6 +83,10 @@ namespace AstroHybrid.App.Tests
             // never stays 3840x2160 and causes vertical clamping stripes on wet characters.
             var profile = NativeUltrawidePatcher.GetProfile(superUltrawide);
             Assert.True(ContainsBytes(fixture, NativeUltrawidePatcher.BuildTable16(profile.Tiers)));
+            // The lighting shaders stride the per-tile light lists by this table, so it must follow the tiers.
+            Assert.True(ContainsBytes(fixture, NativeUltrawidePatcher.BuildLightTileTables(profile.Tiers)));
+            Assert.False(ContainsBytes(fixture,
+                NativeUltrawidePatcher.BuildLightTileTables(NativeUltrawidePatcher.Standard16By9Tiers)));
         }
 
         [Fact]
@@ -120,6 +124,8 @@ namespace AstroHybrid.App.Tests
             Assert.True(ContainsBytes(patched, expectedWidthTable));
             Assert.True(ContainsBytes(patched, expectedHeightTable));
             Assert.True(ContainsBytes(patched, expectedTable16));
+            Assert.True(ContainsBytes(patched, NativeUltrawidePatcher.BuildLightTileTables(
+                new[] { (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH) })));
         }
 
         [Fact]
@@ -244,7 +250,56 @@ namespace AstroHybrid.App.Tests
                 Assert.True(ContainsBytes(patched, RepeatInt32(expectedRenderH, 5)));
                 Assert.True(ContainsBytes(patched, NativeUltrawidePatcher.BuildTable16(
                     new[] { (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH) })));
+                Assert.True(ContainsBytes(patched, NativeUltrawidePatcher.BuildLightTileTables(
+                    new[] { (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH), (expectedRenderW, expectedRenderH) })));
             }
+            else
+            {
+                Assert.True(ContainsBytes(patched,
+                    NativeUltrawidePatcher.BuildLightTileTables(NativeUltrawidePatcher.GetProfile(superUw).Tiers)));
+            }
+        }
+
+        [Theory]
+        [InlineData(16, 67)]
+        [InlineData(21, 67)]
+        [InlineData(32, 58)]
+        public void ScaledVariantsStrideLightTilesByTheRenderSize(int aspectRatio, int percent)
+        {
+            // Stock tiers and light-tile tables in a stock or legacy executable: the tile tables must follow the
+            // render size, or the lighting reads tile rows the light culling never wrote (Bathhouse cut).
+            var size = RenderResolutionPatcher.Scaled4KRenderSize(percent, aspectRatio);
+            var (original, _) = RenderResolutionFixture.Create(patchedWidth: size.Width, patchedHeight: size.Height);
+            byte[] stockTiles = NativeUltrawidePatcher.BuildLightTileTables(NativeUltrawidePatcher.Standard16By9Tiers);
+            original = Combine(original,
+                ParseHex("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8"), stockTiles);
+            string file = Path.Combine(_runtime, aspectRatio == 16 ? "AstroBot.exe" : "AstroBot-Ultrawide.exe");
+            File.WriteAllBytes(file, original);
+
+            string name = RenderResolutionPatcher.CreateScaled4KVariant(file, percent, aspectRatio);
+
+            byte[] patched = File.ReadAllBytes(Path.Combine(_runtime, name));
+            var tiers = new[] { size, size, size, size, size };
+            Assert.True(ContainsBytes(patched, NativeUltrawidePatcher.BuildLightTileTables(tiers)));
+            Assert.False(ContainsBytes(patched, stockTiles));
+            Assert.Equal(original, File.ReadAllBytes(file));
+        }
+
+        [Fact]
+        public void NativeVariantOfAnUpgradedExecutableKeepsTheLightTilesInStep()
+        {
+            byte[] fixture = CreateNativeVariantFixture(superUltrawide: false);
+            string file = Path.Combine(_runtime, "AstroBot-NonRT-Ultrawide-SoftAssert.exe");
+            File.WriteAllBytes(file, fixture);
+
+            string name = RenderResolutionPatcher.TryCreateUltrawideNativeVariant(file, 67, 21)!;
+
+            Assert.Equal("AstroBot-NonRT-Ultrawide-SoftAssert-Native67.exe", name);
+            byte[] patched = File.ReadAllBytes(Path.Combine(_runtime, name));
+            var size = RenderResolutionPatcher.Scaled4KRenderSize(67, 21);
+            Assert.True(ContainsBytes(patched, NativeUltrawidePatcher.BuildLightTileTables(new[] { size, size, size, size, size })));
+            Assert.Equal(144, (size.Width + 15) / 16);
+            Assert.Equal(61, (size.Height + 15) / 16);
         }
 
         [Fact]
@@ -316,6 +371,8 @@ namespace AstroHybrid.App.Tests
 
             WriteCode(tierStock);
             WriteCode(ParseHex("800780098009000D000F38045805580550077008"));
+            // 16x16 light-tile rows, then columns, per tier (VA 0x8BEDB8C).
+            WriteCode(ParseHex("4400000056000000560000007500000087000000780000009800000098000000D0000000F0000000"));
             int taaSharpenInTier = FindPattern(tierStock, ParseHex("B9000F0000BA80090000BE70080000BF58050000"));
             Assert.True(taaSharpenInTier >= 0);
             taaSharpenOffset = elf0Raw + taaSharpenInTier;

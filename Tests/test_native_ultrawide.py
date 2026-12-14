@@ -35,6 +35,7 @@ def build_elf64_fixture() -> tuple[bytearray, dict[str, int]]:
     for _ in range(3):
         code += patch_game._TIER_HEIGHT_TABLE_SIG + b"\x00"
     code += patch_game._TIER_SIZE16_TABLE_SIG + b"\x00"
+    code += patch_game._LIGHT_TILE_TABLES_SIG + b"\x00"
 
     offsets["videoout_rel"] = len(code) + 2
     code += patch_game._VIDEO_OUT_SIG
@@ -148,6 +149,9 @@ class NativeUltrawideLinuxTests(unittest.TestCase):
                 tiers = patch_game.ULTRAWIDE_PROFILES[aspect_cat]["tiers"]
                 exp_table16 = struct.pack("<10H", *(w for w, _ in tiers), *(h for _, h in tiers))
                 self.assertIn(exp_table16, buf)
+                exp_tiles = struct.pack("<10I", *((h + 15) // 16 for _, h in tiers), *((w + 15) // 16 for w, _ in tiers))
+                self.assertIn(exp_tiles, buf)
+                self.assertNotIn(patch_game._LIGHT_TILE_TABLES_SIG, buf)
 
     def test_legacy_fallback_and_cli_variants(self) -> None:
         buf, _ = build_elf64_fixture()
@@ -160,7 +164,7 @@ class NativeUltrawideLinuxTests(unittest.TestCase):
             features = json.loads((run / "features.json").read_text(encoding="utf-8"))
             self.assertTrue(features["ultrawide"])
             self.assertTrue(features["superUltrawide"])
-            self.assertEqual(features["ultrawidePatchVersion"], 4)
+            self.assertEqual(features["ultrawidePatchVersion"], 5)
             self.assertIn("AstroBot-Ultrawide", features["variants"])
             self.assertIn("AstroBot-SuperUltrawide", features["variants"])
             # 16:9 base AstroBot must remain completely untouched

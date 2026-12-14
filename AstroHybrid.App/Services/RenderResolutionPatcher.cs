@@ -28,8 +28,17 @@ namespace AstroHybrid.App.Services
             new Site("tier width tables", "800700008009000080090000000D0000000F0000",
                 3, width, height, new[] { 0, 4, 8, 12, 16 }, Array.Empty<int>()),
             new Site("tier height tables", "3804000058050000580500005007000070080000",
-                3, width, height, Array.Empty<int>(), new[] { 0, 4, 8, 12, 16 })
+                3, width, height, Array.Empty<int>(), new[] { 0, 4, 8, 12, 16 }),
+            LightTileSite(NativeUltrawidePatcher.Standard16By9Tiers, Enumerable.Repeat((width, height), 5).ToArray(),
+                allowMissing: true)
         };
+
+        private static Site LightTileSite((int Width, int Height)[] sourceTiers, (int Width, int Height)[] targetTiers,
+            bool allowMissing)
+        {
+            var site = NativeUltrawidePatcher.BuildLightTileSite(sourceTiers, targetTiers);
+            return new Site(site.Name, site.Signature, site.Replacement, site.ExpectedCount, allowMissing);
+        }
 
         // Select tier 4 where the game publishes the active render tier. This keeps
         // the 4K allocations for both TAA history images and selects the 4K output.
@@ -117,25 +126,26 @@ namespace AstroHybrid.App.Services
         private static string CreateVariantWithFallbackTiers(string sourcePath, string suffix, string mode,
             (int Width, int Height)[] nativeTiers, (int Width, int Height)[] targetTiers, Site[] extraSites)
         {
-            Site[] BuildProfileSites((int Width, int Height)[] sourceTiers, bool allowMissingWetnessTable)
+            Site[] BuildProfileSites((int Width, int Height)[] sourceTiers, bool allowMissingTables)
             {
                 var tierSites = NativeUltrawidePatcher.BuildTierSites(sourceTiers, targetTiers);
                 var wetness = NativeUltrawidePatcher.BuildWetnessTierSite(sourceTiers, targetTiers);
                 return extraSites
                     .Concat(tierSites.Select(site => new Site(site.Name, site.Signature, site.Replacement, site.ExpectedCount)))
                     .Append(new Site(wetness.Name, wetness.Signature, wetness.Replacement, wetness.ExpectedCount,
-                        allowMissing: allowMissingWetnessTable))
+                        allowMissing: allowMissingTables))
+                    .Append(LightTileSite(sourceTiers, targetTiers, allowMissingTables))
                     .ToArray();
             }
 
             try
             {
-                return CreateVariant(sourcePath, suffix, mode, BuildProfileSites(nativeTiers, allowMissingWetnessTable: false));
+                return CreateVariant(sourcePath, suffix, mode, BuildProfileSites(nativeTiers, allowMissingTables: false));
             }
             catch (InvalidDataException)
             {
-                // Older executables can still match all six stock tier signatures without the wetness table.
-                var stockSites = BuildProfileSites(NativeUltrawidePatcher.Standard16By9Tiers, allowMissingWetnessTable: true);
+                // Older executables can still match all six stock tier signatures without the wetness or light-tile tables.
+                var stockSites = BuildProfileSites(NativeUltrawidePatcher.Standard16By9Tiers, allowMissingTables: true);
                 return CreateVariant(sourcePath, suffix, mode, stockSites);
             }
         }

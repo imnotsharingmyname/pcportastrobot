@@ -16,7 +16,7 @@ namespace AstroHybrid.App.Services
     /// </summary>
     internal static class NativeUltrawidePatcher
     {
-        internal const int CurrentPatchVersion = 4;
+        internal const int CurrentPatchVersion = 5;
 
         internal sealed class Profile
         {
@@ -543,6 +543,26 @@ namespace AstroHybrid.App.Services
             return b;
         }
 
+        // 16x16 light-tile counts per tier (VA 0x8BEDB8C: five uint32 tile rows, then five tile columns).
+        // The light-culling compute strides its per-tile light lists by the active render width, while the
+        // lighting shaders read them with the column count from this table. Left at the stock 16:9 counts,
+        // a narrower render leaves every tile row past the written entries without lights: the horizontal
+        // cut under the Bathhouse Battle bridge, at render row ceil(W*H/3840) rounded up to a tile.
+        internal static (string Name, byte[] Signature, byte[] Replacement, int ExpectedCount) BuildLightTileSite(
+            (int Width, int Height)[] sourceTiers, (int Width, int Height)[] targetTiers) =>
+            ("light tile count tables", BuildLightTileTables(sourceTiers), BuildLightTileTables(targetTiers), 1);
+
+        internal static byte[] BuildLightTileTables((int Width, int Height)[] tiers)
+        {
+            var b = new byte[40];
+            for (int i = 0; i < 5; i++)
+            {
+                WriteInt32(b, i * 4, (tiers[i].Height + 15) / 16);
+                WriteInt32(b, 20 + i * 4, (tiers[i].Width + 15) / 16);
+            }
+            return b;
+        }
+
         private static byte[] NativeVideoOutSignature(Profile profile)
         {
             var signature = (byte[])VideoOutSig.Clone();
@@ -662,6 +682,7 @@ namespace AstroHybrid.App.Services
 
             list.AddRange(BuildTierSites(Standard16By9Tiers, profile.Tiers));
             list.Add(BuildWetnessTierSite(Standard16By9Tiers, profile.Tiers));
+            list.Add(BuildLightTileSite(Standard16By9Tiers, profile.Tiers));
             return list.ToArray();
         }
 
