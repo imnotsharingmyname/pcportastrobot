@@ -1,0 +1,74 @@
+[
+  {
+    "run": "quiet-a",
+    "evidence": "matched-quiet-a\\20261209-224111-normal\\summary.json",
+    "sample": {
+      "frames": 892,
+      "seconds": 29.997146,
+      "native_fps": 29.736162233567153,
+      "mean_ms": 33.62908744394619,
+      "p99_ms": 52.238,
+      "worst_ms": 56.921,
+      "one_percent_low_fps": 18.195754475586984,
+      "start_us": 46181048,
+      "end_us": 76144550
+    },
+    "external_reported_core_percent": 25.5,
+    "min_available_gib": 13.38,
+    "dll_sha256": "47e373c20027f0cef38459bfd42ae8195a76c5a49ced88b2aec0b66c0a9b4718"
+  },
+  {
+    "run": "quiet-b",
+    "evidence": "matched-quiet-b\\20261209-224245-normal\\summary.json",
+    "sample": {
+      "frames": 939,
+      "seconds": 29.99195,
+      "native_fps": 31.308401087625178,
+      "mean_ms": 31.940308839190628,
+      "p99_ms": 50.748,
+      "worst_ms": 64.966,
+      "one_percent_low_fps": 18.19792058427457,
+      "start_us": 45021200,
+      "end_us": 74982715
+    },
+    "external_reported_core_percent": 20.8,
+    "min_available_gib": 13.53,
+    "dll_sha256": "47e373c20027f0cef38459bfd42ae8195a76c5a49ced88b2aec0b66c0a9b4718"
+  },
+  {
+    "run": "quiet-c",
+    "evidence": "matched-quiet-c\\20261209-224419-normal\\summary.json",
+    "sample": {
+      "frames": 927,
+      "seconds": 29.974438,
+      "native_fps": 30.926351313075493,
+      "mean_ms": 32.334884573894286,
+      "p99_ms": 49.442,
+      "worst_ms": 57.905,
+      "one_percent_low_fps": 18.87417635191531,
+      "start_us": 45394215,
+      "end_us": 75345012
+    },
+    "external_reported_core_percent": 20.0,
+    "min_available_gib": 13.39,
+    "dll_sha256": "47e373c20027f0cef38459bfd42ae8195a76c5a49ced88b2aec0b66c0a9b4718"
+  },
+  {
+    "run": "quiet-full-host",
+    "evidence": "matched-quiet-full-host\\20261209-224552-normal\\summary.json",
+    "sample": {
+      "frames": 893,
+      "seconds": 29.979296,
+      "native_fps": 29.787223822734195,
+      "mean_ms": 33.571440089585664,
+      "p99_ms": 51.682,
+      "worst_ms": 70.927,
+      "one_percent_low_fps": 17.658991627430595,
+      "start_us": 46605083,
+      "end_us": 76550805
+    },
+    "external_reported_core_percent": 23.8,
+    "min_available_gib": 13.4,
+    "dll_sha256": "47e373c20027f0cef38459bfd42ae8195a76c5a49ced88b2aec0b66c0a9b4718"
+  }
+]

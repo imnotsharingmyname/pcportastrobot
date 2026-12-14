@@ -1,5 +1,8 @@
 using System;
+using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Linq;
+using System.Windows.Input;
 using AstroHybrid.App.Models;
 using AstroHybrid.App.Services;
 
@@ -15,7 +18,8 @@ namespace AstroHybrid.App.ViewModels
             _mainViewModel.PropertyChanged += (sender, e) => OnPropertyChanged(string.Empty);
         }
 
-        public string[] ControllerLabels => new[] { "Auto - the controller you press (recommended)", "PlayStation (DualSense, DualShock 4)", "Xbox", "Switch Pro (and compatible pads)", "Other / generic" };
+        // Index 5 is KeyBindings.KeyboardControllerIndex.
+        public string[] ControllerLabels => new[] { "Auto - the controller you press (recommended)", "PlayStation (DualSense, DualShock 4)", "Xbox", "Switch Pro (and compatible pads)", "Other / generic", "Keyboard & Mouse" };
 
         public int ControllerIndex
         {
@@ -26,8 +30,105 @@ namespace AstroHybrid.App.ViewModels
                 {
                     _mainViewModel.Settings.Controller = value;
                     OnPropertyChanged();
+                    OnPropertyChanged(nameof(IsKeyboardMode));
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
+            }
+        }
+
+        public string[] PromptLabels => new[] { ControllerPrompts.PlayStationLabel, ControllerPrompts.XboxLabel };
+
+        public string[] CentreShortcutOptions => new[] { "F9", "Home", "F12", "Insert" };
+        public string[] CentreButtonOptions => new[] { "Home / PS / Xbox only", "Touchpad press", "Back / View / Create", "Start / Menu / Options" };
+        private static readonly string[] CentreButtonValues = { "guide", "touchpad", "back", "start" };
+        public int CentreButtonIndex
+        {
+            get => Math.Max(0, Array.IndexOf(CentreButtonValues, _mainViewModel.Settings.ControlCentreButton));
+            set
+            {
+                if(value<0 || value>=CentreButtonValues.Length)return;
+                _mainViewModel.Settings.ControlCentreButton=CentreButtonValues[value];
+                OnPropertyChanged();_mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
+        public int CentreShortcutIndex
+        {
+            get => Math.Max(0, Array.IndexOf(CentreShortcutOptions, _mainViewModel.Settings.ControlCentreKey));
+            set
+            {
+                if (value < 0 || value >= CentreShortcutOptions.Length) return;
+                _mainViewModel.Settings.ControlCentreKey = CentreShortcutOptions[value];
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
+
+        public int PromptIndex
+        {
+            get => _mainViewModel.Settings.ControllerPrompts;
+            set
+            {
+                int prompt = value == ControllerPrompts.Xbox ? ControllerPrompts.Xbox : ControllerPrompts.PlayStation;
+                if (_mainViewModel.Settings.ControllerPrompts != prompt)
+                {
+                    _mainViewModel.Settings.ControllerPrompts = prompt;
+                    OnPropertyChanged();
+                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+        }
+
+        public bool IsKeyboardMode => ControllerIndex == KeyBindings.KeyboardControllerIndex;
+
+        private ObservableCollection<KeyBindingRow>? _keyRows;
+
+        public ObservableCollection<KeyBindingRow> KeyRows => _keyRows ??= new ObservableCollection<KeyBindingRow>(
+            KeyBindings.Actions.Select(action => new KeyBindingRow(action)));
+
+        // Sets one key slot (0 main, 1 second) of an action; null clears it. A key drives one action, so it
+        // leaves any other slot that had it.
+        public void AssignKey(KeyBindingRow row, int slot, string? key)
+        {
+            var bindings = KeyBindings.Effective(_mainViewModel.Settings);
+            if (key != null)
+            {
+                foreach (var keys in bindings.Values)
+                {
+                    for (int i = 0; i < keys.Length; i++)
+                    {
+                        if (keys[i] == key) keys[i] = null;
+                    }
+                }
+            }
+            bindings[row.Control][slot] = key;
+            _mainViewModel.Settings.KeyBindings = bindings;
+            RefreshKeyRows();
+            _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+        }
+
+        public ICommand ResetKeysCommand => new RelayCommand(() =>
+        {
+            _mainViewModel.Settings.KeyBindings = null;
+            RefreshKeyRows();
+            _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+        });
+
+        private void RefreshKeyRows()
+        {
+            var bindings = KeyBindings.Effective(_mainViewModel.Settings);
+            foreach (var row in KeyRows) row.Update(bindings[row.Control]);
+        }
+
+        public double MouseSensitivity
+        {
+            get => KeyBindings.ClampSensitivity(_mainViewModel.Settings.MouseSensitivity);
+            set
+            {
+                double clamped = Math.Round(KeyBindings.ClampSensitivity(value), 1);
+                if (Math.Abs(_mainViewModel.Settings.MouseSensitivity - clamped) < 0.001) return;
+                _mainViewModel.Settings.MouseSensitivity = clamped;
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
             }
         }
 
@@ -189,7 +290,7 @@ namespace AstroHybrid.App.ViewModels
             ? "Motion sensors (shake/tilt) work on DualSense and Switch Pro controllers. Xbox and generic pads: press View/Back to tilt with the right stick, press it again to get the camera back."
             : "Motion sensors (shake/tilt) work on DualSense and Switch Pro controllers. Xbox and generic pads: hold View/Back and move the right stick to tilt; release it to get the camera back.";
 
-        public string VibrationNote => "Vibration sets Xbox, Switch and other pads; a DualSense keeps its own haptics. " +
+        public string VibrationNote => "Vibration adjusts controller rumble and DualSense haptics. Adaptive trigger resistance has its own setting. " +
                                       "Pick Custom to type any strength from 0 to 200%. A very light setting can be too weak for a third-party Switch-style pad, which then needs 'Stronger vibration' or a higher strength.";
 
         public string TriggerNote => "DualSense adaptive triggers are supported. Trigger effect state is sent to the game so L2/R2 work correctly.";
@@ -201,5 +302,33 @@ namespace AstroHybrid.App.ViewModels
             : "None detected";
 
         public void RefreshControllers() => _mainViewModel.RefreshControllersCommand.Execute(null);
+    }
+
+    // One action on the Keyboard & Mouse card: its label and two key slots.
+    public class KeyBindingRow : ViewModelBase
+    {
+        private string?[] _keys = new string?[2];
+
+        public KeyBindingRow(KeyBindings.Action action)
+        {
+            Control = action.Control;
+            Label = action.Label;
+            if (MainWindowViewModel.Current is MainWindowViewModel main)
+            {
+                Update(KeyBindings.Effective(main.Settings)[Control]);
+            }
+        }
+
+        public string Control { get; }
+        public string Label { get; }
+        public string MainKey => KeyBindings.Display(_keys[0]);
+        public string SecondKey => KeyBindings.Display(_keys[1]);
+
+        public void Update(string?[] keys)
+        {
+            _keys = keys;
+            OnPropertyChanged(nameof(MainKey));
+            OnPropertyChanged(nameof(SecondKey));
+        }
     }
 }

@@ -3,6 +3,11 @@ name: Build Native Linux x64 Release
 on:
   workflow_dispatch:
     inputs:
+      tests_only:
+        description: "Run launcher regressions without rebuilding native artifacts"
+        type: boolean
+        required: false
+        default: false
       release_tag:
         description: "Optional GitHub Release tag to attach the Linux tarball to (e.g. v1.2.25)"
         required: false
@@ -10,13 +15,41 @@ on:
       version:
         description: "Package version string (e.g. 1.2.25)"
         required: false
-        default: "1.2.32"
+        default: "1.2.41"
 
 permissions:
   contents: write
 
 jobs:
+  regression-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Check Linux launcher behavior
+        run: |
+          set -euo pipefail
+          dotnet run --project Tests/AstroHybrid.LinuxBackend.Tests -c Release
+          dotnet run --project Tests/AstroHybrid.LinuxUpdater.Tests -c Release
+          dotnet run --project Tests/AstroHybrid.LinuxWatchdog.Tests -c Release
+          python3 -m unittest discover -s Tests -p 'test_linux*.py'
+      - name: Publish launcher UI when running launcher-only validation
+        if: ${{ inputs.tests_only }}
+        env:
+          ASTROHYBRID_PACKAGE_VERSION: ${{ inputs.version }}
+        run: bash Tools/linux/publish-gui.sh
+      - name: Upload validated launcher-only build
+        if: ${{ inputs.tests_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: astrohybrid-gui-linux-x64-incremental
+          path: dist/astrohybrid-gui/
+
   build-anyps5:
+    if: ${{ !inputs.tests_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -45,6 +78,13 @@ jobs:
           Tools/linux/prepare-anyps5.sh patched
           Tools/linux/build-anyps5.sh Build/anyps5-hybrid
 
+      - name: Test native condition variables and controller speaker mixing
+        run: |
+          set -euo pipefail
+          cmake -S Tools/AnyPS5 -B Build/anyps5-hybrid -DBUILD_TESTING=ON
+          cmake --build Build/anyps5-hybrid --parallel 2 --target guest_pthread_cond_contention_tests guest_cond_timedwait_tests guest_pthread_condattr_tests guest_pthread_cond_setname_tests guest_cond_recursive_mutex_tests guest_cond_unowned_mutex_tests audio_out2_pad_mix_tests guest_system_font_tests guest_font_writing_line_tests guest_font_tests
+          ctest --test-dir Build/anyps5-hybrid --output-on-failure --timeout 30 -R '^(guest_pthread_cond_contention(_coarse)?|guest_cond_timedwait|guest_pthread_condattr|guest_pthread_cond_setname|guest_cond_recursive_mutex|guest_cond_unowned_mutex|audio_out2_pad_mix|guest_system_font|guest_font_writing_line|guest_font)$'
+
       - name: Upload AnyPS5 outputs
         uses: actions/upload-artifact@v4
         with:
@@ -71,6 +111,7 @@ jobs:
           path: dist/anyps5-setup/
 
   build-kyty-gpu:
+    if: ${{ !inputs.tests_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -108,6 +149,13 @@ jobs:
           file Build/kyty-gpu/kyty_gpu.so
           nm -D Build/kyty-gpu/kyty_gpu.so | grep -E "KytyGpuGetApi|KytyGpuGetNid|KytyGpuAstroHdr"
 
+      - name: Test native input, presentation and upscaler policies
+        run: |
+          set -euo pipefail
+          cmake -S Tools/KytyPS5-jetsku -B Build/kyty-clang -DBUILD_TESTING=ON
+          cmake --build Build/kyty-clang --parallel 2 --target controller_settings_tests swapchain_acquire_tests frame_gen_policy_tests upscaler_camera_tests low_latency_policy_tests upscaler_stats_tests vram_budget_tests host_input_tests latency_interval_tests upscaler_paths_tests control_centre_tests control_centre_runtime_tests control_centre_audio_tests pop_ready_fast_tests cp_draw_hotpath_tests dma_barrier_batch_tests
+          ctest --test-dir Build/kyty-clang --output-on-failure --timeout 30 -R '^(controller_settings|controller_auto_switch|controller_prefer_family|host_input|vram_budget|swapchain_acquire|frame_gen_policy|upscaler_camera|low_latency_policy|upscaler_stats|latency_interval|upscaler_paths|control_centre|control_centre_runtime|control_centre_touchpad|control_centre_audio|pop_ready_fast|cp_draw_hotpath|dma_barrier_batch)$'
+
       - name: Upload kyty_gpu.so
         uses: actions/upload-artifact@v4
         with:
@@ -116,6 +164,7 @@ jobs:
           path: Build/kyty-gpu/kyty_gpu.so
 
   build-gui:
+    if: ${{ !inputs.tests_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -143,7 +192,7 @@ jobs:
           path: dist/astrohybrid-gui/
 
   package-linux-x64:
-    needs: [build-anyps5, build-kyty-gpu, build-gui]
+    needs: [regression-tests, build-anyps5, build-kyty-gpu, build-gui]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -179,16 +228,23 @@ jobs:
           STAGE="dist/stage"
           mkdir -p "$STAGE/Tools/linux" "$STAGE/Docs"
           cp -a Tools/linux/. "$STAGE/Tools/linux/"
+          [ -d Tools/fsr3 ] && cp -a Tools/fsr3 "$STAGE/Tools/" || true
+          [ -d Tools/fsr4 ] && cp -a Tools/fsr4 "$STAGE/Tools/" || true
           cp -a Docs/LINUX.md "$STAGE/Docs/"
           cp -a recomplauncher.json "$STAGE/"
           [ -f NOTICE ] && cp -a NOTICE "$STAGE/" || true
           [ -d licenses ] && cp -a licenses "$STAGE/" || true
           [ -d fonts ] && cp -a fonts "$STAGE/" || true
+          if compgen -G "Source/pipeline-lists/*.kyplst" > /dev/null; then
+            mkdir -p "$STAGE/Build/RunHybrid/PipelineLists"
+            cp -a Source/pipeline-lists/*.kyplst "$STAGE/Build/RunHybrid/PipelineLists/"
+          fi
 
           chmod +x "$STAGE/AstroHybrid" \
                    "$STAGE/Build/anyps5-hybrid/core/relinker/relinker" \
                    "$STAGE/Tools/linux/"*.sh \
                    "$STAGE/Tools/linux/"*.py
+          find "$STAGE/Tools/fsr3" "$STAGE/Tools/fsr4" -type f -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
 
           ls -lh "$STAGE/AstroHybrid" \
                  "$STAGE/Build/kyty-gpu/kyty_gpu.so" \

@@ -30,6 +30,9 @@ namespace AstroHybrid.App.Services
         // Guest address of the game's frame-rate block (f64 60.0, f32 1/60, u64 16666 microseconds), found by
         // those values in AstroBot.exe; 0 = not found. Passed to the engine as ASTROHYBRID_GAME_STEP_ADDR.
         public ulong GameStepAddress { get; set; }
+        // The dump's file with the longest path below Build\RunHybrid\app0, relative to app0 (null for setups
+        // before this was recorded): Play checks it again when the installation was moved after setup.
+        public string? LongestGameFile { get; set; }
         public DateTime SetupAt { get; set; }
 
         public const string FileName = "astrohybrid-game.json";
@@ -137,10 +140,13 @@ namespace AstroHybrid.App.Services
             string? archiveSource = null;
             if (GameSource.IsArchiveFile(selectedSource))
             {
-                Report(2, "Checking and extracting the required ZArchive setup files...");
+                Report(2, GameSource.IsImage(selectedSource)
+                    ? "Checking the package or image and extracting the required setup files..."
+                    : "Checking and extracting the required ZArchive setup files...");
                 var extractionProgress = progress == null ? null : new InlineProgress<ArchiveProgress>(p =>
                     Report(Math.Min(4, 1 + p.Percent * 4 / 100), p.Message));
-                dump = GameSource.MaterializeForSetup(selectedSource, Path.Combine(_root, "Build", "ZarSource"), extractionProgress);
+                dump = GameSource.MaterializeForSetup(selectedSource, Path.Combine(_root, "Build", "ZarSource"), extractionProgress,
+                    packageTool: PackageReader.ToolPath(_root));
                 archiveSource = selectedSource;
             }
 
@@ -152,7 +158,10 @@ namespace AstroHybrid.App.Services
             Log($"setup from {selectedSource}: {titleId} {version}");
 
             Report(5, "Linking the game folder (nothing is copied into or changed in your source)...");
-            BuildApp0(dump, Path.Combine(_runHybrid, "app0"), Log, archiveSource);
+            var app0 = Path.Combine(_runHybrid, "app0");
+            BuildApp0(dump, app0, Log, archiveSource);
+            Report(10, "Checking that the game can open its files from this folder...");
+            features.LongestGameFile = CheckGameFilePathLengths(dump, app0, Log);
 
             var work = Path.Combine(_root, "Build", "work");
             DeleteTree(work);
@@ -461,6 +470,19 @@ namespace AstroHybrid.App.Services
         // "/app0/<name>=<folder>" per line; Run-AstroHybrid.bat passes them to the game.
         public const string App0AliasesFile = "app0-aliases.txt";
 
+        // The PS5 package or image (.pkg, .ffpfsc, .ffpfs, .ffpkg, .exfat) the game streams its files from,
+        // when setup was run on one: a line with its full path. It stays where it is (it is never copied); the
+        // launcher passes the path to the game in APS5_APP0_IMAGE.
+        public const string App0ImageFile = "app0-image.txt";
+
+        public static string? ReadApp0Image(string runHybrid)
+        {
+            var path = Path.Combine(runHybrid, App0ImageFile);
+            if (!File.Exists(path)) return null;
+            var package = File.ReadAllText(path).Trim();
+            return package.Length == 0 ? null : package;
+        }
+
         public static Dictionary<string, string> ReadApp0Aliases(string runHybrid)
         {
             var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -489,6 +511,9 @@ namespace AstroHybrid.App.Services
             var aliasesFile = Path.Combine(_runHybrid, App0AliasesFile);
             if (File.Exists(aliasesFile))
                 File.Delete(aliasesFile);
+            var packageFile = Path.Combine(_runHybrid, App0ImageFile);
+            if (File.Exists(packageFile))
+                File.Delete(packageFile);
             var aliases = new List<string>();
             foreach (var dir in Directory.GetDirectories(dump))
             {
@@ -527,7 +552,12 @@ namespace AstroHybrid.App.Services
                 }
                 LinkOrCopy(file, Path.Combine(app0, Path.GetFileName(file)));
             }
-            if (archiveSource != null)
+            if (archiveSource != null && GameSource.IsImage(archiveSource))
+            {
+                File.WriteAllText(packageFile, Path.GetFullPath(archiveSource));
+                log($"{App0ImageFile}: the game streams its files from {Path.GetFullPath(archiveSource)} (not copied)");
+            }
+            else if (archiveSource != null)
             {
                 LinkOrCopy(archiveSource, archive);
                 log("app0.zar: linked the selected standalone archive beside app0");
@@ -572,6 +602,9 @@ namespace AstroHybrid.App.Services
                     return $"the link app0\\{Path.GetFileName(dir)} points to a folder that can't be opened ({ex.Message.Trim()})";
                 }
             }
+            var package = ReadApp0Image(runHybrid);
+            if (package != null && !File.Exists(package))
+                return $"the game package or image {package} can't be found; is its drive connected?";
             // Folders read through APS5_PATH_ALIASES (#135) must still be where setup found them.
             var aliases = ReadApp0Aliases(runHybrid);
             foreach (var alias in aliases)
@@ -583,6 +616,101 @@ namespace AstroHybrid.App.Services
             if (!File.Exists(Path.Combine(sceSys, "param.json")) && !File.Exists(Path.Combine(sceSys, "param.sfo")))
                 return "the game's sce_sys\\param.json can't be found through app0";
             return null;
+        }
+
+        // Windows opens a path of at most 259 characters (MAX_PATH, 260 with the terminating NUL) unless a program
+        // opts into long paths, and the game's file reads (AnyPS5's APR) do not. A game file whose path through
+        // Build\RunHybrid\app0 is longer stops the game with "APR: cannot open <path>" (exit 0xC0000409) the first
+        // time it is loaded, which can be well into play. Astro Bot 01.019.000's longest file is 138 characters
+        // below app0 (a cinematic's .anim in data\prein\levels), so the AstroHybrid folder's own path can have at
+        // most 99 characters.
+        public const int MaxGameFilePath = 259;
+
+        // The dump's longest file, for each way the game reads it: below app0 (relative to app0, the folders linked
+        // into it) and through APS5_PATH_ALIASES (the full path in the dump). Null when there is none of that kind.
+        internal static (string? InApp0, string? Aliased) LongestGameFiles(string dump, IReadOnlyDictionary<string, string> aliases)
+        {
+            // With its separator, so that a dump at a drive's root (D:\) is not read as D:'s current folder.
+            var root = Path.GetFullPath(dump);
+            if (!root.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+                root += Path.DirectorySeparatorChar;
+            string? inApp0 = null, aliased = null;
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                var relative = file.Substring(root.Length);
+                int separator = relative.IndexOf(Path.DirectorySeparatorChar);
+                // BuildApp0 deliberately excludes guest libraries; the host supplies them instead.
+                // A path that is never opened through app0 must not reject a valid installation.
+                if (separator > 0 && relative.Substring(0, separator).Equals("sce_module", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (separator > 0 && aliases.TryGetValue(relative.Substring(0, separator), out var folder))
+                {
+                    var path = Path.Combine(folder, relative.Substring(separator + 1));
+                    if (aliased == null || path.Length > aliased.Length) aliased = path;
+                }
+                else if (inApp0 == null || relative.Length > inApp0.Length)
+                {
+                    inApp0 = relative;
+                }
+            }
+            return (inApp0, aliased);
+        }
+
+        // Says why the game could not open its longest file from this installation (a sentence without its final
+        // period, for the caller to finish), or null when it can.
+        internal static string? DescribeTooLongGameFilePath(string rootDirectory, string? inApp0, string? aliased)
+        {
+            if (inApp0 != null && inApp0.Length > 0)
+            {
+                var root = Path.GetFullPath(rootDirectory);
+                if (root.Length > Path.GetPathRoot(root)!.Length)
+                    root = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var path = Path.Combine(root, "Build", "RunHybrid", "app0", inApp0);
+                if (path.Length > MaxGameFilePath)
+                    return $"The AstroHybrid folder is too deep for the game: the path of the game file app0\\{inApp0} is " +
+                           $"{path.Length} characters long, and Windows lets the game open at most {MaxGameFilePath}. Move the " +
+                           $"AstroHybrid folder to a shorter path, at most {MaxGameFilePath - (path.Length - root.Length)} characters " +
+                           $"long such as C:\\Games\\AstroHybrid (it is {root.Length} now: {root})";
+            }
+            if (aliased != null && aliased.Length > MaxGameFilePath)
+                return $"The game dump is too deep for the game: the path of its file {aliased} is {aliased.Length} " +
+                       $"characters long, and Windows lets the game open at most {MaxGameFilePath}. Move the dump to a folder " +
+                       $"whose path is at least {aliased.Length - MaxGameFilePath} characters shorter, such as C:\\Games\\PPSA21567, " +
+                       "and select it";
+            return null;
+        }
+
+        // The same check when Play is pressed, for an installation moved into a deeper folder after its setup.
+        // Setups that did not record their longest game file are not checked.
+        public static string? DescribeTooLongGameFilePath(string rootDirectory)
+        {
+            var inApp0 = GameFeatures.Load(Path.Combine(rootDirectory, "Build", "RunHybrid"))?.LongestGameFile;
+            return DescribeTooLongGameFilePath(rootDirectory, inApp0, null);
+        }
+
+        // Fails setup when the game could not open one of the dump's files from here, after taking the links into
+        // the dump out of app0 again: the folder can then be moved or deleted without reaching into the dump.
+        // Returns the longest file below app0 for GameFeatures.LongestGameFile.
+        private string? CheckGameFilePathLengths(string dump, string app0, Action<string> log)
+        {
+            (string? InApp0, string? Aliased) longest;
+            try
+            {
+                longest = LongestGameFiles(dump, ReadApp0Aliases(_runHybrid));
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                log($"game file path lengths not checked: {ex.Message}");
+                return null;
+            }
+            log($"longest game file: app0\\{longest.InApp0}" + (longest.Aliased != null ? $", through an alias {longest.Aliased}" : ""));
+            var problem = DescribeTooLongGameFilePath(_root, longest.InApp0, longest.Aliased);
+            if (problem == null)
+                return longest.InApp0;
+            log(problem);
+            DeleteTree(app0);
+            File.Delete(Path.Combine(_runHybrid, App0AliasesFile));
+            throw new InvalidOperationException(problem + ", then install again.");
         }
 
         private static bool SamePath(string? left, string right)
@@ -610,16 +738,31 @@ namespace AstroHybrid.App.Services
             var info = new DirectoryInfo(path);
             if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
             {
+                if ((info.Attributes & FileAttributes.ReadOnly) != 0)
+                {
+                    try { info.Attributes &= ~FileAttributes.ReadOnly; } catch { }
+                }
                 Directory.Delete(path, false);
                 return;
             }
             foreach (var dir in info.GetDirectories()) DeleteTree(dir.FullName);
             foreach (var file in info.GetFiles())
             {
-                file.Attributes = FileAttributes.Normal;
+                try { file.Attributes = FileAttributes.Normal; } catch { }
                 file.Delete();
             }
+            if ((info.Attributes & FileAttributes.ReadOnly) != 0)
+            {
+                try { info.Attributes = FileAttributes.Normal; } catch { }
+            }
             Directory.Delete(path, false);
+        }
+
+        internal static void DeleteFileSafe(string path)
+        {
+            if (!File.Exists(path)) return;
+            try { File.SetAttributes(path, FileAttributes.Normal); } catch { }
+            File.Delete(path);
         }
 
         // Keep ClothSimulation and ApCloth stepped at <= 1/60s when real-time game speed runs below 60 FPS (#30, #35).

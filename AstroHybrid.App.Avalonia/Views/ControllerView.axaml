@@ -9,13 +9,31 @@
       <Border Classes="card">
         <StackPanel>
           <TextBlock Text="Controller" Classes="section" Margin="0,0,0,10" />
-          <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto" RowSpacing="8">
+          <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,0,0,8">
+            <TextBlock Text="Control centre shortcut" Classes="body" VerticalAlignment="Center"/>
+            <ComboBox x:Name="CentreShortcutBox" Width="150" SelectionChanged="OnCommitted"/>
+          </StackPanel>
+          <TextBlock Classes="muted" Margin="0,0,0,10" TextWrapping="Wrap"
+                     Text="Home / PS / Xbox also opens the centre. Shortcut changes apply on next launch."/>
+          <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,0,0,8">
+            <TextBlock Text="Additional pad button" Classes="body" VerticalAlignment="Center"/>
+            <ComboBox x:Name="CentreButtonBox" Width="240" SelectionChanged="OnCommitted"/>
+          </StackPanel>
+          <TextBlock Classes="muted" Margin="0,0,0,10" TextWrapping="Wrap"
+                     Text="Home stays available. An additional button replaces that button's game action."/>
+          <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8">
             <TextBlock Grid.Row="0" Grid.Column="0" Text="Preferred Controller" Classes="body"
                        VerticalAlignment="Center" />
             <ComboBox Grid.Row="0" Grid.Column="1" x:Name="ControllerBox" Width="400"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
             <TextBlock Grid.Row="1" Grid.Column="1" Classes="muted"
                        Text="Auto detects the controller you press. PlayStation and Switch Pro controllers support motion and haptics. Xbox controllers use View/Back button for tilt." />
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="Controller Prompts" Classes="body"
+                       VerticalAlignment="Center" />
+            <ComboBox Grid.Row="2" Grid.Column="1" x:Name="PromptBox" Width="400"
+                      HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
+            <TextBlock Grid.Row="3" Grid.Column="1" Classes="muted"
+                       Text="Changes the button icons displayed in the game." />
           </Grid>
         </StackPanel>
       </Border>
