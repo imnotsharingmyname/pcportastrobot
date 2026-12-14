@@ -22,6 +22,13 @@ namespace AstroHybrid.App
         {
             base.OnStartup(e);
 
+            if (e.Args.Length == 1 && e.Args[0] == "--probe-legacy-controllers")
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                Shutdown(ControllerDetector.RunLegacyProbe());
+                return;
+            }
+
             // Optional software rendering fallback (#110, #137) for GPUs/overlays that crash WPF D3D9 on cold boot.
             if (Environment.GetEnvironmentVariable("ASTROHYBRID_SOFTWARE_RENDER") == "1" ||
                 e.Args.Any(a => string.Equals(a, "--software-render", StringComparison.OrdinalIgnoreCase)))
@@ -53,7 +60,7 @@ namespace AstroHybrid.App
                 Shutdown(1);
             };
 
-            // AstroHybrid.exe --setup "<dump folder or .zar>": the setup wizard's work without a window (exit code 0 on
+            // AstroHybrid.exe --setup "<dump folder, .zar, .pkg or image>": the setup wizard's work without a window (exit code 0 on
             // success; progress and errors in Logs\setup.log).
             if (e.Args.Length == 2 && e.Args[0] == "--setup")
             {

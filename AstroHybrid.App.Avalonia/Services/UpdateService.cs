@@ -9,6 +9,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AstroHybrid.App.Avalonia.Services;
@@ -37,9 +38,14 @@ public sealed class UpdateService
 
     private static readonly HttpClient Http = CreateClient();
 
+    internal static bool IsManagedByRecompLauncher() =>
+        string.Equals(Environment.GetEnvironmentVariable("RECOMPLAUNCHER"), "1", StringComparison.Ordinal);
+
     private static HttpClient CreateClient()
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        // Linux release archives are 100+ MB; a 30-second total timeout aborts downloads on typical connections.
+        // API metadata checks apply their own 30-second cancellation token.
+        var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("AstroHybrid-Linux");
         client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return client;
@@ -64,7 +70,14 @@ public sealed class UpdateService
     /// <summary>Newest applicable release, or null when this launcher is current.</summary>
     public async Task<UpdateInfo?> CheckAsync()
     {
-        var releases = await Http.GetFromJsonAsync<List<Release>>(ReleasesApi);
+        if (IsManagedByRecompLauncher())
+        {
+            return null;
+        }
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var json = await AstroHybrid.App.Services.GitHubReleaseFeed.FetchAsync(Http, "imnotsharingmyname/pcportastrobot", true, cts.Token);
+        var releases = JsonSerializer.Deserialize<List<Release>>(json);
         if (releases is null)
         {
             return null;
@@ -100,6 +113,20 @@ public sealed class UpdateService
         }
 
         return null;
+    }
+
+    public async Task<List<UpdateInfo>> GetReleaseHistoryAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var json = await AstroHybrid.App.Services.GitHubReleaseFeed.HistoryAsync(Http, "imnotsharingmyname/pcportastrobot", cts.Token);
+        var result = new List<UpdateInfo>();
+        foreach (var release in JsonSerializer.Deserialize<List<Release>>(json) ?? new()) {
+            var asset = FindLinuxAsset(release);
+            if (asset is null) continue;
+            result.Add(new UpdateInfo(release.TagName + (release.Prerelease ? " (prerelease)" : ""), release.Body ?? "",
+                new UpdateAsset(asset.Name, asset.Url, asset.Size, AstroHybrid.App.Services.GitHubReleaseFeed.Digest(asset.Digest))));
+        }
+        return result;
     }
 
     /// <summary>
@@ -257,6 +284,12 @@ public sealed class UpdateService
             }
 
             progress?.Invoke(1, "Installing…");
+            var packageRoot = Path.GetDirectoryName(launcher);
+            var installDir = Path.GetDirectoryName(current);
+            if (!string.IsNullOrEmpty(packageRoot) && !string.IsNullOrEmpty(installDir))
+            {
+                ApplyPackageFiles(packageRoot, installDir, current);
+            }
             ReplaceLauncher(launcher, current);
 
             progress?.Invoke(1, "Launcher update installed. Restart the launcher.");
@@ -305,6 +338,41 @@ public sealed class UpdateService
             // Never overwrite the executing inode, even on an error.
             try { File.Delete(staged); } catch { }
             try { File.Delete(backupStaged); } catch { }
+        }
+    }
+
+    internal static void ApplyPackageFiles(string packageRoot, string installDir, string currentLauncherPath)
+    {
+        var normalizedCurrent = Path.GetFullPath(currentLauncherPath);
+        foreach (var sourceFile in Directory.EnumerateFiles(packageRoot, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(packageRoot, sourceFile);
+            var destFile = Path.GetFullPath(Path.Combine(installDir, relative));
+            if (string.Equals(destFile, normalizedCurrent, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var destDir = Path.GetDirectoryName(destFile);
+            if (!string.IsNullOrEmpty(destDir))
+            {
+                Directory.CreateDirectory(destDir);
+            }
+
+            var staged = destFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.Copy(sourceFile, staged, overwrite: true);
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(staged, File.GetUnixFileMode(sourceFile));
+                }
+                File.Move(staged, destFile, overwrite: true);
+            }
+            finally
+            {
+                try { File.Delete(staged); } catch { }
+            }
         }
     }
 }

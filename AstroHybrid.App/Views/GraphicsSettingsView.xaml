@@ -114,23 +114,45 @@
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
 
-                            <TextBlock Grid.Row="0" Style="{StaticResource BodyTextStyle}" Text="Resolution" VerticalAlignment="Center" Width="150"/>
+                            <TextBlock Grid.Row="0" Style="{StaticResource BodyTextStyle}" Text="Display resolution" VerticalAlignment="Center" Width="150"/>
                             <ComboBox Grid.Row="0" Grid.Column="1"
                                       ItemsSource="{Binding ResolutionLabels}" SelectedIndex="{Binding ResolutionIndex}"
                                       Style="{StaticResource ModernComboBoxStyle}" HorizontalAlignment="Left" Width="400"/>
 
-                            <CheckBox Grid.Row="1" Grid.Column="1" Content="Start in fullscreen"
+                            <CheckBox Grid.Row="1" Grid.Column="1" Content="Start in borderless fullscreen"
                                       IsChecked="{Binding Fullscreen}" Style="{StaticResource ModernCheckBoxStyle}" Margin="0,10,0,0"/>
 
-                            <CheckBox Grid.Row="2" Grid.Column="1" Content="Ultrawide 21:9 / 32:9 rendering"
+                            <TextBlock Grid.Row="2" Style="{StaticResource BodyTextStyle}" Text="Window size" VerticalAlignment="Center" Width="150" Margin="0,10,0,0"/>
+                            <ComboBox Grid.Row="2" Grid.Column="1"
+                                      ItemsSource="{Binding WindowSizeLabels}" SelectedIndex="{Binding WindowSizeIndex}"
+                                      IsEnabled="{Binding IsWindowSizeEnabled}"
+                                      Style="{StaticResource ModernComboBoxStyle}" HorizontalAlignment="Left" Width="400" Margin="0,10,0,0"/>
+                            <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding WindowSizeNote}"
+                                       Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+
+                            <CheckBox Grid.Row="4" Grid.Column="1" Content="Ultrawide 21:9 / 32:9 rendering"
                                       IsChecked="{Binding Ultrawide}" Style="{StaticResource ModernCheckBoxStyle}" Margin="0,10,0,0"/>
                         </Grid>
                         <TextBlock Text="{Binding UltrawideNote}" Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
 
-                        <CheckBox Content="Cap internal resolution to 1080p (saves VRAM on 8–12 GB GPUs)"
-                                  IsChecked="{Binding Fixed1080p}" Style="{StaticResource ModernCheckBoxStyle}" Margin="0,10,0,0"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                            <TextBlock Text="Render profile" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center" Width="150"/>
+                            <ComboBox ItemsSource="{Binding RenderResolutionLabels}" SelectedIndex="{Binding RenderResolutionIndex}"
+                                      Style="{StaticResource ModernComboBoxStyle}" Width="400"
+                                      ToolTip="Choose the game's rendering policy. Presentation follows the display settings."/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0"
+                                    Visibility="{Binding ShowRenderScale, Converter={StaticResource BooleanToVisibilityConverter}}">
+                            <TextBlock Text="Render scale" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center" Width="150"/>
+                            <Slider Width="170" Minimum="50" Maximum="100" TickFrequency="1"
+                                    IsSnapToTickEnabled="True" Value="{Binding RenderScalePercent, Mode=TwoWay}"/>
+                            <TextBlock Text="{Binding RenderScaleText}" Style="{StaticResource BodyTextStyle}"
+                                       Margin="12,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
 
                         <!-- Graphics card (issue #24): integrated and discrete adapters can be chosen. -->
                         <Grid Margin="0,12,0,0">
@@ -147,10 +169,37 @@
                         <TextBlock Text="{Binding GpuNote}" Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
 
                         <CheckBox Content="VSync (no tearing; may add a little input delay)"
+                                  ToolTip="Changes apply on next launch."
                                   IsChecked="{Binding VSync}" IsEnabled="{Binding IsVSyncAvailable}"
                                   Style="{StaticResource ModernCheckBoxStyle}" Margin="0,12,0,0"/>
                         <TextBlock Text="{Binding VSyncNote}" Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                        <CheckBox Content="Strict VSync (FIFO; use if Mailbox still tears)"
+                                  IsChecked="{Binding StrictVSync}" IsEnabled="{Binding VSync}" Margin="0,8,0,0"/>
 
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <TextBlock Text="Downscaling" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center"/>
+                            <ComboBox Grid.Column="1" ItemsSource="{Binding PresentFilterLabels}" SelectedIndex="{Binding PresentFilterIndex}"
+                                      Style="{StaticResource ModernComboBoxStyle}" Width="300" HorizontalAlignment="Left"/>
+                        </Grid>
+                        <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"
+                                   Text="Presentation filter when shrinking the picture. Bilinear preserves previous visuals; area and box change fine detail. Render resolution is unchanged. Applies on next launch."/>
+                        <StackPanel Visibility="{Binding ShowDlssQuality, Converter={StaticResource BooleanToVisibilityConverter}}" Margin="0,12,0,0">
+                            <TextBlock Text="DLSS render preset" Style="{StaticResource BodyTextStyle}"/>
+                            <ComboBox ItemsSource="{Binding DlssPresetLabels}" SelectedIndex="{Binding DlssPresetIndex}"
+                                      Style="{StaticResource ModernComboBoxStyle}" Width="300" HorizontalAlignment="Left" Margin="0,6,0,0"/>
+                            <TextBlock Text="NGX default preserves the runtime's choice. Preset support depends on the installed DLSS runtime; hints may be ignored. Applies on next launch."
+                                       Style="{StaticResource MutedTextStyle}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                        </StackPanel>
+                        <CheckBox Content="Experimental: cache DLSS / XeSS image views" IsChecked="{Binding UpscalerViewCache}"
+                                  ToolTip="Off by default. Applies on next launch."
+                                  Visibility="{Binding ShowUpscalerViewCache, Converter={StaticResource BooleanToVisibilityConverter}}" Margin="0,12,0,0"/>
+                        <StackPanel Visibility="{Binding ShowFrameGen, Converter={StaticResource BooleanToVisibilityConverter}}" Margin="0,12,0,0">
+                            <CheckBox Content="Experimental: fit DLSS-G multiplier to display" IsChecked="{Binding DlssgDisplayFit}" IsEnabled="{Binding IsDisplayFitAvailable}"/>
+                            <CheckBox Content="Experimental: cap DLSS-G output below refresh rate" IsChecked="{Binding DlssgDisplayCap}" IsEnabled="{Binding IsDisplayFitAvailable}" Margin="0,6,0,0"/>
+                            <TextBlock Text="Off by default. Applies on next launch with fixed NVIDIA frame generation and No lock. The runtime leaves explicit game FPS limits unchanged."
+                                       Style="{StaticResource MutedTextStyle}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                        </StackPanel>
                         <Grid Margin="0,12,0,0" Visibility="{Binding ShowDlssQuality, Converter={StaticResource BooleanToVisibilityConverter}}">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>

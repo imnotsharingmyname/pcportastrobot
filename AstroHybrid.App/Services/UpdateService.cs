@@ -30,19 +30,27 @@ namespace AstroHybrid.App.Services
         public event Action<double, string>? DownloadProgressChanged;
         public event Action<string>? StatusChanged;
 
-        public UpdateService(string rootDirectory)
+        public UpdateService(string rootDirectory, SettingsManager settingsManager)
+            : this(rootDirectory, settingsManager, new HttpClient())
+        {
+        }
+
+        internal static bool IsManagedByRecompLauncher() =>
+            string.Equals(Environment.GetEnvironmentVariable("RECOMPLAUNCHER"), "1", StringComparison.Ordinal);
+
+        internal UpdateService(string rootDirectory, SettingsManager settingsManager, HttpClient httpClient)
         {
             _rootDirectory = rootDirectory;
-            _settingsManager = new SettingsManager(rootDirectory);
+            _settingsManager = settingsManager;
             _tempDirectory = Path.Combine(rootDirectory, "Build", "launcher", "temp");
             _backupDirectory = Path.Combine(rootDirectory, "Build", "launcher", "backup");
 
             Directory.CreateDirectory(_tempDirectory);
             Directory.CreateDirectory(_backupDirectory);
 
-            _httpClient = new HttpClient();
+            _httpClient = httpClient;
             _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
-            _httpClient.Timeout = TimeSpan.FromMinutes(5);
+            _httpClient.Timeout = TimeSpan.FromMinutes(10);
         }
 
         public string GetCurrentVersion()
@@ -67,15 +75,22 @@ namespace AstroHybrid.App.Services
                 IsChecking = true
             };
 
+            if (IsManagedByRecompLauncher())
+            {
+                state.IsChecking = false;
+                state.UpdateAvailable = false;
+                StatusChanged?.Invoke("Updates are managed by RecompLauncher");
+                StateChanged?.Invoke(state);
+                return state;
+            }
+
             StateChanged?.Invoke(state);
             StatusChanged?.Invoke("Checking for updates...");
 
             try
             {
-                // Load settings to check ignored version and last check time
-                var settings = _settingsManager.Load();
-
                 var releases = await FetchReleasesAsync();
+                var settings = _settingsManager.Load();
 
                 // Find the latest non-prerelease release with a valid launcher asset
                 UpdateInfo? latestUpdate = null;
@@ -98,6 +113,7 @@ namespace AstroHybrid.App.Services
                             DownloadUrl = asset.BrowserDownloadUrl,
                             FileName = asset.Name,
                             FileSize = asset.Size,
+                            Sha256 = GitHubReleaseFeed.Digest(asset.Digest),
                             IsPrerelease = release.Prerelease
                         };
 
@@ -152,12 +168,31 @@ namespace AstroHybrid.App.Services
 
         private async Task<List<GitHubRelease>> FetchReleasesAsync()
         {
-            var json = await _httpClient.GetStringAsync(GitHubApiUrl);
+            var json = await GitHubReleaseFeed.FetchAsync(_httpClient, "imnotsharingmyname/pcportastrobot", false);
             var releases = JsonSerializer.Deserialize<List<GitHubRelease>>(json, new JsonSerializerOptions
             {
                 PropertyNameCaseInsensitive = true
             });
             return releases ?? new List<GitHubRelease>();
+        }
+
+        public async Task<List<UpdateInfo>> GetReleaseHistoryAsync()
+        {
+            var result = new List<UpdateInfo>();
+            var json = await GitHubReleaseFeed.HistoryAsync(_httpClient, "imnotsharingmyname/pcportastrobot");
+            foreach (var release in JsonSerializer.Deserialize<List<GitHubRelease>>(json) ?? new List<GitHubRelease>())
+            {
+                var asset = FindLauncherAsset(release);
+                if (asset == null) continue;
+                result.Add(new UpdateInfo {
+                    Version = release.TagName.TrimStart('v'),
+                    ReleaseName = (release.Name ?? release.TagName) + (release.Prerelease ? " (prerelease)" : ""),
+                    ReleaseNotes = release.Body ?? "", PublishedAt = release.PublishedAt,
+                    DownloadUrl = asset.BrowserDownloadUrl, FileName = asset.Name, FileSize = asset.Size,
+                    Sha256 = GitHubReleaseFeed.Digest(asset.Digest), IsPrerelease = release.Prerelease
+                });
+            }
+            return result;
         }
 
         private GitHubAsset? FindLauncherAsset(GitHubRelease release)
@@ -196,6 +231,10 @@ namespace AstroHybrid.App.Services
 
             try
             {
+                if (string.IsNullOrWhiteSpace(updateInfo.FileName) || Path.GetFileName(updateInfo.FileName) != updateInfo.FileName || updateInfo.FileName.IndexOfAny(new[] {'/', '\\', ':'}) >= 0)
+                    throw new InvalidDataException("Invalid update package filename");
+                if (updateInfo.FileSize <= 0 || updateInfo.FileSize >= MaxUpdatePackageBytes)
+                    throw new InvalidDataException("Invalid update package size");
                 var tempFile = Path.Combine(_tempDirectory, updateInfo.FileName);
 
                 // Clean up any existing temp file
@@ -220,6 +259,8 @@ namespace AstroHybrid.App.Services
                 {
                     await fileStream.WriteAsync(buffer, 0, bytesRead);
                     totalRead += bytesRead;
+                    if (totalRead > updateInfo.FileSize || totalRead >= MaxUpdatePackageBytes)
+                        throw new InvalidDataException("Update download exceeds its published size");
 
                     if (totalBytes > 0)
                     {
@@ -234,6 +275,10 @@ namespace AstroHybrid.App.Services
                     }
                 }
 
+                // Release the exclusive write handle before opening the package for hashing.
+                await fileStream.FlushAsync();
+                fileStream.Dispose();
+                if (totalRead != updateInfo.FileSize) throw new InvalidDataException("Update download is incomplete");
                 state.DownloadProgress = 1.0;
                 state.DownloadStatus = $"Updating to {updateInfo.Version}... verifying download";
                 StateChanged?.Invoke(state);
@@ -292,10 +337,7 @@ namespace AstroHybrid.App.Services
                 // Extract to temp directory. The running executable cannot reliably replace itself,
                 // so a small updater process will copy these files after this process exits.
                 var extractDir = Path.Combine(_tempDirectory, "extract");
-                if (Directory.Exists(extractDir))
-                {
-                    Directory.Delete(extractDir, true);
-                }
+                DeleteDirectorySafe(extractDir);
                 Directory.CreateDirectory(extractDir);
 
                 await Task.Run(() => ZipFile.ExtractToDirectory(tempFile, extractDir));
@@ -475,6 +517,9 @@ Get-ChildItem -LiteralPath $source -Recurse -File | ForEach-Object {{
     for ($try = 0; $try -lt 20 -and -not $copied; $try++) {{
         try {{
             if ($directory) {{ New-Item -ItemType Directory -Force -Path $directory | Out-Null }}
+            if (Test-Path -LiteralPath $destination) {{
+                try {{ (Get-Item -LiteralPath $destination -Force).Attributes = 'Normal' }} catch {{}}
+            }}
             Copy-Item -LiteralPath $_.FullName -Destination $destination -Force
             $copied = $true
         }} catch {{ Start-Sleep -Milliseconds 500 }}
@@ -483,13 +528,13 @@ Get-ChildItem -LiteralPath $source -Recurse -File | ForEach-Object {{
 }}
 if ($failed.Count -eq 0) {{
     Remove-Item -LiteralPath $source -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $temp '*.zip') -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $temp -Filter '*.zip' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     ""$(Get-Date -Format s) update applied"" | Out-File -FilePath $log -Append
 }} else {{
     # Keep the prepared files so the next Update finishes the job; never leave the player without a launcher.
     ""$(Get-Date -Format s) could not replace (in use?): $($failed -join ', ')"" | Out-File -FilePath $log -Append
 }}
-Start-Process -FilePath $launcher
+Start-Process -FilePath $launcher -WorkingDirectory $target
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 ";
             File.WriteAllText(scriptPath, script, Encoding.UTF8);
@@ -509,6 +554,20 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         }
 
         private static string EscapePowerShellString(string value) => value.Replace("'", "''");
+
+        internal static void DeleteDirectorySafe(string directory)
+        {
+            if (!Directory.Exists(directory)) return;
+            foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+            {
+                try { File.SetAttributes(file, FileAttributes.Normal); } catch { }
+            }
+            foreach (var dir in Directory.EnumerateDirectories(directory, "*", SearchOption.AllDirectories))
+            {
+                try { File.SetAttributes(dir, FileAttributes.Normal); } catch { }
+            }
+            Directory.Delete(directory, true);
+        }
 
         private async Task<string> ComputeSha256Async(string filePath)
         {

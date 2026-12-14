@@ -51,6 +51,8 @@ if [ "$MODE" = "patched" ]; then
       exit 1
     fi
   done
+  # Patches can introduce submodules (including the Windows package extractor).
+  git submodule update --init --recursive --depth 1 -j 8
   echo "== AnyPS5 patched tree: $(git rev-parse HEAD^{tree})"
 elif [ "$MODE" != "stock" ]; then
   echo "unknown mode: $MODE (expected stock or patched)" >&2
