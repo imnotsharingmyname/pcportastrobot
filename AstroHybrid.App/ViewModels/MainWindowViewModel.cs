@@ -501,6 +501,9 @@ namespace AstroHybrid.App.ViewModels
             Settings.DlssQuality = defaults.DlssQuality;
             Settings.PresentFilter = defaults.PresentFilter;
             Settings.DlssPreset = defaults.DlssPreset;
+            Settings.FsrVersion = defaults.FsrVersion;
+            Settings.FsrSharpnessPercent = defaults.FsrSharpnessPercent;
+            Settings.FsrSkip1To1 = defaults.FsrSkip1To1;
             Settings.UpscalerViewCache = defaults.UpscalerViewCache;
             Settings.DlssgDisplayFit = defaults.DlssgDisplayFit;
             Settings.DlssgDisplayCap = defaults.DlssgDisplayCap;

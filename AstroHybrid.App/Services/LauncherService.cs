@@ -590,6 +590,14 @@ namespace AstroHybrid.App.Services
             env["ASTROHYBRID_XESS"] = "0";
             env["ASTROHYBRID_PRESENT_FILTER"] = settings.PresentFilterMode;
             env["ASTROHYBRID_DLSS_PRESET"] = PresentationOptions.DlssPresets[PresentationOptions.PresetIndex(settings.DlssPreset)];
+            bool fsrActive = settings.Upscale == 2;
+            env["ASTROHYBRID_FSR_VERSION"] = fsrActive
+                ? PresentationOptions.FsrVersions[PresentationOptions.FsrVersionIndex(settings.FsrVersion)]
+                : "auto";
+            env["ASTROHYBRID_FSR_SHARPNESS"] = fsrActive
+                ? PresentationOptions.FormatFsrSharpness(settings.FsrSharpnessPercent)
+                : "0.00";
+            env["ASTROHYBRID_FSR_SKIP_1TO1"] = fsrActive && settings.FsrSkip1To1 ? "1" : "0";
             env["ASTROHYBRID_UPSCALER_VIEW_CACHE"] = settings.UpscalerViewCache ? "1" : "0";
             env["ASTROHYBRID_DLSSG_DISPLAY_FIT"] = dlssFrameGen && settings.DlssgDisplayFit ? "1" : "0";
             env["ASTROHYBRID_DLSSG_DISPLAY_CAP"] = dlssFrameGen && settings.DlssgDisplayCap ? "1" : "0";

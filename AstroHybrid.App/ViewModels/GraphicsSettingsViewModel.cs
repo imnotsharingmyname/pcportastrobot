@@ -446,6 +446,7 @@ namespace AstroHybrid.App.ViewModels
                 OnPropertyChanged(nameof(FsrFrameGen));
                 OnPropertyChanged(nameof(IsFsrFrameGenAvailable));
                 OnPropertyChanged(nameof(FsrNote));
+                OnPropertyChanged(nameof(ShowFsrOptions));
                 OnPropertyChanged(nameof(ShowXessNote));
                 OnPropertyChanged(nameof(ActiveSummary));
                 _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
@@ -616,6 +617,25 @@ namespace AstroHybrid.App.ViewModels
         }
 
         public bool ShowDlssQuality => _mainViewModel.Settings.Upscale == 1 && HasDlss;
+
+        public bool ShowFsrOptions => _mainViewModel.Settings.Upscale == 2;
+        public string[] FsrVersionLabels => PresentationOptions.FsrVersionLabels;
+        public int FsrVersionIndex
+        {
+            get => PresentationOptions.FsrVersionIndex(_mainViewModel.Settings.FsrVersion);
+            set { _mainViewModel.Settings.FsrVersion = PresentationOptions.FsrVersionIndex(value); GraphicsChoiceChanged(); }
+        }
+        public int FsrSharpnessPercent
+        {
+            get => PresentationOptions.ClampFsrSharpnessPercent(_mainViewModel.Settings.FsrSharpnessPercent);
+            set { _mainViewModel.Settings.FsrSharpnessPercent = PresentationOptions.ClampFsrSharpnessPercent(value); GraphicsChoiceChanged(); }
+        }
+        public string FsrSharpnessText => FsrSharpnessPercent == 0 ? "Off (0.00)" : $"{FsrSharpnessPercent}% ({PresentationOptions.FormatFsrSharpness(FsrSharpnessPercent)})";
+        public bool FsrSkip1To1
+        {
+            get => _mainViewModel.Settings.FsrSkip1To1;
+            set { _mainViewModel.Settings.FsrSkip1To1 = value; GraphicsChoiceChanged(); }
+        }
 
         public bool ShowFrameGen => _mainViewModel.HardwareInfo?.SupportsFrameGeneration == true
             || (_mainViewModel.Settings.AllowRtx30FgOverride && _mainViewModel.HardwareInfo?.SupportsDlss == true);

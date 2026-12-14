@@ -92,6 +92,15 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("dlssPreset")]
         public int DlssPreset { get; set; } = 0;
 
+        [JsonPropertyName("fsrVersion")]
+        public int FsrVersion { get; set; } = 0;
+
+        [JsonPropertyName("fsrSharpnessPercent")]
+        public int FsrSharpnessPercent { get; set; } = 0;
+
+        [JsonPropertyName("fsrSkip1To1")]
+        public bool FsrSkip1To1 { get; set; } = false;
+
         [JsonPropertyName("upscalerViewCache")]
         public bool UpscalerViewCache { get; set; } = false;
 
@@ -420,6 +429,8 @@ namespace AstroHybrid.App.Models
             if (DlssQuality < 0 || DlssQuality > 3) DlssQuality = 0;
             PresentFilter = PresentationOptions.FilterIndex(PresentFilter);
             DlssPreset = PresentationOptions.PresetIndex(DlssPreset);
+            FsrVersion = PresentationOptions.FsrVersionIndex(FsrVersion);
+            FsrSharpnessPercent = PresentationOptions.ClampFsrSharpnessPercent(FsrSharpnessPercent);
             CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
             CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);
             CheatInfiniteHealth = CheatCatalog.Sanitize(CheatId.InfiniteHealth, CheatInfiniteHealth);
