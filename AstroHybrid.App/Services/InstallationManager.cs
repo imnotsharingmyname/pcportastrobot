@@ -66,6 +66,13 @@ namespace AstroHybrid.App.Services
                     state.Manifest = CreateManifest(_rootDirectory, state.GameDumpPath, state.GameVersion, state.GameTitleId, installedAt);
                     state.InstalledAt = state.Manifest.InstalledAt;
                 }
+                else if (!string.Equals(state.Manifest.InstallationPath, installPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Refresh stored install path after the user moves the AstroHybrid folder to another drive/directory (#275).
+                    state.Manifest.InstallationPath = installPath;
+                    settings.InstallationManifest = state.Manifest;
+                    try { _settingsManager.Save(settings); } catch { }
+                }
             }
             else
             {
@@ -228,6 +235,8 @@ namespace AstroHybrid.App.Services
 
         private static bool HasUsableDataBackend(string installPath)
         {
+            var package = GameSetup.ReadApp0Image(installPath);
+            if (package != null) return File.Exists(package);
             var dataPath = Path.Combine(installPath, "app0", "data");
             try
             {
@@ -338,9 +347,29 @@ namespace AstroHybrid.App.Services
             return true;
         }
 
-        public Task<bool> RebuildAsync(IProgress<SetupStep>? progress = null)
+        // Full rebuild: clears stale generated executables, shader/pipeline caches, and temporary setup files
+        // while keeping user saves (_sd_mem, _sd, _trophy) and mods untouched, then reruns setup (#406).
+        public async Task<bool> RebuildAsync(IProgress<SetupStep>? progress = null)
         {
-            return RepairAsync(progress);
+            var installPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+            await Task.Run(() =>
+            {
+                EnsureGameNotRunning(installPath);
+                ClearStaleBuildArtifacts(installPath);
+            });
+            return await RepairAsync(progress);
+        }
+
+        internal static void ClearStaleBuildArtifacts(string installPath)
+        {
+            if (string.IsNullOrEmpty(installPath) || !Directory.Exists(installPath)) return;
+            GameSetup.DeleteTree(Path.Combine(installPath, "_PipelineCache"));
+            foreach (var file in Directory.GetFiles(installPath, "AstroBot*.exe")
+                .Concat(Directory.GetFiles(installPath, "AstroBot*.json")))
+            {
+                GameSetup.DeleteFileSafe(file);
+            }
+            GameSetup.DeleteFileSafe(Path.Combine(installPath, GameFeatures.FileName));
         }
 
         // The game always runs from Build\\RunHybrid next to the app (Run-AstroHybrid.bat); move the whole
@@ -358,18 +387,19 @@ namespace AstroHybrid.App.Services
             await Task.Run(() =>
             {
                 var installPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+                EnsureGameNotRunning(installPath);
                 GameSetup.DeleteTree(Path.Combine(_rootDirectory, "Build", "ZarSource"));
                 if (!Directory.Exists(installPath)) return;
                 GameSetup.DeleteTree(Path.Combine(installPath, "app0"));
                 // Delete only the generated sibling entry, never a standalone source that is the same path.
                 var runtimeArchive = Path.Combine(installPath, "app0.zar");
-                if (!GameSource.SamePath(settings.GameDumpPath, runtimeArchive)) File.Delete(runtimeArchive);
+                if (!GameSource.SamePath(settings.GameDumpPath, runtimeArchive)) GameSetup.DeleteFileSafe(runtimeArchive);
+                GameSetup.DeleteFileSafe(Path.Combine(installPath, GameSetup.App0ImageFile));
                 foreach (var file in Directory.GetFiles(installPath, "AstroBot*.exe").Concat(Directory.GetFiles(installPath, "AstroBot*.json")))
                 {
-                    File.Delete(file);
+                    GameSetup.DeleteFileSafe(file);
                 }
-                var features = Path.Combine(installPath, GameFeatures.FileName);
-                if (File.Exists(features)) File.Delete(features);
+                GameSetup.DeleteFileSafe(Path.Combine(installPath, GameFeatures.FileName));
             });
 
             settings.FirstRunComplete = false;
@@ -382,6 +412,38 @@ namespace AstroHybrid.App.Services
                 settings.GameTitleId = null;
             }
             _settingsManager.Save(settings);
+        }
+
+        internal static void EnsureGameNotRunning(string installPath)
+        {
+            if (string.IsNullOrEmpty(installPath) || !Directory.Exists(installPath)) return;
+            var normalizedRoot = Path.GetFullPath(installPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (!proc.ProcessName.StartsWith("AstroBot", StringComparison.OrdinalIgnoreCase)) continue;
+                    string? exePath = null;
+                    try { exePath = proc.MainModule?.FileName; } catch { }
+                    if (exePath == null || Path.GetFullPath(exePath).StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("Astro Bot is currently running. Close the game first, then try again.");
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Process exited or inaccessible; ignore.
+                }
+                finally
+                {
+                    proc.Dispose();
+                }
+            }
         }
 
         public void OpenInstallFolder()

@@ -1,0 +1,37 @@
+{
+  "success": true,
+  "started_utc": "2026-12-09T23:03:23.679032+00:00",
+  "scene": "Sky Garden automatic entry; stationary, no input",
+  "duration_after_level_target_s": 615,
+  "frame_generation": false,
+  "upscaling": false,
+  "output": "2560x1440",
+  "gpu_sha256": "47e373c20027f0cef38459bfd42ae8195a76c5a49ced88b2aec0b66c0a9b4718",
+  "host_sha256": {
+    "libc": "5607efe944c1ae7255b1662ad43d4e3d55395d356bf1258d33a918409c6b922b",
+    "libkernel": "5a3fb4bb73ba38dd42534c4a3dbca07f2abea3f18788cbcda16c4ec5815c5234",
+    "libScePad": "9403d2ad06b59668f1f5e5b500d39b2df8edc856926f875ba2374bf5700a3b41"
+  },
+  "level_ready_elapsed_s": 16.38,
+  "level_elapsed_s": 616.62,
+  "elapsed_s": 633.0,
+  "timings": {
+    "frames": 18424,
+    "measured_seconds": 600.013522,
+    "native_fps": 30.705974656351163,
+    "mean_ms": 32.56695191055145,
+    "p99_ms": 54.07,
+    "one_percent_low_fps": 17.18968301383723,
+    "worst_ms": 84.551
+  },
+  "finished_utc": "2026-12-09T23:13:58.051978+00:00",
+  "memory_summary": {
+    "available_gib_min": 13.43,
+    "game_rss_mib_first_steady": 11605.6,
+    "game_rss_mib_last": 11417.22,
+    "game_rss_mib_max": 11664.06,
+    "gpu_vram_sample_last": "77, 6729, 83.10"
+  },
+  "local_evidence": "review/dec9/soak140-20261209-230318",
+  "limits": "Stationary automatic Sky Garden entry on this PC, FG/upscalers off. Does not reproduce other reporters' scenes, hardware, overlays or FG configuration; code 321 remains unresolved."
+}

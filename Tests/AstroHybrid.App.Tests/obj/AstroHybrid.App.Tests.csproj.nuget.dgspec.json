@@ -1,0 +1,157 @@
+{
+  "format": 1,
+  "restore": {
+    "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\Tests\\AstroHybrid.App.Tests\\AstroHybrid.App.Tests.csproj": {}
+  },
+  "projects": {
+    "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\AstroHybrid.App\\AstroHybrid.App.csproj": {
+      "version": "1.0.0",
+      "restore": {
+        "projectUniqueName": "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\AstroHybrid.App\\AstroHybrid.App.csproj",
+        "projectName": "AstroHybrid",
+        "projectPath": "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\AstroHybrid.App\\AstroHybrid.App.csproj",
+        "packagesPath": "C:\\Users\\GAMING PC\\.nuget\\packages\\",
+        "outputPath": "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\AstroHybrid.App\\obj\\",
+        "projectStyle": "PackageReference",
+        "skipContentFileWrite": true,
+        "UsingMicrosoftNETSdk": false,
+        "configFilePaths": [
+          "C:\\Users\\GAMING PC\\AppData\\Roaming\\NuGet\\NuGet.Config"
+        ],
+        "originalTargetFrameworks": [
+          "net48"
+        ],
+        "sources": {
+          "https://api.nuget.org/v3/index.json": {}
+        },
+        "frameworks": {
+          "net48": {
+            "projectReferences": {}
+          }
+        },
+        "restoreLockProperties": {
+          "restorePackagesWithLockFile": "true"
+        },
+        "restoreAuditProperties": {
+          "enableAudit": "true",
+          "auditLevel": "low",
+          "auditMode": "direct"
+        }
+      },
+      "frameworks": {
+        "net48": {
+          "dependencies": {
+            "Microsoft.NETFramework.ReferenceAssemblies": {
+              "suppressParent": "All",
+              "target": "Package",
+              "version": "[1.0.3, )"
+            },
+            "System.Text.Json": {
+              "target": "Package",
+              "version": "[8.0.5, )"
+            },
+            "ZstdSharp.Port": {
+              "target": "Package",
+              "version": "[0.8.8, )"
+            }
+          }
+        }
+      },
+      "runtimes": {
+        "win": {
+          "#import": []
+        },
+        "win-arm64": {
+          "#import": []
+        },
+        "win-x64": {
+          "#import": []
+        },
+        "win-x86": {
+          "#import": []
+        }
+      }
+    },
+    "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\Tests\\AstroHybrid.App.Tests\\AstroHybrid.App.Tests.csproj": {
+      "version": "1.0.0",
+      "restore": {
+        "projectUniqueName": "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\Tests\\AstroHybrid.App.Tests\\AstroHybrid.App.Tests.csproj",
+        "projectName": "AstroHybrid.App.Tests",
+        "projectPath": "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\Tests\\AstroHybrid.App.Tests\\AstroHybrid.App.Tests.csproj",
+        "packagesPath": "C:\\Users\\GAMING PC\\.nuget\\packages\\",
+        "outputPath": "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\Tests\\AstroHybrid.App.Tests\\obj\\",
+        "projectStyle": "PackageReference",
+        "skipContentFileWrite": true,
+        "UsingMicrosoftNETSdk": false,
+        "configFilePaths": [
+          "C:\\Users\\GAMING PC\\AppData\\Roaming\\NuGet\\NuGet.Config"
+        ],
+        "originalTargetFrameworks": [
+          "net48"
+        ],
+        "sources": {
+          "https://api.nuget.org/v3/index.json": {}
+        },
+        "frameworks": {
+          "net48": {
+            "projectReferences": {
+              "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\AstroHybrid.App\\AstroHybrid.App.csproj": {
+                "projectPath": "C:\\Users\\GAMING PC\\Desktop\\AstroBot-PC-Port-1.2.35\\AstroHybrid.App\\AstroHybrid.App.csproj"
+              }
+            }
+          }
+        },
+        "restoreLockProperties": {
+          "restorePackagesWithLockFile": "true"
+        },
+        "restoreAuditProperties": {
+          "enableAudit": "true",
+          "auditLevel": "low",
+          "auditMode": "direct"
+        }
+      },
+      "frameworks": {
+        "net48": {
+          "dependencies": {
+            "Microsoft.NET.Test.Sdk": {
+              "target": "Package",
+              "version": "[17.14.1, )"
+            },
+            "Microsoft.NETFramework.ReferenceAssemblies": {
+              "suppressParent": "All",
+              "target": "Package",
+              "version": "[1.0.3, )"
+            },
+            "ZstdSharp.Port": {
+              "target": "Package",
+              "version": "[0.8.8, )"
+            },
+            "xunit": {
+              "target": "Package",
+              "version": "[2.9.3, )"
+            },
+            "xunit.runner.visualstudio": {
+              "suppressParent": "All",
+              "target": "Package",
+              "version": "[2.8.2, )"
+            }
+          }
+        }
+      },
+      "runtimes": {
+        "win": {
+          "#import": []
+        },
+        "win-arm64": {
+          "#import": []
+        },
+        "win-x64": {
+          "#import": []
+        },
+        "win-x86": {
+          "#import": []
+        }
+      }
+    }
+  }
+}
