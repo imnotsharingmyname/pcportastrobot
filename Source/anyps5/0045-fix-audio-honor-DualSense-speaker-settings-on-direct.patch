@@ -1,0 +1,117 @@
+From 524dad36c825fddb7aaa44c52c780c585d538e46 Mon Sep 17 00:00:00 2001
+From: Local Contributor <local@localhost>
+Date: Sat, 5 Dec 2026 12:24:49 +0800
+Subject: [PATCH] fix(audio): honor DualSense speaker settings on direct USB
+ output
+
+---
+ core/libs/prx/libSceAudioOut/CMakeLists.txt   | 11 +++++++++-
+ .../libSceAudioOut/src/AudioOut2PadMix.cpp    | 20 ++++++++++++++++---
+ .../libSceAudioOut/tests/AudioOut2PadMix.cpp  | 12 ++++++++---
+ 3 files changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/core/libs/prx/libSceAudioOut/CMakeLists.txt b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+index 21f0bf9..6a21149 100644
+--- a/core/libs/prx/libSceAudioOut/CMakeLists.txt
++++ b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+@@ -127,8 +127,17 @@ if(BUILD_TESTING)
+     target_link_libraries(audio_out2_pad_mix_tests PRIVATE libc)
+     configure_windows_unwind(audio_out2_pad_mix_tests)
+     add_test(NAME audio_out2_pad_mix COMMAND audio_out2_pad_mix_tests)
++    add_test(NAME audio_out2_pad_muted COMMAND audio_out2_pad_mix_tests 0)
++    add_test(NAME audio_out2_pad_zero_volume COMMAND audio_out2_pad_mix_tests 0)
++    add_test(NAME audio_out2_pad_half_volume COMMAND audio_out2_pad_mix_tests 0.5)
++    set_tests_properties(audio_out2_pad_muted PROPERTIES ENVIRONMENT
++        "ASTROHYBRID_DS_SPEAKER=0;ASTROHYBRID_DS_SPEAKER_VOLUME=100")
++    set_tests_properties(audio_out2_pad_zero_volume PROPERTIES ENVIRONMENT
++        "ASTROHYBRID_DS_SPEAKER=1;ASTROHYBRID_DS_SPEAKER_VOLUME=0")
++    set_tests_properties(audio_out2_pad_half_volume PROPERTIES ENVIRONMENT
++        "ASTROHYBRID_DS_SPEAKER=1;ASTROHYBRID_DS_SPEAKER_VOLUME=50")
+     if(WIN32)
+-        set_tests_properties(audio_out2_pad_mix PROPERTIES ENVIRONMENT_MODIFICATION
++        set_tests_properties(audio_out2_pad_mix audio_out2_pad_muted audio_out2_pad_zero_volume audio_out2_pad_half_volume PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+     endif()
+ 
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.cpp
+index c8886e7..373b2b2 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2PadMix.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstring>
+ #include <cmath>
+ #include <stdexcept>
+@@ -67,11 +68,24 @@ AudioOut2PadLayout AudioOut2PadLayoutForDriver(const char* driver) {
+ }
+ 
+ void AudioOut2WritePadFrames(const float* pad, const AudioOut2PadLayout& layout, float* out, std::uint32_t frames) {
++    static const float speakerGain = [] {
++        const char* enabled = std::getenv("ASTROHYBRID_DS_SPEAKER");
++        if (enabled != nullptr && enabled[0] == '0') return 0.0f;
++        const char* volume = std::getenv("ASTROHYBRID_DS_SPEAKER_VOLUME");
++        if (volume == nullptr) return 1.0f;
++        char* end = nullptr;
++        const long percent = std::strtol(volume, &end, 10);
++        if (end == volume || *end != '\0') return 1.0f;
++        return static_cast<float>(std::clamp(percent, 0L, 100L)) / 100.0f;
++    }();
+     std::fill(out, out + static_cast<std::size_t>(frames) * layout.channels, 0.0f);
+     for (std::uint32_t frame = 0; frame < frames; frame++) {
+-        for (std::uint32_t channel = 0; channel < AUDIO_OUT2_PAD_CHANNELS; channel++) {
+-            out[static_cast<std::size_t>(frame) * layout.channels + layout.position[channel]] = pad[static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS + channel];
+-        }
++        const float* src = pad + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS;
++        float* dst = out + static_cast<std::size_t>(frame) * layout.channels;
++        dst[layout.position[AUDIO_OUT2_PAD_SPEAKER_LEFT]] = src[AUDIO_OUT2_PAD_SPEAKER_LEFT] * speakerGain;
++        dst[layout.position[AUDIO_OUT2_PAD_SPEAKER_RIGHT]] = src[AUDIO_OUT2_PAD_SPEAKER_RIGHT] * speakerGain;
++        dst[layout.position[AUDIO_OUT2_PAD_VIBRATION_LEFT]] = src[AUDIO_OUT2_PAD_VIBRATION_LEFT];
++        dst[layout.position[AUDIO_OUT2_PAD_VIBRATION_RIGHT]] = src[AUDIO_OUT2_PAD_VIBRATION_RIGHT];
+     }
+ }
+ 
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOut2PadMix.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOut2PadMix.cpp
+index 5c68579..74417bd 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOut2PadMix.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOut2PadMix.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <stdexcept>
++#include <string>
+ 
+ static void Require(bool value, const char*) {
+     if (!value) std::abort();
+@@ -28,7 +29,8 @@ static void Accumulate(AudioOut2Route route, const float* data, std::uint32_t ch
+     for (std::uint32_t frame = 0; frame < frames; frame++) AudioOut2AccumulatePadFrame(route, data + static_cast<std::size_t>(frame) * channels, channels, volume, out + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
+ }
+ 
+-int main() {
++int main(int argc, char** argv) {
++    const float expectedSpeakerGain = argc > 1 ? std::stof(argv[1]) : 1.0f;
+     {
+         const float pad[] = {1.0f, -1.0f, 0.25f, -0.5f, 1.0f, -1.0f, -0.25f, 0.5f};
+         const auto rumble = AudioOut2RumbleFromPadFrames(pad, 2);
+@@ -114,10 +116,14 @@ int main() {
+         float out[2 * AUDIO_OUT2_PAD_DEVICE_CHANNELS_MAX];
+         for (float& sample : out) sample = 9.0f;
+         AudioOut2WritePadFrames(pad, pulse, out, 2);
+-        const float expected[2 * 6] = {0.1f, 0.2f, 0.0f, 0.0f, 0.3f, 0.4f, 0.5f, 0.6f, 0.0f, 0.0f, 0.7f, 0.8f};
++        const float expected[2 * 6] = {0.1f * expectedSpeakerGain, 0.2f * expectedSpeakerGain, 0.0f, 0.0f, 0.3f, 0.4f,
++                                       0.5f * expectedSpeakerGain, 0.6f * expectedSpeakerGain, 0.0f, 0.0f, 0.7f, 0.8f};
+         for (int index = 0; index < 12; index++) Require(out[index] == expected[index], "pulse frames: speaker front, centre and LFE silent, actuators back");
+         AudioOut2WritePadFrames(pad, quad, out, 2);
+-        for (int index = 0; index < 8; index++) Require(out[index] == pad[index], "quad frames are the pad mix");
++        for (int index = 0; index < 8; index++) {
++            const float gain = index % AUDIO_OUT2_PAD_CHANNELS < 2 ? expectedSpeakerGain : 1.0f;
++            Require(out[index] == pad[index] * gain, "quad layout scales only the two speaker channels");
++        }
+     }
+ 
+     return 0;
+-- 
+2.55.0.windows.3
+

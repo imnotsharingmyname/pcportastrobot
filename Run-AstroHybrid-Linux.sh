@@ -2,13 +2,16 @@
 # AstroHybrid on Linux through Wine (11+ or Proton's wine; tested with Wine 11.22 on CachyOS).
 #
 #   ./Run-AstroHybrid-Linux.sh                  start the game (same settings as Run-AstroHybrid.bat)
-#   ./Run-AstroHybrid-Linux.sh --setup <dump>   build Build/RunHybrid from your PS5 dump, headless
+#   ./Run-AstroHybrid-Linux.sh --setup <dump>   build Build/RunHybrid from your PS5 dump, headless: a dump
+#                                               folder, a .zar, a PS5 fake package (.pkg) or an image
+#                                               (.ffpfsc, .ffpfs, .ffpkg, .exfat); a package or image is
+#                                               read in place, so keep it where it is
 #   ./Run-AstroHybrid-Linux.sh --launcher       open the AstroHybrid launcher (needs dotnet48 in the prefix)
 #
 # The game itself needs no winetricks; the WPF launcher needs `winetricks dotnet48 corefonts`.
 # Environment variables set before running this script reach the game (Wine passes them through),
 # so e.g. `KYTY_GPU_WIDTH=2560 KYTY_GPU_HEIGHT=1440 ./Run-AstroHybrid-Linux.sh` or wrapping the script in
-# gamescope/MangoHud works as usual.
+# gamescope/MangoHud works as usual. KYTY_GPU_WINDOW_WIDTH/HEIGHT set the windowed size apart from that output.
 #   WINEPREFIX              Wine prefix (default: ~/.wine)
 #   WINE                    wine binary (default: wine)
 #   ASTROHYBRID_DS_BT_FIX=0 skip the Bluetooth DualSense registry fix (#59)
@@ -88,8 +91,11 @@ setup_lsfg() {
 
 case "${1:-}" in
     --setup)
-        [ -d "${2:-}" ] || { echo "usage: $0 --setup <folder with eboot.bin, sce_module, sce_sys>" >&2; exit 1; }
-        dump="$(cd "$2" && pwd)"
+        [ -d "${2:-}" ] || [ -f "${2:-}" ] || {
+            echo "usage: $0 --setup <folder with eboot.bin, sce_module, sce_sys | .zar | .pkg | .ffpfsc | .ffpfs | .ffpkg | .exfat>" >&2
+            exit 1
+        }
+        if [ -d "$2" ]; then dump="$(cd "$2" && pwd)"; else dump="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; fi
         cd "$ROOT"
         exec "$WINE" AstroHybrid.exe --setup "Z:${dump//\//\\}"
         ;;
@@ -130,5 +136,29 @@ fi
 # Variables set before running this script still take precedence.
 # The DLL overrides keep Wine from replacing the shipped DLLs with builtin stubs.
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-astrohybrid_host=n,b;kyty_gpu=n,b}"
+# Setup run on a PS5 fake package or image: the game streams its files from it. Setup recorded its
+# (Wine) path in app0-image.txt; set it here rather than relying on cmd's `set /p`. A Linux path given
+# in APS5_APP0_IMAGE is turned into its Z: path.
+image_record="$ROOT/Build/RunHybrid/app0-image.txt"
+if [ -z "${APS5_APP0_IMAGE:-}" ] && [ -f "$image_record" ]; then
+    IFS= read -r APS5_APP0_IMAGE < "$image_record" || true
+    APS5_APP0_IMAGE="${APS5_APP0_IMAGE%$'\r'}"
+fi
+if [ -n "${APS5_APP0_IMAGE:-}" ]; then
+    case "$APS5_APP0_IMAGE" in
+        /*) APS5_APP0_IMAGE="Z:${APS5_APP0_IMAGE//\//\\}" ;;
+    esac
+    case "$APS5_APP0_IMAGE" in
+        [Zz]:\\*)
+            unix_image="${APS5_APP0_IMAGE:2}"
+            unix_image="${unix_image//\\//}"
+            if [ ! -f "$unix_image" ]; then
+                echo "The game's package or image is not at $unix_image any more: put it back, or run $0 --setup <its new path>" >&2
+                exit 1
+            fi
+            ;;
+    esac
+    export APS5_APP0_IMAGE
+fi
 cd "$ROOT"
 exec "$WINE" cmd /c Run-AstroHybrid.bat "$@"

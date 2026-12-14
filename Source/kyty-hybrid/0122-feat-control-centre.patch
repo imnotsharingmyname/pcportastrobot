@@ -1,0 +1,760 @@
+From a1ed917665e11c1fc9353bde720716f22ffef602 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Mon, 7 Dec 2026 14:46:18 +0000
+Subject: [PATCH] feat(overlay): add controller-first AstroHybrid control
+ centre
+
+---
+ CMakeLists.txt                                |  16 ++
+ .../presentation/window/hostInput.cpp         |  14 +-
+ src/graphics/presentation/window/hostInput.h  |   3 +
+ src/graphics/presentation/window/window.cpp   |  11 +-
+ src/hybrid/cheats/astroCheatMenu.cpp          |  83 +++++++-
+ src/hybrid/cheats/astroCheatMenu.h            |   7 +
+ src/hybrid/cheats/astroControlCentre.cpp      | 190 ++++++++++++++++++
+ src/hybrid/cheats/astroControlCentre.h        |  63 ++++++
+ src/hybrid/kytyGpuBridge.cpp                  |   6 +
+ tests/ControlCentreRuntimeTests.cpp           |  78 +++++++
+ tests/ControlCentreTests.cpp                  |  46 +++++
+ tests/HostInputTests.cpp                      |   8 +
+ 12 files changed, 517 insertions(+), 8 deletions(-)
+ create mode 100644 src/hybrid/cheats/astroControlCentre.cpp
+ create mode 100644 src/hybrid/cheats/astroControlCentre.h
+ create mode 100644 tests/ControlCentreRuntimeTests.cpp
+ create mode 100644 tests/ControlCentreTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8b3fe23..811ac73 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2746,3 +2746,19 @@ if(BUILD_TESTING)
+   add_test(NAME upscaler_paths COMMAND upscaler_paths_tests)
+   add_dependencies(kyty_tests upscaler_paths_tests)
+ endif()
++
++add_executable(control_centre_tests EXCLUDE_FROM_ALL tests/ControlCentreTests.cpp)
++target_include_directories(control_centre_tests PRIVATE src/hybrid/cheats)
++if(BUILD_TESTING)
++  add_test(NAME control_centre COMMAND control_centre_tests)
++  add_dependencies(kyty_tests control_centre_tests)
++endif()
++
++add_executable(control_centre_runtime_tests EXCLUDE_FROM_ALL tests/ControlCentreRuntimeTests.cpp src/hybrid/cheats/astroControlCentre.cpp)
++target_include_directories(control_centre_runtime_tests PRIVATE ${inc_headers})
++target_link_libraries(control_centre_runtime_tests PRIVATE imgui SDL3::SDL3-static)
++if(BUILD_TESTING)
++  add_test(NAME control_centre_runtime COMMAND control_centre_runtime_tests)
++  set_tests_properties(control_centre_runtime PROPERTIES TIMEOUT 60)
++  add_dependencies(kyty_tests control_centre_runtime_tests)
++endif()
+diff --git a/src/graphics/presentation/window/hostInput.cpp b/src/graphics/presentation/window/hostInput.cpp
+index 3a6c121..96008ef 100644
+--- a/src/graphics/presentation/window/hostInput.cpp
++++ b/src/graphics/presentation/window/hostInput.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdlib>
+@@ -27,6 +28,7 @@ namespace Libs::Graphics {
+ namespace {
+ 
+ HostInputPulse g_input_pulse;
++std::atomic<float> g_live_mouse_sensitivity{0.0f};
+ 
+ void ApplyHostKey(int key_code, bool down);
+ 
+@@ -575,7 +577,7 @@ void ApplyHostKey(int key_code, bool down) {
+ void MouseToJoystick(float delta_x, float delta_y) {
+ 	const double distance = std::hypot(delta_x, delta_y);
+ 	const double scale =
+-	    std::clamp(distance * GetInputMap().MouseSensitivity() + 16.0, 64.0, 128.0) / distance;
++	    std::clamp(distance * HostInputMouseSensitivity() + 16.0, 64.0, 128.0) / distance;
+ 	const auto map_axis = [scale](float delta) {
+ 		return std::clamp(128 + static_cast<int>(std::lround(delta * scale)), 0, 255);
+ 	};
+@@ -785,6 +787,16 @@ void HostInputDisconnectGamepad(int id) {
+ 	HostInputDisconnectGamepadTouchPad(id);
+ }
+ 
++float HostInputMouseSensitivity() {
++    const auto live = g_live_mouse_sensitivity.load(std::memory_order_relaxed);
++    return live > 0.0f ? live : GetInputMap().MouseSensitivity();
++}
++
++void HostInputCycleMouseSensitivity() {
++    const float next = std::round(HostInputMouseSensitivity()*10.0f+1.0f)/10.0f;
++    g_live_mouse_sensitivity.store(next > 5.0f ? 0.1f : next, std::memory_order_relaxed);
++}
++
+ void HostInputInit(SDL_Window* window) {
+ 	GetInputMap();
+ 	g_mouse_window = window;
+diff --git a/src/graphics/presentation/window/hostInput.h b/src/graphics/presentation/window/hostInput.h
+index 9ddc43d..21a8ed3 100644
+--- a/src/graphics/presentation/window/hostInput.h
++++ b/src/graphics/presentation/window/hostInput.h
+@@ -36,6 +36,9 @@ void               HostInputToggleGamepadTouchPad(int id);
+ void               HostInputDisconnectGamepadTouchPad(int id);
+ [[nodiscard]] HostInputTouchPadVisualState GetHostInputTouchPadVisualState();
+ void               HostInputToggleMouseToJoystick();
++// Session-only live adjustment; launch settings remain authoritative on next start.
++float HostInputMouseSensitivity();
++void HostInputCycleMouseSensitivity();
+ void               HostInputSetMenuCapture(bool capture);
+ [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
+ [[nodiscard]] bool HostInputDrainEvent(SDL_Event* event);
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index 5ec3b09..a81710d 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -654,6 +654,12 @@ static void SyncMenuCapture(double time_s) {
+ void WindowContext::ProcessEvent(double time_s) {
+ 	auto& game  = loop;
+ 	auto* event = &game.event;
++	const bool menu_handled = astro::cheats::menu::ProcessEvent(*event);
++	if (astro::cheats::menu::TakeFullscreenRequest()) ToggleDesktopFullscreen();
++	SyncMenuCapture(time_s);
++	if (menu_handled) {
++		return;
++	}
+ 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
+ 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
+ 		const bool game_key = pressed && !astro::cheats::menu::Captures();
+@@ -698,11 +704,6 @@ void WindowContext::ProcessEvent(double time_s) {
+ 			default: break;
+ 		}
+ 	}
+-	const bool menu_handled = astro::cheats::menu::ProcessEvent(*event);
+-	SyncMenuCapture(time_s);
+-	if (menu_handled) {
+-		return;
+-	}
+ 	if (ProcessSystemOverlayInput(*event)) {
+ 		return;
+ 	}
+diff --git a/src/hybrid/cheats/astroCheatMenu.cpp b/src/hybrid/cheats/astroCheatMenu.cpp
+index 9ad4174..2d00639 100644
+--- a/src/hybrid/cheats/astroCheatMenu.cpp
++++ b/src/hybrid/cheats/astroCheatMenu.cpp
+@@ -1,4 +1,8 @@
+ #include "hybrid/cheats/astroCheatMenu.h"
++#include "hybrid/cheats/astroControlCentre.h"
++#include "graphics/presentation/performanceOverlay.h"
++#include "graphics/presentation/videoOut.h"
++#include "graphics/presentation/window/hostInput.h"
+ 
+ #include "hybrid/cheats/astro_cheat_menu_logic.h"
+ #include "hybrid/cheats/astroCheatRuntime.h"
+@@ -40,6 +44,13 @@ std::vector<RawEvent> g_events;
+ uint64_t g_generation = 0;
+ std::atomic<uint8_t> g_state{static_cast<uint8_t>(MenuState::Closed)};
+ 
++std::atomic<bool> g_open_centre{false};
++std::atomic<bool> g_fullscreen_request{false};
++bool g_centre = false;
++bool g_return_to_centre = false;
++double g_centre_close_started = 0.0;
++bool g_centre_render_reported = false;
++
+ NavInput g_nav;
+ MenuList g_list;
+ uint64_t g_seen_generation = 0;
+@@ -168,10 +179,12 @@ void RequestCloseLocked(const char* reason) {
+     PublishState();
+ }
+ 
+-void ToggleFromKey() {
++void ToggleFromKey(bool centre = false) {
+     std::lock_guard lock(g_mutex);
+     if (g_life.state() == MenuState::Closed) {
+         g_life.Open();
++        g_open_centre.store(centre, std::memory_order_relaxed);
++        std::printf("AstroHybrid: %s opened\n", centre ? "control centre" : "cheat menu");
+         g_held.Clear();
+         g_events.clear();
+         ++g_generation;
+@@ -234,7 +247,31 @@ void Apply(const RawEvent& event, ImGuiIO& io, double now) {
+     }
+ }
+ 
++void CentreAction(centre::Action action) {
++    using centre::Action;
++    switch (action) {
++    case Action::Close: {
++        std::lock_guard lock(g_mutex);
++        RequestCloseLocked("control-centre");
++        break;
++    }
++    case Action::Cheats: g_centre = false; g_return_to_centre = true; break;
++    case Action::Speaker: Libs::Controller::CycleSetting(Libs::Controller::Setting::SpeakerVolume); break;
++    case Action::Vibration: Libs::Controller::CycleSetting(Libs::Controller::Setting::VibrationIntensity); break;
++    case Action::Triggers: Libs::Controller::CycleSetting(Libs::Controller::Setting::TriggerEffectIntensity); break;
++    case Action::MouseSensitivity: Libs::Graphics::HostInputCycleMouseSensitivity(); break;
++    case Action::Fps: Libs::Graphics::TogglePerformanceOverlay(); break;
++    case Action::Details: Libs::Graphics::TogglePerformanceOverlayDetails(); break;
++    case Action::FrameLimit: Libs::VideoOut::CycleFrameLimit(); break;
++    case Action::Fullscreen: g_fullscreen_request.store(true, std::memory_order_release); WakeWindowLoop(); break;
++    case Action::Quit: { SDL_Event quit{}; quit.type = SDL_EVENT_QUIT; SDL_PushEvent(&quit); break; }
++    case Action::None: break;
++    }
++}
++
+ void Run(Command command, uint32_t supported) {
++    if (g_centre) { CentreAction(centre::Navigate(command)); return; }
++    if (command == Command::Close && g_return_to_centre) { g_centre = true; g_return_to_centre = false; centre::Open(); return; }
+     const bool valid_row = g_list.selected >= 0 && g_list.selected < static_cast<int>(kRowCount);
+     switch (command) {
+     case Command::Up: g_list.Step(-1, supported); break;
+@@ -317,6 +354,10 @@ void Toggle() {
+     ToggleFromKey();
+ }
+ 
++void OpenControlCentre() {
++    if (!Captures()) ToggleFromKey(true);
++}
++
+ void ForceClose(const char* reason) {
+     std::lock_guard lock(g_mutex);
+     if (!g_life.ForceClose()) return;
+@@ -325,7 +366,27 @@ void ForceClose(const char* reason) {
+     PublishState();
+ }
+ 
++bool TakeFullscreenRequest() {
++    return g_fullscreen_request.exchange(false, std::memory_order_acq_rel);
++}
++
+ bool ProcessEvent(const SDL_Event& event) {
++    // Resolve once. F9 is unused by the existing runtime; F10 remains the direct cheat shortcut.
++    static const SDL_Keycode centre_key = [] {
++        const char* value = std::getenv("ASTROHYBRID_CONTROL_CENTRE_KEY");
++        const auto key = value != nullptr ? SDL_GetKeyFromName(value) : SDLK_F9;
++        return key == SDLK_UNKNOWN ? SDLK_F9 : key;
++    }();
++    if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
++        event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) {
++        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) ToggleFromKey(true);
++        return true;
++    }
++    if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && event.key.key == centre_key) {
++        if (event.type == SDL_EVENT_KEY_DOWN && event.key.repeat == 0) ToggleFromKey(true);
++        return true;
++    }
++
+     if (event.type == WakeEventType()) return true;
+     if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && event.key.key == SDLK_F10) {
+         if (event.type == SDL_EVENT_KEY_DOWN && event.key.repeat == 0) {
+@@ -446,6 +507,11 @@ void DrainInput() {
+         g_nav.Clear();
+         g_stick_x = g_stick_y = 0.0f;
+         g_list.Open(supported);
++        g_centre = g_open_centre.load(std::memory_order_relaxed);
++        g_return_to_centre = false;
++        g_centre_close_started = 0.0;
++        g_centre_render_reported = false;
++        if (g_centre) centre::Open();
+         io.ClearInputKeys();
+         io.ClearInputMouse();
+     }
+@@ -456,6 +522,10 @@ void DrainInput() {
+         for (size_t i = 0; i < count; ++i) Run(commands[i], supported);
+         return;
+     }
++    if (g_centre) {
++        if (g_centre_close_started == 0.0) g_centre_close_started = now;
++        if (now - g_centre_close_started < 0.18) return;
++    }
+     std::lock_guard lock(g_mutex);
+     if (g_life.Step(g_held.Any(), now)) {
+         g_held.Clear();
+@@ -466,7 +536,16 @@ void DrainInput() {
+ }
+ 
+ void Draw(float performance_bottom) {
+-    if (!Visible() || ImGui::GetCurrentContext() == nullptr) return;
++    if (!Captures() || ImGui::GetCurrentContext() == nullptr) return;
++    if (g_centre) {
++        CentreAction(centre::Draw(!Visible()));
++        if (!g_centre_render_reported) {
++            g_centre_render_reported = true;
++            std::printf("AstroHybrid: control centre submitted to the existing Vulkan overlay\n");
++        }
++        return;
++    }
++    if (!Visible()) return;
+     ImGuiIO& io = ImGui::GetIO();
+     const Layout layout = ComputeLayout(io.DisplaySize.x, io.DisplaySize.y, performance_bottom);
+     const uint32_t supported = runtime::SupportedMask();
+diff --git a/src/hybrid/cheats/astroCheatMenu.h b/src/hybrid/cheats/astroCheatMenu.h
+index 954dc90..82b4760 100644
+--- a/src/hybrid/cheats/astroCheatMenu.h
++++ b/src/hybrid/cheats/astroCheatMenu.h
+@@ -11,6 +11,8 @@ bool Visible();
+ // The panel is on screen or just closing: input still belongs to the menu and the game gets none.
+ bool Captures();
+ void Toggle();
++// Optional startup diagnostic and controller control-centre entry point.
++void OpenControlCentre();
+ // Closes at once, e.g. when the window loses focus.
+ void ForceClose(const char* reason);
+ // Draws below the performance overlay, whose real bottom edge is `performance_bottom` (0: not drawn).
+@@ -21,3 +23,8 @@ bool ProcessEvent(const SDL_Event& event);
+ void DrainInput();
+ 
+ } // namespace astro::cheats::menu
++
++namespace astro::cheats::menu {
++// Only the SDL window thread changes fullscreen state.
++bool TakeFullscreenRequest();
++}
+diff --git a/src/hybrid/cheats/astroControlCentre.cpp b/src/hybrid/cheats/astroControlCentre.cpp
+new file mode 100644
+index 0000000..06f0a3d
+--- /dev/null
++++ b/src/hybrid/cheats/astroControlCentre.cpp
+@@ -0,0 +1,190 @@
++#include "hybrid/cheats/astroControlCentre.h"
++#include "graphics/presentation/performanceOverlay.h"
++#include "graphics/presentation/videoOut.h"
++#include "graphics/presentation/window/hostInput.h"
++#include "libs/controller.h"
++#include "imgui.h"
++#include <SDL3/SDL.h>
++#include <chrono>
++#include <cstdio>
++#include <ctime>
++
++namespace astro::cheats::centre {
++namespace {
++Model model;
++float animation = 0.0f;
++const auto session_start = std::chrono::steady_clock::now();
++constexpr const char* titles[] = {"Resume", "Controller", "Performance", "Cheats", "Display", "Power"};
++constexpr ImU32 white = IM_COL32(240, 245, 255, 255);
++constexpr ImU32 muted = IM_COL32(166, 181, 201, 255);
++constexpr ImU32 accent = IM_COL32(91, 210, 255, 255);
++
++const char* ControllerStatus() {
++    static char text[96] = "Keyboard / mouse";
++    static int previous = -9999;
++    static double next = 0.0;
++    const double now = ImGui::GetTime();
++    const int id = Libs::Controller::GetActiveControllerId();
++    if (id == previous && now < next) return text;
++    previous = id; next = now+1.0;
++    if (id <= 0 || id == Libs::Controller::HOST_INPUT_CONTROLLER_ID) {
++        std::snprintf(text,sizeof(text),"Keyboard / mouse"); return text;
++    }
++    SDL_Gamepad* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
++    if (pad == nullptr) { std::snprintf(text,sizeof(text),"Keyboard / mouse"); return text; }
++    int percent = -1;
++    const auto power = SDL_GetGamepadPowerInfo(pad,&percent);
++    const auto connected = SDL_GetGamepadConnectionState(pad);
++    const char* connection = connected == SDL_JOYSTICK_CONNECTION_WIRED ? "USB" :
++        connected == SDL_JOYSTICK_CONNECTION_WIRELESS ? "Wireless" : "Connected";
++    if (percent >= 0 && percent <= 100)
++        std::snprintf(text,sizeof(text),"%s  |  Battery %d%%%s",connection,percent,power==SDL_POWERSTATE_CHARGING?" (charging)":"");
++    else std::snprintf(text,sizeof(text),"%s  |  Battery unavailable",connection);
++    return text;
++}
++
++void Icon(ImDrawList* draw, ImVec2 at, int icon, float s, ImU32 color) {
++    const float r = 12.0f * s;
++    if (icon == 0) draw->AddTriangleFilled({at.x-r*.6f,at.y-r},{at.x+r,at.y},{at.x-r*.6f,at.y+r},color);
++    if (icon == 1) {
++        draw->AddRect({at.x-r*1.4f,at.y-r*.8f},{at.x+r*1.4f,at.y+r*.8f},color,6*s,0,2*s);
++        draw->AddLine({at.x-r,at.y},{at.x,at.y},color,2*s);
++        draw->AddLine({at.x-r*.5f,at.y-r*.5f},{at.x-r*.5f,at.y+r*.5f},color,2*s);
++        draw->AddCircleFilled({at.x+r*.8f,at.y-r*.2f},2*s,color);
++    }
++    if (icon == 2) {
++        draw->AddLine({at.x-r,at.y+r},{at.x-r,at.y-r},color,2*s);
++        draw->AddLine({at.x-r,at.y+r},{at.x+r,at.y+r},color,2*s);
++        draw->AddLine({at.x-r*.7f,at.y+r*.4f},{at.x,at.y-r*.3f},color,2*s);
++        draw->AddLine({at.x,at.y-r*.3f},{at.x+r*.4f,at.y},color,2*s);
++        draw->AddLine({at.x+r*.4f,at.y},{at.x+r,at.y-r},color,2*s);
++    }
++    if (icon == 3) {
++        draw->AddQuadFilled({at.x,at.y-r*1.3f},{at.x+r*.5f,at.y},{at.x,at.y+r*1.3f},{at.x-r*.5f,at.y},color);
++        draw->AddLine({at.x-r,at.y},{at.x+r,at.y},color,2*s);
++    }
++    if (icon == 4) {
++        draw->AddRect({at.x-r*1.3f,at.y-r},{at.x+r*1.3f,at.y+r*.6f},color,3*s,0,2*s);
++        draw->AddLine({at.x,at.y+r*.6f},{at.x,at.y+r*1.2f},color,2*s);
++        draw->AddLine({at.x-r*.6f,at.y+r*1.2f},{at.x+r*.6f,at.y+r*1.2f},color,2*s);
++    }
++    if (icon == 5) {
++        draw->PathArcTo(at,r, -1.0f,4.14f,24); draw->PathStroke(color,0,2*s);
++        draw->AddLine({at.x,at.y-r*1.4f},{at.x,at.y},color,2*s);
++    }
++}
++}
++
++void Open() { model.Open(); animation = 0.0f; }
++Action Navigate(menu::Command command) { return model.Navigate(command); }
++
++Action Draw(bool closing) {
++    auto& io = ImGui::GetIO();
++    const auto l = ComputeLayout(io.DisplaySize.x, io.DisplaySize.y);
++    const float s = l.scale;
++    animation = std::clamp(animation + (closing ? -1.0f : 1.0f)*std::min(io.DeltaTime, .05f)/.18f,0.0f,1.0f);
++    const float ease = 1.0f - std::pow(1.0f-animation,3.0f);
++    const float slide = (1.0f-ease)*36.0f*s;
++    auto* background = ImGui::GetBackgroundDrawList();
++    background->AddRectFilledMultiColor({0,0},io.DisplaySize,IM_COL32(2,8,18,35),IM_COL32(2,8,18,35),IM_COL32(2,6,15,220),IM_COL32(2,6,15,220));
++    ImGui::SetNextWindowPos({l.left,l.card_y+slide});
++    ImGui::SetNextWindowSize({l.width,l.card_height+96*s});
++    ImGui::PushStyleVar(ImGuiStyleVar_Alpha,ease);
++    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{0,0});
++    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize,0);
++    ImGui::PushFont(nullptr,18*s);
++    constexpr auto flags = ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoNav;
++    ImGui::Begin("##astro_control_centre",nullptr,flags);
++    ImGui::BeginDisabled(closing);
++    auto* draw = ImGui::GetWindowDrawList();
++    const int first_vertex = draw->VtxBuffer.Size;
++    const ImVec2 origin = ImGui::GetWindowPos();
++    const float card_w = std::min(580.0f*s,l.width);
++    const ImVec2 card{origin.x+(l.width-card_w)*.5f,origin.y};
++    draw->AddRectFilled({card.x-3*s,card.y+7*s},{card.x+card_w+3*s,card.y+l.card_height+7*s},IM_COL32(0,0,0,55),20*s);
++    draw->AddRectFilled(card,{card.x+card_w,card.y+l.card_height},IM_COL32(15,23,35,235),18*s);
++    draw->AddRect(card,{card.x+card_w,card.y+l.card_height},IM_COL32(130,176,209,50),18*s);
++    draw->AddText({card.x+28*s,card.y+22*s},accent,"ASTROHYBRID");
++    std::time_t clock = std::time(nullptr); std::tm local{};
++#if defined(_WIN32)
++    localtime_s(&local,&clock);
++#else
++    localtime_r(&clock,&local);
++#endif
++    char time[48]{}; std::strftime(time,sizeof(time),"%a  %H:%M",&local);
++    draw->AddText({card.x+card_w-28*s-ImGui::CalcTextSize(time).x,card.y+22*s},muted,time);
++    ImGui::PushFont(nullptr,28*s);
++    draw->AddText({card.x+28*s,card.y+64*s},white,titles[static_cast<int>(model.page)]);
++    ImGui::PopFont();
++    Action action = Action::None;
++    const char* labels[4]{}; const char* values[4]{}; char numbers[4][32]{};
++    int rows = 0;
++    if (model.page == Page::Resume) {
++        const auto minutes = std::chrono::duration_cast<std::chrono::minutes>(std::chrono::steady_clock::now()-session_start).count();
++        std::snprintf(numbers[0],sizeof(numbers[0]),"Session  %lldh %02lldm",static_cast<long long>(minutes/60),static_cast<long long>(minutes%60));
++        draw->AddText({card.x+28*s,card.y+125*s},muted,numbers[0]);
++        draw->AddText({card.x+28*s,card.y+175*s},white,"Your adventure is waiting.");
++        labels[0]="Resume game"; rows=1;
++    } else if (model.page == Page::Controller) {
++        ImGui::PushFont(nullptr,12*s);
++        draw->AddText({card.x+28*s,card.y+100*s},muted,ControllerStatus());
++        ImGui::PopFont();
++        labels[0]="Speaker volume"; labels[1]="Vibration"; labels[2]="Adaptive triggers"; labels[3]="Mouse sensitivity"; rows=4;
++        for (int i=0;i<3;++i) { std::snprintf(numbers[i],sizeof(numbers[i]),"%.0f%%",Libs::Controller::GetSettingScale(static_cast<Libs::Controller::Setting>(i))*100); values[i]=numbers[i]; }
++        std::snprintf(numbers[3],sizeof(numbers[3]),"%.1fx",Libs::Graphics::HostInputMouseSensitivity()); values[3]=numbers[3];
++    } else if (model.page == Page::Performance) {
++        labels[0]="FPS counter"; labels[1]="Detailed monitoring"; labels[2]="Frame limit"; rows=3;
++        values[0]=Libs::Graphics::PerformanceOverlayEnabled()?"On":"Off";
++        values[1]="Toggle";
++        values[2]=Libs::VideoOut::FrameLimitLabel(); if(!values[2]) values[2]="Launch controlled";
++    } else if (model.page == Page::Display) {
++        labels[0]="Toggle fullscreen / windowed"; rows=1;
++        draw->AddText({card.x+28*s,card.y+220*s},muted,"Resolution, upscaling, frame generation and lighting");
++        draw->AddText({card.x+28*s,card.y+249*s},muted,"use launcher settings and require a game restart.");
++    } else if (model.page == Page::Cheats) {
++        labels[0]="Open gameplay cheats"; rows=1;
++        draw->AddText({card.x+28*s,card.y+220*s},muted,"Only cheats verified for the running game are enabled.");
++    } else {
++        labels[0]="Cancel and resume"; labels[1]="Quit game"; rows=2;
++        draw->AddText({card.x+28*s,card.y+220*s},muted,"Quit AstroHybrid? Unsaved progress may be lost.");
++    }
++    for(int i=0;i<rows;++i) {
++        // Keep the home description visible above its single action.
++        const float y = card.y+(model.page==Page::Resume?255.0f:120.0f)*s+i*58*s;
++        ImGui::SetCursorScreenPos({card.x+18*s,y});
++        ImGui::PushID(i);
++        const bool pressed = ImGui::InvisibleButton("row",{card_w-36*s,50*s});
++        const bool focus = model.panel && model.row==i;
++        if(focus || ImGui::IsItemHovered()) {
++            draw->AddRectFilled({card.x+18*s,y},{card.x+card_w-18*s,y+50*s},IM_COL32(100,164,202,40),9*s);
++            if(focus) draw->AddRect({card.x+18*s,y},{card.x+card_w-18*s,y+50*s},accent,9*s);
++        }
++        draw->AddText({card.x+30*s,y+14*s},white,labels[i]);
++        if(values[i]) draw->AddText({card.x+card_w-32*s-ImGui::CalcTextSize(values[i]).x,y+14*s},accent,values[i]);
++        if(pressed) { model.panel=true; model.row=i; action=model.Activate(true); }
++        ImGui::PopID();
++    }
++    const float dock_y=origin.y+l.card_height+20*s;
++    draw->AddRectFilled({origin.x,dock_y},{origin.x+l.width,dock_y+70*s},IM_COL32(10,17,29,230),20*s);
++    const float slot=l.width/static_cast<int>(Page::Count);
++    for(int i=0;i<static_cast<int>(Page::Count);++i) {
++        const float x=origin.x+slot*i;
++        ImGui::SetCursorScreenPos({x,dock_y}); ImGui::PushID(100+i);
++        const bool click=ImGui::InvisibleButton("dock",{slot,70*s});
++        const bool selected=static_cast<int>(model.page)==i;
++        if(selected) draw->AddRectFilled({x+8*s,dock_y+6*s},{x+slot-8*s,dock_y+64*s},IM_COL32(92,172,216,45),14*s);
++        Icon(draw,{x+slot*.5f,dock_y+25*s},i,s,selected?accent:muted);
++        ImGui::PushFont(nullptr,13*s);
++        draw->AddText({x+(slot-ImGui::CalcTextSize(titles[i]).x)*.5f,dock_y+47*s},selected?white:muted,titles[i]);
++        ImGui::PopFont();
++        if(click) { model.page=static_cast<Page>(i);model.panel=false;model.row=0; action=model.Navigate(menu::Command::Confirm); }
++        ImGui::PopID();
++    }
++    for (int i=first_vertex;i<draw->VtxBuffer.Size;++i) {
++        auto& color=draw->VtxBuffer[i].col;
++        color=(color & 0x00ffffffu) | (static_cast<ImU32>((color>>24)*ease)<<24);
++    }
++    ImGui::EndDisabled(); ImGui::End(); ImGui::PopFont(); ImGui::PopStyleVar(3);
++    return action;
++}
++} // namespace astro::cheats::centre
+diff --git a/src/hybrid/cheats/astroControlCentre.h b/src/hybrid/cheats/astroControlCentre.h
+new file mode 100644
+index 0000000..5a856bf
+--- /dev/null
++++ b/src/hybrid/cheats/astroControlCentre.h
+@@ -0,0 +1,63 @@
++// Controller-first control centre. Pure navigation/layout is shared by the runtime and tests.
++#pragma once
++#include "astro_cheat_menu_logic.h"
++
++namespace astro::cheats::centre {
++enum class Page { Resume, Controller, Performance, Cheats, Display, Power, Count };
++enum class Action { None, Close, Cheats, Speaker, Vibration, Triggers, MouseSensitivity, Fps, Details, FrameLimit, Fullscreen, Quit };
++struct Model {
++    Page page = Page::Resume;
++    bool panel = false;
++    int row = 0;
++    void Open() { page = Page::Resume; panel = false; row = 0; }
++    int Rows() const { return page == Page::Controller ? 4 : page == Page::Performance ? 3 : page == Page::Power ? 2 : 1; }
++    Action Activate(bool confirm) {
++        switch (page) {
++        case Page::Resume: return Action::Close;
++        case Page::Cheats: return Action::Cheats;
++        case Page::Controller: return row == 0 ? Action::Speaker : row == 1 ? Action::Vibration : row == 2 ? Action::Triggers : Action::MouseSensitivity;
++        case Page::Performance: return row == 0 ? Action::Fps : row == 1 ? Action::Details : Action::FrameLimit;
++        case Page::Display: return Action::Fullscreen;
++        case Page::Power: return confirm ? (row == 0 ? Action::Close : Action::Quit) : Action::None;
++        default: return Action::None;
++        }
++    }
++    Action Navigate(menu::Command command) {
++        using menu::Command;
++        if (command == Command::Close) {
++            if (panel) { panel = false; row = 0; return Action::None; }
++            return Action::Close;
++        }
++        if (!panel) {
++            if (command == Command::Left || command == Command::Right) {
++                const int count = static_cast<int>(Page::Count);
++                page = static_cast<Page>((static_cast<int>(page) + (command == Command::Left ? -1 : 1) + count) % count);
++                row = 0;
++            } else if (command == Command::Up || command == Command::Confirm) {
++                if (page == Page::Resume || page == Page::Cheats) return Activate(true);
++                panel = true;
++                row = 0; // Quit always starts on Cancel.
++            }
++            return Action::None;
++        }
++        if (command == Command::Up) row = (row + Rows() - 1) % Rows();
++        if (command == Command::Down) row = (row + 1) % Rows();
++        if (command == Command::Left || command == Command::Right || command == Command::Confirm)
++            return Activate(command == Command::Confirm);
++        return Action::None;
++    }
++};
++
++struct Layout { float scale, width, left, dock_y, card_y, card_height; };
++inline Layout ComputeLayout(float width, float height) {
++    const float scale = std::clamp(std::min(width / 1280.0f, height / 720.0f), 0.5f, 3.0f);
++    const float content = std::min(width - 48.0f * scale, 840.0f * scale);
++    const float dock = height - 112.0f * scale;
++    return {scale, content, (width - content) * 0.5f, dock, dock - 380.0f * scale, 350.0f * scale};
++}
++
++// Render thread only. The existing overlay owns the ImGui/Vulkan context and event queue.
++void Open();
++Action Navigate(menu::Command command);
++Action Draw(bool closing = false);
++} // namespace astro::cheats::centre
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 0f4dc4b..e5ccc6d 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -14,6 +14,7 @@
+ #define KYTY_GPU_BUILDING_DLL
+ #include "graphics/host_gpu/renderer/dlss.h"
+ #include "hybrid/cheats/astroCheatRuntime.h"
++#include "hybrid/cheats/astroCheatMenu.h"
+ #include "hybrid/kytyGpuApi.h"
+ 
+ #include "common/abi.h"
+@@ -696,6 +697,11 @@ void RendererThread() {
+ 			g_renderer_result = 0;
+ 		}
+ 		g_renderer_ready.notify_all();
++		// A deterministic in-game overlay smoke test without desktop input injection.
++		if (const char* open = std::getenv("ASTROHYBRID_CONTROL_CENTRE_START_OPEN"); open != nullptr &&
++		    std::strcmp(open, "1") == 0) {
++			astro::cheats::menu::OpenControlCentre();
++		}
+ 		Libs::Graphics::WindowRun();
+ 		if (!g_shutdown_requested.load(std::memory_order_acquire)) {
+ 			if (g_host.request_exit != nullptr) {
+diff --git a/tests/ControlCentreRuntimeTests.cpp b/tests/ControlCentreRuntimeTests.cpp
+new file mode 100644
+index 0000000..b6a9877
+--- /dev/null
++++ b/tests/ControlCentreRuntimeTests.cpp
+@@ -0,0 +1,78 @@
++// Real menu event processing and real draw commands, with deterministic host services.
++#include "hybrid/cheats/astroCheatMenu.cpp"
++#include <cmath>
++
++namespace Libs::Controller {
++int GetActiveControllerId() { return -1; }
++void PadPressed(int) {}
++void CycleSetting(Setting) {}
++float GetSettingScale(Setting) { return 1.0f; }
++}
++namespace Libs::Graphics {
++bool PerformanceOverlayEnabled() noexcept { return false; }
++void TogglePerformanceOverlay() noexcept {}
++void TogglePerformanceOverlayDetails() noexcept {}
++float HostInputMouseSensitivity() { return 1.0f; }
++void HostInputCycleMouseSensitivity() {}
++}
++namespace Libs::VideoOut {
++const char* FrameLimitLabel() { return "60 FPS"; }
++bool CycleFrameLimit() { return true; }
++}
++namespace astro::cheats::runtime {
++void MenuShown() {}
++bool Usable(Cheat) { return true; }
++uint32_t SupportedMask() { return 31; }
++int MenuValue(Cheat) { return 0; }
++int Change(Cheat, int) { return 0; }
++const char* ValueText(Cheat) { return "Off"; }
++void StatusLine(char* out, size_t size) { if (size) out[0]=0; }
++}
++
++void Require(bool value,const char* message) {
++    if (!value) { std::fprintf(stderr,"ControlCentreRuntimeTests: %s\n",message); std::exit(1); }
++}
++
++int main() {
++    using namespace astro::cheats;
++    Require(SDL_Init(SDL_INIT_EVENTS),"SDL event subsystem failed");
++    ImGui::CreateContext();
++    auto& io=ImGui::GetIO(); io.IniFilename=nullptr;
++    io.Fonts->AddFontDefault();
++    unsigned char* pixels=nullptr; int width=0,height=0;
++    io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
++    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
++    SDL_Event guide{}; guide.type=SDL_EVENT_GAMEPAD_BUTTON_DOWN; guide.gbutton.button=SDL_GAMEPAD_BUTTON_GUIDE;
++    Require(menu::ProcessEvent(guide) && menu::Captures(),"Home/Guide did not open and capture input");
++    guide.type=SDL_EVENT_GAMEPAD_BUTTON_UP;
++    Require(menu::ProcessEvent(guide) && menu::Visible(),"Home release closed the centre");
++    SDL_Event move{}; move.type=SDL_EVENT_MOUSE_MOTION;
++    Require(menu::ProcessEvent(move),"mouse movement reached the game while open");
++    SDL_Event key{};key.type=SDL_EVENT_KEY_DOWN;key.key.key=SDLK_F9;key.key.repeat=true;
++    Require(menu::ProcessEvent(key) && menu::Visible(),"keyboard repeat toggled the centre");
++    menu::ForceClose("test focus loss"); Require(!menu::Captures(),"focus loss retained capture");
++    for (const auto size : {ImVec2(1280,720),ImVec2(1920,1080),ImVec2(2560,1440),ImVec2(3840,2160),ImVec2(3440,1440),ImVec2(5120,1440)}) {
++        for(int page=0;page<static_cast<int>(centre::Page::Count);++page) {
++            centre::Open();
++            for(int i=0;i<page;++i) centre::Navigate(menu::Command::Right);
++            io.DisplaySize=size;io.DeltaTime=1.0f/60.0f;
++            for(int frame=0;frame<14;++frame) {
++                ImGui::NewFrame(); centre::Draw(); ImGui::Render();
++                auto* data=ImGui::GetDrawData(); Require(data && data->TotalVtxCount>0,"page produced no geometry");
++                for(int list=0;list<data->CmdListsCount;++list) {
++                    for(const auto& v:data->CmdLists[list]->VtxBuffer)
++                        Require(std::isfinite(v.pos.x)&&std::isfinite(v.pos.y),"non-finite overlay vertices");
++                }
++            }
++            for(int frame=0;frame<14;++frame) { ImGui::NewFrame(); centre::Draw(true); ImGui::Render(); }
++        }
++    }
++    key.key.repeat=false;
++    Require(menu::ProcessEvent(key) && menu::Captures(),"F9 failed to open");
++    menu::ForceClose("test end");
++    key.key.key=SDLK_F10;
++    Require(menu::ProcessEvent(key) && menu::Captures(),"legacy F10 shortcut broke");
++    menu::ForceClose("test end");
++    ImGui::DestroyContext(); SDL_Quit();
++    std::puts("Real Home/F9/F10 event capture and all six animated pages at six resolutions passed");
++}
+diff --git a/tests/ControlCentreTests.cpp b/tests/ControlCentreTests.cpp
+new file mode 100644
+index 0000000..40c72d4
+--- /dev/null
++++ b/tests/ControlCentreTests.cpp
+@@ -0,0 +1,46 @@
++#include "astroControlCentre.h"
++#include <cstdio>
++#include <cstdlib>
++
++using namespace astro::cheats;
++void Require(bool value, const char* text) {
++    if (!value) { std::fprintf(stderr,"Control centre: %s\n",text); std::exit(1); }
++}
++int main() {
++    centre::Model m;
++    m.Open();
++    Require(m.Navigate(menu::Command::Confirm)==centre::Action::Close,"resume did not close");
++    m.Navigate(menu::Command::Left);
++    Require(m.page==centre::Page::Power,"dock wrapping failed");
++    Require(m.Navigate(menu::Command::Confirm)==centre::Action::None,"first press quit without confirmation");
++    Require(m.row==0 && m.panel,"quit did not default to cancel");
++    Require(m.Navigate(menu::Command::Right)==centre::Action::None,"direction confirmed quit");
++    m.Navigate(menu::Command::Down);
++    Require(m.Navigate(menu::Command::Left)==centre::Action::None,"direction confirmed selected quit");
++    Require(m.Navigate(menu::Command::Confirm)==centre::Action::Quit,"explicit quit confirmation failed");
++    Require(m.Navigate(menu::Command::Close)==centre::Action::None && !m.panel,"back did not return to dock");
++    m.Open(); m.Navigate(menu::Command::Right); m.Navigate(menu::Command::Confirm);
++    Require(m.Navigate(menu::Command::Right)==centre::Action::Speaker,"speaker not routed");
++    m.Navigate(menu::Command::Down);
++    Require(m.Navigate(menu::Command::Confirm)==centre::Action::Vibration,"vibration not routed");
++    m.Navigate(menu::Command::Down);
++    Require(m.Navigate(menu::Command::Left)==centre::Action::Triggers,"triggers not routed");
++    m.Navigate(menu::Command::Close); m.Navigate(menu::Command::Right); m.Navigate(menu::Command::Confirm);
++    Require(m.Navigate(menu::Command::Confirm)==centre::Action::Fps,"FPS not routed");
++    m.Navigate(menu::Command::Down);
++    Require(m.Navigate(menu::Command::Right)==centre::Action::Details,"monitoring not routed");
++    m.Navigate(menu::Command::Down);
++    Require(m.Navigate(menu::Command::Right)==centre::Action::FrameLimit,"frame cap not routed");
++    for (const auto size : {std::array<float,2>{1280,720}, {1920,1080}, {2560,1440}, {3840,2160}, {3440,1440}, {5120,1440}, {640,360}}) {
++        const auto l=centre::ComputeLayout(size[0],size[1]);
++        Require(l.left>=0 && l.left+l.width<=size[0],"horizontal layout outside display");
++        Require(l.card_y>=0 && l.card_y+l.card_height+96*l.scale<=size[1],"vertical layout outside display");
++        Require(l.width/6>75*l.scale,"dock labels overlap");
++    }
++    menu::Lifecycle life;
++    life.Open(); life.RequestClose();
++    Require(!life.Step(true,0.0),"held confirmation leaked into game");
++    Require(life.Step(false,0.2) && !life.Captures(),"input not restored on release");
++    life.Open(); Require(life.ForceClose() && !life.Captures(),"focus loss did not restore input");
++    std::puts("Control centre navigation, quit confirmation, input lifecycle and seven display sizes passed");
++}
+diff --git a/tests/HostInputTests.cpp b/tests/HostInputTests.cpp
+index 47edc4e..2f3bebb 100644
+--- a/tests/HostInputTests.cpp
++++ b/tests/HostInputTests.cpp
+@@ -198,6 +198,14 @@ int main() {
+ 	Config::ConfigOptions options;
+ 	options.keymap = {"Pad:Cross=LeftTrigger", "Pad:Circle=RightTrigger"};
+ 	Config::Load(options);
++	const float initial_sensitivity = HostInputMouseSensitivity();
++	HostInputCycleMouseSensitivity();
++	Check(HostInputMouseSensitivity() > initial_sensitivity, "live sensitivity did not change the production mouse path");
++	for (int i = 0; i < 100; ++i) {
++		HostInputCycleMouseSensitivity();
++		const float sensitivity = HostInputMouseSensitivity();
++		Check(sensitivity >= 0.1f && sensitivity <= 5.0f, "live sensitivity escaped supported bounds");
++	}
+ 	TestTouchPadStickHandoff();
+ 	TestKeyboardSwitchesFromGamepadTouchPad();
+ 	TestIndependentTriggerEdges();
+-- 
+2.55.0.windows.5
+

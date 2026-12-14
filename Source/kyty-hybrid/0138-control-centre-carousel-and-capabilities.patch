@@ -1,0 +1,198 @@
+From 1d7286b8821fa2f1edd437df9282196701e469d4 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Tue, 8 Dec 2026 22:06:29 +0000
+Subject: [PATCH] Polish controller capability controls and activity carousel
+
+---
+ src/hybrid/cheats/astroControlCentre.cpp | 39 ++++++++++++++++++------
+ src/hybrid/cheats/astroControlCentre.h   | 15 ++++++++-
+ tests/ControlCentreTests.cpp             | 12 ++++++++
+ 3 files changed, 56 insertions(+), 10 deletions(-)
+
+diff --git a/src/hybrid/cheats/astroControlCentre.cpp b/src/hybrid/cheats/astroControlCentre.cpp
+index fd62a68..fe57bbe 100644
+--- a/src/hybrid/cheats/astroControlCentre.cpp
++++ b/src/hybrid/cheats/astroControlCentre.cpp
+@@ -24,7 +24,9 @@ Model model;
+ float animation = 0.0f;
+ ImTextureRef artwork;
+ ImFont* centre_font = nullptr;
+-float card_focus[4] = {1,0,0,0};
++std::array<float,4> card_focus {1,0,0,0};
++std::array<float,kPages> dock_focus {};
++float activity_scroll=0.0f;
+ const auto session_start = std::chrono::steady_clock::now();
+ constexpr const char* titles[] = {"Home", "Accessories", "Performance", "Cheats", "Display", "Preferences", "Power", "Sound", "Microphone"};
+ constexpr ImU32 white = IM_COL32(240, 245, 255, 255);
+@@ -121,11 +123,16 @@ const char* ControllerStatus() {
+     const int id = Libs::Controller::GetActiveControllerId();
+     if (id == previous && now < next) return text;
+     previous = id; next = now+1.0;
++    model.speaker_available=false;model.rumble_available=false;model.triggers_available=false;
+     if (id <= 0 || id == Libs::Controller::HOST_INPUT_CONTROLLER_ID) {
+         std::snprintf(text,sizeof(text),"Keyboard / mouse"); return text;
+     }
+     SDL_Gamepad* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
+     if (pad == nullptr) { std::snprintf(text,sizeof(text),"Keyboard / mouse"); return text; }
++    const bool dualsense=SDL_GetGamepadType(pad)==SDL_GAMEPAD_TYPE_PS5;
++    model.speaker_available=dualsense;
++    model.triggers_available=dualsense;
++    model.rumble_available=dualsense || SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad),SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN,false);
+     int percent = -1;
+     const auto power = SDL_GetGamepadPowerInfo(pad,&percent);
+     const auto connected = SDL_GetGamepadConnectionState(pad);
+@@ -194,7 +201,7 @@ void Icon(ImDrawList* draw, ImVec2 at, int icon, float s, ImU32 color) {
+ 
+ void Open() {
+     audio_forced_closed.store(false,std::memory_order_release);
+-    LoadPreferences();model.Open();animation=0.0f;
++    LoadPreferences();model.Open();animation=0.0f;activity_scroll=0.0f;
+     // Developer-only captures enter real panels without injecting desktop/controller input.
+     const char* diagnostic=std::getenv("ASTROHYBRID_CONTROL_CENTRE_START_OPEN");
+     const char* page=std::getenv("ASTROHYBRID_CONTROL_CENTRE_START_PAGE");
+@@ -261,10 +268,14 @@ Action Draw(bool closing) {
+         constexpr const char* names[]={"Resume game","Performance","Gameplay cheats","Controller"};
+         constexpr const char* notes[]={"Continue your adventure","Frame times and hardware","Available gameplay options","Connection and controls"};
+         const float bottom=io.DisplaySize.y-123*s+slide;
+-        float x=l.left;
++        const float blend=model.reduced_motion?1.0f:1.0f-std::exp(-15.0f*std::min(io.DeltaTime,.05f));
++        for(int i=0;i<4;++i)card_focus[i]+=(static_cast<float>(model.page==Page::Resume && model.row==i)-card_focus[i])*blend;
++        const float target=ActivityScrollTarget(l.width,s,card_focus,model.row);
++        activity_scroll+=(target-activity_scroll)*blend;
++        ImGui::PushClipRect({l.left-4*s,0},{l.left+l.width+4*s,io.DisplaySize.y},true);
++        float x=l.left-activity_scroll;
+         for(int i=0;i<4;++i) {
+             const bool selected=(model.page==Page::Resume && model.row==i);
+-            card_focus[i]+=(static_cast<float>(selected)-card_focus[i])*(model.reduced_motion?1.0f:std::min(1.0f,io.DeltaTime*15.0f));
+             const float focus=card_focus[i],w=(240+54*focus)*s,h=(266+90*focus)*s;
+             const ImVec2 a{x,bottom-h},b{x+w,bottom};
+             draw->AddRectFilled({a.x-2*s,a.y+6*s},{b.x+2*s,b.y+6*s},IM_COL32(0,0,0,65),13*s);
+@@ -300,6 +311,7 @@ Action Draw(bool closing) {
+             }
+             ImGui::PopID(); x+=w+10*s;
+         }
++        ImGui::PopClipRect();
+         ImGui::PushFont(centre_font,13*s);
+         char hint[128]{};
+         std::snprintf(hint,sizeof(hint),"%s    %s    Options / Tab: customize",model.panel?"Down  Control centre":"Up  Activities",menu::NavigationPrompt());
+@@ -322,7 +334,8 @@ Action Draw(bool closing) {
+         if(model.page==Page::Controller) {
+             ImGui::PushFont(centre_font,12*s);draw->AddText({x+22*s,y+51*s},muted,ControllerStatus());ImGui::PopFont();
+             labels[0]="Speaker volume";labels[1]="Vibration";labels[2]="Adaptive triggers";labels[3]="Mouse sensitivity";rows=4;
+-            for(int i=0;i<3;++i) {std::snprintf(numbers[i],sizeof(numbers[i]),"%.0f%%",Libs::Controller::GetSettingScale(static_cast<Libs::Controller::Setting>(i))*100);values[i]=numbers[i];}
++            const bool supported[]={model.speaker_available,model.rumble_available,model.triggers_available};
++            for(int i=0;i<3;++i) {std::snprintf(numbers[i],sizeof(numbers[i]),"%.0f%%",Libs::Controller::GetSettingScale(static_cast<Libs::Controller::Setting>(i))*100);values[i]=supported[i]?numbers[i]:"Unavailable";}
+             std::snprintf(numbers[3],sizeof(numbers[3]),"%.1fx",Libs::Graphics::HostInputMouseSensitivity());values[3]=numbers[3];
+         } else if(model.page==Page::Performance) {
+             labels[0]="FPS counter";labels[1]="Detailed monitoring";labels[2]="Frame limit";labels[3]="Physics step";rows=4;
+@@ -362,7 +375,7 @@ Action Draw(bool closing) {
+         for(int i=0;i<rows;++i) {
+             const float top=y+82*s+i*61*s;
+             ImGui::SetCursorScreenPos({x+5*s,top});ImGui::PushID(i);
+-            const bool available=model.page==Page::Sound?(i%2==0?sound.master_available:sound.game_available):model.page==Page::Microphone?(i==0?sound.input_count>0:sound.mic_available):model.page==Page::Performance && i==3?model.physics_available:true;
++            const bool available=model.page==Page::Sound?(i%2==0?sound.master_available:sound.game_available):model.page==Page::Microphone?(i==0?sound.input_count>0:sound.mic_available):model.page==Page::Controller?(i==0?model.speaker_available:i==1?model.rumble_available:i==2?model.triggers_available:true):model.page==Page::Performance && i==3?model.physics_available:true;
+             ImGui::BeginDisabled(!available);
+             const bool click=ImGui::InvisibleButton("row",{w-10*s,56*s});
+             const bool dragging=ImGui::IsItemActive() && io.MouseDown[0];
+@@ -374,7 +387,13 @@ Action Draw(bool closing) {
+             ImGui::PushFont(centre_font,21*s);
+             draw->AddText({x+24*s,top+16*s},available?white:muted,labels[i]);
+             ImGui::PopFont();
+-            if(values[i]) {ImGui::PushFont(centre_font,17*s);draw->AddText({x+w-24*s-ImGui::CalcTextSize(values[i]).x,top+18*s},muted,values[i]);ImGui::PopFont();}
++            const bool toggle=available && values[i] && (std::strcmp(values[i],"On")==0 || std::strcmp(values[i],"Off")==0);
++            if(toggle) {
++                const bool on=std::strcmp(values[i],"On")==0;
++                const float right=x+w-24*s,cy=top+29*s;
++                draw->AddRectFilled({right-42*s,cy-11*s},{right,cy+11*s},on?IM_COL32(224,229,238,255):IM_COL32(74,79,89,255),11*s);
++                draw->AddCircleFilled({right-(on?11:31)*s,cy},8*s,on?IM_COL32(34,39,48,255):IM_COL32(174,181,194,255));
++            } else if(values[i]) {ImGui::PushFont(centre_font,17*s);draw->AddText({x+w-24*s-ImGui::CalcTextSize(values[i]).x,top+18*s},muted,values[i]);ImGui::PopFont();}
+             const bool slider=available && ((model.page==Page::Sound && i<2) || (model.page==Page::Microphone && i==1));
+             if(slider) {
+                 const float left=x+255*s,right=x+w-85*s,value=model.page==Page::Microphone?sound.mic_volume:i==0?sound.master:sound.game;
+@@ -403,8 +422,10 @@ Action Draw(bool closing) {
+         const float x=dock_left+dock_position++*slot;const bool selected=model.page==page;
+         ImGui::SetCursorScreenPos({x,dock_y});ImGui::PushID(100+i);
+         const bool click=ImGui::InvisibleButton("dock",{slot,60*s});
+-        if(selected&&!model.panel)draw->AddCircleFilled({x+slot*.5f,dock_y+23*s},24*s,IM_COL32(255,255,255,22));
+-        Icon(draw,{x+slot*.5f,dock_y+23*s},i,s,selected?white:IM_COL32(160,164,174,190));
++        dock_focus[i]+=(static_cast<float>(selected)-dock_focus[i])*(model.reduced_motion?1.0f:1.0f-std::exp(-18.0f*std::min(io.DeltaTime,.05f)));
++        const float focus=dock_focus[i];
++        if(!model.panel && focus>.001f)draw->AddCircleFilled({x+slot*.5f,dock_y+23*s},(22+2*focus)*s,IM_COL32(255,255,255,static_cast<int>(22*focus)));
++        Icon(draw,{x+slot*.5f,dock_y+23*s},i,s,IM_COL32(static_cast<int>(160+80*focus),static_cast<int>(164+81*focus),static_cast<int>(174+81*focus),static_cast<int>(190+65*focus)));
+         if(model.customizing && (model.hidden&(1u<<i)))draw->AddLine({x+18*s,dock_y+10*s},{x+54*s,dock_y+36*s},muted,2*s);
+         if(selected) {ImGui::PushFont(centre_font,11*s);draw->AddText({x+(slot-ImGui::CalcTextSize(titles[i]).x)*.5f,dock_y+45*s},white,titles[i]);ImGui::PopFont();}
+         if(click){model.page=page;model.panel=false;model.row=0;action=model.Navigate(menu::Command::Confirm);}
+diff --git a/src/hybrid/cheats/astroControlCentre.h b/src/hybrid/cheats/astroControlCentre.h
+index 726d804..548d384 100644
+--- a/src/hybrid/cheats/astroControlCentre.h
++++ b/src/hybrid/cheats/astroControlCentre.h
+@@ -22,6 +22,7 @@ struct Model {
+     bool audio_master=false,audio_game=false;
+     bool microphone=false,microphone_input=false;
+     bool physics_available=false;
++    bool speaker_available=false,rumble_available=false,triggers_available=false;
+     int Position() const { for (int i=0;i<kPages;++i) if (order[i]==page) return i; return 0; }
+     bool Visible(Page p) const {
+ #if !defined(_WIN32)
+@@ -43,7 +44,7 @@ struct Model {
+             page = row == 1 ? Page::Performance : Page::Controller;
+             panel = true; row = 0; return Action::None;
+         case Page::Cheats: return Action::Cheats;
+-        case Page::Controller: return row == 0 ? Action::Speaker : row == 1 ? Action::Vibration : row == 2 ? Action::Triggers : Action::MouseSensitivity;
++        case Page::Controller: return row == 0 ? (speaker_available?Action::Speaker:Action::None) : row == 1 ? (rumble_available?Action::Vibration:Action::None) : row == 2 ? (triggers_available?Action::Triggers:Action::None) : Action::MouseSensitivity;
+         case Page::Performance: return row == 0 ? Action::Fps : row == 1 ? Action::Details : row == 2 ? Action::FrameLimit : physics_available ? Action::PhysicsStep : Action::None;
+         case Page::Display: return Action::Fullscreen;
+         case Page::Sound:
+@@ -112,6 +113,18 @@ struct Model {
+ };
+ 
+ struct Layout { float scale, width, left, dock_y, card_y, card_height; };
++// Keep the focused activity visible when accessibility scaling makes the strip wider than the screen.
++// The strip deliberately continues beyond the safe area, like a horizontal console carousel.
++inline float ActivityScrollTarget(float viewport, float scale, const std::array<float,4>& focus, int selected) {
++    if (selected < 0 || selected >= 4 || viewport <= 0.0f || scale <= 0.0f) return 0.0f;
++    float cursor=0.0f,left=0.0f,right=0.0f;
++    for(int i=0;i<4;++i) {
++        const float width=(240.0f+54.0f*std::clamp(focus[i],0.0f,1.0f))*scale;
++        if(i==selected){left=cursor;right=cursor+width;}
++        cursor+=width+(i<3?10.0f*scale:0.0f);
++    }
++    return std::clamp(right-viewport,0.0f,std::max(0.0f,std::min(left,cursor-viewport)));
++}
+ inline Layout ComputeLayout(float width, float height) {
+     const float scale = std::clamp(std::min(width / 1280.0f, height / 720.0f), 0.5f, 3.0f);
+     const float content = std::min(width - 106.6667f * scale, 1200.0f * scale);
+diff --git a/tests/ControlCentreTests.cpp b/tests/ControlCentreTests.cpp
+index f843084..35e7be7 100644
+--- a/tests/ControlCentreTests.cpp
++++ b/tests/ControlCentreTests.cpp
+@@ -20,6 +20,8 @@ int main() {
+     Require(m.Navigate(menu::Command::Confirm)==centre::Action::Quit,"explicit quit confirmation failed");
+     Require(m.Navigate(menu::Command::Close)==centre::Action::None && !m.panel,"back did not return to dock");
+     m.Open(); m.Navigate(menu::Command::Right); m.Navigate(menu::Command::Confirm);
++    Require(m.Navigate(menu::Command::Confirm)==centre::Action::None,"unsupported controller speaker was actionable");
++    m.speaker_available=m.rumble_available=m.triggers_available=true;
+     Require(m.Navigate(menu::Command::Right)==centre::Action::Speaker,"speaker not routed");
+     m.Navigate(menu::Command::Down);
+     Require(m.Navigate(menu::Command::Confirm)==centre::Action::Vibration,"vibration not routed");
+@@ -65,7 +67,17 @@ int main() {
+         Require(l.left>=0 && l.left+l.width<=size[0],"horizontal layout outside display");
+         Require(l.card_y>=0 && l.card_y+l.card_height+96*l.scale<=size[1],"vertical layout outside display");
+         Require(l.width/6>75*l.scale,"dock labels overlap");
++        for(const int percent:{85,100,125})for(int selected=0;selected<4;++selected) {
++            std::array<float,4> focus{};focus[selected]=1.0f;
++            const float scale=l.scale*percent/100.0f;
++            const float offset=centre::ActivityScrollTarget(l.width,scale,focus,selected);
++            float left=0.0f;
++            for(int i=0;i<selected;++i)left+=(240.0f+54.0f*focus[i]+10.0f)*scale;
++            const float right=left+(240.0f+54.0f*focus[selected])*scale;
++            Require(left-offset>=-.01f && right-offset<=l.width+.01f,"scaled activity focus outside safe area");
++        }
+     }
++    Require(centre::ActivityScrollTarget(0,1,{1,0,0,0},0)==0,"empty activity viewport invalid");
+     menu::Lifecycle life;
+     life.Open(); life.RequestClose();
+     Require(!life.Step(true,0.0),"held confirmation leaked into game");
+-- 
+2.55.0.windows.5
+

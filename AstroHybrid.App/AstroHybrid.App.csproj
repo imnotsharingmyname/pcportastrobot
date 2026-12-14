@@ -93,6 +93,14 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
+    <Page Include="Views\CheatsSettingsView.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Page Include="Views\TrophiesView.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
     <Page Include="Views\AdvancedSettingsView.xaml">
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
@@ -108,13 +116,19 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="Models\AppSettings.cs" />
+    <Compile Include="Models\WindowSizeOptions.cs" />
+    <Compile Include="Models\PresentationOptions.cs" />
+    <Compile Include="Models\CheatCatalog.cs" />
     <Compile Include="Models\GameInfo.cs" />
     <Compile Include="Models\HardwareInfo.cs" />
     <Compile Include="Models\InstallationState.cs" />
     <Compile Include="Models\UpdateInfo.cs" />
     <Compile Include="Services\SettingsManager.cs" />
+    <Compile Include="Services\ControllerPrompts.cs" />
+    <Compile Include="Services\RenderResolutionPatcher.cs" />
     <Compile Include="Services\GameValidator.cs" />
     <Compile Include="Services\GameSource.cs" />
+    <Compile Include="Services\PackageReader.cs" />
     <Compile Include="Services\InlineProgress.cs" />
     <Compile Include="Services\ZArchiveReader.cs" />
     <Compile Include="Services\BuildManager.cs" />
@@ -127,9 +141,22 @@
     <Compile Include="Views\ShaderPrepWindow.cs" />
     <Compile Include="Services\LauncherService.cs" />
     <Compile Include="Services\UpdateService.cs" />
+    <Compile Include="Services\GitHubReleaseFeed.cs" />
     <Compile Include="Services\SelfUnwrapper.cs" />
     <Compile Include="Services\GameSetup.cs" />
     <Compile Include="Services\RumbleSetting.cs" />
+    <Compile Include="Services\KeyBindings.cs" />
+    <Compile Include="Services\Bc7.cs" />
+    <Compile Include="Services\KeyboardPrompts.cs" />
+    <Compile Include="Services\Trophies\TrophyArchive.cs" />
+    <Compile Include="Services\Trophies\TrophyCatalog.cs" />
+    <Compile Include="Services\Trophies\TrophyNotificationOptions.cs" />
+    <Compile Include="Services\Trophies\TrophyNotifications.cs" />
+    <Compile Include="Services\Trophies\TrophyPackage.cs" />
+    <Compile Include="Services\Trophies\TrophyProgress.cs" />
+    <Compile Include="Services\Trophies\TrophySoundPlayer.cs" />
+    <Compile Include="ViewModels\TrophiesViewModel.cs" />
+    <Compile Include="Views\TrophyPreviewWindow.cs" />
     <Compile Include="ViewModels\ViewModelBase.cs" />
     <Compile Include="ViewModels\RelayCommand.cs" />
     <Compile Include="Converters.cs" />
@@ -138,6 +165,7 @@
     <Compile Include="ViewModels\HomeViewModel.cs" />
     <Compile Include="ViewModels\GraphicsSettingsViewModel.cs" />
     <Compile Include="ViewModels\ControllerSettingsViewModel.cs" />
+    <Compile Include="ViewModels\CheatsSettingsViewModel.cs" />
     <Compile Include="ViewModels\AdvancedSettingsViewModel.cs" />
     <Compile Include="ViewModels\InstallationViewModel.cs" />
     <Compile Include="Views\SetupWizard.xaml.cs">
@@ -154,6 +182,12 @@
     </Compile>
     <Compile Include="Views\ControllerSettingsView.xaml.cs">
       <DependentUpon>ControllerSettingsView.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="Views\CheatsSettingsView.xaml.cs">
+      <DependentUpon>CheatsSettingsView.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="Views\TrophiesView.xaml.cs">
+      <DependentUpon>TrophiesView.xaml</DependentUpon>
     </Compile>
     <Compile Include="Views\AdvancedSettingsView.xaml.cs">
       <DependentUpon>AdvancedSettingsView.xaml</DependentUpon>
@@ -172,6 +206,13 @@
     <EmbeddedResource Include="Properties\Resources.resx">
       <Generator>ResXFileCodeGenerator</Generator>
       <LastGenOutput>Resources.Designer.cs</LastGenOutput>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\controller-prompts.bin">
+      <LogicalName>AstroHybrid.App.Resources.controller-prompts.bin</LogicalName>
+    </EmbeddedResource>
+    <!-- Selawik Bold (SIL OFL) for the keyboard button prompts (Services/KeyboardPrompts.cs). -->
+    <EmbeddedResource Include="..\AstroHybrid.App.Avalonia\Assets\Fonts\selawkb.ttf">
+      <LogicalName>AstroHybrid.App.Resources.selawkb.ttf</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
   <ItemGroup>
