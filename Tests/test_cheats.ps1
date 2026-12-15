@@ -50,7 +50,10 @@ if (-not $gpp) {
     throw 'g++ was not found; the native cheat tests need a C++20 compiler.'
 }
 
-$cxxFlags = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-I', (Join-Path $RepoRoot 'Source'), '-I', $PSScriptRoot)
+# MinGW GCC 15.2 stops with an internal error (choose_baseaddr) after the runtime's sysv_abi handlers unless
+# the x64 ABI's 16-byte entry alignment is stated.
+$cxxFlags = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-mincoming-stack-boundary=4',
+              '-I', (Join-Path $RepoRoot 'Source'), '-I', $PSScriptRoot)
 $runtimeCpp = Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp'
 $builds = @('PPSA21567', 'PPSA21564')
 

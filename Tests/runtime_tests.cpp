@@ -268,22 +268,46 @@ void TestUnavailability(const fake_game::TreeAddresses& tree) {
         Check(no_clip_changed.NoHook() && BoolOf(tree.second_jump_once) == 1 && Near(FloatOf(tree.speed_base), 8.0f),
               "leaving that image removes its detours and restores the tree");
     }
+
+    {
+        // The resolver's velocity pointer is checked like the hero's code: a change there withdraws No Clip whole.
+        FakeImage velocity_changed(P());
+        const cheats::HookCheck& velocity = P().hook_checks[15];
+        Check(std::string_view(velocity.bytes.name) == "Collision resolver velocity", "the resolver window follows the hero's");
+        velocity_changed.base[velocity.bytes.rva + 4] ^= 0x10u;
+        PublishGameplayRoots(velocity_changed, tree);
+        runtime::UseImageForTesting(velocity_changed.Base());
+        Check(PumpUntil([] { return runtime::Usable(Cheat::InfiniteHealth); }), "the image with a changed resolver is verified");
+        Check(runtime::HookFeatures() == (0xfu & ~cheats::FeatureBit(cheats::HookFeature::NoClip)) && !runtime::Usable(Cheat::NoClip),
+              "a changed resolver velocity offset refuses No Clip alone");
+        Check(velocity_changed.Hook(cheats::HookId::NoClipCollision) == 0 && velocity_changed.Hook(cheats::HookId::NoClipVelocity) == 0 &&
+                  velocity_changed.Hook(cheats::HookId::CoinMagnet) == 1,
+              "neither No Clip site is written");
+        runtime::UseImageForTesting(0);
+        Pump(3);
+        Check(velocity_changed.NoHook(), "leaving that image removes its detours");
+    }
 }
 
 // The real handlers, run through the real stubs from the synthetic image: each site keeps the game's
 // instruction, and the code around it is replaced by a few stand-in instructions that return.
 typedef float V4 __attribute__((vector_size(16)));
-using Enter = uint64_t(__attribute__((sysv_abi))*)(uint64_t rbx, uint64_t rbp, uint64_t r15, uint64_t r14, uint64_t target, V4 xmm0);
+struct Registers {
+    uint64_t rbx, rbp, r15, r14, r13, r12;
+};
+using Enter = uint64_t(__attribute__((sysv_abi))*)(const Registers* registers, uint64_t target, V4 xmm0);
 
 struct Executor {
     FakeImage& image;
     uint8_t* code = nullptr;
 
     explicit Executor(FakeImage& owner) : image(owner) {
-        // push rbp/rbx/r14/r15; load them from the arguments; zero eax (ZF=1); call the site; restore.
-        static const uint8_t kEnter[] = {0x55, 0x53, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0xf5, 0x48, 0x89, 0xfb, 0x49, 0x89,
-                                         0xd7, 0x49, 0x89, 0xce, 0x48, 0x8d, 0x64, 0x24, 0xf8, 0x31, 0xc0, 0x41, 0xff, 0xd0,
-                                         0x48, 0x8d, 0x64, 0x24, 0x08, 0x41, 0x5f, 0x41, 0x5e, 0x5b, 0x5d, 0xc3};
+        // push rbp/rbx/r12-r15; load them from *rdi; zero eax (ZF=1); call the site in rsi; restore.
+        static const uint8_t kEnter[] = {0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8b, 0x1f, 0x48,
+                                         0x8b, 0x6f, 0x08, 0x4c, 0x8b, 0x7f, 0x10, 0x4c, 0x8b, 0x77, 0x18, 0x4c, 0x8b, 0x6f,
+                                         0x20, 0x4c, 0x8b, 0x67, 0x28, 0x48, 0x8d, 0x64, 0x24, 0xf8, 0x31, 0xc0, 0xff, 0xd6,
+                                         0x48, 0x8d, 0x64, 0x24, 0x08, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b,
+                                         0x5d, 0xc3};
         code = fake_image::Reserve(0, 0x1000);
         fake_image::Protect(reinterpret_cast<uintptr_t>(code), 0x1000, Access::ReadWrite);
         std::memcpy(code, kEnter, sizeof(kEnter));
@@ -301,9 +325,11 @@ struct Executor {
         fake_image::Protect(image.Base() + rva, size, Access::ReadWriteExecute);
     }
 
-    uint64_t Run(cheats::HookId id, uint64_t rbx, uint64_t rbp, uint64_t r15, uint64_t r14, V4 xmm0 = V4{}) {
+    uint64_t Run(cheats::HookId id, uint64_t rbx, uint64_t rbp, uint64_t r15, uint64_t r14, V4 xmm0 = V4{}, uint64_t r13 = 0,
+                 uint64_t r12 = 0) {
         const uint32_t rva = image.SiteOf(id).rva;
-        return reinterpret_cast<Enter>(code)(rbx, rbp, r15, r14, image.Base() + rva, xmm0);
+        const Registers registers{rbx, rbp, r15, r14, r13, r12};
+        return reinterpret_cast<Enter>(code)(&registers, image.Base() + rva, xmm0);
     }
 };
 
@@ -338,21 +364,54 @@ float Distance(cheats::Vec4 a, cheats::Vec4 b) {
     return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
 }
 
-// A collision-step frame: the velocity the resolver returned at +0, the vsubps result at +0x20, and the velocity the
-// step was given at [rbp-0x140].
+// A collision-step frame: the target the resolver returned at +0 (r15, and r14 before the resolver), the vsubps result
+// at +0x20, the target the step was given at [rbp-0x140], the position at +0x100. The controller holds the velocity
+// at +0x60.
 struct alignas(16) NoClipFrame {
     uint8_t bytes[0x200] = {};
+    alignas(16) uint8_t controller[0x100] = {};
+    alignas(16) uint8_t hero[0x1000] = {};
     uintptr_t Rbp() { return reinterpret_cast<uintptr_t>(bytes) + 0x180; }
-    cheats::Vec4 Velocity() { return Read<cheats::Vec4>(reinterpret_cast<uintptr_t>(bytes)); }
-    cheats::Vec4 Result() { return Read<cheats::Vec4>(reinterpret_cast<uintptr_t>(bytes) + 0x20); }
-    // xmm0 holds the resolver's velocity unless `register_copy` says otherwise.
-    void Run(Executor& run, cheats::Vec4 asked, cheats::Vec4 resolved, std::optional<cheats::Vec4> register_copy = {}) {
-        std::memcpy(bytes, &resolved, sizeof(resolved));
+    uintptr_t Target() { return reinterpret_cast<uintptr_t>(bytes); }
+    uintptr_t Controller() { return reinterpret_cast<uintptr_t>(controller); }
+    uintptr_t Position() { return reinterpret_cast<uintptr_t>(bytes) + 0x100; }
+    cheats::Vec4 Velocity() { return Read<cheats::Vec4>(Target()); }
+    cheats::Vec4 Result() { return Read<cheats::Vec4>(Target() + 0x20); }
+    cheats::Vec4 Speed() { return Read<cheats::Vec4>(Controller() + cheats::kControllerVelocity); }
+    void SetSpeed(cheats::Vec4 v) { Write<cheats::Vec4>(Controller() + cheats::kControllerVelocity, v); }
+
+    // Before the resolver calls: the step's target is in [r14], the velocity in the controller.
+    void CaptureAt(Executor& run, uintptr_t controller, cheats::Vec4 asked, cheats::Vec4 velocity) {
+        Write<cheats::Vec4>(Target(), asked);
+        Write<cheats::Vec4>(controller + cheats::kControllerVelocity, velocity);
+        run.Run(cheats::HookId::NoClipVelocity, Rbp(), Rbp(), 0, Target(), V4{}, controller, 0);
+    }
+
+    void Capture(Executor& run, cheats::Vec4 asked, cheats::Vec4 velocity) {
+        CaptureAt(run, Controller(), asked, velocity);
+    }
+
+    // After them: xmm0 holds the resolver's target unless `register_copy` says otherwise.
+    void RunAt(Executor& run, uintptr_t controller, cheats::Vec4 asked, cheats::Vec4 resolved,
+               uintptr_t target_at, std::optional<cheats::Vec4> register_copy = {}) {
         std::memcpy(bytes + 0x180 - 0x140, &asked, sizeof(asked));
         const cheats::Vec4 lanes = register_copy.value_or(resolved);
         V4 xmm0;
         std::memcpy(&xmm0, &lanes, sizeof(xmm0));
-        run.Run(cheats::HookId::NoClipCollision, 0, Rbp(), reinterpret_cast<uintptr_t>(bytes), 0, xmm0);
+        run.Run(cheats::HookId::NoClipCollision, Position(), Rbp(), target_at, 0, xmm0, controller,
+                reinterpret_cast<uintptr_t>(hero));
+    }
+
+    void Run(Executor& run, cheats::Vec4 asked, cheats::Vec4 resolved, std::optional<cheats::Vec4> register_copy = {}) {
+        std::memcpy(bytes, &resolved, sizeof(resolved));
+        RunAt(run, Controller(), asked, resolved, Target(), register_copy);
+    }
+
+    // A whole step: capture, the resolver's target and velocity, then the restore.
+    void Step(Executor& run, cheats::Vec4 asked, cheats::Vec4 resolved, cheats::Vec4 velocity, cheats::Vec4 slid) {
+        Capture(run, asked, velocity);
+        SetSpeed(slid);
+        Run(run, asked, resolved);
     }
 };
 
@@ -371,6 +430,7 @@ void TestHandlers(FakeImage& image) {
     const cheats::detour::Site& gate_site = image.SiteOf(cheats::HookId::AirJumpGate);
     const cheats::detour::Site& type_site = image.SiteOf(cheats::HookId::AirJumpType);
     const cheats::detour::Site& no_clip_site = image.SiteOf(cheats::HookId::NoClipCollision);
+    const cheats::detour::Site& capture_site = image.SiteOf(cheats::HookId::NoClipVelocity);
     const cheats::CoinLayout& layout = P().coin;
 
     // Coin magnet: the game's own SetPosition bytes run, ending in its hierarchy update (a ret here).
@@ -503,6 +563,7 @@ void TestHandlers(FakeImage& image) {
     // to what was asked, the vertical lane stays the resolver's. The stand-in code after the site stores xmm0 (the
     // vsubps result) to [r15+0x20] and returns.
     run.Put(no_clip_site.rva + no_clip_site.length, {0xc4, 0xc1, 0x78, 0x11, 0x47, 0x20, 0xc3});
+    run.Put(capture_site.rva + capture_site.length, {0xc3});
     NoClipFrame step;
     const cheats::Vec4 zero{};
     auto Same4 = [](cheats::Vec4 a, cheats::Vec4 b) {
@@ -539,16 +600,222 @@ void TestHandlers(FakeImage& image) {
     step.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0}, cheats::Vec4{0, 0, 0, 7});
     Check(Same4(step.Velocity(), zero), "a velocity register that does not match the memory is left alone");
 
-    runtime::Change(Cheat::NoClip, 0);
-    Pump(2);
-    Check(image.Hook(cheats::HookId::NoClipCollision) == 0, "Off puts the game's code back at once, byte for byte");
+    // The fourth lane is padding in the game's position and velocity vectors: non-finite bits there must
+    // not reject the step, and the lanes the handler does not own stay untouched.
+    step.Step(run, {1, 0, 1, nan}, {0, 0, 0, nan}, {3, 0, 3, nan}, {0, 0, 0, nan});
+    Check(step.Velocity().x == 1 && step.Velocity().z == 1 && step.Velocity().y == 0 &&
+              step.Speed().x == 3 && step.Speed().z == 3 && step.Speed().y == 0 && std::isnan(step.Speed().w),
+          "non-finite padding in the target and velocity does not reject or corrupt the spatial lanes");
+    step.Step(run, {1, 0, 1, 7}, {0, 0.4f, 0, 9}, {2, 3, 2, 5}, {1.8f, 0.4f, 0, 6});
+    Check(step.Velocity().x == 1 && step.Velocity().y == 0.4f && step.Velocity().z == 1 && step.Velocity().w == 9 &&
+              step.Speed().x == 2 && step.Speed().y == 0.4f && step.Speed().z == 2 && step.Speed().w == 6,
+          "horizontal lanes are restored while vertical and padding lanes stay the resolver's");
+
+    // A controller that disappears or is re-created at the same address never reuses a stale capture.
+    {
+        NoClipFrame other_frame;
+        other_frame.SetSpeed(zero);
+        step.Capture(run, {1, 0, 0, 0}, {4, 0, 0, 0});
+        other_frame.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0});
+        Check(Same4(other_frame.Velocity(), {1, 0, 0, 0}) && Same4(other_frame.Speed(), zero),
+              "a capture from another controller is never applied after the controller changes");
+        other_frame.Capture(run, {1, 0, 0, 0}, {7, 0, 0, 0});
+        other_frame.SetSpeed(zero);
+        other_frame.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0});
+        Check(other_frame.Speed().x == 7 && other_frame.Velocity().x == 1,
+              "the new controller at another address works on its first frame");
+    }
+    {
+        NoClipFrame reused;
+        reused.Capture(run, {1, 0, 0, 0}, {4, 0, 0, 0});
+        reused.Capture(run, {1, 0, 0, 0}, {7, 0, 0, 0});
+        reused.SetSpeed(zero);
+        reused.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0});
+        Check(reused.Speed().x == 7 && reused.Velocity().x == 1,
+              "a new instance reusing the same controller address replaces the old capture");
+    }
+    {
+        NoClipFrame low;
+        low.Capture(run, {1, 0, 0, 0}, {4, 0, 0, 0});
+        const cheats::Vec4 resolved{0, 0, 0, 0};
+        Write<cheats::Vec4>(low.Target(), resolved);
+        V4 xmm0;
+        std::memcpy(&xmm0, &resolved, sizeof(xmm0));
+        run.Run(cheats::HookId::NoClipCollision, low.Position(), low.Rbp(), low.Target(), 0, xmm0, 0x10, 0);
+        Check(Same4(low.Velocity(), resolved), "an invalid controller pointer is rejected without touching the target");
+        low.SetSpeed(zero);
+        low.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0});
+        Check(low.Velocity().x == 1 && Same4(low.Speed(), zero),
+              "the invalid step drops the stale capture and the target recovers on the valid pointer");
+        low.Step(run, {1, 0, 0, 0}, {0, 0, 0, 0}, {4, 0, 0, 0}, {0, 0, 0, 0});
+        Check(low.Velocity().x == 1 && low.Speed().x == 4, "a fresh step after the invalid pointer restores velocity");
+    }
+    {
+        RealMemory bad(0x1000);
+        const cheats::Vec4 asked{1, 0, 0, 0};
+        const cheats::Vec4 resolved{0, 0, 0, 0};
+        const cheats::Vec4 velocity{4, 0, 0, 0};
+        Write<cheats::Vec4>(bad.Base() + cheats::kControllerVelocity, velocity);
+        fake_image::Protect(bad.Base(), 0x1000, Access::None);
+        Write<cheats::Vec4>(step.Target(), asked);
+        run.Run(cheats::HookId::NoClipVelocity, step.Rbp(), step.Rbp(), 0, step.Target(), V4{}, bad.Base(), 0);
+        Write<cheats::Vec4>(step.Target(), resolved);
+        step.RunAt(run, bad.Base(), asked, resolved, step.Target());
+        Check(Same4(step.Velocity(), resolved), "temporarily unreadable controller memory rejects the step fail-closed");
+        fake_image::Protect(bad.Base(), 0x1000, Access::ReadWrite);
+        Write<cheats::Vec4>(bad.Base() + cheats::kControllerVelocity, velocity);
+        step.CaptureAt(run, bad.Base(), asked, velocity);
+        Write<cheats::Vec4>(bad.Base() + cheats::kControllerVelocity, resolved);
+        Write<cheats::Vec4>(step.Target(), resolved);
+        step.RunAt(run, bad.Base(), asked, resolved, step.Target());
+        Check(step.Velocity().x == 1 && Read<cheats::Vec4>(bad.Base() + cheats::kControllerVelocity).x == 4,
+              "capture and restore recover once the controller memory is readable again");
+
+        RealMemory target_pages(0x2000);
+        const uintptr_t guarded_target = target_pages.Base() + 0x1000 - sizeof(cheats::Vec4);
+        Write<cheats::Vec4>(guarded_target, resolved);
+        step.Capture(run, asked, velocity);
+        fake_image::Protect(target_pages.Base(), 0x1000, Access::None);
+        step.RunAt(run, step.Controller(), asked, resolved, guarded_target);
+        fake_image::Protect(target_pages.Base(), 0x1000, Access::ReadWrite);
+        Write<cheats::Vec4>(guarded_target, resolved);
+        step.Capture(run, asked, velocity);
+        Write<cheats::Vec4>(step.Controller() + cheats::kControllerVelocity, resolved);
+        step.RunAt(run, step.Controller(), asked, resolved, guarded_target);
+        Check(Read<cheats::Vec4>(guarded_target).x == 1 && step.Speed().x == 4,
+              "a temporarily unreadable target rejects the step and recovers once readable");
+    }
+    {
+        RealMemory controller_mem(0x1000);
+        NoClipFrame lost;
+        const cheats::Vec4 asked{1, 0, 0, 0};
+        const cheats::Vec4 resolved{0, 0, 0, 0};
+        lost.CaptureAt(run, controller_mem.Base(), asked, {4, 0, 0, 0});
+        fake_image::Protect(controller_mem.Base(), 0x1000, Access::None);
+        Write<cheats::Vec4>(lost.Target(), resolved);
+        lost.RunAt(run, controller_mem.Base(), asked, resolved, lost.Target());
+        fake_image::Protect(controller_mem.Base(), 0x1000, Access::ReadWrite);
+        Write<cheats::Vec4>(controller_mem.Base() + cheats::kControllerVelocity, zero);
+        Write<cheats::Vec4>(lost.Target(), resolved);
+        lost.RunAt(run, controller_mem.Base(), asked, resolved, lost.Target());
+        Check(lost.Velocity().x == 1 && Same4(lost.Speed(), zero),
+              "a capture whose controller memory vanished is dropped instead of being reused");
+    }
+    {
+        // Repeated rejections leave no sticky state: recovery is automatic on the next valid step.
+        NoClipFrame repeated;
+        for (int i = 0; i < 64; ++i) {
+            repeated.Capture(run, {1, 0, 0, 0}, {4, 0, 0, 0});
+            repeated.SetSpeed(zero);
+            repeated.Run(run, {nan, 0, 0, 0}, {0, 0, 0, 0});
+        }
+        repeated.Step(run, {1, 0, 0, 0}, {0, 0, 0, 0}, {4, 0, 0, 0}, {0, 0, 0, 0});
+        Check(repeated.Velocity().x == 1 && repeated.Speed().x == 4,
+              "a long rejection sequence recovers automatically when valid values return");
+    }
+    {
+        // Off and On during an invalid reference discard the old capture and keep working afterwards.
+        NoClipFrame toggle;
+        toggle.Capture(run, {1, 0, 0, 0}, {4, 0, 0, 0});
+        toggle.SetSpeed(zero);
+        toggle.Run(run, {nan, 0, 0, 0}, {0, 0, 0, 0});
+        runtime::Change(Cheat::NoClip, 0);
+        Pump(2);
+        runtime::Change(Cheat::NoClip, 0);
+        Pump(2);
+        toggle.SetSpeed(zero);
+        toggle.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0});
+        Check(toggle.Speed().x == 0 && toggle.Velocity().x == 1,
+              "after Off and On a capture taken before Off is never restored, while the target still works");
+        toggle.Step(run, {1, 0, 0, 0}, {0, 0, 0, 0}, {4, 0, 0, 0}, {0, 0, 0, 0});
+        Check(toggle.Velocity().x == 1 && toggle.Speed().x == 4,
+              "after Off and On the fresh capture and restore work automatically");
+    }
+    {
+        // A target restored by the detour but overwritten afterwards by the game does not poison later frames.
+        NoClipFrame overwritten;
+        overwritten.Step(run, {1, 0, 0, 0}, {0, 0, 0, 0}, {4, 0, 0, 0}, {0, 0, 0, 0});
+        Write<cheats::Vec4>(overwritten.Target(), {0, 0, 0, 0});
+        Write<cheats::Vec4>(overwritten.Position(), {0, 0, 0, 0});
+        overwritten.Step(run, {1, 0, 0, 0}, {0, 0, 0, 0}, {4, 0, 0, 0}, {0, 0, 0, 0});
+        Check(overwritten.Velocity().x == 1 && overwritten.Speed().x == 4,
+              "a position overwritten after the detour is restored again on the next frame");
+    }
+
+    // The resolver also slides the hero's velocity along what it hit; the next frame integrates from it, so
+    // the horizontal lanes go back to what the step started with and the vertical lane stays the resolver's.
+    step.Step(run, {1, 0, 0, 0}, {0, 0, 0, 0}, {4, 0, 0, 0}, {0, 0, 0, 0});
+    Check(Same4(step.Velocity(), {1, 0, 0, 0}) && Same4(step.Speed(), {4, 0, 0, 0}),
+          "a wall no longer eats the walk's velocity: the next frame still walks into it");
+    step.Step(run, {1, 0, 1, 0}, {1, 0, 0, 0}, {3, 0, 3, 0}, {3, 0, 0, 0});
+    Check(Same4(step.Velocity(), {1, 0, 1, 0}) && Same4(step.Speed(), {3, 0, 3, 0}),
+          "a wall that turns a diagonal walk into a slide keeps the diagonal");
+    step.Step(run, {1, -0.5f, 1, 0}, {0, 0, 0, 0}, {2, -1, 2, 0}, {0, 0, 0, 0});
+    Check(Same4(step.Velocity(), {1, 0, 1, 0}) && Same4(step.Speed(), {2, 0, 2, 0}),
+          "a corner with the floor: every wall is ignored and the floor still stops the fall");
+    step.Step(run, {1, -0.5f, 0, 0}, {1, 0, 0, 0}, {2, -5, 0, 0}, {2, 0, 0, 0});
+    Check(Same4(step.Speed(), {2, 0, 0, 0}), "a landing keeps the floor's vertical response");
+    step.Step(run, {1, 0, 0, 0}, {0.9f, 0.4f, 0, 0}, {2, 0, 0, 0}, {1.8f, 0.4f, 0, 0});
+    Check(Same4(step.Velocity(), {1, 0.4f, 0, 0}) && Same4(step.Speed(), {2, 0.4f, 0, 0}),
+          "a ramp keeps the resolver's lift under the asked speed");
+    step.Step(run, {0, 5, 0, 0}, {0, 0, 0, 0}, {0, 8, 0, 0}, {0, 0, 0, 0});
+    Check(Same4(step.Speed(), zero), "a ceiling still stops a jump's velocity");
+    step.Step(run, {0, 5, 0, 0}, {0, 5, 0, 0}, {0, 8, 0, 0}, {0, 8, 0, 0});
+    Check(Same4(step.Speed(), {0, 8, 0, 0}), "a jump in the open keeps its velocity");
+    step.Step(run, {2, 0, 0, 0}, {0, 0, 0, 0}, {6, 0, 0, 0}, {0, 0, 0, 0});
+    Check(Same4(step.Speed(), {6, 0, 0, 0}), "a faster walk (Movement Speed) keeps its own speed");
+    step.Step(run, {1, 0, 0, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}, {-6, 3, 0, 0});
+    Check(Same4(step.Velocity(), {1, 0, 0, 0}) && Same4(step.Speed(), {-6, 3, 0, 0}),
+          "a velocity the game made longer (a bounce) is not a slide and stays the game's");
+    step.Capture(run, {1, 0, 0, 0}, {4, 0, 0, 0});
+    step.SetSpeed(zero);
+    step.Run(run, {2, 0, 0, 0}, {0, 0, 0, 0});
+    Check(Same4(step.Velocity(), {2, 0, 0, 0}) && Same4(step.Speed(), zero),
+          "a step whose target is not the captured one never gets that velocity");
+    step.SetSpeed(zero);
     step.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0});
-    Check(Same4(step.Velocity(), zero) && Same4(step.Result(), {-1, 0, 0, 0}), "Off, the game's collision decides again");
-    runtime::Change(Cheat::NoClip, 0);
-    Pump(2);
-    Check(image.Hook(cheats::HookId::NoClipCollision) == 1, "back on, the detour is in again");
+    Check(Same4(step.Speed(), zero), "a step that was not captured keeps the resolver's velocity");
+    const cheats::Vec4 broken{nan, 0, 0, 0};
+    step.Capture(run, {1, 0, 0, 0}, broken);
+    step.SetSpeed(zero);
     step.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0});
-    Check(Same4(step.Velocity(), {1, 0, 0, 0}), "back on, the walk goes through walls again");
+    Check(Same4(step.Speed(), zero), "a non-finite velocity is never captured");
+    {
+        // Two steps in flight (two threads, or a nested call) each get their own velocity back.
+        NoClipFrame outer;
+        NoClipFrame inner;
+        outer.Capture(run, {1, 0, 0, 0}, {5, 0, 0, 0});
+        inner.Capture(run, {0, 0, 1, 0}, {0, 0, 7, 0});
+        inner.SetSpeed(zero);
+        inner.Run(run, {0, 0, 1, 0}, {0, 0, 0, 0});
+        outer.SetSpeed(zero);
+        outer.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0});
+        Check(Same4(inner.Speed(), {0, 0, 7, 0}) && Same4(outer.Speed(), {5, 0, 0, 0}),
+              "interleaved steps keep their own velocities");
+    }
+
+    // Off takes both sites out and forgets what was captured; repeated toggles leave nothing behind.
+    for (int round = 0; round < 3; ++round) {
+        step.Capture(run, {1, 0, 0, 0}, {4, 0, 0, 0});
+        runtime::Change(Cheat::NoClip, 0);
+        Pump(2);
+        Check(image.Hook(cheats::HookId::NoClipCollision) == 0 && image.Hook(cheats::HookId::NoClipVelocity) == 0,
+              "Off puts the game's code back at both sites at once, byte for byte");
+        step.Step(run, {1, 0, 0, 0}, {0, 0, 0, 0}, {4, 0, 0, 0}, {0, 0, 0, 0});
+        Check(Same4(step.Velocity(), zero) && Same4(step.Result(), {-1, 0, 0, 0}) && Same4(step.Speed(), zero),
+              "Off, the game's collision decides again, for the target and the velocity");
+        runtime::Change(Cheat::NoClip, 0);
+        Pump(2);
+        Check(image.Hook(cheats::HookId::NoClipCollision) == 1 && image.Hook(cheats::HookId::NoClipVelocity) == 1,
+              "back on, both detours are in again");
+        step.SetSpeed(zero);
+        step.Run(run, {1, 0, 0, 0}, {0, 0, 0, 0});
+        Check(Same4(step.Velocity(), {1, 0, 0, 0}) && Same4(step.Speed(), zero),
+              "back on, a velocity captured before Off is never restored");
+        step.Step(run, {1, 0, 0, 0}, {0, 0, 0, 0}, {4, 0, 0, 0}, {0, 0, 0, 0});
+        Check(Same4(step.Velocity(), {1, 0, 0, 0}) && Same4(step.Speed(), {4, 0, 0, 0}),
+              "back on, the walk goes through walls again");
+    }
 }
 
 // A feature whose second site cannot be installed must not leave its first site running alone until the
@@ -584,6 +851,21 @@ void TestPartialInstall(FakeImage& image, const fake_game::TreeAddresses& tree) 
     Overwrite(image.Base() + type_site.rva, type_site.original.data(), type_site.length);
     runtime::Change(Cheat::NoClip, 0);
     Pump(2);
+
+    // No Clip's capture site goes in after its restore site: when it cannot, the restore site comes back out
+    // in the same tick, so a target is never restored while the velocity stays clipped.
+    const cheats::detour::Site& capture_site = image.SiteOf(cheats::HookId::NoClipVelocity);
+    Overwrite(image.Base() + capture_site.rva, foreign, sizeof(foreign));
+    runtime::Change(Cheat::NoClip, 0);
+    runtime::GameThreadTick();
+    Pump(1);
+    Check(image.Hook(cheats::HookId::NoClipCollision) == 0 && std::memcmp(image.base + capture_site.rva, foreign, sizeof(foreign)) == 0,
+          "No Clip's restore site comes out with its failing capture site, which is left alone");
+    Check(!runtime::Usable(Cheat::NoClip) && CheatText(Cheat::NoClip) == "No Clip: detour installation failed.",
+          "No Clip is withdrawn at once and F10 names the failure");
+    Check(runtime::Usable(Cheat::JumpHeight) && runtime::Usable(Cheat::MovementSpeed) && runtime::Usable(Cheat::InfiniteGlide),
+          "the parameter cheats stay available");
+    Overwrite(image.Base() + capture_site.rva, capture_site.original.data(), capture_site.length);
 }
 
 void PublishAllRoots(FakeImage& image, const fake_game::TreeAddresses& tree) {
@@ -1209,7 +1491,7 @@ int RunWithLauncherValues() {
     runtime::Change(Cheat::NoClip, 0);
     Pump(2);
     Check(image.Hook(cheats::HookId::AirJumpGate) == 1 && image.Hook(cheats::HookId::NoClipCollision) == 1 &&
-              image.Hook(cheats::HookId::CoinMagnet) == 1,
+              image.Hook(cheats::HookId::NoClipVelocity) == 1 && image.Hook(cheats::HookId::CoinMagnet) == 1,
           "air jumps, No Clip and the magnet run together");
     image.SetGlobal(globals.hero, 0);
     image.SetGlobal(globals.move, 0);
@@ -1242,7 +1524,7 @@ int RunWithLauncherValues() {
               runtime::Usable(Cheat::InfiniteAirJumps) && runtime::Usable(Cheat::CoinMagnet) && runtime::Usable(Cheat::NoClip),
           "blocks that come back are resolved again");
     Check(image.Hook(cheats::HookId::AirJumpGate) == 1 && image.Hook(cheats::HookId::NoClipCollision) == 1 &&
-              image.Hook(cheats::HookId::CoinMagnet) == 1,
+              image.Hook(cheats::HookId::NoClipVelocity) == 1 && image.Hook(cheats::HookId::CoinMagnet) == 1,
           "the detours come back with the level");
 
     // A site the game (or anything else) rewrote while the detour was in is never written again.

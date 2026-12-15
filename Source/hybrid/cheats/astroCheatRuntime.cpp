@@ -879,6 +879,9 @@ struct HookShared {
 
     cheats::SpinLock magnet_lock;
     cheats::MagnetTable magnet;
+
+    cheats::SpinLock no_clip_lock;
+    cheats::NoClipFrames no_clip_frames;
 };
 
 HookShared g_hooks;
@@ -900,6 +903,22 @@ cheats::Vec4 LoadVec4(uintptr_t address) {
     cheats::Vec4 value;
     std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
     return value;
+}
+
+bool NoClipPointerAt(uintptr_t base, uintptr_t offset, size_t size) noexcept {
+    if (base < 0x10000 || size == 0) return false;
+    constexpr uintptr_t kMax = ~uintptr_t{0};
+    if (offset > kMax - (size - 1)) return false;
+    return base <= kMax - offset - (size - 1);
+}
+
+bool NoClipReadableAt(uintptr_t base, uintptr_t offset, size_t size) noexcept {
+    return NoClipPointerAt(base, offset, size) && g_memory.readable != nullptr &&
+           g_memory.readable(g_memory.user, base + offset, size);
+}
+
+bool NoClipFramePointer(uintptr_t frame) noexcept {
+    return frame >= 0x10000 + cheats::kHeroCollisionRequested && frame <= ~uintptr_t{0} - 16;
 }
 
 // cmp byte [r15+0x73d], 0 in the second-jump dispatcher (r15 hero, rbx controller, r14b "needs a press").
@@ -940,23 +959,97 @@ ASTRO_SYSV int AirJumpTypeHandler(detour::Context* context, detour::Vector*) {
     return 1;
 }
 
-// vsubps xmm0, xmm0, [rbp-0x140] in the hero's collision step: xmm0 and [r15] hold the velocity after the
-// resolver, [rbp-0x140] the one it was given. While No Clip is on the horizontal part stays what the player
-// asked for and the vertical part stays the resolver's, so floors, slopes and gravity are the game's.
+// The No Clip steps stay out of line: MinGW cannot emit the unwind data their guards need inside a sysv_abi handler.
+
+// vmovups xmm0, [r14] before the resolver calls: keep the velocity and target for the restore below.
+__attribute__((noinline)) int NoClipVelocityStep(detour::Context* context, detour::Vector*) {
+    QueryCacheScope cache;
+    const uintptr_t controller = context->r13;
+    const uintptr_t target_at = context->r14;
+    const uintptr_t frame_at = context->rbp;
+    const bool controller_ptr = NoClipPointerAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4));
+    cheats::Vec4 velocity{};
+    cheats::Vec4 target{};
+    bool valid = NoClipFramePointer(frame_at) &&
+                 NoClipReadableAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4)) &&
+                 NoClipReadableAt(target_at, 0, sizeof(cheats::Vec4));
+    if (valid) {
+        velocity = LoadVec4(controller + cheats::kControllerVelocity);
+        target = LoadVec4(target_at);
+        valid = cheats::Finite(velocity) && cheats::Finite(target);
+    }
+    std::lock_guard lock(g_hooks.no_clip_lock);
+    if (valid) {
+        g_hooks.no_clip_frames.Save(frame_at, controller, velocity, target);
+    } else if (controller_ptr) {
+        g_hooks.no_clip_frames.Drop(frame_at, controller);
+    } else {
+        g_hooks.no_clip_frames.DropFrame(frame_at);
+    }
+    return 0;
+}
+
+// vsubps xmm0, xmm0, [rbp-0x140] after the resolver calls: restore only the horizontal lanes of the
+// target and of the velocity the resolver slid; vertical and padding lanes stay the game's.
+__attribute__((noinline)) int NoClipCollisionStep(detour::Context* context, detour::Vector* vectors) {
+    QueryCacheScope cache;
+    const uintptr_t target_at = context->r15;
+    const uintptr_t controller = context->r13;
+    const uintptr_t frame_at = context->rbp;
+    const bool controller_ptr = NoClipPointerAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4));
+    const bool frame_ptr = NoClipFramePointer(frame_at);
+    const bool loaded = controller_ptr && frame_ptr &&
+                        NoClipReadableAt(frame_at - cheats::kHeroCollisionRequested, 0, sizeof(cheats::Vec4)) &&
+                        NoClipReadableAt(target_at, 0, sizeof(cheats::Vec4)) &&
+                        NoClipReadableAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4));
+    cheats::Vec4 before{};
+    cheats::Vec4 after{};
+    cheats::Vec4 velocity_after{};
+    bool valid = false;
+    if (loaded) {
+        before = LoadVec4(frame_at - cheats::kHeroCollisionRequested);
+        after = LoadVec4(target_at);
+        velocity_after = LoadVec4(controller + cheats::kControllerVelocity);
+        const cheats::Vec4 held{vectors[0].f[0], vectors[0].f[1], vectors[0].f[2], vectors[0].f[3]};
+        valid = cheats::Finite(before) && cheats::Finite(after) && std::memcmp(&held, &after, sizeof(held)) == 0;
+    }
+    cheats::Vec4 velocity_in{};
+    cheats::NoClipFrame frame = cheats::NoClipFrame::Missing;
+    std::lock_guard lock(g_hooks.no_clip_lock);
+    if (loaded) {
+        frame = g_hooks.no_clip_frames.Take(frame_at, controller, before, &velocity_in);
+    } else if (controller_ptr && frame_ptr) {
+        g_hooks.no_clip_frames.Drop(frame_at, controller);
+    } else {
+        g_hooks.no_clip_frames.DropFrame(frame_at);
+    }
+    if (!valid) return 0;
+    const cheats::NoClipStep step = cheats::NoClipResolve(before, after);
+    if (step.lateral_ignored) {
+        auto* target = reinterpret_cast<cheats::Vec4*>(target_at);
+        target->x = step.value.x;
+        target->z = step.value.z;
+        vectors[0].f[0] = step.value.x;
+        vectors[0].f[2] = step.value.z;
+    }
+    if (frame != cheats::NoClipFrame::Found || !cheats::Finite(velocity_in) || !cheats::Finite(velocity_after)) return 0;
+    const cheats::NoClipStep slide = cheats::NoClipVelocity(velocity_in, velocity_after);
+    if (slide.lateral_ignored) {
+        auto* velocity = reinterpret_cast<cheats::Vec4*>(controller + cheats::kControllerVelocity);
+        velocity->x = slide.value.x;
+        velocity->z = slide.value.z;
+    }
+    return 0;
+}
+
+ASTRO_SYSV int NoClipVelocityHandler(detour::Context* context, detour::Vector* vectors) {
+    if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) return 0;
+    return NoClipVelocityStep(context, vectors);
+}
+
 ASTRO_SYSV int NoClipCollisionHandler(detour::Context* context, detour::Vector* vectors) {
     if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) return 0;
-    const uintptr_t velocity_at = context->r15;
-    if (velocity_at < 0x10000) return 0;
-    const cheats::Vec4 before = LoadVec4(context->rbp - cheats::kHeroCollisionRequested);
-    const cheats::Vec4 after = LoadVec4(velocity_at);
-    const cheats::Vec4 held{vectors[0].f[0], vectors[0].f[1], vectors[0].f[2], vectors[0].f[3]};
-    if (!cheats::Finite(before) || !cheats::Finite(after) || std::memcmp(&held, &after, sizeof(held)) != 0) return 0;
-    const cheats::NoClipStep step = cheats::NoClipResolve(before, after);
-    if (!step.lateral_ignored) return 0;
-    *reinterpret_cast<cheats::Vec4*>(velocity_at) = step.velocity;
-    vectors[0].f[0] = step.velocity.x;
-    vectors[0].f[2] = step.velocity.z;
-    return 0;
+    return NoClipCollisionStep(context, vectors);
 }
 
 // vsubps xmm0, xmm0, [rbp-0x60] in PriCoin::CheckPlayerGot (rbx coin, xmm0 hero position). The coin is
@@ -997,7 +1090,7 @@ ASTRO_SYSV int CoinMagnetHandler(detour::Context* context, detour::Vector* vecto
 }
 
 constexpr std::array<detour::Handler, cheats::kHookCount> kHookHandlers = {
-    AirJumpGateHandler, AirJumpTypeHandler, NoClipCollisionHandler, CoinMagnetHandler};
+    AirJumpGateHandler, AirJumpTypeHandler, NoClipCollisionHandler, CoinMagnetHandler, NoClipVelocityHandler};
 
 struct ImageVerdict {
     ImageState state;  // Unknown: memory could not be read yet, try again later
@@ -1313,6 +1406,18 @@ void ClearMagnet() {
     g_hooks.magnet_pending.store(0, std::memory_order_relaxed);
 }
 
+void ClearNoClip() {
+    std::lock_guard lock(g_hooks.no_clip_lock);
+    g_hooks.no_clip_frames.Clear();
+}
+
+void FeatureHooksOff(RuntimeData& data, cheats::HookFeature feature) {
+    const cheats::BuildProfile& profile = Profile(data);
+    for (size_t i = 0; i < cheats::kHookCount; ++i) {
+        if (profile.sites[i].feature == feature) SetHook(data, static_cast<cheats::HookId>(i), false);
+    }
+}
+
 // Every flag off first, so a thread already inside a stub passes straight through, then every site back.
 void HooksOffLocked(RuntimeData& data) {
     g_hooks.air_on.store(false, std::memory_order_relaxed);
@@ -1321,6 +1426,7 @@ void HooksOffLocked(RuntimeData& data) {
     for (size_t i = 0; i < cheats::kHookCount; ++i) SetHook(data, static_cast<cheats::HookId>(i), false);
     ClearMagnet();
     ClearAirJumps();
+    ClearNoClip();
 }
 
 // Stub allocation that failed is tried again on a later discovery; nothing is installed meanwhile.
@@ -1679,14 +1785,16 @@ void ApplyAirJumpsLocked(RuntimeData& data) {
     ApplyScaled(data.double_jump_velocity, air && jump != 0, jump == 0 ? 1.0f : cheats::JumpVelocityScale(jump));
 }
 
-// The detour is in the game's code only while No Clip is on. The flag goes on after the site is in
-// and off before it comes out, so a thread already inside the stub passes straight through.
+// Both detours are in the game's code only while No Clip is on. The flag goes on after the sites are in
+// and off before they come out, so a thread already inside a stub passes straight through.
 void ApplyNoClipLocked(RuntimeData& data) {
     if (EffectiveValue(Cheat::NoClip) != 0 && FeatureHooksOn(data, cheats::HookFeature::NoClip, Cheat::NoClip)) {
+        if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) ClearNoClip();
         g_hooks.no_clip_on.store(true, std::memory_order_relaxed);
     } else {
-        g_hooks.no_clip_on.store(false, std::memory_order_relaxed);
-        SetHook(data, cheats::HookId::NoClipCollision, false);
+        const bool was_on = g_hooks.no_clip_on.exchange(false, std::memory_order_relaxed);
+        FeatureHooksOff(data, cheats::HookFeature::NoClip);
+        if (was_on) ClearNoClip();
     }
 }
 

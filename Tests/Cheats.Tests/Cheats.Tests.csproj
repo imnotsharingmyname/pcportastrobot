@@ -10,6 +10,7 @@
     <Compile Include="..\..\AstroHybrid.App\Models\CheatCatalog.cs" Link="CheatCatalog.cs" />
     <Compile Include="..\..\AstroHybrid.App\Models\AppSettings.cs" Link="AppSettings.cs" />
     <Compile Include="..\..\AstroHybrid.App\Models\WindowSizeOptions.cs" Link="WindowSizeOptions.cs" />
+    <Compile Include="..\..\AstroHybrid.App\Models\PresentationOptions.cs" Link="PresentationOptions.cs" />
     <Compile Include="..\..\AstroHybrid.App\Services\RumbleSetting.cs" Link="RumbleSetting.cs" />
     <Compile Include="..\..\AstroHybrid.App\Services\Trophies\TrophyNotificationOptions.cs" Link="TrophyNotificationOptions.cs" />
   </ItemGroup>

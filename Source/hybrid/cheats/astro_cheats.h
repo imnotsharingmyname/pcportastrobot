@@ -602,7 +602,7 @@ constexpr Availability AvailabilityFor(uint32_t mask) {
     return mask == kAllCheats ? Availability::Ready : Availability::Partial;
 }
 
-inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/7";
+inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/8";
 inline constexpr char kMenuTitle[] = "CHEATS";
 inline constexpr char kMenuNote[] = "Not saved to the launcher";
 inline constexpr char kMenuHelp[] = "Changes apply only to this session. F10 closes.";

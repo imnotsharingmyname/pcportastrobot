@@ -86,8 +86,10 @@ struct CoinLayout {
 inline constexpr CoinLayout kCoin21567{0x0033ccd0u, 0x0033ccf0u, 0x05d0e080u, 0x108, 0x110, 0x298};
 inline constexpr CoinLayout kCoin21564{0x0033c770u, 0x0033c790u, 0x05d35e30u, 0x100, 0x108, 0x288};
 
-// The velocity the hero's collision step was given sits at [rbp-0x140] until its resolver calls return.
+// The target position the hero's collision step was given sits at [rbp-0x140] until its resolver calls
+// return; the resolver slides the velocity at controller+0x60 along the same hits.
 inline constexpr uintptr_t kHeroCollisionRequested = 0x140;
+inline constexpr uintptr_t kControllerVelocity = 0x60;
 
 inline constexpr uint32_t kDoubleJumpRva = 0x0f2a8928u;
 inline constexpr uint32_t kDoubleJumpHash = ParamHash("DoubleJump");
@@ -99,8 +101,8 @@ inline constexpr uint8_t kSecondJumpTypeCall[] = {0xe8, 0x7a, 0x03, 0x00, 0x00};
 inline constexpr uint8_t kHoverHeldCheck[] = {0x41, 0x80, 0xbd, 0x3e, 0x07, 0x00, 0x00, 0x00, 0x75, 0x13};
 inline constexpr uint8_t kStoreMemberR15At50[] = {0x4d, 0x89, 0x7e, 0x50};
 inline constexpr uint8_t kVelocityYGetter[] = {0x48, 0x8b, 0x05, 0x7e, 0xbf, 0xf3, 0x0a, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
-// The hero's collision step (the function at 0x060f8490) takes the velocity of this frame by pointer and
-// returns it clipped by what it hit; Y is up. Each window below is code of that path.
+// The hero's collision step (the function at 0x060f8490) takes the target position of this frame by pointer
+// and returns it clipped by what it hit; Y is up. Each window below is code of that path.
 inline constexpr uint8_t kHeroVelocityRead[] = {
     0xc5, 0xf8, 0x10, 0x8b, 0x90, 0x0c, 0x00, 0x00, 0xc5, 0xfa, 0x10, 0x93, 0x94, 0x0c, 0x00, 0x00, 0x48, 0x89, 0xdf, 0xc5,
     0xfa, 0x11, 0x85, 0x2c, 0xff, 0xff, 0xff, 0xc5, 0xf8, 0x11, 0x8d, 0x30, 0xff, 0xff, 0xff, 0xc5, 0xfa, 0x11, 0x95, 0x00,
@@ -128,6 +130,8 @@ inline constexpr uint8_t kHeroCollisionResolve[] = {
     0x84, 0xc0, 0xf4, 0xfc, 0xc4, 0xc1, 0x78, 0x10, 0x07, 0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff, 0xc4, 0xc1, 0x78,
     0x11, 0x84, 0x24, 0x70, 0x17, 0x00, 0x00, 0xc5, 0xf8, 0x57, 0xc0, 0xc4, 0xc1, 0x78, 0x11, 0x84, 0x24, 0x50, 0x17, 0x00,
     0x00, 0x45, 0x0f, 0xb6, 0xb4, 0x24, 0xc4, 0x16, 0x00, 0x00};
+// lea rax, [r12+0x60] / mov [rbp-0x328], rax in the resolver (r12 = rdi, the controller): its velocity.
+inline constexpr uint8_t kResolverVelocity[] = {0x49, 0x8d, 0x44, 0x24, 0x60, 0x48, 0x89, 0x85, 0xd8, 0xfc, 0xff, 0xff};
 inline constexpr uint8_t kCoinPositionStore[] = {
     0x48, 0x8b, 0x03, 0x48, 0x89, 0xdf, 0xff, 0x90, 0x08, 0x01, 0x00, 0x00, 0x48, 0x89, 0xd9, 0xc5, 0xf8, 0x29, 0x45, 0xa0};
 // reach^2 into [rbp-0x40], hero position from vfunc 0x2a8, then hero - coin and the strict reach test.
@@ -161,6 +165,7 @@ inline constexpr HookCheck kHookChecks[] = {
     {HookFeature::NoClip, {"Hero collision arguments", 0x060f84bbu, kHeroCollisionArguments, 0}},
     {HookFeature::NoClip, {"Hero collision setup", 0x060f8c43u, kHeroCollisionSetup, 0}},
     {HookFeature::NoClip, {"Hero collision resolve", 0x060f8c94u, kHeroCollisionResolve, 0}},
+    {HookFeature::NoClip, {"Collision resolver velocity", 0x0304534eu, kResolverVelocity, 0}},
     {HookFeature::CoinMagnet, {"Coin position store", 0x05d0e0d5u, kCoinPositionStore, 0}},
     {HookFeature::CoinMagnet, {"Coin reach test", 0x05d0e1ecu, kCoinReachTest, 0}},
     {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21567.set_position_rva, kCoinSetPosition, 0}},
@@ -217,6 +222,7 @@ inline constexpr HookCheck kHookChecks21564[] = {
     {HookFeature::NoClip, {"Hero collision arguments", 0x06127d2bu, kHeroCollisionArguments, 0}},
     {HookFeature::NoClip, {"Hero collision setup", 0x061284b3u, kHeroCollisionSetup21564, 0}},
     {HookFeature::NoClip, {"Hero collision resolve", 0x06128504u, kHeroCollisionResolve21564, 0}},
+    {HookFeature::NoClip, {"Collision resolver velocity", 0x02feca7eu, kResolverVelocity, 0}},
     {HookFeature::CoinMagnet, {"Coin position store", 0x05d35e85u, kCoinPositionStore21564, 0}},
     {HookFeature::CoinMagnet, {"Coin reach test", 0x05d35f9cu, kCoinReachTest21564, 0}},
     {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21564.set_position_rva, kCoinSetPosition21564, 0}},
@@ -224,8 +230,8 @@ inline constexpr HookCheck kHookChecks21564[] = {
 };
 static_assert(std::size(kHookChecks21564) == std::size(kHookChecks));
 
-enum class HookId : uint8_t { AirJumpGate, AirJumpType, NoClipCollision, CoinMagnet };
-inline constexpr size_t kHookCount = 4;
+enum class HookId : uint8_t { AirJumpGate, AirJumpType, NoClipCollision, CoinMagnet, NoClipVelocity };
+inline constexpr size_t kHookCount = 5;
 
 struct HookSite {
     const char* name;
@@ -239,6 +245,7 @@ inline constexpr HookSite kHookSites[] = {
     {"air-jump type", HookFeature::AirJumps, {0x06144e71u, 5, -1, 1, {0xe8, 0x7a, 0x03, 0x00, 0x00}}},
     {"no-clip collision", HookFeature::NoClip, {0x060f8cb1u, 8, -1, 0, {0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff}}},
     {"coin magnet", HookFeature::CoinMagnet, {0x05d0e207u, 5, -1, 0, {0xc5, 0xf8, 0x5c, 0x45, 0xa0}}},
+    {"no-clip velocity", HookFeature::NoClip, {0x060f8c43u, 5, -1, 0, {0xc4, 0xc1, 0x78, 0x10, 0x06}}},
 };
 static_assert(std::size(kHookSites) == kHookCount);
 
@@ -247,6 +254,7 @@ inline constexpr HookSite kHookSites21564[] = {
     {"air-jump type", HookFeature::AirJumps, {0x06171ca1u, 5, -1, 1, {0xe8, 0x7a, 0x03, 0x00, 0x00}}},
     {"no-clip collision", HookFeature::NoClip, {0x06128521u, 8, -1, 0, {0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff}}},
     {"coin magnet", HookFeature::CoinMagnet, {0x05d35fb7u, 5, -1, 0, {0xc5, 0xf8, 0x5c, 0x45, 0xa0}}},
+    {"no-clip velocity", HookFeature::NoClip, {0x061284b3u, 5, -1, 0, {0xc4, 0xc1, 0x78, 0x10, 0x06}}},
 };
 static_assert(std::size(kHookSites21564) == kHookCount);
 
@@ -365,15 +373,16 @@ struct Vec4 {
     float x, y, z, w;
 };
 
+// Game position and velocity vectors carry an unused fourth lane; non-finite bits there are padding,
+// so only the three spatial lanes are validated.
 inline bool Finite(const Vec4& v) {
-    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
-// No Clip: `before` is the velocity the hero's collision step was given, `after` what it returned clipped by
-// the hits. The horizontal part the player asked for is kept and the vertical part is the game's, so
-// floors, slopes, ceilings and gravity keep their own response.
+// No Clip: `before` is what the hero's collision step was given, `after` what it returned clipped by the
+// hits. Horizontal lanes stay what the player asked for; vertical and padding lanes stay the game's.
 struct NoClipStep {
-    Vec4 velocity;
+    Vec4 value;
     bool lateral_ignored;
 };
 
@@ -383,6 +392,87 @@ constexpr NoClipStep NoClipResolve(const Vec4& before, const Vec4& after) {
     const auto differs = [](float a, float b) { return a - b > kNoClipEpsilon || b - a > kNoClipEpsilon; };
     return {{before.x, after.y, before.z, after.w}, differs(after.x, before.x) || differs(after.z, before.z)};
 }
+
+// A slide along each plane hit (v - n(n.v)) never lengthens the velocity; a longer one stays the game's.
+constexpr NoClipStep NoClipVelocity(const Vec4& before, const Vec4& after) {
+    const float was = before.x * before.x + before.y * before.y + before.z * before.z;
+    const float now = after.x * after.x + after.y * after.y + after.z * after.z;
+    if (now > was * 1.0001f + kNoClipEpsilon) return {after, false};
+    return NoClipResolve(before, after);
+}
+
+enum class NoClipFrame : uint8_t { Missing, Changed, Found };
+
+// The velocity each running collision step started with, keyed by its frame, controller and target.
+class NoClipFrames {
+public:
+    static constexpr size_t kCapacity = 8;
+
+    void Save(uintptr_t frame, uintptr_t controller, const Vec4& velocity, const Vec4& target) {
+        if (frame == 0 || controller == 0) return;
+        Entry* entry = Find(frame, controller);
+        if (entry == nullptr) {
+            entry = &entries_[next_];
+            next_ = (next_ + 1) % kCapacity;
+        }
+        *entry = Entry{frame, controller, velocity, target};
+    }
+
+    // Changed: the step's target is not the one captured, so the saved velocity belongs to another step.
+    NoClipFrame Take(uintptr_t frame, uintptr_t controller, const Vec4& target, Vec4* velocity) {
+        Entry* entry = Find(frame, controller);
+        if (entry == nullptr) return NoClipFrame::Missing;
+        const bool same = SameSpatial(entry->target, target);
+        if (same) *velocity = entry->velocity;
+        *entry = Entry{};
+        return same ? NoClipFrame::Found : NoClipFrame::Changed;
+    }
+
+    void Drop(uintptr_t frame, uintptr_t controller) {
+        if (Entry* entry = Find(frame, controller)) *entry = Entry{};
+    }
+
+    void DropFrame(uintptr_t frame) {
+        if (frame == 0) return;
+        for (Entry& entry : entries_) {
+            if (entry.frame == frame) entry = Entry{};
+        }
+    }
+
+    void Clear() {
+        for (Entry& entry : entries_) entry.frame = 0;
+        next_ = 0;
+    }
+
+    size_t Count() const {
+        size_t count = 0;
+        for (const Entry& entry : entries_) count += entry.frame != 0 ? 1 : 0;
+        return count;
+    }
+
+private:
+    struct Entry {
+        uintptr_t frame;
+        uintptr_t controller;
+        Vec4 velocity;
+        Vec4 target;
+    };
+
+    static bool SameSpatial(const Vec4& a, const Vec4& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z;
+    }
+
+    Entry* Find(uintptr_t frame, uintptr_t controller) {
+        if (frame == 0) return nullptr;
+        for (Entry& entry : entries_) {
+            if (entry.frame == frame && entry.controller == controller) return &entry;
+        }
+        return nullptr;
+    }
+
+    std::array<Entry, kCapacity> entries_{};
+    size_t next_ = 0;
+};
 
 struct MagnetTuning {
     float range = 10.0f;   // x the coin's own reach

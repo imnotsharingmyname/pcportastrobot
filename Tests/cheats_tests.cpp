@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -697,6 +698,61 @@ void TestMagnetTable() {
     Check(table.Step(5, 9, {5, 0, 0, 1}, hero, -1.0f, true, 60, tuning, &out) == MagnetResult::None &&
               table.Step(5, 9, {NAN, 0, 0, 1}, hero, reach_sq, true, 60, tuning, &out) == MagnetResult::None,
           "a bad reach or position is ignored");
+}
+
+// No Clip keeps the horizontal lanes of the target and of the velocity the resolver slid, never the vertical one.
+void TestNoClipMath() {
+    const auto same = [](const Vec4& a, const Vec4& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    Check(Finite({1, 2, 3, nan}) && !Finite({nan, 2, 3, 0}) && !Finite({1, nan, 3, 0}) && !Finite({1, 2, nan, 0}),
+          "only the three spatial lanes are validated; padding bits are ignored");
+    NoClipStep step = NoClipResolve({1, -0.5f, 0, 0}, {0, 0, 0, 0});
+    Check(step.lateral_ignored && same(step.value, {1, 0, 0, 0}), "a wall is ignored and the floor's lane kept");
+    step = NoClipResolve({1, -0.5f, 2, nan}, {0, 0.4f, 0, 7});
+    Check(step.lateral_ignored && step.value.x == 1 && step.value.y == 0.4f && step.value.z == 2 && step.value.w == 7,
+          "spatial lanes come from the request and the resolver; the padding lane stays the resolver's");
+    step = NoClipResolve({0, 5, 0, 0}, {0, 0, 0, 0});
+    Check(!step.lateral_ignored, "a ceiling alone is not a wall");
+    step = NoClipVelocity({3, 0, 3, 0}, {3, 0, 0, 0});
+    Check(step.lateral_ignored && same(step.value, {3, 0, 3, 0}), "a slide along a wall gets its velocity back");
+    step = NoClipVelocity({2, 0, 0, nan}, {1.8f, 0.4f, 0, 5});
+    Check(step.lateral_ignored && step.value.x == 2 && step.value.y == 0.4f && step.value.z == 0 && step.value.w == 5,
+          "a velocity slide ignores the padding lane");
+    step = NoClipVelocity({2, 0, 0, 0}, {1.8f, 0.4f, 0, 0});
+    Check(step.lateral_ignored && same(step.value, {2, 0.4f, 0, 0}), "a ramp keeps the resolver's lift");
+    step = NoClipVelocity({2, -5, 0, 0}, {2, 0, 0, 0});
+    Check(!step.lateral_ignored, "a landing only changes the vertical lane");
+    step = NoClipVelocity({1, 0, 0, 0}, {-6, 3, 0, 0});
+    Check(!step.lateral_ignored && same(step.value, {-6, 3, 0, 0}), "a longer velocity is not a slide");
+
+    NoClipFrames frames;
+    Vec4 velocity{};
+    frames.Save(0x1000, 0x2000, {4, 0, 0, 0}, {1, 0, 0, nan});
+    Check(frames.Take(0x1000, 0x2000, {1, 0, 0, 9}, &velocity) == NoClipFrame::Found && same(velocity, {4, 0, 0, 0}),
+          "a captured step matches on spatial lanes even when padding differs");
+    Check(frames.Take(0x1000, 0x2000, {1, 0, 0, 0}, &velocity) == NoClipFrame::Missing, "once");
+    frames.Save(0x1000, 0x2000, {4, 0, 0, 0}, {1, 0, 0, 0});
+    Check(frames.Take(0x1000, 0x2008, {1, 0, 0, 0}, &velocity) == NoClipFrame::Missing, "another controller is another step");
+    Check(frames.Take(0x1000, 0x2000, {2, 0, 0, 0}, &velocity) == NoClipFrame::Changed && frames.Count() == 0,
+          "another target is another step, and the stale capture is dropped");
+    frames.Save(0x1000, 0x2000, {4, 0, 0, 0}, {1, 0, 0, 0});
+    frames.Drop(0x1000, 0x2008);
+    Same(size_t{1}, frames.Count(), "Drop ignores another controller's capture");
+    frames.Drop(0x1000, 0x2000);
+    Check(frames.Take(0x1000, 0x2000, {1, 0, 0, 0}, &velocity) == NoClipFrame::Missing, "Drop forgets the capture");
+    frames.Save(0x1000, 0x2000, {4, 0, 0, 0}, {1, 0, 0, 0});
+    frames.Save(0x1000, 0x2008, {5, 0, 0, 0}, {1, 0, 0, 0});
+    frames.DropFrame(0x1000);
+    Same(size_t{0}, frames.Count(), "DropFrame forgets every controller on that frame");
+    for (uintptr_t frame = 1; frame <= NoClipFrames::kCapacity + 3; ++frame) frames.Save(frame * 16, 0x2000, {1, 0, 0, 0}, {});
+    Same(NoClipFrames::kCapacity, frames.Count(), "captures never outgrow the table");
+    Check(frames.Take(16, 0x2000, {}, &velocity) == NoClipFrame::Missing &&
+              frames.Take((NoClipFrames::kCapacity + 3) * 16, 0x2000, {}, &velocity) == NoClipFrame::Found,
+          "the oldest capture gives way to the newest");
+    frames.Clear();
+    Same(size_t{0}, frames.Count(), "Clear forgets every capture");
+    frames.Save(0, 0x2000, {1, 0, 0, 0}, {});
+    Check(frames.Take(0, 0x2000, {}, &velocity) == NoClipFrame::Missing, "a null frame is never matched");
 }
 
 void TestAvailabilityReasons() {
@@ -1539,6 +1595,11 @@ void TestStaticImage(const std::string& path) {
     }
     Same(facts->resolver_calls[2] + 10, Site(*profile, HookId::NoClipCollision).site.rva,
          "the No Clip site follows the last resolver call");
+    Same(facts->resolver_calls[0] - 0x34, Site(*profile, HookId::NoClipVelocity).site.rva,
+         "the No Clip capture site leads into the first resolver call");
+    const ImageBytes* resolver_velocity = HookCheckNamed(*profile, "Collision resolver velocity");
+    Check(resolver_velocity != nullptr && resolver_velocity->rva > facts->resolver && resolver_velocity->rva - facts->resolver < 0x1000,
+          "the velocity pointer the resolver slides is set up inside the resolver");
 
     // PriCoin and the classes derived from it share GetPosition, SetPosition and CheckPlayerGot; the
     // magnet site is inside CheckPlayerGot.
@@ -1598,6 +1659,7 @@ int main(int argc, char** argv) {
     TestDetourEngine();
     TestAirJumpTracker();
     TestMagnetTable();
+    TestNoClipMath();
     TestAvailabilityReasons();
     TestMenuList();
     TestControllerPrompts();
