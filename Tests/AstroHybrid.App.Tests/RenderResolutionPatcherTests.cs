@@ -109,6 +109,75 @@ namespace AstroHybrid.App.Tests
             Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateScaled4KVariant(source, 101));
         }
 
+        [Theory]
+        [InlineData(50, 120, 68)]
+        [InlineData(67, 160, 90)]
+        [InlineData(75, 184, 104)]
+        [InlineData(98, 232, 131)]
+        public void Scaled4KUpdatesLightTileCountTablesToMatchRenderSize(int percent, int expectedCols, int expectedRows)
+        {
+            var (width, height) = RenderResolutionPatcher.Scaled4KRenderSize(percent);
+            var (stock, scaled) = RenderResolutionFixture.Create(patchedWidth: width, patchedHeight: height);
+            var selector = Parse("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8");
+            var fixedSelector = Parse("80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8");
+            string source = Path.Combine(_runtime, "AstroBot.exe");
+            File.WriteAllBytes(source, Combine(stock, selector));
+
+            string name = RenderResolutionPatcher.CreateScaled4KVariant(source, percent);
+            byte[] patched = File.ReadAllBytes(Path.Combine(_runtime, name));
+            Assert.Equal(Combine(scaled, fixedSelector), patched);
+            Assert.Equal(expectedCols, (width + 15) / 16);
+            Assert.Equal(expectedRows, (height + 15) / 16);
+            Assert.True(Contains(patched, BuildLightTileTables(expectedRows, expectedCols)));
+            Assert.False(Contains(patched, Parse("4400000056000000560000007500000087000000780000009800000098000000D0000000F0000000")));
+        }
+
+        [Fact]
+        public void MissingLightTileTableIsAllowedAndDuplicateLightTileTablesFailSafely()
+        {
+            var (missingOriginal, missingPatched) = RenderResolutionFixture.Create(lightTileTableCount: 0);
+            string source = Path.Combine(_runtime, "AstroBot.exe");
+            File.WriteAllBytes(source, missingOriginal);
+
+            string name = RenderResolutionPatcher.CreateFixed1080pVariant(source);
+            Assert.Equal(missingPatched, File.ReadAllBytes(Path.Combine(_runtime, name)));
+
+            var (duplicateOriginal, _) = RenderResolutionFixture.Create(lightTileTableCount: 2);
+            File.WriteAllBytes(source, duplicateOriginal);
+            string destination = Path.Combine(_runtime, "AstroBot-Fixed1080p.exe");
+            File.WriteAllText(destination, "previous variant");
+
+            var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateFixed1080pVariant(source));
+            Assert.Contains("light tile count tables", error.Message);
+            Assert.Equal(duplicateOriginal, File.ReadAllBytes(source));
+            Assert.Equal("previous variant", File.ReadAllText(destination));
+        }
+
+        private static byte[] BuildLightTileTables(int rows, int cols)
+        {
+            var bytes = new byte[40];
+            for (int i = 0; i < 5; i++)
+            {
+                Buffer.BlockCopy(BitConverter.GetBytes(rows), 0, bytes, i * 4, sizeof(int));
+                Buffer.BlockCopy(BitConverter.GetBytes(cols), 0, bytes, 20 + i * 4, sizeof(int));
+            }
+            return bytes;
+        }
+
+        private static bool Contains(byte[] haystack, byte[] needle)
+        {
+            for (int i = 0; i <= haystack.Length - needle.Length; i++)
+            {
+                bool match = true;
+                for (int j = 0; j < needle.Length; j++)
+                {
+                    if (haystack[i + j] != needle[j]) { match = false; break; }
+                }
+                if (match) return true;
+            }
+            return false;
+        }
+
         private static byte[] Parse(string hex)
         {
             var bytes = new byte[hex.Length / 2];

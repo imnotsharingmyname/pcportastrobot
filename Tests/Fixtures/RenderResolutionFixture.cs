@@ -7,10 +7,11 @@ namespace AstroHybrid.Tests
     internal static class RenderResolutionFixture
     {
         internal static (byte[] Original, byte[] Patched) Create(int widthTableCount = 3,
-            int patchedWidth = 1920, int patchedHeight = 1080)
+            int patchedWidth = 1920, int patchedHeight = 1080, int lightTileTableCount = 1)
         {
             const string widthTable = "800700008009000080090000000D0000000F0000";
             const string heightTable = "3804000058050000580500005007000070080000";
+            const string lightTileTables = "4400000056000000560000007500000087000000780000009800000098000000D0000000F0000000";
             const string ret = "C70780070000C70638040000C3C707000D0000C70650070000C3C707000F0000C70670080000C3";
             const string jump = "C70780070000C70638040000EB1AC707000D0000C70650070000EB0CC707000F0000C70670080000";
             const string sharedRet = "486304814801C8FFE0C70780090000C70658050000C3";
@@ -18,6 +19,8 @@ namespace AstroHybrid.Tests
             const string temporalOutput = "B9000F0000BA80090000BE70080000BF580500004C8DB3301600000F44D10F44FE";
             var widths = new List<int>();
             var heights = new List<int>();
+            var tileCols = new List<int>();
+            var tileRows = new List<int>();
             using var image = new MemoryStream();
             image.SetLength(256 * 1024 - 3); // Match a signature split across scanner blocks.
             image.Position = image.Length;
@@ -32,6 +35,19 @@ namespace AstroHybrid.Tests
                 image.WriteByte(0xcc);
             }
 
+            void AddLightTiles()
+            {
+                int start = (int)image.Position;
+                for (int i = 0; i < 5; i++)
+                {
+                    tileRows.Add(start + i * 4);
+                    tileCols.Add(start + 20 + i * 4);
+                }
+                for (int i = 0; i < lightTileTables.Length; i += 2)
+                    image.WriteByte(Convert.ToByte(lightTileTables.Substring(i, 2), 16));
+                image.WriteByte(0xcc);
+            }
+
             for (int i = 0; i < 2; i++)
             {
                 Add(ret, new[] { 2, 15, 28 }, new[] { 8, 21, 34 });
@@ -43,6 +59,8 @@ namespace AstroHybrid.Tests
                 Add(widthTable, new[] { 0, 4, 8, 12, 16 }, Array.Empty<int>());
             for (int i = 0; i < 3; i++)
                 Add(heightTable, Array.Empty<int>(), new[] { 0, 4, 8, 12, 16 });
+            for (int i = 0; i < lightTileTableCount; i++)
+                AddLightTiles();
             Add(temporalOutput, Array.Empty<int>(), Array.Empty<int>());
 
             byte[] original = image.ToArray();
@@ -51,6 +69,12 @@ namespace AstroHybrid.Tests
                 Buffer.BlockCopy(BitConverter.GetBytes(patchedWidth), 0, patched, offset, sizeof(int));
             foreach (int offset in heights)
                 Buffer.BlockCopy(BitConverter.GetBytes(patchedHeight), 0, patched, offset, sizeof(int));
+            int expectedTileCols = (patchedWidth + 15) / 16;
+            int expectedTileRows = (patchedHeight + 15) / 16;
+            foreach (int offset in tileCols)
+                Buffer.BlockCopy(BitConverter.GetBytes(expectedTileCols), 0, patched, offset, sizeof(int));
+            foreach (int offset in tileRows)
+                Buffer.BlockCopy(BitConverter.GetBytes(expectedTileRows), 0, patched, offset, sizeof(int));
             return (original, patched);
         }
     }
