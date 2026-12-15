@@ -78,6 +78,15 @@ namespace AstroHybrid.App
                 RunGameWithoutWindow();
                 return;
             }
+            // AstroHybrid.exe --prepare-shaders [--force]: the shader preparation Play starts when the caches are not prepared
+            // for the saved settings, without a window (exit code 0 when prepared or already up to date, 3 without a usable
+            // pipeline list, 1 when it failed); progress on the console and in Logs\shader-prep.log. --force prepares again.
+            if (e.Args.Length >= 1 && e.Args[0] == "--prepare-shaders")
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                PrepareShadersWithoutWindow(Array.IndexOf(e.Args, "--force") > 0);
+                return;
+            }
             // AstroHybrid.exe --remove-game: removes what the setup built (Installation page, Uninstall).
             if (e.Args.Length == 1 && e.Args[0] == "--remove-game")
             {
@@ -213,6 +222,46 @@ namespace AstroHybrid.App
             {
                 LogException(ex);
                 Shutdown(2);
+            }
+        }
+
+        private async void PrepareShadersWithoutWindow(bool force)
+        {
+            try
+            {
+                InitializeSettings();
+                _settings.ApplyBestOnStart = false;
+                var hardware = new HardwareDetector().DetectHardware();
+                hardware.SelectGpu(_settings.Gpu);
+                _settings.Sanitize(hardware.SupportsDlss, hardware.SupportsFrameGeneration, hardware.SupportsReflex,
+                                   hardware.MaxFrameGenMultiplier, supportsXess: hardware.SupportsXess);
+                var launcher = new LauncherService(GetRootDirectory());
+                var passes = ShaderPrep.ListSettings(Path.Combine(GetRootDirectory(), "Build", "RunHybrid")).Count;
+                var tracker = new ShaderPrepProgress(passes);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                string? last = null;
+                var status = new System.Progress<string>(text =>
+                {
+                    if (text == last) return;
+                    last = text;
+                    double fraction;
+                    TimeSpan? remaining;
+                    lock (tracker)
+                    {
+                        fraction = tracker.Fraction;
+                        remaining = tracker.Remaining(clock.Elapsed);
+                    }
+                    Console.WriteLine($"[{clock.Elapsed.TotalSeconds,6:0}s] {fraction * 100,3:0}% {text} ({ShaderPrepProgress.FormatRemaining(remaining)})");
+                });
+                var result = await launcher.PrepareShadersIfNeededAsync(_settings, hardware, force, tracker, () => clock.Elapsed, status,
+                    System.Threading.CancellationToken.None);
+                Console.WriteLine(result == null ? "Shader caches are already prepared." : $"Shader preparation: {result} in {clock.Elapsed.TotalSeconds:0} s");
+                Shutdown(result == null || result == ShaderPrep.Result.Done ? 0 : result == ShaderPrep.Result.NoList ? 3 : 1);
+            }
+            catch (Exception ex)
+            {
+                LogException(ex);
+                Shutdown(1);
             }
         }
 

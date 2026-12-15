@@ -23,6 +23,8 @@ namespace AstroHybrid.App.Services
             _settingsManager = new SettingsManager(rootDirectory);
         }
 
+        public string RootDirectory => _rootDirectory;
+
         private void AppendDebugLog(string message)
         {
             try
@@ -75,6 +77,11 @@ namespace AstroHybrid.App.Services
                     proceed = app.Dispatcher.Invoke(() => ShaderPrepWindow.PrepareBeforePlay(this, envVars));
                 }
                 if (!proceed) return 0;
+                if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))) &&
+                    ShaderPrep.SkipDrawsWhileUnprepared(envVars))
+                {
+                    AppendDebugLog("Shader preparation not finished: this run skips draws while their pipeline builds (KYTY_PIPELINE_SKIP=1).");
+                }
             }
 
             var psi = new ProcessStartInfo
@@ -125,7 +132,20 @@ namespace AstroHybrid.App.Services
             return await tcs.Task;
         }
 
-        public async Task<ShaderPrep.Result> PrepareShadersAsync(Dictionary<string, string> variables, IProgress<string>? status, CancellationToken ct)
+        // AstroHybrid.exe --prepare-shaders: the preparation Play would start, without a window. Null when the caches are
+        // already prepared for these settings (unless forced).
+        public async Task<ShaderPrep.Result?> PrepareShadersIfNeededAsync(AppSettings settings, HardwareInfo? hardware, bool force,
+            ShaderPrepProgress? tracker, Func<TimeSpan>? clock, IProgress<string>? status, CancellationToken ct)
+        {
+            var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+            var envVars = await Task.Run(() => BuildEnvironmentVariables(settings, hardware?.SelectedGpu?.Name, hardware?.SelectedGpu?.Vendor));
+            if (!force && !await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))))
+                return null;
+            return await PrepareShadersAsync(envVars, status, ct, tracker, clock);
+        }
+
+        public async Task<ShaderPrep.Result> PrepareShadersAsync(Dictionary<string, string> variables, IProgress<string>? status, CancellationToken ct,
+            ShaderPrepProgress? tracker = null, Func<TimeSpan>? clock = null)
         {
             var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
             var exePath = ShaderPrep.ExecutablePath(runHybridPath, variables);
@@ -134,21 +154,36 @@ namespace AstroHybrid.App.Services
             if (exePath == null || lists.Count == 0)
                 return ShaderPrep.Result.NoList;
 
+            // The helper's output, for support: Logs\shader-prep.log (one preparation, all its passes).
+            var logPath = Path.Combine(_rootDirectory, "Logs", ShaderPrep.LogFile);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+                File.WriteAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] shader preparation: {lists.Count} pass(es), {Path.GetFileName(exePath)}\n");
+            }
+            catch { }
+            var started = Stopwatch.StartNew();
+            clock ??= () => started.Elapsed;
+
             // One helper run per list (the shipped list, then a hybrid-recorded one, ShaderPrep.ListSettings); the
             // program and driver caches build up across the runs. The marker is written once every list is prepared.
             // A failed run (the helper can end before it saves its caches) does not skip the next list: each
-            // run saves its own caches. Without the marker the next start prepares again.
+            // run saves its own caches. Without the marker the next start prepares again, and resumes: the helper
+            // saves its caches every 30 s while it builds and skips what a saved cache already holds.
             var prepared = 0;
             var failed = false;
             for (var pass = 0; pass < lists.Count; pass++)
             {
-                var passStatus = lists.Count == 1 || status == null ? status : new PassProgress(status, pass + 1, lists.Count);
-                var result = await RunShaderPrepPassAsync(runHybridPath, exePath, lists[pass], variables, launchEnvironment, passStatus, ct);
+                if (tracker != null) lock (tracker) tracker.StartPass(pass, clock());
+                var passStatus = lists.Count == 1 || status == null || tracker != null ? status : new PassProgress(status, pass + 1, lists.Count);
+                var result = await RunShaderPrepPassAsync(runHybridPath, exePath, lists[pass], variables, launchEnvironment, passStatus, ct,
+                    tracker, clock, logPath);
                 if (result == ShaderPrep.Result.Cancelled) return result;
                 if (result == ShaderPrep.Result.Failed) failed = true;
                 else if (result == ShaderPrep.Result.Done) prepared++;
                 else AppendDebugLog($"Shader preparation: {lists[pass]} is not a usable pipeline list for this game; skipped.");
             }
+            AppendDebugLog($"Shader preparation: {prepared} of {lists.Count} pass(es) done in {started.Elapsed.TotalSeconds:0} s{(failed ? ", one failed" : "")}.");
             if (failed) return ShaderPrep.Result.Failed;
             if (prepared == 0) return ShaderPrep.Result.NoList;
             ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
@@ -167,7 +202,8 @@ namespace AstroHybrid.App.Services
 
         // One run of the preparation helper for the list KYTY_PIPELINE_LIST names.
         private async Task<ShaderPrep.Result> RunShaderPrepPassAsync(string runHybridPath, string exePath, string listSetting,
-            Dictionary<string, string> variables, Dictionary<string, string>? launchEnvironment, IProgress<string>? status, CancellationToken ct)
+            Dictionary<string, string> variables, Dictionary<string, string>? launchEnvironment, IProgress<string>? status, CancellationToken ct,
+            ShaderPrepProgress? tracker = null, Func<TimeSpan>? clock = null, string? logPath = null)
         {
             var psi = new ProcessStartInfo
             {
@@ -214,11 +250,31 @@ namespace AstroHybrid.App.Services
             using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             var sawDone = false;
             var sawNoList = false;
+            var logLock = new object();
             process.OutputDataReceived += (s, e) =>
             {
                 if (string.IsNullOrEmpty(e.Data)) return;
-                var step = ShaderPrep.Step(e.Data);
-                if (step != null) status?.Report(step);
+                if (logPath != null && ShaderPrep.IsLogged(e.Data))
+                {
+                    lock (logLock)
+                    {
+                        try { File.AppendAllText(logPath, e.Data + "\n"); } catch { }
+                    }
+                }
+                if (tracker != null)
+                {
+                    string? text = null;
+                    lock (tracker)
+                    {
+                        if (tracker.Update(e.Data, clock?.Invoke() ?? TimeSpan.Zero)) text = tracker.Status;
+                    }
+                    if (text != null) status?.Report(text);
+                }
+                else
+                {
+                    var step = ShaderPrep.Step(e.Data);
+                    if (step != null) status?.Report(step);
+                }
                 if (ShaderPrep.IsDone(e.Data)) sawDone = true;
                 if (ShaderPrep.IsNoList(e.Data)) sawNoList = true;
             };
