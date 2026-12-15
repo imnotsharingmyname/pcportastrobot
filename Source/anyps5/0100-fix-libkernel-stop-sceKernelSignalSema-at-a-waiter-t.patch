@@ -1,0 +1,99 @@
+From b7b0cb0b2eb1ad3d22c26d67139493761a124f8f Mon Sep 17 00:00:00 2001
+From: Petre <90782432+kali113@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 20:52:52 +0100
+Subject: [PATCH 100/129] fix(libkernel): stop sceKernelSignalSema at a waiter
+ that needs more tokens
+
+On a PS5 (firmware 13.590.001) a semaphore waiter that needs more tokens
+than are available blocks the waiters queued behind it: with a waiter of 3
+ahead of a waiter of 1, a signal of 1 woke neither and a poll of 1 still
+succeeded, for the attributes 1, 2 and 0. sceKernelSignalSema passed over
+the larger waiter and woke the later one. It now stops at the first waiter
+it cannot satisfy.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+(cherry picked from commit 53b1246630f29e36547e7a5475ba51c90e1ca409)
+---
+ .../prx/libkernel/Semaphore/src/Semaphore.cpp |  5 +----
+ core/libs/tests/GuestSemaphoreHandoff.cpp     | 20 ++++++++++++-------
+ .../changes/fix-libkernel-sema-queue-head.md  |  5 +++++
+ 3 files changed, 19 insertions(+), 11 deletions(-)
+ create mode 100644 docs/dev/debt/changes/fix-libkernel-sema-queue-head.md
+
+diff --git a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+index 36a7325534..e128466daf 100644
+--- a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
++++ b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+@@ -73,10 +73,7 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
+  if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d\n", static_cast<void*>(sem), sem->name.c_str(), count, before, sem->tokenCount);
+  for (auto it = sem->queue.begin(); it != sem->queue.end();) {
+   KernelSemaWaiter* waiter = *it;
+-  if (waiter->need > sem->tokenCount) {
+-   ++it;
+-   continue;
+-  }
++  if (waiter->need > sem->tokenCount) break;
+   sem->tokenCount -= waiter->need;
+   waiter->released = true;
+   it = sem->queue.erase(it);
+diff --git a/core/libs/tests/GuestSemaphoreHandoff.cpp b/core/libs/tests/GuestSemaphoreHandoff.cpp
+index 24b04abb4a..4bf9e55865 100644
+--- a/core/libs/tests/GuestSemaphoreHandoff.cpp
++++ b/core/libs/tests/GuestSemaphoreHandoff.cpp
+@@ -65,21 +65,25 @@ static Pthread StartQueued(QueuedWaiter& waiter, int queued) {
+     return thread;
+ }
+ 
+-static void CheckPassesOverALargerNeed() {
++static void CheckStopsAtALargerNeed(std::uint32_t attr) {
+     released = 0;
+     KernelSema sem = nullptr;
+-    Require(sceKernelCreateSema(&sem, "handoff-skip", SemaFifo, 0, 4, nullptr) == SCE_OK);
++    Require(sceKernelCreateSema(&sem, "handoff-head", attr, 0, 4, nullptr) == SCE_OK);
+     QueuedWaiter large{sem, 2};
+     QueuedWaiter small{sem, 1};
+     const Pthread largeThread = StartQueued(large, 1);
+     const Pthread smallThread = StartQueued(small, 2);
+     Require(sceKernelSignalSema(sem, 1) == SCE_OK);
+-    WaitForReleased(1);
+-    Require(small.order == 1 && small.result == SCE_OK);
+-    Require(QueuedCount(sem) == 1 && sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
++    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    Require(released.load() == 0 && QueuedCount(sem) == 2);
++    Require(sceKernelPollSema(sem, 1) == SCE_OK && sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
+     Require(sceKernelSignalSema(sem, 2) == SCE_OK);
++    WaitForReleased(1);
++    Require(large.order == 1 && large.result == SCE_OK && small.order == 0);
++    Require(QueuedCount(sem) == 1);
++    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
+     WaitForReleased(2);
+-    Require(large.order == 2 && large.result == SCE_OK);
++    Require(small.order == 2 && small.result == SCE_OK);
+     Require(scePthreadJoin(largeThread, nullptr) == SCE_OK && scePthreadJoin(smallThread, nullptr) == SCE_OK);
+     Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
+     Require(sceKernelDeleteSema(sem) == SCE_OK);
+@@ -135,7 +139,9 @@ int main() {
+         Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
+         Require(sceKernelDeleteSema(sem) == SCE_OK);
+     }
+-    CheckPassesOverALargerNeed();
++    CheckStopsAtALargerNeed(SemaFifo);
++    CheckStopsAtALargerNeed(SemaPriority);
++    CheckStopsAtALargerNeed(0);
+     CheckDeletedRefusesFreeTokens();
+     CheckServesInOrder(SemaFifo, 700, 700, true);
+     CheckServesInOrder(SemaFifo, 767, 256, true);
+diff --git a/docs/dev/debt/changes/fix-libkernel-sema-queue-head.md b/docs/dev/debt/changes/fix-libkernel-sema-queue-head.md
+new file mode 100644
+index 0000000000..9d4adac299
+--- /dev/null
++++ b/docs/dev/debt/changes/fix-libkernel-sema-queue-head.md
+@@ -0,0 +1,5 @@
++# libkernel
++
++## change [sceKernelWaitSema and sceKernelSignalSema]
++
++- [sceKernelWaitSema and sceKernelSignalSema](../../../core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp) (libkernel) queue waiters in arrival order, or with `SCE_KERNEL_SEMA_ATTR_TH_PRIO` (0x02) by the priority the waiting thread has when it starts to wait, lower values first and equal ones in arrival order. `sceKernelSignalSema` hands its tokens to them in that order and stops at the first one that needs more than is left, so a later waiter that needs less keeps waiting, as a payload process on a PS5 (firmware 13.590.001) did with the attributes 1, 2 (at equal thread priority) and 0: a waiter of 3 queued before a waiter of 1 left both waiting after a signal of 1, a poll of 1 then still succeeded, and the later signal woke them in queue order. A `sceKernelWaitSema` or `sceKernelPollSema` that finds enough tokens takes them without queueing, as shadPS4's [semaphore](https://github.com/shadps4-emu/shadPS4/blob/06e813ff8c8e2a6d81b02cabfcc9543c3debf78e/src/core/libraries/kernel/threads/semaphore.cpp#L159-L206) does. A priority change while a thread waits does not move it in the queue, an attribute of 0 queues in arrival order, and the console's wake order for waiters of different priorities, and a `sceKernelWaitSema` that finds enough tokens while others are queued, are unverified
+-- 
+2.56.1.windows.2
+

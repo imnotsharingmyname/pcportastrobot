@@ -1,0 +1,103 @@
+From 7615ac745124ed4c513a1168d79e14ec10a496e6 Mon Sep 17 00:00:00 2001
+From: RTGG <103034489+gurtgg@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:31:50 +0100
+Subject: [PATCH 104/129] fix(libkernel): pause before retrying in
+ MutexOperations::SpinAcquire
+
+(cherry picked from commit 613bee0af5615d2c7feea4744c1775e389e80fd6)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: the spin test hunk is carried; it needs 8c4cdf84a2, which this series also carries.
+---
+ .../prx/libkernel/Pthread/include/Mutex.hpp   |  2 +-
+ core/libs/tests/GuestPthreadMutexSpin.cpp     | 46 ++++++++++++++++++-
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Pthread/include/Mutex.hpp b/core/libs/prx/libkernel/Pthread/include/Mutex.hpp
+index 9f32d35350..b8751ad180 100644
+--- a/core/libs/prx/libkernel/Pthread/include/Mutex.hpp
++++ b/core/libs/prx/libkernel/Pthread/include/Mutex.hpp
+@@ -16,9 +16,9 @@ public:
+         if (tryAcquire())
+             return true;
+         for (int spin = 0; spin < spins; ++spin) {
++            pause();
+             if (tryAcquire())
+                 return true;
+-            pause();
+         }
+         for (int round = 0; round < yields; ++round) {
+             yield();
+diff --git a/core/libs/tests/GuestPthreadMutexSpin.cpp b/core/libs/tests/GuestPthreadMutexSpin.cpp
+index e5e391fa58..b08e94d51c 100644
+--- a/core/libs/tests/GuestPthreadMutexSpin.cpp
++++ b/core/libs/tests/GuestPthreadMutexSpin.cpp
+@@ -7,6 +7,7 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <initializer_list>
++#include <string>
+ #include <thread>
+ 
+ static constexpr int SCE_OK = 0;
+@@ -46,7 +47,7 @@ static void CheckSpinAcquire() {
+ 
+     counts = {};
+     Require(Spin(5, 3, 4, counts));
+-    Require(counts.tries == 4 && counts.pauses == 2 && counts.yields == 0);
++    Require(counts.tries == 4 && counts.pauses == 3 && counts.yields == 0);
+ 
+     counts = {};
+     Require(Spin(5, 3, 8, counts));
+@@ -63,6 +64,49 @@ static void CheckSpinAcquire() {
+     counts = {};
+     Require(!Spin(-3, -1, 0, counts));
+     Require(counts.tries == 1 && counts.pauses == 0 && counts.yields == 0);
++
++    counts = {};
++    Require(!Spin(0, 0, 0, counts));
++    Require(counts.tries == 1 && counts.pauses == 0 && counts.yields == 0);
++
++    {
++        bool paused = false;
++        int tries = 0;
++        int yields = 0;
++        const bool acquired = MutexOperations::SpinAcquire(
++            1,
++            0,
++            [&] {
++                ++tries;
++                return paused;
++            },
++            [&] { paused = true; },
++            [&] { ++yields; });
++        Require(acquired);
++        Require(paused);
++        Require(tries == 2);
++        Require(yields == 0);
++    }
++
++    {
++        std::string events;
++        auto appendEvent = [&](char symbol) {
++            if (!events.empty())
++                events += ',';
++            events += symbol;
++        };
++        const bool acquired = MutexOperations::SpinAcquire(
++            2,
++            1,
++            [&] {
++                appendEvent('T');
++                return false;
++            },
++            [&] { appendEvent('P'); },
++            [&] { appendEvent('Y'); });
++        Require(!acquired);
++        Require(events == "T,P,T,P,T,Y,T");
++    }
+ }
+ 
+ struct Shared {
+-- 
+2.56.1.windows.2
+

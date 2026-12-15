@@ -1,0 +1,36 @@
+From 1e130005efc8244b5535d02f3c6b3ddd271a55bf Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Mon, 2 Nov 2026 10:08:43 +0000
+Subject: [PATCH 077/129] fix(libSceNpTrophy2): return false for a negative
+ trophy id instead of throwing
+
+NpTrophy2RecordUnlock is an extern "C" export. For a negative trophy id it
+reached TrophyStore::Unlock, which throws std::invalid_argument; the
+exception crossed the C ABI into the title. When no trophy package is loaded
+the posted-unlock check is skipped, so this path was reachable without any
+trophy data. Refuse the id in the export and return false, as the other
+refused unlocks do.
+
+(cherry picked from commit e65aec599aee0a3d46fc8b1ac4523f7a62bcc9a8)
+---
+ core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp b/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp
+index 5091aad105..d4f3404960 100644
+--- a/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp
++++ b/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp
+@@ -243,6 +243,10 @@ bool RecordUnlock(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t
+ }
+ 
+ extern "C" bool NpTrophy2RecordUnlock_nid_no_patch(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t trophyId) {
++    if (trophyId < 0) {
++        std::fprintf(stderr, "[trophy] ignored the unlock of trophy %d for user %d: trophy ids are not negative\n", trophyId, userId);
++        return false;
++    }
+     if (const auto* package = NpTrophy2::Package(serviceLabel)) {
+         if (const auto refusal = NpTrophy2::PostedUnlockRefusal(*package, trophyId)) {
+             std::fprintf(stderr, "[trophy] ignored the posted unlock of trophy %d for user %d: %s\n", trophyId, userId, refusal->c_str());
+-- 
+2.56.1.windows.2
+

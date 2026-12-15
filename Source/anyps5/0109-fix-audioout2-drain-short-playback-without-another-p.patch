@@ -1,0 +1,147 @@
+From 41be5d7c1accdc0c4d262201580fc5715a75a3f2 Mon Sep 17 00:00:00 2001
+From: cmsierrave-coder <317402244+cmsierrave-coder@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:47:54 -0500
+Subject: [PATCH 109/129] fix(audioout2): drain short playback without another
+ push
+
+(cherry picked from commit 419726a2c22d448aa33e1db8562241c917305ff6)
+---
+ .../libSceAudioOut/src/AudioOut2Context.cpp   | 24 ++++++++++++-------
+ .../libSceAudioOut/src/AudioOut2Internal.hpp  |  1 +
+ .../tests/AudioOut2PortBuffers.cpp            | 18 ++++++++++++--
+ .../debt/changes/audioout2-short-playback.md  |  5 ++++
+ 4 files changed, 37 insertions(+), 11 deletions(-)
+ create mode 100644 docs/dev/debt/changes/audioout2-short-playback.md
+
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+index 0a41c9e2ee..0a1e90b224 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+@@ -263,6 +263,14 @@ static void Render(AudioOut2Context& context, const AudioOut2Grain& grain) {
+     }
+ }
+ 
++static void QueuePendingGrain(AudioOut2Context& context) {
++    Render(context, context.pendingGrains.front());
++    context.pendingGrains.pop_front();
++    context.pendingSince.pop_front();
++    if (PendingMs(context) > MAX_QUEUED_MS) ++context.dropped;
++    else context.output.insert(context.output.end(), context.mix.begin(), context.mix.end());
++}
++
+ static void DeviceCallback(void* userdata, Uint8* stream, int length) {
+     auto& context = *static_cast<AudioOut2Context*>(userdata);
+     std::unique_lock lock(context.lock);
+@@ -270,7 +278,11 @@ static void DeviceCallback(void* userdata, Uint8* stream, int length) {
+     auto* out = reinterpret_cast<float*>(stream);
+     const auto samples = static_cast<std::size_t>(length) / sizeof(float);
+     const auto cushionSamples = static_cast<std::size_t>(CushionGrains(context)) * context.grain * AUDIO_OUT2_OUTPUT_CHANNELS;
+-    if (context.priming && context.output.size() >= cushionSamples) context.priming = false;
++    const bool inputIdle = Clock::now() - context.lastPush >= std::chrono::milliseconds(CUSHION_MS);
++    if (inputIdle) {
++        while (!context.pendingGrains.empty()) QueuePendingGrain(context);
++    }
++    if (context.priming && (context.output.size() >= cushionSamples || (inputIdle && !context.output.empty()))) context.priming = false;
+     const auto count = context.priming ? 0 : std::min(samples, context.output.size());
+     std::copy_n(context.output.begin(), count, out);
+     context.output.erase(context.output.begin(), context.output.begin() + static_cast<std::ptrdiff_t>(count));
+@@ -416,6 +428,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
+     auto grain = context->advancedMode ? std::move(context->advancedGrains.front()) : AudioOut2CaptureGrain(*context);
+     if (context->advancedMode) context->advancedGrains.pop_front();
+     const auto mixed = static_cast<std::uint32_t>(grain.size());
++    context->lastPush = Clock::now();
+     if (context->device == 0) {
+         Render(*context, grain);
+     } else if (context->advancedMode) {
+@@ -434,14 +447,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
+                 lock.lock();
+                 continue;
+             }
+-            Render(*context, context->pendingGrains.front());
+-            context->pendingGrains.pop_front();
+-            context->pendingSince.pop_front();
+-            if (PendingMs(*context) > MAX_QUEUED_MS) {
+-                context->dropped++;
+-                continue;
+-            }
+-            context->output.insert(context->output.end(), context->mix.begin(), context->mix.end());
++            QueuePendingGrain(*context);
+         }
+     }
+     context->pushes++;
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+index 2df977b0ee..abfddf312a 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+@@ -102,6 +102,7 @@ struct AudioOut2Context {
+     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
+     std::deque<float> output;
+     bool priming = true;
++    std::chrono::steady_clock::time_point lastPush{};
+     bool advancedMode = false;
+     std::condition_variable_any grainReady;
+     std::deque<AudioOut2Grain> advancedGrains;
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOut2PortBuffers.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOut2PortBuffers.cpp
+index a46559d5ae..8cde009a0a 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOut2PortBuffers.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOut2PortBuffers.cpp
+@@ -45,7 +45,8 @@ void SetData(AudioOut2PortHandle port, const void* data) {
+     Require(sceAudioOut2PortSetAttributes(port, &attribute, 1) == 0);
+ }
+ 
+-std::vector<float> Play(const std::function<void(AudioOut2ContextHandle, AudioOut2PortHandle)>& feed, bool advanced = false, std::uint32_t queueDepth = 1) {
++std::vector<float> Play(const std::function<void(AudioOut2ContextHandle, AudioOut2PortHandle)>& feed, bool advanced = false, std::uint32_t queueDepth = 1,
++                        std::uint32_t drainGrains = silentGrains) {
+     const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_port_buffers-" + std::to_string(std::random_device{}()) + ".raw");
+     std::filesystem::remove(path);
+     SetEnvironment("SDL_DISKAUDIOFILE", path.string());
+@@ -63,7 +64,7 @@ std::vector<float> Play(const std::function<void(AudioOut2ContextHandle, AudioOu
+     AudioOut2PortHandle port = 0;
+     Require(sceAudioOut2PortCreate(context, &portParams, &port) == 0);
+     feed(context, port);
+-    for (std::uint32_t push = 0; push < silentGrains; push++) {
++    for (std::uint32_t push = 0; push < drainGrains; push++) {
+         if (advanced) {
+             SetData(port, nullptr);
+             Require(sceAudioOut2ContextAdvance(context) == 0);
+@@ -136,6 +137,17 @@ void TestBurstThenGapKeepsEveryBuffer() {
+     RequirePlayed(played, {&first, &second, &third});
+ }
+ 
++void TestShortPlaybackDrainsWithoutAnotherPush(bool advanced) {
++    const auto samples = Grain(0.05f);
++    const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
++        SetData(port, samples.data());
++        if (advanced) Require(sceAudioOut2ContextAdvance(context) == 0);
++        Require(sceAudioOut2ContextPush(context, 1) == 0);
++        std::this_thread::sleep_for(std::chrono::milliseconds(250));
++    }, advanced, 2, 0);
++    RequirePlayed(played, {&samples});
++}
++
+ void TestAdvancingPortWithoutNewBufferPlaysSilence() {
+     const auto first = Grain(0.01f);
+     const auto second = Grain(0.02f);
+@@ -307,6 +319,8 @@ int main() {
+     TestPushingThreadWaitsForAdvance();
+     TestBuffersSetBeforeOnePushPlayInOrder();
+     TestBurstThenGapKeepsEveryBuffer();
++    TestShortPlaybackDrainsWithoutAnotherPush(false);
++    TestShortPlaybackDrainsWithoutAnotherPush(true);
+     TestAdvancingPortWithoutNewBufferPlaysSilence();
+     TestRewrittenBufferRepeats();
+     TestRenderingSizedByLevelStaysWithinQueueDepth();
+diff --git a/docs/dev/debt/changes/audioout2-short-playback.md b/docs/dev/debt/changes/audioout2-short-playback.md
+new file mode 100644
+index 0000000000..6c53c5db71
+--- /dev/null
++++ b/docs/dev/debt/changes/audioout2-short-playback.md
+@@ -0,0 +1,5 @@
++# libSceAudioOut
++
++## add Functional
++
++- [AudioOut2 short playback](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp) - when submissions stop for the host's 40 ms priming interval, the SDL callback mixes the last queued grain and plays a short residual buffer. The interval and the treatment of short queues are host playback policy. Console timing was not measured.
+-- 
+2.56.1.windows.2
+

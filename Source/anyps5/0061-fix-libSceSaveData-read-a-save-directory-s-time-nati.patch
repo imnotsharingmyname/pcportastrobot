@@ -1,0 +1,129 @@
+From bd27a4ed83e20a9dd5e81330889fbec679602bb8 Mon Sep 17 00:00:00 2001
+From: JJenkx <josh_jenkins@hotmail.com>
+Date: Wed, 28 Oct 2026 21:12:20 -0400
+Subject: [PATCH 061/129] fix(libSceSaveData): read a save directory's time
+ natively on Windows
+
+When a save has no stored mtime, its parameters fall back to the save
+directory's modification time. On Windows std::filesystem reads that
+through the UCRT stat call, which converts through local time using TZ,
+so with a TZ other than the Windows zone, including one libc applies
+from the guest environment, the reported time was off by the
+difference between the zones. The fallback now reads the time with
+GetFileAttributesExW. guest_savedata_search checks it under TZ values
+12 hours either side of UTC.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 1f8b81f3cd0cc4ceb7374540e50f52b68d56004f)
+---
+ .../libs/prx/libSceSaveData.native/Export.cpp | 17 +++++++++
+ core/libs/tests/GuestSaveDataSearch.cpp       | 37 +++++++++++++++++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/core/libs/prx/libSceSaveData.native/Export.cpp b/core/libs/prx/libSceSaveData.native/Export.cpp
+index d1fceb0ebb..152c7daf77 100644
+--- a/core/libs/prx/libSceSaveData.native/Export.cpp
++++ b/core/libs/prx/libSceSaveData.native/Export.cpp
+@@ -24,6 +24,15 @@
+ #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+ #include "SaveData.hpp"
+ #include "prx/libSceSaveData/SaveDataFile.hpp"
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
+ 
+ static constexpr char SAVE_DIR[] = "_sd";
+ 
+@@ -230,12 +239,20 @@ SaveDataParam load_param(const std::string& real_path) {
+     SaveDataParam param{};
+     read_param_file(param_path(real_path), &param);
+     if (param.mtime == 0) {
++#ifdef _WIN32
++        WIN32_FILE_ATTRIBUTE_DATA data{};
++        if (GetFileAttributesExW(std::filesystem::path(real_path).c_str(), GetFileExInfoStandard, &data)) {
++            const auto ticks = static_cast<std::int64_t>((static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime);
++            param.mtime = (ticks - 116444736000000000LL) / 10000000LL;
++        }
++#else
+         std::error_code ec;
+         const auto written = std::filesystem::last_write_time(real_path, ec);
+         if (!ec) {
+             const auto system = std::chrono::file_clock::to_sys(written);
+             param.mtime = std::chrono::duration_cast<std::chrono::seconds>(system.time_since_epoch()).count();
+         }
++#endif
+     }
+     return param;
+ }
+diff --git a/core/libs/tests/GuestSaveDataSearch.cpp b/core/libs/tests/GuestSaveDataSearch.cpp
+index 3cab6311ff..ccd56bc3ba 100644
+--- a/core/libs/tests/GuestSaveDataSearch.cpp
++++ b/core/libs/tests/GuestSaveDataSearch.cpp
+@@ -5,7 +5,9 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <ctime>
+ #include <filesystem>
+ #include <fstream>
+ #include <random>
+@@ -303,6 +305,40 @@ static void BlockSize() {
+     Require(info.blocks == 16384 && info.free_blocks == 16384, "a save must hold at most 16384 blocks");
+ }
+ 
++static void SetHostZone(const char* zone) {
++#ifdef _WIN32
++    Require(_putenv_s("TZ", zone == nullptr ? "" : zone) == 0, "TZ could not be set");
++    _tzset();
++#else
++    Require((zone == nullptr ? unsetenv("TZ") : setenv("TZ", zone, 1)) == 0, "TZ could not be set");
++    tzset();
++#endif
++}
++
++static void UnsetParamsReportDirectoryTime() {
++    std::filesystem::create_directories(std::filesystem::path("_sd") / "STAMP_A");
++    const auto created = static_cast<std::int64_t>(std::time(nullptr));
++    const char* inherited = std::getenv("TZ");
++    const std::string previous = inherited == nullptr ? "" : inherited;
++    for (const char* zone : {"AAA-12", "AAA+12"}) {
++        SetHostZone(zone);
++        SceSaveDataDirName pattern{};
++        std::snprintf(pattern.data, sizeof(pattern.data), "STAMP_A");
++        SaveDataDirNameSearchCond cond{};
++        cond.user_id = 1;
++        cond.dir_name = &pattern;
++        SceSaveDataDirName name{};
++        SaveDataParam param{};
++        SaveDataDirNameSearchResult result{};
++        result.dir_names = &name;
++        result.dir_names_num = 1;
++        result.params = &param;
++        Require(sceSaveDataDirNameSearch(&cond, &result) == 0 && result.set_num == 1, "the unmounted save was not found");
++        Require(param.mtime >= created - 60 && param.mtime <= created + 60, "a save without a stored mtime must report its directory's modification time under any TZ");
++    }
++    SetHostZone(inherited == nullptr ? nullptr : previous.c_str());
++}
++
+ int main() {
+     const auto previous = std::filesystem::current_path();
+     const auto root = std::filesystem::temp_directory_path() /
+@@ -317,6 +353,7 @@ int main() {
+         TrailingWildcards();
+         SaveSize();
+         BlockSize();
++        UnsetParamsReportDirectoryTime();
+         CheckNullArguments();
+     } catch (const std::exception& error) {
+         std::fprintf(stderr, "%s\n", error.what());
+-- 
+2.56.1.windows.2
+

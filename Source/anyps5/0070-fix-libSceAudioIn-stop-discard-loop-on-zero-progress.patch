@@ -1,0 +1,111 @@
+From 4928cb8807f27dc2dfff8761add44d190cdc0329 Mon Sep 17 00:00:00 2001
+From: Mohamed Malek Aifa <32399935+malekaifa@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 23:42:16 +0100
+Subject: [PATCH 070/129] fix(libSceAudioIn): stop discard loop on zero
+ progress
+
+(cherry picked from commit 486304774b7482208ad2dd5f8cc2cc886dbe9512)
+---
+ .../libs/prx/libSceAudioIn/AudioInCapture.hpp | 19 ++++++++++++++
+ core/libs/prx/libSceAudioIn/Export.cpp        |  8 +++---
+ core/libs/tests/GuestAudioIn.cpp              | 26 +++++++++++++++++++
+ 3 files changed, 49 insertions(+), 4 deletions(-)
+ create mode 100644 core/libs/prx/libSceAudioIn/AudioInCapture.hpp
+
+diff --git a/core/libs/prx/libSceAudioIn/AudioInCapture.hpp b/core/libs/prx/libSceAudioIn/AudioInCapture.hpp
+new file mode 100644
+index 0000000000..a38c89eff2
+--- /dev/null
++++ b/core/libs/prx/libSceAudioIn/AudioInCapture.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++namespace audioin::detail {
++
++template <typename TDequeue>
++void discardQueuedAudio(std::size_t excess, std::uint8_t* discard, std::size_t discardSize, TDequeue&& dequeue) {
++    while (excess > 0) {
++        const auto chunk = static_cast<std::uint32_t>(std::min(excess, discardSize));
++        const auto dequeued = dequeue(discard, chunk);
++        if (dequeued == 0) break;
++        excess -= std::min(excess, static_cast<std::size_t>(dequeued));
++    }
++}
++
++}
+diff --git a/core/libs/prx/libSceAudioIn/Export.cpp b/core/libs/prx/libSceAudioIn/Export.cpp
+index b1d4089ca1..9e9721f6eb 100644
+--- a/core/libs/prx/libSceAudioIn/Export.cpp
++++ b/core/libs/prx/libSceAudioIn/Export.cpp
+@@ -1,4 +1,5 @@
+ #include "prx/libSceAudioIn/include/AudioIn.hpp"
++#include "prx/libSceAudioIn/AudioInCapture.hpp"
+ #include <cstdint>
+ #include <cstddef>
+ #include "SceTypes.hpp"
+@@ -105,10 +106,9 @@ std::size_t capture(SDL_AudioDeviceID device, std::uint8_t* dest, std::size_t by
+     while (SDL_GetQueuedAudioSize(device) < bytes && Clock::now() < deadline) PreciseSleepUs(1000);
+     const std::size_t queued = SDL_GetQueuedAudioSize(device);
+     std::array<std::uint8_t, 4096> discard;
+-    for (std::size_t excess = queued > bytes * MAX_QUEUED_BLOCKS ? queued - bytes * MAX_QUEUED_BLOCKS : 0; excess > 0;) {
+-        const auto chunk = static_cast<Uint32>(std::min(excess, discard.size()));
+-        excess -= SDL_DequeueAudio(device, discard.data(), chunk);
+-    }
++    const std::size_t excess = queued > bytes * MAX_QUEUED_BLOCKS ? queued - bytes * MAX_QUEUED_BLOCKS : 0;
++    audioin::detail::discardQueuedAudio(excess, discard.data(), discard.size(),
++        [device](std::uint8_t* dest, std::uint32_t chunk) { return SDL_DequeueAudio(device, dest, chunk); });
+     return SDL_DequeueAudio(device, dest, static_cast<Uint32>(bytes));
+ }
+ 
+diff --git a/core/libs/tests/GuestAudioIn.cpp b/core/libs/tests/GuestAudioIn.cpp
+index 1704d39561..7fcbb2a879 100644
+--- a/core/libs/tests/GuestAudioIn.cpp
++++ b/core/libs/tests/GuestAudioIn.cpp
+@@ -1,6 +1,8 @@
+ #include "prx/libSceAudioIn/include/AudioIn.hpp"
++#include "prx/libSceAudioIn/AudioInCapture.hpp"
+ #include "prx/libc/include/general/VabiMacros.hpp"
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -119,7 +121,31 @@ void InputSound(int handle, std::vector<std::int16_t>& block, int samples = 256)
+     Require(false);
+ }
+ 
++void TestQueuedAudioDiscard() {
++    std::array<std::uint8_t, 4096> discard{};
++    std::size_t calls = 0;
++    audioin::detail::discardQueuedAudio(8192, discard.data(), discard.size(), [&calls](std::uint8_t*, std::uint32_t chunk) {
++        ++calls;
++        Require(chunk == 4096);
++        return std::uint32_t{0};
++    });
++    Require(calls == 1);
++    calls = 0;
++    audioin::detail::discardQueuedAudio(8192, discard.data(), discard.size(), [&calls](std::uint8_t*, std::uint32_t) {
++        ++calls;
++        return std::uint32_t{1024};
++    });
++    Require(calls == 8);
++    calls = 0;
++    audioin::detail::discardQueuedAudio(1024, discard.data(), discard.size(), [&calls](std::uint8_t*, std::uint32_t) {
++        ++calls;
++        return std::uint32_t{2048};
++    });
++    Require(calls == 1);
++}
++
+ void TestCapture() {
++    TestQueuedAudioDiscard();
+     const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_in_capture-" + std::to_string(std::random_device{}()) + ".raw");
+     std::vector<std::int16_t> recorded(256 * 2 * 4);
+     for (std::size_t i = 0; i < recorded.size(); ++i) recorded[i] = static_cast<std::int16_t>(i * 7 - 3000);
+-- 
+2.56.1.windows.2
+

@@ -1,0 +1,107 @@
+From 46062ae7ad8440b30f7c7565fbf3a6bd96b30c83 Mon Sep 17 00:00:00 2001
+From: Matt Krieger <mkrieger95@gmail.com>
+Date: Sat, 31 Oct 2026 18:24:49 +0000
+Subject: [PATCH 089/129] fix(libSceNpUniversalDataSystem): distinguish literal
+ keys from trophy stat paths
+
+(cherry picked from commit bc5a3e9fec490198a894154cb97fdda911b171a4)
+---
+ .../src/UdsEvent.cpp                          |  1 +
+ .../tests/Events.cpp                          | 34 +++++++++++++++++++
+ core/libs/tests/GuestNpTrophyStats.cpp        | 16 +++++++++
+ 3 files changed, 51 insertions(+)
+
+diff --git a/core/libs/prx/libSceNpUniversalDataSystem/src/UdsEvent.cpp b/core/libs/prx/libSceNpUniversalDataSystem/src/UdsEvent.cpp
+index 94767a7d35..3c0aa430bd 100644
+--- a/core/libs/prx/libSceNpUniversalDataSystem/src/UdsEvent.cpp
++++ b/core/libs/prx/libSceNpUniversalDataSystem/src/UdsEvent.cpp
+@@ -107,6 +107,7 @@ std::optional<std::uint64_t> unsignedValue(const Value& value) {
+ 
+ void flatten(const NpUniversalDataSystemEventPropertyObject& object, const std::string& prefix, std::vector<NpTrophy2EventProperty>& properties) {
+     for (const auto& [key, value] : object.properties) {
++        if (key.empty() || key.find('.') != std::string::npos) continue;
+         auto path = prefix.empty() ? key : prefix + "." + key;
+         if (const auto* child = std::get_if<std::shared_ptr<NpUniversalDataSystemEventPropertyObject>>(&value)) {
+             flatten(**child, path, properties);
+diff --git a/core/libs/prx/libSceNpUniversalDataSystem/tests/Events.cpp b/core/libs/prx/libSceNpUniversalDataSystem/tests/Events.cpp
+index 992af0fe45..b7b39e91d4 100644
+--- a/core/libs/prx/libSceNpUniversalDataSystem/tests/Events.cpp
++++ b/core/libs/prx/libSceNpUniversalDataSystem/tests/Events.cpp
+@@ -200,6 +200,39 @@ void testStatEvent() {
+     }
+ }
+ 
++void testStatPropertyPaths() {
++    for (const bool literalFirst : {false, true}) {
++        NpUniversalDataSystemEvent event;
++        const auto literals = [&] {
++            event.properties.Set("player.steps", std::uint32_t{99});
++            auto dotted = std::make_shared<NpUniversalDataSystemEventPropertyObject>();
++            dotted->Set("depth", std::uint32_t{99});
++            event.properties.Set("player.inner", dotted);
++            auto empty = std::make_shared<NpUniversalDataSystemEventPropertyObject>();
++            empty->Set("count", std::uint32_t{99});
++            event.properties.Set("", empty);
++        };
++        if (literalFirst) literals();
++        event.properties.Set("count", std::uint32_t{4});
++        auto player = std::make_shared<NpUniversalDataSystemEventPropertyObject>();
++        player->Set("steps", std::uint32_t{5});
++        player->Set("inner.depth", std::uint32_t{99});
++        auto inner = std::make_shared<NpUniversalDataSystemEventPropertyObject>();
++        inner->Set("depth", std::uint32_t{7});
++        player->Set("inner", inner);
++        event.properties.Set("player", player);
++        if (!literalFirst) literals();
++        const auto before = Uds::Describe(event.properties);
++        const auto converted = Uds::StatEvent(event);
++        check(converted.properties.size() == 3, "literal property names were converted into nested stat paths");
++        const auto& properties = converted.properties;
++        check(properties[0].path == "count" && properties[0].value == 4 && properties[1].path == "player.steps" && properties[1].value == 5 &&
++                  properties[2].path == "player.inner.depth" && properties[2].value == 7,
++              "literal property names replaced genuine nested values");
++        check(Uds::Describe(event.properties) == before, "stat path conversion changed the original event");
++    }
++}
++
+ void testLocaleIndependentNumberFormatting() {
+     const char* previous = std::setlocale(LC_NUMERIC, nullptr);
+     check(previous != nullptr, "the current locale could not be read");
+@@ -289,6 +322,7 @@ int main() {
+         testEvents();
+         testRecognition();
+         testStatEvent();
++        testStatPropertyPaths();
+         testLocaleIndependentNumberFormatting();
+         testPostingIgnoredEvents();
+         std::puts("UDS event tests passed");
+diff --git a/core/libs/tests/GuestNpTrophyStats.cpp b/core/libs/tests/GuestNpTrophyStats.cpp
+index 35511ae5b6..66fec8f62f 100644
+--- a/core/libs/tests/GuestNpTrophyStats.cpp
++++ b/core/libs/tests/GuestNpTrophyStats.cpp
+@@ -268,6 +268,22 @@ static void UnlockThroughStats(int context, Unlocks& unlocks) {
+             Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(player, "steps", steps) == 0, "steps was not set");
+         });
+     };
++    Post(uds, "STEPS", [](NpUniversalDataSystemEventPropertyObject* properties) {
++        Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "player.steps", 5) == 0, "a literal dotted key was not set");
++    });
++    Require(!Trophy(context, 5).unlocked && Trophy(context, 5).progress.value == 2,
++            "a literal dotted key updated a nested statistic or unlocked its trophy");
++    for (const bool literalFirst : {false, true}) {
++        Post(uds, "STEPS", [literalFirst](NpUniversalDataSystemEventPropertyObject* properties) {
++            if (literalFirst) Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "player.steps", 5) == 0, "a literal dotted key was not set first");
++            NpUniversalDataSystemEventPropertyObject* player = nullptr;
++            Require(sceNpUniversalDataSystemEventPropertyObjectSetObject(properties, "player", nullptr, &player) == 0, "player was not set");
++            Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(player, "steps", 3) == 0, "nested steps were not set");
++            if (!literalFirst) Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "player.steps", 5) == 0, "a literal dotted key was not set last");
++        });
++        Require(!Trophy(context, 5).unlocked && Trophy(context, 5).progress.value == 3,
++                "a literal dotted key overrode the nested statistic");
++    }
+     stepped(4);
+     const auto partway = Trophy(context, 5);
+     Require(!partway.unlocked && partway.progress.type == 1 && partway.progress.value == 4 && !Trophy(context, 0).unlocked, "the progressive trophy does not report its progress");
+-- 
+2.56.1.windows.2
+

@@ -1,0 +1,104 @@
+From 3812998dd610b6236c4a8cc10027385cadebf8d6 Mon Sep 17 00:00:00 2001
+From: fogydes <zeherop2@gmail.com>
+Date: Mon, 16 Nov 2026 12:37:09 +0530
+Subject: [PATCH 095/129] fix(libkernel): include unwind table terminator in
+ Windows size
+
+(cherry picked from commit 7c72db307ac845567851eac6cc32c2b331054bfc)
+---
+ core/libs/prx/libkernel/Module/src/Module.cpp |  2 +-
+ core/libs/tests/GuestUnwindModuleInfo.cpp     | 24 ++++++++++++++++---
+ .../fix-libkernel-unwind-size-terminator.md   |  5 ++++
+ 3 files changed, 27 insertions(+), 4 deletions(-)
+ create mode 100644 docs/dev/debt/changes/fix-libkernel-unwind-size-terminator.md
+
+diff --git a/core/libs/prx/libkernel/Module/src/Module.cpp b/core/libs/prx/libkernel/Module/src/Module.cpp
+index f1921c4752..49124b9867 100644
+--- a/core/libs/prx/libkernel/Module/src/Module.cpp
++++ b/core/libs/prx/libkernel/Module/src/Module.cpp
+@@ -47,7 +47,7 @@ void WriteUnwindInfo(const UnwindImage& image, const std::uint8_t* base, ModuleI
+   if (image.hasTables) {
+     info->eh_frame_hdr_addr = image.tables.header;
+     info->eh_frame_addr = image.tables.frames;
+-    info->eh_frame_size = image.tables.framesSize;
++    info->eh_frame_size = image.tables.framesSize + sizeof(std::uint32_t);
+     info->seg0_addr = reinterpret_cast<std::uint64_t>(base);
+     info->seg0_size = image.size;
+   }
+diff --git a/core/libs/tests/GuestUnwindModuleInfo.cpp b/core/libs/tests/GuestUnwindModuleInfo.cpp
+index d863dcfea1..85b145d623 100644
+--- a/core/libs/tests/GuestUnwindModuleInfo.cpp
++++ b/core/libs/tests/GuestUnwindModuleInfo.cpp
+@@ -2,6 +2,7 @@
+ #include "SceTypes.hpp"
+ #include "tests/GuestUnwindModuleInfoFixture.hpp"
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+@@ -29,6 +30,18 @@ struct FixtureCopy {
+     std::uint64_t address;
+ };
+ 
++static void RequireTerminatedFrames(const ModuleInfoForUnwind& info, std::uint64_t expectedSize) {
++    if (info.eh_frame_size != expectedSize) {
++        std::fprintf(stderr, "unwind table size: expected %llu including terminator, got %llu\n",
++            static_cast<unsigned long long>(expectedSize), static_cast<unsigned long long>(info.eh_frame_size));
++    }
++    Require(info.eh_frame_size == expectedSize);
++    Require(info.eh_frame_size >= sizeof(std::uint32_t));
++    std::uint32_t terminator = 1;
++    std::memcpy(&terminator, reinterpret_cast<const void*>(info.eh_frame_addr + info.eh_frame_size - sizeof(terminator)), sizeof(terminator));
++    Require(terminator == 0);
++}
++
+ static std::string FixtureCopyPath() {
+     HMODULE linked = nullptr;
+     Require(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+@@ -58,15 +71,20 @@ static void LookupOfEditedCopy(const std::string& path, Edit edit, bool throws)
+ }
+ 
+ static void ReloadedModuleIsRead(const std::string& path) {
+-    for (int round = 0; round < 2; ++round) {
++    for (int round = 0; round < 3; ++round) {
+         const auto copy = LoadFixtureCopy(path);
+         if (round == 0) {
+             copy.fixture->frames.terminator = 12;
+             copy.fixture->frames.spare[0] = 1;
++        } else if (round == 2) {
++            copy.fixture->frames.cieLength = 0;
+         }
+         ModuleInfoForUnwind info{};
+         Require(sceKernelGetModuleInfoForUnwind(copy.address, 0, &info) == 0);
+-        Require(info.eh_frame_size == (round == 0 ? 4 + 12 + 4 + 12 : 4 + 12));
++        RequireTerminatedFrames(info, round == 0 ? 4 + 12 + 4 + 12 + 4 : round == 1 ? 4 + 12 + 4 : 4);
++        ModuleInfoForUnwind cached{};
++        Require(sceKernelGetModuleInfoForUnwind(copy.address, 0, &cached) == 0);
++        Require(std::memcmp(&cached, &info, sizeof(info)) == 0);
+         Require(dlclose_nid_postfix(copy.handle) == 0);
+     }
+ }
+@@ -85,7 +103,7 @@ int main() {
+     Require(info.st_size == sizeof(ModuleInfoForUnwind));
+     Require(info.eh_frame_hdr_addr == reinterpret_cast<std::uint64_t>(&fixture->header));
+     Require(info.eh_frame_addr == reinterpret_cast<std::uint64_t>(&fixture->frames));
+-    Require(info.eh_frame_size == 4 + 12);
++    RequireTerminatedFrames(info, 4 + 12 + 4);
+     Require(info.seg0_addr == base);
+     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+diff --git a/docs/dev/debt/changes/fix-libkernel-unwind-size-terminator.md b/docs/dev/debt/changes/fix-libkernel-unwind-size-terminator.md
+new file mode 100644
+index 0000000000..d3fe0c19a0
+--- /dev/null
++++ b/docs/dev/debt/changes/fix-libkernel-unwind-size-terminator.md
+@@ -0,0 +1,5 @@
++# libkernel
++
++## change on Windows it is assumed to stop before the terminator
++
++- [sceKernelGetModuleInfoForUnwind](../../../core/libs/prx/libkernel/Module/src/Module.cpp) (libkernel) - the terminator-inclusive `eh_frame_size` follows the firmware 13.60 measurements reported in [#2419](https://github.com/boykopovar/AnyPS5/issues/2419), not reproduced here. Windows reads relinked `.ehmeta` tables, Linux uses `sceKernelGetModuleInfoFromAddr`, and macOS uses the relinked image's program headers. No tables are reported for ordinary host images. The other module selection, name and segment differences remain listed separately; this size correction has no new title-run result.
+-- 
+2.56.1.windows.2
+

@@ -1,0 +1,88 @@
+From 8340ef24b2ee4d4bd07e069fc2aabbb66fb9c987 Mon Sep 17 00:00:00 2001
+From: XairRrR <dev910382@gmail.com>
+Date: Thu, 29 Oct 2026 06:18:32 +0100
+Subject: [PATCH 065/129] fix(libSceAvPlayer): saturate the current time when
+ the clock passes the uint64 range
+
+clockMillis converted the presentation clock, a double, to uint64 without
+checking its range. A jump to 0xFFFFFFFFFFFFFFFF stores 2^64 in the clock,
+and the conversion of that value is undefined. On x86-64 GCC it yields 0,
+so sceAvPlayerCurrentTime reported 0 instead of the stream duration it
+clamps every other time to.
+
+The clock now saturates at the largest uint64 before the conversion, and
+the duration clamp applies as before.
+
+AI-assisted: yes
+(cherry picked from commit 72b788ba16aff3221110455cf918bd73043cfe53)
+---
+ core/libs/prx/libSceAvPlayer/src/Source.cpp |  4 +++-
+ core/libs/tests/GuestAvPlayer.cpp           | 23 +++++++++++++++++++++
+ 2 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libSceAvPlayer/src/Source.cpp b/core/libs/prx/libSceAvPlayer/src/Source.cpp
+index 452e4a88c8..70fbbc1472 100644
+--- a/core/libs/prx/libSceAvPlayer/src/Source.cpp
++++ b/core/libs/prx/libSceAvPlayer/src/Source.cpp
+@@ -539,7 +539,9 @@ private:
+ 
+     std::uint64_t clockMillis() const {
+         if (!started) return 0;
+-        const auto milliseconds = static_cast<std::uint64_t>(presentationClock.Now());
++        const auto now = presentationClock.Now();
++        constexpr auto latest = std::numeric_limits<std::uint64_t>::max();
++        const auto milliseconds = now < static_cast<double>(latest) ? static_cast<std::uint64_t>(now) : latest;
+         return duration != 0 ? std::min(milliseconds, duration) : milliseconds;
+     }
+ 
+diff --git a/core/libs/tests/GuestAvPlayer.cpp b/core/libs/tests/GuestAvPlayer.cpp
+index 6b757d9121..a06a85b42e 100644
+--- a/core/libs/tests/GuestAvPlayer.cpp
++++ b/core/libs/tests/GuestAvPlayer.cpp
+@@ -12,6 +12,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <functional>
++#include <limits>
+ #include <map>
+ #include <mutex>
+ #include <new>
+@@ -1263,6 +1264,27 @@ void TestRestartAfterPausedJumpKeepsClockRunning() {
+     Check(sceAvPlayerClose(player) == 0, "close failed");
+ }
+ 
++void TestJumpPastTheLatestTimeReportsTheDuration() {
++    Events events;
++    AvPlayerInitData init = InitData(&events);
++    auto* player = sceAvPlayerInit(&init);
++    Check(player != nullptr, "init failed");
++    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "add source failed");
++    std::uint64_t duration = 0;
++    for (const auto stream : {VideoStream, EnglishAudioStream}) {
++        AvPlayerStreamInfo info{};
++        Check(sceAvPlayerGetStreamInfo(player, stream, &info) == 0, "stream info failed");
++        duration = std::max(duration, info.duration);
++    }
++    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "enable video failed");
++    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "enable audio failed");
++    Check(sceAvPlayerJumpToTime(player, std::numeric_limits<std::uint64_t>::max()) == 0, "jump to the latest time failed");
++    Check(sceAvPlayerStart(player) == 0, "start failed");
++    const auto current = sceAvPlayerCurrentTime(player);
++    Check(current == duration, "current time " + std::to_string(current) + " after a jump to the latest time, expected the duration " + std::to_string(duration));
++    Check(sceAvPlayerClose(player) == 0, "close failed");
++}
++
+ void TestPausedPreparationAfterAudioStarts(std::uint32_t syncMode) {
+     Events events;
+     auto init = InitData(&events);
+@@ -2059,6 +2081,7 @@ int main(int argc, char** argv) {
+         TestPs5ExtendedInitLayout();
+         TestAutoStartKeepsStartedPlayback();
+         TestRestartAfterPausedJumpKeepsClockRunning();
++        TestJumpPastTheLatestTimeReportsTheDuration();
+         TestUnsyncedVideoKeepsUpWithAudio();
+         TestNoSyncVideoCanLeadAudioClock();
+         TestLoopWarningWaitsForPlayback();
+-- 
+2.56.1.windows.2
+
