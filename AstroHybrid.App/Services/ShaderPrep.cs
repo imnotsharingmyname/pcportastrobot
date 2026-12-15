@@ -89,12 +89,32 @@ namespace AstroHybrid.App.Services
                     return false;
                 if (ListSettings(runHybrid).Count == 0 || ExecutablePath(runHybrid, variables) == null) return false;
                 var marker = MarkerPath(runHybrid);
-                return !File.Exists(marker) || File.ReadAllText(marker).Trim() != Key(runHybrid, variables, launchEnvironment);
+                if (!File.Exists(marker)) return true;
+                var lines = File.ReadAllLines(marker);
+                if (lines.Length == 0 || lines[0].Trim() != Key(runHybrid, variables, launchEnvironment)) return true;
+                return CacheLost(runHybrid, lines);
             }
             catch
             {
                 return false;
             }
+        }
+
+        // The driver cache the preparation wrote (Kyty's _PipelineCache\<title>.bin) and the size it had then, on the
+        // marker's second line. Kyty only adds to that file, except when it rejects it (damaged, or written by another
+        // driver or GPU) or starts over beyond its 512 MB cap: then it holds far less than the preparation built, and the
+        // next Play prepares again instead of compiling everything during the session.
+        public const string DriverCacheFile = "PPSA21567.bin";
+        private const string CacheSizePrefix = "driver cache bytes ";
+
+        private static string DriverCachePath(string runHybrid) => Path.Combine(runHybrid, "_PipelineCache", DriverCacheFile);
+
+        private static bool CacheLost(string runHybrid, string[] markerLines)
+        {
+            if (markerLines.Length < 2 || !markerLines[1].StartsWith(CacheSizePrefix, StringComparison.Ordinal)) return false;
+            if (!long.TryParse(markerLines[1].Substring(CacheSizePrefix.Length).Trim(), out var prepared) || prepared <= 0) return false;
+            var cache = new FileInfo(DriverCachePath(runHybrid));
+            return !cache.Exists || cache.Length < prepared / 2;
         }
 
         public static void MarkDone(string runHybrid, IReadOnlyDictionary<string, string> variables,
@@ -103,7 +123,15 @@ namespace AstroHybrid.App.Services
             try
             {
                 Directory.CreateDirectory(Path.Combine(runHybrid, "_PipelineCache"));
-                File.WriteAllText(MarkerPath(runHybrid), Key(runHybrid, variables, launchEnvironment));
+                var text = Key(runHybrid, variables, launchEnvironment);
+                var cache = new FileInfo(DriverCachePath(runHybrid));
+                if (cache.Exists) text += "\n" + CacheSizePrefix + cache.Length;
+                // Write the marker whole or not at all: a half-written one would read as another key (one more preparation).
+                var marker = MarkerPath(runHybrid);
+                var temp = marker + ".tmp";
+                File.WriteAllText(temp, text);
+                if (File.Exists(marker)) File.Replace(temp, marker, null);
+                else File.Move(temp, marker);
             }
             catch { }
         }
@@ -203,5 +231,23 @@ namespace AstroHybrid.App.Services
         public static bool IsDone(string line) => line.StartsWith("Prepare shaders: done", StringComparison.Ordinal);
 
         public static bool IsNoList(string line) => line.StartsWith("Prepare shaders: no usable pipeline list", StringComparison.Ordinal);
+
+        // Logs\shader-prep.log: the helper's preparation lines (list, shader, pipeline, cache and summary lines).
+        public const string LogFile = "shader-prep.log";
+
+        private static readonly string[] LoggedPrefixes =
+        {
+            "Pipeline list:", "Prepare shaders:", "Shader precompile:", "Pipeline replay:", "Pipeline journal:",
+            "Compute prewarm:", "Software RT pipelines:", "Vulkan pipeline cache:", "Program cache:", "Pipelines 10s:"
+        };
+
+        public static bool IsLogged(string line)
+        {
+            foreach (var prefix in LoggedPrefixes)
+            {
+                if (line.StartsWith(prefix, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
     }
 }
