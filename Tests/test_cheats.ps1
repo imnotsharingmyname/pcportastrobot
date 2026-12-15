@@ -143,9 +143,9 @@ if ($LASTEXITCODE -ne 0) { throw 'launcher cheat tests failed' }
 Write-Host '==> Launcher/native registry parity'
 $nativeParity = @($nativeOutput | Where-Object { $_ -match '^PARITY\|' })
 $launcherParity = @($launcherOutput | Where-Object { $_ -match '^PARITY\|' })
-if ($nativeParity.Count -ne 8) { throw "expected 8 native PARITY rows, got $($nativeParity.Count)" }
-if ($launcherParity.Count -ne 8) { throw "expected 8 launcher PARITY rows, got $($launcherParity.Count)" }
-for ($i = 0; $i -lt 8; $i++) {
+if ($nativeParity.Count -ne 9) { throw "expected 9 native PARITY rows, got $($nativeParity.Count)" }
+if ($launcherParity.Count -ne 9) { throw "expected 9 launcher PARITY rows, got $($launcherParity.Count)" }
+for ($i = 0; $i -lt 9; $i++) {
     if ($nativeParity[$i] -ne $launcherParity[$i]) {
         throw "registry mismatch at row $i`n  native:   $($nativeParity[$i])`n  launcher: $($launcherParity[$i])"
     }
