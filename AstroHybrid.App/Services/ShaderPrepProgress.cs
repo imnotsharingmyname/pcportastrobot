@@ -11,11 +11,15 @@ namespace AstroHybrid.App.Services
     //   "Pipeline replay: 379/1510 (25%): 379 built, 0 known, ..."   "Pipeline journal: replay done after ..."
     //   "Prepare shaders: done in 19.1 s (...)"
     // A pass is mostly pipeline builds: shaders count for a sixth of it, pipelines (with the compute and
-    // ray-tracing pipelines built alongside) for the rest. The estimate of the time left uses the rate of
-    // the passes so far; a pass that resumes an interrupted preparation skips what it saved and goes faster.
+    // ray-tracing pipelines built alongside) for the rest. The first pass (the shipped list) does most of the
+    // work; a later list mostly finds its pipelines already in the driver cache (measured on an RTX 5070 Ti:
+    // 93 s for the first list, 2 s for the hybrid list), so a later pass counts for a fifth of the first in the
+    // bar and in the time left. The time left uses the rate of the passes so far; a pass that resumes an
+    // interrupted preparation skips what it saved and goes faster.
     public sealed class ShaderPrepProgress
     {
         private const double ShaderShare = 1.0 / 6.0;
+        private const double LaterPassShare = 0.2;
 
         private static readonly Regex ShaderPlan = new Regex(@"^Shader precompile: replaying (\d+) permutations", RegexOptions.CultureInvariant);
         private static readonly Regex ShaderStep = new Regex(@"^Shader precompile: (?:done, )?(\d+)/(\d+)", RegexOptions.CultureInvariant);
@@ -103,45 +107,36 @@ namespace AstroHybrid.App.Services
         }
 
         // 0..1 over every pass.
-        public double Fraction
-        {
-            get
-            {
-                if (_passFinished) return Math.Min(1.0, (double)_finishedPasses / _passes);
-                return Math.Min(1.0, (_finishedPasses + PassFraction()) / _passes);
-            }
-        }
+        public double Fraction =>
+            Math.Min(1.0, (WeightBefore(_pass) + Weight(_pass) * (_passFinished ? 1.0 : PassFraction())) / TotalWeight);
 
         // Time left, or null until there is enough to go on (a few percent and ten seconds).
         public TimeSpan? Remaining(TimeSpan elapsed)
         {
             var fraction = Fraction;
             if (fraction >= 1.0) return TimeSpan.Zero;
-            var inPass = elapsed - _passStart;
+            var inPass = (elapsed - _passStart).TotalSeconds;
             var passFraction = _passFinished ? 1.0 : PassFraction();
-            TimeSpan currentLeft;
-            TimeSpan perPass;
-            if (!_passFinished && passFraction >= 0.03 && inPass.TotalSeconds >= 10)
+            double currentLeft;
+            double perWeight; // seconds per unit of pass weight (the first pass is 1)
+            var finishedWeight = _passFinished ? WeightBefore(_pass) + Weight(_pass) : WeightBefore(_pass);
+            if (!_passFinished && passFraction >= 0.03 && inPass >= 10)
             {
-                var projected = TimeSpan.FromSeconds(inPass.TotalSeconds / passFraction);
+                var projected = inPass / passFraction;
                 currentLeft = projected - inPass;
-                perPass = _finishedPasses > 0
-                    ? TimeSpan.FromSeconds((_finishedPassesTime.TotalSeconds + projected.TotalSeconds) / (_finishedPasses + 1))
-                    : projected;
+                perWeight = (_finishedPassesTime.TotalSeconds + projected) / (finishedWeight + Weight(_pass));
             }
-            else if (_finishedPasses > 0)
+            else if (_finishedPasses > 0 && finishedWeight > 0)
             {
-                perPass = TimeSpan.FromSeconds(_finishedPassesTime.TotalSeconds / _finishedPasses);
-                currentLeft = _passFinished ? TimeSpan.Zero : perPass - inPass;
-                if (currentLeft < TimeSpan.Zero) currentLeft = TimeSpan.Zero;
+                perWeight = _finishedPassesTime.TotalSeconds / finishedWeight;
+                currentLeft = _passFinished ? 0.0 : Math.Max(0.0, perWeight * Weight(_pass) - inPass);
             }
             else
             {
                 return null;
             }
-            var passesAfter = _passes - _finishedPasses - (_passFinished ? 0 : 1);
-            if (passesAfter < 0) passesAfter = 0;
-            return currentLeft + TimeSpan.FromSeconds(perPass.TotalSeconds * passesAfter);
+            var weightAfter = Math.Max(0.0, TotalWeight - WeightBefore(_pass) - Weight(_pass));
+            return TimeSpan.FromSeconds(currentLeft + perWeight * weightAfter);
         }
 
         // "1:05 left", "about 12 min left".
@@ -153,6 +148,12 @@ namespace AstroHybrid.App.Services
             if (value.TotalMinutes < 10) return $"about {(int)value.TotalMinutes}:{value.Seconds:00} left";
             return $"about {(int)Math.Round(value.TotalMinutes)} min left";
         }
+
+        private static double Weight(int pass) => pass == 0 ? 1.0 : LaterPassShare;
+
+        private static double WeightBefore(int pass) => pass <= 0 ? 0.0 : 1.0 + LaterPassShare * (pass - 1);
+
+        private double TotalWeight => WeightBefore(_passes - 1) + Weight(_passes - 1);
 
         private double PassFraction()
         {

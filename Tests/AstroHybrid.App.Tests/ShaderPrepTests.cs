@@ -278,27 +278,27 @@ namespace AstroHybrid.App.Tests
             Assert.True(progress.Update("Shader precompile: replaying 200 permutations of 190 sources on 14 threads", t));
             Assert.Contains("0 of 200", progress.Status);
             Assert.True(progress.Update("Shader precompile: 100/200 (50%): 100 compiled, 0 present, 0 skipped, 0 failed, 1.0 s", t));
-            Assert.InRange(progress.Fraction, 0.04, 0.05);           // half of the shaders: 1/12 of a pass, 1/24 overall
+            Assert.InRange(progress.Fraction, 0.06, 0.08);           // half of the shaders: 1/12 of the first pass (weight 1 of 1.2)
             Assert.True(progress.Update("Pipeline list: 1000 pipelines queued for the replay (driver cache limit 448 MB)", t));
             Assert.True(progress.Update("Shader precompile: done, 200/200: 200 compiled, 0 present, 0 skipped, 0 failed, 2.0 s", t));
             Assert.True(progress.Update("Pipeline replay: 500/1000 (50%): 450 built, 50 known, 0 not published, 0 failed, 20.0 s",
                 TimeSpan.FromSeconds(30)));
             Assert.Contains("500 of 1000", progress.Status);
             Assert.Contains("pass 1 of 2", progress.Status);
-            Assert.InRange(progress.Fraction, 0.28, 0.30);           // (1/6 + 5/6 * 1/2) / 2
+            Assert.InRange(progress.Fraction, 0.47, 0.50);           // (1/6 + 5/6 * 1/2) / 1.2
             var left = progress.Remaining(TimeSpan.FromSeconds(30));
             Assert.NotNull(left);
-            // 7/12 of the pass took 30 s: about 21 s left in it, then one more pass of about 51 s.
-            Assert.InRange(left!.Value.TotalSeconds, 65, 80);
+            // 7/12 of the pass took 30 s: about 21 s left in it, then a later pass of a fifth of ~51 s.
+            Assert.InRange(left!.Value.TotalSeconds, 28, 36);
             Assert.False(progress.Update("Pipelines 10s: gfx 0 (hit 0, fast 0, full 0, other 0)", t));
             Assert.True(progress.Update("Pipeline journal: replay done after 40.0 s: 1000 built", TimeSpan.FromSeconds(45)));
             Assert.True(progress.Update("Prepare shaders: done in 50.0 s (shaders 2.0 s, pipelines and saving 48.0 s)", TimeSpan.FromSeconds(50)));
-            Assert.Equal(0.5, progress.Fraction, 3);
+            Assert.Equal(1.0 / 1.2, progress.Fraction, 3);
             progress.StartPass(1, TimeSpan.FromSeconds(52));
-            Assert.Equal(0.5, progress.Fraction, 3);
+            Assert.Equal(1.0 / 1.2, progress.Fraction, 3);
             var second = progress.Remaining(TimeSpan.FromSeconds(55));
-            Assert.NotNull(second);                                  // the first pass's time stands in until this one reports
-            Assert.InRange(second!.Value.TotalSeconds, 40, 50);
+            Assert.NotNull(second);                                  // a fifth of the first pass's 50 s, 3 s of it gone
+            Assert.InRange(second!.Value.TotalSeconds, 5, 9);
             progress.Update("Prepare shaders: done in 30.0 s (...)", TimeSpan.FromSeconds(82));
             Assert.Equal(1.0, progress.Fraction, 3);
             Assert.Equal(TimeSpan.Zero, progress.Remaining(TimeSpan.FromSeconds(82)));
