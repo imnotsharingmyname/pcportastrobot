@@ -1,0 +1,182 @@
+From 549ffad60de9e28dc99d79a40ae3b1ab3d35c3c0 Mon Sep 17 00:00:00 2001
+From: louise-patra <rocklouis055@gmail.com>
+Date: Sun, 1 Nov 2026 16:43:03 +0530
+Subject: [PATCH 080/129] perf(libc): test wide character sets through a paged
+ bitmap
+
+wcsspn, wcscspn, wcspbrk and wcstok scanned the whole set for every
+character of the string, costing string length times set length. A set
+of more than 16 units is now indexed once per call into a two-level
+bitmap: a 256-entry table maps the high byte to one of at most 32 pages
+of 256 bits. Sets of 16 units or fewer, and sets spanning more than 32
+high bytes, keep the linear scan, which bounds the table at 1.3 KiB of
+guest stack.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 249042be4f0dba349f9e9688364cf4c39f747391)
+---
+ core/libs/prx/libc/src/Strings.cpp   | 56 +++++++++++++++++++++++-----
+ core/libs/tests/GuestWideStrings.cpp | 42 +++++++++++++++++++++
+ 2 files changed, 88 insertions(+), 10 deletions(-)
+
+diff --git a/core/libs/prx/libc/src/Strings.cpp b/core/libs/prx/libc/src/Strings.cpp
+index 810324ecb6..c64cc2e310 100644
+--- a/core/libs/prx/libc/src/Strings.cpp
++++ b/core/libs/prx/libc/src/Strings.cpp
+@@ -8,6 +8,7 @@
+ #include <cmath>
+ #include <cwchar>
+ #include <cstdio>
++#include <array>
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
+@@ -32,12 +33,43 @@ int ByteDifference(const void* s1, const void* s2, size_t n, bool stopAtNul) {
+     return 0;
+ }
+ 
+-bool Contains(const char16_t* set, char16_t character) {
+-    for (; *set != 0; ++set) {
+-        if (*set == character) return true;
++class WideSet {
++public:
++    explicit WideSet(const char16_t* units) : units_(units) {
++        size_t length = 0;
++        while (units[length] != 0 && length < LinearLimit) ++length;
++        if (units[length] == 0) return;
++        pageOf_.fill(0);
++        pages_[0] = {};
++        size_t used = 0;
++        for (; *units != 0; ++units) {
++            auto& page = pageOf_[*units >> 8];
++            if (page == 0) {
++                if (used == MaxPages) return;
++                page = static_cast<std::uint8_t>(++used);
++                pages_[page] = {};
++            }
++            pages_[page][(*units & 0xff) >> 6] |= std::uint64_t{1} << (*units & 63);
++        }
++        indexed_ = true;
+     }
+-    return false;
+-}
++
++    bool Has(char16_t character) const {
++        if (indexed_) return ((pages_[pageOf_[character >> 8]][(character & 0xff) >> 6] >> (character & 63)) & 1) != 0;
++        for (const char16_t* unit = units_; *unit != 0; ++unit) {
++            if (*unit == character) return true;
++        }
++        return false;
++    }
++
++private:
++    static constexpr size_t LinearLimit = 16;
++    static constexpr size_t MaxPages = 32;
++    const char16_t* units_;
++    bool indexed_ = false;
++    std::array<std::uint8_t, 256> pageOf_;
++    std::array<std::array<std::uint64_t, 4>, MaxPages + 1> pages_;
++};
+ 
+ size_t Length(const char16_t* s) {
+     size_t length = 0;
+@@ -779,34 +811,38 @@ const char16_t* APS5_VABI wcsstr_nid_postfix(const char16_t* haystack, const cha
+ }
+ 
+ const char16_t* APS5_VABI wcspbrk_nid_postfix(const char16_t* s, const char16_t* accept) {
++    const WideSet set(accept);
+     for (; *s != 0; ++s) {
+-        if (Contains(accept, *s)) return s;
++        if (set.Has(*s)) return s;
+     }
+     return nullptr;
+ }
+ 
+ size_t APS5_VABI wcsspn_nid_postfix(const char16_t* s, const char16_t* accept) {
++    const WideSet set(accept);
+     size_t count = 0;
+-    while (s[count] != 0 && Contains(accept, s[count])) ++count;
++    while (s[count] != 0 && set.Has(s[count])) ++count;
+     return count;
+ }
+ 
+ size_t APS5_VABI wcscspn_nid_postfix(const char16_t* s, const char16_t* reject) {
++    const WideSet set(reject);
+     size_t count = 0;
+-    while (s[count] != 0 && !Contains(reject, s[count])) ++count;
++    while (s[count] != 0 && !set.Has(s[count])) ++count;
+     return count;
+ }
+ 
+ char16_t* APS5_VABI wcstok_nid_postfix(char16_t* text, const char16_t* delimiters, char16_t** last) {
+     if (text == nullptr) text = *last;
+     if (text == nullptr) return nullptr;
+-    while (*text != 0 && Contains(delimiters, *text)) ++text;
++    const WideSet set(delimiters);
++    while (*text != 0 && set.Has(*text)) ++text;
+     if (*text == 0) {
+         *last = nullptr;
+         return nullptr;
+     }
+     char16_t* end = text;
+-    while (*end != 0 && !Contains(delimiters, *end)) ++end;
++    while (*end != 0 && !set.Has(*end)) ++end;
+     if (*end == 0) {
+         *last = nullptr;
+     } else {
+diff --git a/core/libs/tests/GuestWideStrings.cpp b/core/libs/tests/GuestWideStrings.cpp
+index df1e7c36ee..31eb92819e 100644
+--- a/core/libs/tests/GuestWideStrings.cpp
++++ b/core/libs/tests/GuestWideStrings.cpp
+@@ -236,6 +236,48 @@ int main() {
+     require(wcsspn_nid_postfix(u"aabbc", u"ab") == 4);
+     require(wcsspn_nid_postfix(u"abc", u"") == 0);
+     require(wcscspn_nid_postfix(u"abcde", u"dx") == 3 && wcscspn_nid_postfix(u"abc", u"") == 3 && wcscspn_nid_postfix(u"", u"a") == 0 && wcscspn_nid_postfix(u"abc", u"a") == 0);
++    {
++        std::uint32_t seed = 2468;
++        const auto next = [&seed](std::uint32_t bound) {
++            seed = seed * 1103515245u + 12345u;
++            return (seed >> 16) % bound;
++        };
++        for (int round = 0; round < 20000; ++round) {
++            const std::uint32_t pages = 1 + next(48);
++            const auto unit = [&] { return static_cast<char16_t>(((next(pages) * 0x0507u) & 0xff00u) | (1 + next(255))); };
++            char16_t set[81] = {};
++            char16_t text[65] = {};
++            const std::size_t setLength = next(80 + 1);
++            const std::size_t textLength = next(64 + 1);
++            for (std::size_t i = 0; i < setLength; ++i) set[i] = unit();
++            for (std::size_t i = 0; i < textLength; ++i) text[i] = next(2) == 0 && setLength != 0 ? set[next(static_cast<std::uint32_t>(setLength))] : unit();
++            const auto member = [&](char16_t value) {
++                for (std::size_t i = 0; i < setLength; ++i) {
++                    if (set[i] == value) return true;
++                }
++                return false;
++            };
++            std::size_t span = 0;
++            while (span < textLength && member(text[span])) ++span;
++            std::size_t complement = 0;
++            while (complement < textLength && !member(text[complement])) ++complement;
++            require(wcsspn_nid_postfix(text, set) == span);
++            require(wcscspn_nid_postfix(text, set) == complement);
++            require(wcspbrk_nid_postfix(text, set) == (complement < textLength ? text + complement : nullptr));
++            char16_t copy[65] = {};
++            std::memcpy(copy, text, sizeof(copy));
++            char16_t* state = nullptr;
++            std::size_t position = 0;
++            for (char16_t* token = wcstok_nid_postfix(copy, set, &state); token != nullptr; token = wcstok_nid_postfix(nullptr, set, &state)) {
++                while (position < textLength && member(text[position])) ++position;
++                require(token == copy + position);
++                while (position < textLength && !member(text[position])) ++position;
++                ++position;
++            }
++            while (position < textLength && member(text[position])) ++position;
++            require(position >= textLength);
++        }
++    }
+ 
+     char16_t tokens[] = u",,one,,two;three,";
+     char16_t* last = tokens;
+-- 
+2.56.1.windows.2
+

@@ -1,0 +1,102 @@
+From a759073b57a2e0529ff19fdf4cb940f6d4051b41 Mon Sep 17 00:00:00 2001
+From: Brian Rogers <71684685+17bryen@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 02:09:26 -0500
+Subject: [PATCH 091/129] perf(libkernel): keep sleep thread state out of MinGW
+ emulated TLS on Windows
+
+SleepWake's per-thread state and the nesting depth of TimerWait were
+thread_local, which MinGW resolves through __emutls_get_address,
+pthread_getspecific and a process-wide winpthreads spinlock on every
+sleep. Both now live in the fiber-local storage the neighbouring code
+already uses (WindowsThreadLocal), so a sleep takes no emulated TLS
+lookup. Behaviour is unchanged; other hosts keep thread_local.
+
+AI-assisted (Claude Code).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+(cherry picked from commit ddb175cae8fc4963046784623869abca2473be52)
+---
+ core/libs/prx/libkernel/Time/SleepWake.cpp | 13 +++++++++++--
+ core/libs/prx/libkernel/Time/TimedWait.cpp |  9 +++++----
+ 2 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Time/SleepWake.cpp b/core/libs/prx/libkernel/Time/SleepWake.cpp
+index a6a774e8cb..d7e36b2ae5 100644
+--- a/core/libs/prx/libkernel/Time/SleepWake.cpp
++++ b/core/libs/prx/libkernel/Time/SleepWake.cpp
+@@ -1,5 +1,6 @@
+ #include "prx/libkernel/Time/include/SleepWake.hpp"
+ #include "prx/libkernel/Time/include/TimedWait.hpp"
++#include "prx/libkernel/Pthread/include/WindowsThreadLocal.hpp"
+ 
+ #include <atomic>
+ #include <cstdlib>
+@@ -14,7 +15,14 @@ struct ThreadState {
+     bool sleeping = false;
+ };
+ 
+-thread_local ThreadState state;
++ThreadState& State() {
++#ifdef _WIN32
++    return WindowsThreadLocal<ThreadState>::Get();
++#else
++    static thread_local ThreadState state;
++    return state;
++#endif
++}
+ 
+ std::atomic<std::uint64_t> completions{0};
+ 
+@@ -26,6 +34,7 @@ bool Enabled() {
+ }
+ 
+ void Sleep(std::uint64_t nanos) {
++    ThreadState& state = State();
+     bool woken = false;
+     if (nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
+         if (TimedWait::NowNanos() - state.lastSleepEndNanos >= nanos) state.earlyWakes = 0;
+@@ -51,7 +60,7 @@ void KernelWakeSleepers_nid_no_patch() {
+ }
+ 
+ void KernelNoteGpuSubmit_nid_no_patch() {
+-    SleepWake::state.earlyWakes = 0;
++    SleepWake::State().earlyWakes = 0;
+ }
+ 
+ }
+diff --git a/core/libs/prx/libkernel/Time/TimedWait.cpp b/core/libs/prx/libkernel/Time/TimedWait.cpp
+index b8426fbf50..e1bf23327e 100644
+--- a/core/libs/prx/libkernel/Time/TimedWait.cpp
++++ b/core/libs/prx/libkernel/Time/TimedWait.cpp
+@@ -51,6 +51,7 @@ std::condition_variable& ChangeCondition() {
+ struct ThreadWaitState {
+     std::atomic<int> own{0};
+     std::atomic<int>* bound = &own;
++    int timerDepth = 0;
+ };
+ ThreadWaitState& WaitState() {
+ #ifdef _WIN32
+@@ -96,16 +97,16 @@ HANDLE CreateHighResolutionTimer() {
+ }
+ 
+ bool TimerWait(HANDLE timer, std::uint64_t nanos) {
+-    thread_local int depth = 0;
+     struct Nesting {
++        int& depth;
+         HANDLE own;
+-        explicit Nesting(bool nested) : own(nested ? CreateHighResolutionTimer() : nullptr) { ++depth; }
++        explicit Nesting(int& depth) : depth(depth), own(depth != 0 ? CreateHighResolutionTimer() : nullptr) { ++depth; }
+         ~Nesting() {
+             --depth;
+             if (own) CloseHandle(own);
+         }
+-    } nesting(depth != 0);
+-    if (depth > 1) timer = nesting.own;
++    } nesting(WaitState().timerDepth);
++    if (nesting.depth > 1) timer = nesting.own;
+     if (!timer) return false;
+     LARGE_INTEGER due{};
+     due.QuadPart = -static_cast<LONGLONG>(nanos / 100ULL);
+-- 
+2.56.1.windows.2
+

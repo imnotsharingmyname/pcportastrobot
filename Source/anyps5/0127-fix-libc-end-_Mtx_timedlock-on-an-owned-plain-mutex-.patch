@@ -1,0 +1,47 @@
+From 18a0c37d65abd49033fb9e73a80e3a693082edf6 Mon Sep 17 00:00:00 2001
+From: LeandroLP23 <leandroplacidi@gmail.com>
+Date: Tue, 17 Nov 2026 14:27:11 +0100
+Subject: [PATCH 127/129] fix(libc): end _Mtx_timedlock on an owned plain mutex
+ at its deadline on Windows
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a99bdd7cdade6ddc3a39f494a479822b75975c7a)
+---
+ core/libs/prx/libc/src/Threads.cpp   | 2 +-
+ core/libs/tests/GuestLibcThreads.cpp | 7 +++++++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libc/src/Threads.cpp b/core/libs/prx/libc/src/Threads.cpp
+index 88cff1c2be..99f45522ec 100644
+--- a/core/libs/prx/libc/src/Threads.cpp
++++ b/core/libs/prx/libc/src/Threads.cpp
+@@ -268,7 +268,7 @@ int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
+     const auto self = std::this_thread::get_id();
+     if (mutex->owner.load(std::memory_order_acquire) == self) {
+         if ((mutex->type & mutexRecursive) == 0) {
+-            std::this_thread::sleep_until(deadline);
++            PreciseSleepUntil(deadline);
+             return threadTimedout;
+         }
+         if (mutex->count == std::numeric_limits<int>::max())
+diff --git a/core/libs/tests/GuestLibcThreads.cpp b/core/libs/tests/GuestLibcThreads.cpp
+index 97c4c975b1..8d48323908 100644
+--- a/core/libs/tests/GuestLibcThreads.cpp
++++ b/core/libs/tests/GuestLibcThreads.cpp
+@@ -156,6 +156,13 @@ static void TimedMutex() {
+     Xtime plainDeadline = RelativeTime(100);
+     Require(_Mtx_timedlock_nid_postfix(&plainOwned, &plainDeadline) == timedout);
+     Require(std::chrono::steady_clock::now() - plainStart >= std::chrono::milliseconds(90));
++    const auto shortStart = std::chrono::steady_clock::now();
++    for (int round = 0; round < 20; ++round) {
++        Xtime brief = RelativeTime(2);
++        Require(_Mtx_timedlock_nid_postfix(&plainOwned, &brief) == timedout);
++    }
++    const auto shortWaits = std::chrono::steady_clock::now() - shortStart;
++    Require(shortWaits >= std::chrono::milliseconds(38) && shortWaits < std::chrono::milliseconds(200));
+     Require(_Mtx_unlock_nid_postfix(&plainOwned) == success);
+     _Mtx_destroy_nid_postfix(&plainOwned);
+     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+-- 
+2.56.1.windows.2
+

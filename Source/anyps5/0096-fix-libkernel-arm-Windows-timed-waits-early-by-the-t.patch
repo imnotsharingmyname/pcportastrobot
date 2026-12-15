@@ -1,0 +1,203 @@
+From 3c45ecbddff5938d436fcc91efec4cbcc216ea87 Mon Sep 17 00:00:00 2001
+From: AdamGal <34386517+adam25136@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 00:01:20 +0200
+Subject: [PATCH 096/129] fix(libkernel): arm Windows timed waits early by the
+ timer's measured lateness
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 1eb9ef3d5da436bac258daddd9e9eb63f08c1757)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: the upstream test hunk targets a later GuestTimedWaitCpu.cpp and was not carried.
+---
+ core/libs/prx/libkernel/Time/Time.cpp         |  3 +-
+ core/libs/prx/libkernel/Time/TimedWait.cpp    | 85 +++++++++++++++++--
+ .../prx/libkernel/Time/include/TimedWait.hpp  |  1 +
+ 3 files changed, 79 insertions(+), 10 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Time/Time.cpp b/core/libs/prx/libkernel/Time/Time.cpp
+index 235a2be4f0..87faff93c5 100644
+--- a/core/libs/prx/libkernel/Time/Time.cpp
++++ b/core/libs/prx/libkernel/Time/Time.cpp
+@@ -144,7 +144,8 @@ static const bool g_timerResolutionRaised = [] {
+     const auto queryResolution = ntdll ? reinterpret_cast<NtQueryTimerResolutionFn>(reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryTimerResolution"))) : nullptr;
+     ULONG minimum = 0, maximum = 0, current = 0;
+     if (queryResolution) queryResolution(&minimum, &maximum, &current);
+-    std::fprintf(stderr, "[time] scheduler tick %s (was %.2f ms, now %.2f ms, timed waits %s)\n", raised ? "raised to 0.5 ms" : "unchanged", previous / 10000.0, current / 10000.0, TimedWait::Coarse() ? "coarse" : "fine");
++    const double timerLateUs = TimedWait::Coarse() ? 0.0 : static_cast<double>(TimedWait::TimerLateNanos()) / 1000.0;
++    std::fprintf(stderr, "[time] scheduler tick %s (was %.2f ms, now %.2f ms, timed waits %s, timers fire %.0f us late)\n", raised ? "raised to 0.5 ms" : "unchanged", previous / 10000.0, current / 10000.0, TimedWait::Coarse() ? "coarse" : "fine", timerLateUs);
+     return raised;
+ }();
+ 
+diff --git a/core/libs/prx/libkernel/Time/TimedWait.cpp b/core/libs/prx/libkernel/Time/TimedWait.cpp
+index e1bf23327e..c0c77f8543 100644
+--- a/core/libs/prx/libkernel/Time/TimedWait.cpp
++++ b/core/libs/prx/libkernel/Time/TimedWait.cpp
+@@ -2,6 +2,7 @@
+ #include "prx/libkernel/Pthread/include/WindowsThreadLocal.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdlib>
+ #include <limits>
+ #include <stdexcept>
+@@ -72,12 +73,18 @@ void DrainApcs() {
+     else SleepEx(0, TRUE);
+ }
+ 
++std::uint64_t& LastWakeNanos() {
++    thread_local std::uint64_t woke = 0;
++    return woke;
++}
++
+ DWORD AlertableWait(DWORD count, const HANDLE* handles, DWORD milliseconds) {
+     WaitState().bound->fetch_add(1, std::memory_order_seq_cst);
+     DWORD result;
+     do {
+         result = WaitForMultipleObjectsEx(count, handles, FALSE, milliseconds, TRUE);
+     } while (result == WAIT_IO_COMPLETION);
++    LastWakeNanos() = NowNanos();
+     WaitState().bound->fetch_sub(1, std::memory_order_seq_cst);
+     DrainApcs();
+     return result;
+@@ -96,6 +103,49 @@ HANDLE CreateHighResolutionTimer() {
+     return CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+ }
+ 
++constexpr std::uint64_t CALIBRATION_WAIT_NANOS = 1000000ULL;
++constexpr std::size_t CALIBRATION_WAITS = 9;
++constexpr std::uint64_t MAX_TIMER_LATE_NANOS = 1000000ULL;
++constexpr std::uint64_t LATE_LEAD_SHARE = 8;
++constexpr std::uint64_t LATE_AVERAGE_WEIGHT = 16;
++
++std::uint64_t CalibratedTimerLateNanos() {
++    const HANDLE timer = CreateHighResolutionTimer();
++    if (!timer) return 0;
++    std::array<std::uint64_t, CALIBRATION_WAITS> samples{};
++    for (auto& sample : samples) {
++        LARGE_INTEGER due{};
++        due.QuadPart = -static_cast<LONGLONG>(CALIBRATION_WAIT_NANOS / 100ULL);
++        const std::uint64_t start = NowNanos();
++        if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(timer, 100) != WAIT_OBJECT_0) {
++            CloseHandle(timer);
++            return 0;
++        }
++        const std::uint64_t elapsed = NowNanos() - start;
++        sample = elapsed > CALIBRATION_WAIT_NANOS ? elapsed - CALIBRATION_WAIT_NANOS : 0;
++    }
++    CloseHandle(timer);
++    std::sort(samples.begin(), samples.end());
++    return std::min(samples[CALIBRATION_WAITS / 2], MAX_TIMER_LATE_NANOS);
++}
++
++std::atomic<std::uint64_t>& TimerLateAverage() {
++    static std::atomic<std::uint64_t> average{CalibratedTimerLateNanos()};
++    return average;
++}
++
++void RecordTimerLate(std::uint64_t dueNanos) {
++    const std::uint64_t woke = LastWakeNanos();
++    const std::uint64_t sample = std::min(woke > dueNanos ? woke - dueNanos : 0, MAX_TIMER_LATE_NANOS);
++    auto& average = TimerLateAverage();
++    const std::uint64_t previous = average.load(std::memory_order_relaxed);
++    average.store((previous * (LATE_AVERAGE_WEIGHT - 1) + sample) / LATE_AVERAGE_WEIGHT, std::memory_order_relaxed);
++}
++
++std::uint64_t LeadNanos(std::uint64_t remainingNanos) {
++    return LEAD_NANOS + std::min(TimerLateAverage().load(std::memory_order_relaxed), remainingNanos / LATE_LEAD_SHARE);
++}
++
+ bool TimerWait(HANDLE timer, std::uint64_t nanos) {
+     struct Nesting {
+         int& depth;
+@@ -202,17 +252,21 @@ bool EventSet(HANDLE event, DWORD milliseconds) {
+ }
+ 
+ bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
++    const std::uint64_t start = NowNanos();
++    const std::uint64_t lead = LeadNanos(deadlineNanos > start ? deadlineNanos - start : 0);
+     for (;;) {
+         const std::uint64_t now = NowNanos();
+         if (now >= deadlineNanos) return EventSet(waiter->event, 0);
+         const std::uint64_t remaining = deadlineNanos - now;
+-        if (remaining > LEAD_NANOS) {
+-            const std::uint64_t bulk = remaining - LEAD_NANOS;
++        if (remaining > lead) {
++            const std::uint64_t bulk = remaining - lead;
+             LARGE_INTEGER due{};
+             due.QuadPart = -static_cast<LONGLONG>(bulk / 100ULL);
+             if (waiter->timer && SetWaitableTimer(waiter->timer, &due, 0, nullptr, nullptr, FALSE)) {
+                 HANDLE handles[2] = {waiter->event, waiter->timer};
+-                if (AlertableWait(2, handles, INFINITE) == WAIT_OBJECT_0) return true;
++                const DWORD result = AlertableWait(2, handles, INFINITE);
++                if (result == WAIT_OBJECT_0) return true;
++                if (result == WAIT_OBJECT_0 + 1) RecordTimerLate(deadlineNanos - lead);
+                 continue;
+             }
+             if (EventSet(waiter->event, WholeMilliseconds(bulk))) return true;
+@@ -518,6 +572,14 @@ bool Coarse() {
+ #endif
+ }
+ 
++std::uint64_t TimerLateNanos() {
++#ifdef _WIN32
++    return TimerLateAverage().load(std::memory_order_relaxed);
++#else
++    return 0;
++#endif
++}
++
+ std::uint64_t NowNanos() {
+ #ifdef _WIN32
+     static const std::uint64_t frequency = [] {
+@@ -550,9 +612,11 @@ std::uint64_t RemainingMicros(std::uint64_t deadlineNanos) {
+ void SleepUntil(std::uint64_t deadlineNanos) {
+ #ifdef _WIN32
+     std::uint64_t now = NowNanos();
+-    if (deadlineNanos > now + LEAD_NANOS) {
++    const std::uint64_t lead = LeadNanos(deadlineNanos > now ? deadlineNanos - now : 0);
++    if (deadlineNanos > now + lead) {
+         const HANDLE timer = ThreadTimer(1);
+-        if (!TimerWait(timer, deadlineNanos - now - LEAD_NANOS)) AlertableSleep(WholeMilliseconds(deadlineNanos - now - LEAD_NANOS));
++        if (TimerWait(timer, deadlineNanos - now - lead)) RecordTimerLate(deadlineNanos - lead);
++        else AlertableSleep(WholeMilliseconds(deadlineNanos - now - lead));
+         now = NowNanos();
+     }
+     while (now < deadlineNanos) {
+@@ -592,15 +656,18 @@ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_
+     ResetEvent(waiter->wake);
+     std::uint64_t now = NowNanos();
+     if (counter.load(std::memory_order_seq_cst) != observed) return true;
+-    if (deadlineNanos > now + LEAD_NANOS) {
++    const std::uint64_t lead = LeadNanos(deadlineNanos > now ? deadlineNanos - now : 0);
++    if (deadlineNanos > now + lead) {
+         const HANDLE handles[2] = {ThreadTimer(1), waiter->wake};
+         LARGE_INTEGER due{};
+-        due.QuadPart = -static_cast<LONGLONG>((deadlineNanos - now - LEAD_NANOS) / 100ULL);
++        due.QuadPart = -static_cast<LONGLONG>((deadlineNanos - now - lead) / 100ULL);
+         if (due.QuadPart == 0) due.QuadPart = -1;
+         if (handles[0] && SetWaitableTimer(handles[0], &due, 0, nullptr, nullptr, FALSE)) {
+-            if (AlertableWait(2, handles, INFINITE) == WAIT_OBJECT_0 + 1) CancelWaitableTimer(handles[0]);
++            const DWORD result = AlertableWait(2, handles, INFINITE);
++            if (result == WAIT_OBJECT_0) RecordTimerLate(deadlineNanos - lead);
++            else if (result == WAIT_OBJECT_0 + 1) CancelWaitableTimer(handles[0]);
+         } else {
+-            AlertableWait(1, &handles[1], WholeMilliseconds(deadlineNanos - now - LEAD_NANOS));
++            AlertableWait(1, &handles[1], WholeMilliseconds(deadlineNanos - now - lead));
+         }
+         if (counter.load(std::memory_order_seq_cst) != observed) return true;
+         now = NowNanos();
+diff --git a/core/libs/prx/libkernel/Time/include/TimedWait.hpp b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+index 311cb89da7..83f83b310d 100644
+--- a/core/libs/prx/libkernel/Time/include/TimedWait.hpp
++++ b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+@@ -16,6 +16,7 @@
+ namespace TimedWait {
+ 
+ bool Coarse();
++std::uint64_t TimerLateNanos();
+ void BindThreadWaitState(std::atomic<int>* state);
+ std::uint64_t NowNanos();
+ std::uint64_t DeadlineNanos(std::uint64_t microseconds);
+-- 
+2.56.1.windows.2
+

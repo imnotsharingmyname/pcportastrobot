@@ -1,0 +1,38 @@
+From 786a6668b85cb73fe3fd7f6ee58d88ed895dc647 Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Sun, 25 Oct 2026 02:09:03 +0000
+Subject: [PATCH 092/129] fix(libkernel): keep the result of an event flag wait
+ that was already satisfied when it is cancelled or deleted
+
+(cherry picked from commit e776fb596a4e74a28e61384f5afdc5024df998f1)
+---
+ core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+index 4351a30052..f604ab17e9 100644
+--- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
++++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+@@ -343,6 +343,10 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         flag->_changed.Wait(lock, released);
+     }
+     KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
++    if (waiter.satisfied) {
++        if (result_pat) *result_pat = waiter.resultPattern;
++        return SCE_OK;
++    }
+     if (flag->_deleted) {
+         if (result_pat) *result_pat = 0;
+         return SCE_KERNEL_ERROR_EACCES;
+@@ -351,7 +355,7 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         if (result_pat) *result_pat = 0;
+         return SCE_KERNEL_ERROR_ECANCELED;
+     }
+-    if (timedOut && !waiter.satisfied) {
++    if (timedOut) {
+         if (result_pat) *result_pat = flag->_pattern;
+         return SCE_KERNEL_ERROR_ETIMEDOUT;
+     }
+-- 
+2.56.1.windows.2
+

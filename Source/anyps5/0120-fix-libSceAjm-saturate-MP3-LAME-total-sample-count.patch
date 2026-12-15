@@ -1,0 +1,38 @@
+From 4937db98cb24586a182b4c5490e3b7510e5c57c9 Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 03:08:52 +0000
+Subject: [PATCH 120/129] fix(libSceAjm): saturate MP3 LAME total sample count
+
+ParseMp3Ofl computed frames * samples_per_channel - (delay + padding) in
+uint32. A hostile Xing/LAME header could wrap the multiplication or make
+the subtraction underflow, reporting a huge bogus total_samples.
+
+Compute in uint64, return 0 when the trimmed amount covers all samples
+and clamp to UINT32_MAX otherwise.
+
+(cherry picked from commit 5443a8c2fbb7fb3abb509cd13f182af4f3d63dd0)
+---
+ core/libs/prx/libSceAjm.native/src/Ajm.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libSceAjm.native/src/Ajm.cpp b/core/libs/prx/libSceAjm.native/src/Ajm.cpp
+index 24c44d5ebf..112b31be00 100644
+--- a/core/libs/prx/libSceAjm.native/src/Ajm.cpp
++++ b/core/libs/prx/libSceAjm.native/src/Ajm.cpp
+@@ -945,7 +945,12 @@ void ParseMp3Ofl(const std::uint8_t* stream, std::uint32_t streamSize, std::uint
+         if (field + 0x18 <= end && std::memcmp(stream + field, "LAME", 4) == 0) {
+             const std::uint32_t delay = (std::uint32_t{stream[field + 0x15]} << 4u) | (stream[field + 0x16] >> 4u);
+             const std::uint32_t padding = ((std::uint32_t{stream[field + 0x16]} & 0x0Fu) << 8u) | stream[field + 0x17];
+-            if ((flags & 0x01u) && frames > 0) frame->total_samples = frames * frame->samples_per_channel - (delay + padding);
++            if ((flags & 0x01u) && frames > 0) {
++                const std::uint64_t samples = std::uint64_t{frames} * frame->samples_per_channel;
++                const std::uint64_t trimmed = std::uint64_t{delay} + padding;
++                const std::uint64_t total = samples > trimmed ? samples - trimmed : 0;
++                frame->total_samples = static_cast<std::uint32_t>(std::min<std::uint64_t>(total, UINT32_MAX));
++            }
+             frame->encoder_delay = frame->samples_per_channel + delay + 529;
+             frame->ofl_type = MP3_OFL_LAME;
+         }
+-- 
+2.56.1.windows.2
+

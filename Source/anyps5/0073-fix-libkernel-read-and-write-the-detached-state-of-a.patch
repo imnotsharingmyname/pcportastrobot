@@ -1,0 +1,27 @@
+From 4dd79cba29e35c4c6785cf4f74a39d8efbb28f87 Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Sun, 25 Oct 2026 02:25:52 +0000
+Subject: [PATCH 073/129] fix(libkernel): read and write the detached state of
+ a guest thread atomically
+
+(cherry picked from commit 92bbd3e1c6798554378f026771410efd68c8f5fb)
+---
+ core/libs/prx/libkernel/Pthread/include/Pthread.hpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libkernel/Pthread/include/Pthread.hpp b/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
+index c144ac86d7..4f87612bb7 100644
+--- a/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
++++ b/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
+@@ -176,7 +176,7 @@ struct PthreadPrivate {
+     std::string name;
+     std::atomic<bool> _finished;
+     void* _retval;
+-    bool _detached;
++    std::atomic<bool> _detached;
+     bool _adopted;
+     Pthread* _handleStorage;
+     std::atomic<bool> _joined;
+-- 
+2.56.1.windows.2
+
