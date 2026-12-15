@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Local Contributor <local@localhost>
+Date: Sun, 13 Dec 2026 12:00:00 +0100
+Subject: [PATCH] fix(hybrid): expose live pad speaker scale to USB mixers
+
+Expose the same controller scale used by the wireless path without
+queuing sound or changing the versioned API table. The direct audio
+mixer applies its own launcher volume and mute settings.
+
+---
+
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 7f1706f..51b9f87 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -1007,6 +1007,12 @@ static int ResolvePadAudioController(bool prefer_ps5) {
+ 	return controller > 0 ? controller : fallback;
+ }
+ 
++#ifdef _WIN32
++extern "C" KYTY_GPU_EXPORT float KytyGpuGetPadSpeakerScale() {
++	return Libs::Controller::GetSettingScale(Libs::Controller::Setting::SpeakerVolume);
++}
++#endif
++
+ extern "C" KYTY_GPU_EXPORT uint64_t KytyGpuQueuePadAudio(uint32_t freq, int is_speaker,
+                                                          const void* data, uint32_t frames,
+                                                          uint32_t channels, int is_float,
