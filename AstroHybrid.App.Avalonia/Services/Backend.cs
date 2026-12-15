@@ -76,6 +76,7 @@ public sealed class AppSettings
     public int CheatInfiniteAirJumps { get; set; }
     public int CheatNoClip { get; set; }
     public int CheatCoinMagnet { get; set; }
+    public int CheatUnlockAllLevels { get; set; }
 
     public void NormalizeCheats()
     {
@@ -87,6 +88,7 @@ public sealed class AppSettings
         CheatInfiniteAirJumps = CheatCatalog.Sanitize(CheatId.InfiniteAirJumps, CheatInfiniteAirJumps);
         CheatNoClip = CheatCatalog.Sanitize(CheatId.NoClip, CheatNoClip);
         CheatCoinMagnet = CheatCatalog.Sanitize(CheatId.CoinMagnet, CheatCoinMagnet);
+        CheatUnlockAllLevels = CheatCatalog.Sanitize(CheatId.UnlockAllLevels, CheatUnlockAllLevels);
     }
 
     // Trophies
@@ -448,6 +450,9 @@ public sealed class Backend
         arguments.Add("--env");
         arguments.Add(CheatCatalog.Get(CheatId.CoinMagnet).EnvironmentVariable);
         arguments.Add(CheatCatalog.SavedText(CheatId.CoinMagnet, settings.CheatCoinMagnet));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.UnlockAllLevels).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.UnlockAllLevels, settings.CheatUnlockAllLevels));
         if (settings.GpuIndex >= 0)
         {
             arguments.Add("--env");

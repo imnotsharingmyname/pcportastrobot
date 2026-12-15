@@ -4,6 +4,7 @@
 
 #include "hybrid/cheats/astro_cheats.h"
 #include "hybrid/cheats/astro_detour.h"
+#include "hybrid/cheats/astro_unlock.h"
 
 #include <array>
 #include <atomic>
@@ -12,11 +13,12 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <string_view>
 
 namespace astro::cheats {
 
-enum class HookFeature : uint8_t { AirJumps, AirJumpHeight, NoClip, CoinMagnet };
-inline constexpr size_t kHookFeatureCount = 4;
+enum class HookFeature : uint8_t { AirJumps, AirJumpHeight, NoClip, CoinMagnet, UnlockQueries, UnlockGuard };
+inline constexpr size_t kHookFeatureCount = 6;
 
 constexpr uint32_t FeatureBit(HookFeature feature) {
     return uint32_t{1} << static_cast<uint32_t>(feature);
@@ -28,6 +30,8 @@ constexpr const char* FeatureName(HookFeature feature) {
     case HookFeature::AirJumpHeight: return "air jump height";
     case HookFeature::NoClip: return "no clip";
     case HookFeature::CoinMagnet: return "coin magnet";
+    case HookFeature::UnlockQueries: return "level unlock";
+    case HookFeature::UnlockGuard: return "save guard";
     }
     return "unknown";
 }
@@ -52,8 +56,16 @@ constexpr bool HookFeatureOf(Cheat cheat, HookFeature* feature) {
     case Cheat::InfiniteAirJumps: *feature = HookFeature::AirJumps; return true;
     case Cheat::NoClip: *feature = HookFeature::NoClip; return true;
     case Cheat::CoinMagnet: *feature = HookFeature::CoinMagnet; return true;
+    case Cheat::UnlockAllLevels: *feature = HookFeature::UnlockQueries; return true;
     default: return false;
     }
+}
+
+constexpr uint32_t HookFeaturesOf(Cheat cheat) {
+    HookFeature feature{};
+    if (!HookFeatureOf(cheat, &feature)) return 0;
+    if (cheat == Cheat::UnlockAllLevels) return FeatureBit(HookFeature::UnlockQueries) | FeatureBit(HookFeature::UnlockGuard);
+    return FeatureBit(feature);
 }
 
 struct HookCheck {
@@ -170,6 +182,51 @@ inline constexpr HookCheck kHookChecks[] = {
     {HookFeature::CoinMagnet, {"Coin reach test", 0x05d0e1ecu, kCoinReachTest, 0}},
     {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21567.set_position_rva, kCoinSetPosition, 0}},
     {HookFeature::CoinMagnet, {"Coin GetPosition", kCoin21567.get_position_rva, kCoinGetPosition, 0}},
+    {HookFeature::UnlockQueries, {"Planet IsUnlocked", 0x06d2b160u, kPlanetIsUnlocked21567, 0}},
+    {HookFeature::UnlockQueries, {"Planet unlock sequence played", 0x06d3b940u, kPlanetUnlockSequencePlayed21567, 0}},
+    {HookFeature::UnlockQueries, {"Planet select", 0x06d393e1u, kPlanetSelect21567, 0}},
+    {HookFeature::UnlockQueries, {"Planet lock visual", 0x06d9f012u, kPlanetLockVisual21567, 0}},
+    {HookFeature::UnlockQueries, {"Galaxy visibility", 0x06c49907u, kGalaxyVisibility21567, 0}},
+    {HookFeature::UnlockQueries, {"Galaxy ship target", 0x06da8c24u, kGalaxyTarget21567, 0}},
+    {HookFeature::UnlockQueries, {"Level record lookup", 0x04d45b60u, kLevelRecordLookup21567, 0}},
+    {HookFeature::UnlockQueries, {"World record lookup", 0x04d4b9e0u, kWorldRecordLookup21567, 0}},
+    {HookFeature::UnlockGuard, {"Level unlocked getter", 0x04d460b0u, kLevelUnlockedGetter21567, 0}},
+    {HookFeature::UnlockGuard, {"World unlocked getter", 0x04d4bc90u, kWorldUnlockedGetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Map approach entry", 0x06d9bafdu, kMapApproachEntry21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelSilhouette setter", 0x04d46014u, kSaveLevelSilhouetteSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelUnlock setter", 0x04d46384u, kSaveLevelUnlockSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelSequence setter", 0x04d466e4u, kSaveLevelSequenceSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelEntered setter", 0x04d46a54u, kSaveLevelEnteredSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelCleared setter", 0x04d46dc4u, kSaveLevelClearedSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelClearedReset setter", 0x04d46f74u, kSaveLevelClearedResetSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelClearSequence setter", 0x04d47614u, kSaveLevelClearSequenceSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelCompleteSequence setter", 0x04d47984u, kSaveLevelCompleteSequenceSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelBotHelper setter", 0x04d47cf4u, kSaveLevelBotHelperSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelDiorama setter", 0x04d48374u, kSaveLevelDioramaSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelReset setter", 0x04d46564u, kSaveLevelResetSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save WorldUnlock setter", 0x04d4bbe4u, kSaveWorldUnlockSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save WorldSequence setter", 0x04d4bf14u, kSaveWorldSequenceSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save WorldIntro setter", 0x04d4c244u, kSaveWorldIntroSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save BotRescued setter", 0x04d48b04u, kSaveBotRescuedSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save BotSequence setter", 0x04d48fa4u, kSaveBotSequenceSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save ShipPiece setter", 0x04d50974u, kSaveShipPieceSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save ShipPieceFixed setter", 0x04d50ca4u, kSaveShipPieceFixedSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save ShipPieceFlag setter", 0x04d50fd4u, kSaveShipPieceFlagSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save Symbol setter", 0x04d51434u, kSaveSymbolSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save SymbolSequence setter", 0x04d51764u, kSaveSymbolSequenceSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save Facility setter", 0x04d51a94u, kSaveFacilitySetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save PuzzlePiece setter", 0x04d4a904u, kSavePuzzlePieceSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save PuzzlePieceSequence setter", 0x04d4ac34u, kSavePuzzlePieceSequenceSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save FinalShooting setter", 0x04d4dcb4u, kSaveFinalShootingSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save BossFinal setter", 0x04d4ddf4u, kSaveBossFinalSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Save Credits setter", 0x04d4df34u, kSaveCreditsSetter21567, 0}},
+    {HookFeature::UnlockGuard, {"Activity entry lookup", 0x066e9d75u, kActivityEntryLookup21567, 0}},
+    {HookFeature::UnlockGuard, {"Activity entry check", 0x066e9e20u, kActivityEntryCheck21567, 0}},
+    {HookFeature::UnlockGuard, {"Activity entry write", 0x066e9e81u, kActivityEntryWrite21567, 0}},
+    {HookFeature::UnlockGuard, {"Level load key store", 0x066e8067u, kLevelLoadKeyStore21567, 0}},
+    {HookFeature::UnlockQueries, {"Winter Wonder event query", 0x06c49f42u, kXmasEventQuery21567, 0}},
+    {HookFeature::UnlockQueries, {"Winter Wonder select trigger", 0x06e0826eu, kXmasSelectTrigger21567, 0}},
+    {HookFeature::UnlockQueries, {"Winter Wonder select lock test", 0x06e0832eu, kXmasSelectLockTest21567, 0}},
 };
 
 inline constexpr uint32_t kDoubleJumpRva21564 = 0x0ebe0580u;
@@ -227,11 +284,66 @@ inline constexpr HookCheck kHookChecks21564[] = {
     {HookFeature::CoinMagnet, {"Coin reach test", 0x05d35f9cu, kCoinReachTest21564, 0}},
     {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21564.set_position_rva, kCoinSetPosition21564, 0}},
     {HookFeature::CoinMagnet, {"Coin GetPosition", kCoin21564.get_position_rva, kCoinGetPosition21564, 0}},
+    {HookFeature::UnlockQueries, {"Planet IsUnlocked", 0x06d75f50u, kPlanetIsUnlocked21564, 0}},
+    {HookFeature::UnlockQueries, {"Planet unlock sequence played", 0x06d86bd0u, kPlanetUnlockSequencePlayed21564, 0}},
+    {HookFeature::UnlockQueries, {"Planet select", 0x06d846b1u, kPlanetSelect21564, 0}},
+    {HookFeature::UnlockQueries, {"Planet lock visual", 0x06deb572u, kPlanetLockVisual21564, 0}},
+    {HookFeature::UnlockQueries, {"Galaxy visibility", 0x06c935b7u, kGalaxyVisibility21564, 0}},
+    {HookFeature::UnlockQueries, {"Galaxy ship target", 0x06df57b4u, kGalaxyTarget21564, 0}},
+    {HookFeature::UnlockQueries, {"Level record lookup", 0x04d54620u, kLevelRecordLookup21564, 0}},
+    {HookFeature::UnlockQueries, {"World record lookup", 0x04d59e00u, kWorldRecordLookup21564, 0}},
+    {HookFeature::UnlockGuard, {"Level unlocked getter", 0x04d54b70u, kLevelUnlockedGetter21564, 0}},
+    {HookFeature::UnlockGuard, {"World unlocked getter", 0x04d5a0b0u, kWorldUnlockedGetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Map approach entry", 0x06de807du, kMapApproachEntry21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelSilhouette setter", 0x04d54ad4u, kSaveLevelSilhouetteSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelUnlock setter", 0x04d54e44u, kSaveLevelUnlockSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelSequence setter", 0x04d551a4u, kSaveLevelSequenceSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelEntered setter", 0x04d55514u, kSaveLevelEnteredSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelCleared setter", 0x04d55884u, kSaveLevelClearedSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelClearedReset setter", 0x04d55a34u, kSaveLevelClearedResetSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelClearSequence setter", 0x04d560d4u, kSaveLevelClearSequenceSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelCompleteSequence setter", 0x04d56444u, kSaveLevelCompleteSequenceSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelBotHelper setter", 0x04d567b4u, kSaveLevelBotHelperSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelDiorama setter", 0x04d56e34u, kSaveLevelDioramaSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save LevelReset setter", 0x04d55024u, kSaveLevelResetSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save WorldUnlock setter", 0x04d5a004u, kSaveWorldUnlockSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save WorldSequence setter", 0x04d5a334u, kSaveWorldSequenceSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save WorldIntro setter", 0x04d5a664u, kSaveWorldIntroSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save BotRescued setter", 0x04d575c4u, kSaveBotRescuedSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save BotSequence setter", 0x04d57a64u, kSaveBotSequenceSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save ShipPiece setter", 0x04d5eb14u, kSaveShipPieceSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save ShipPieceFixed setter", 0x04d5ee44u, kSaveShipPieceFixedSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save ShipPieceFlag setter", 0x04d5f174u, kSaveShipPieceFlagSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save Symbol setter", 0x04d5f5d4u, kSaveSymbolSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save SymbolSequence setter", 0x04d5f904u, kSaveSymbolSequenceSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save Facility setter", 0x04d5fd64u, kSaveFacilitySetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save PuzzlePiece setter", 0x04d58d24u, kSavePuzzlePieceSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save PuzzlePieceSequence setter", 0x04d59054u, kSavePuzzlePieceSequenceSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save FinalShooting setter", 0x04d5c0d4u, kSaveFinalShootingSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save BossFinal setter", 0x04d5c214u, kSaveBossFinalSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Save Credits setter", 0x04d5c354u, kSaveCreditsSetter21564, 0}},
+    {HookFeature::UnlockGuard, {"Activity entry lookup", 0x0671c235u, kActivityEntryLookup21564, 0}},
+    {HookFeature::UnlockGuard, {"Activity entry check", 0x0671c2e0u, kActivityEntryCheck21564, 0}},
+    {HookFeature::UnlockGuard, {"Activity entry write", 0x0671c341u, kActivityEntryWrite21564, 0}},
+    {HookFeature::UnlockGuard, {"Level load key store", 0x0671a527u, kLevelLoadKeyStore21564, 0}},
+    {HookFeature::UnlockQueries, {"Winter Wonder event query", 0, {}, 0}},
+    {HookFeature::UnlockQueries, {"Winter Wonder select trigger", 0, {}, 0}},
+    {HookFeature::UnlockQueries, {"Winter Wonder select lock test", 0, {}, 0}},
 };
 static_assert(std::size(kHookChecks21564) == std::size(kHookChecks));
 
-enum class HookId : uint8_t { AirJumpGate, AirJumpType, NoClipCollision, CoinMagnet, NoClipVelocity };
-inline constexpr size_t kHookCount = 5;
+enum class HookId : uint8_t {
+    AirJumpGate, AirJumpType, NoClipCollision, CoinMagnet, NoClipVelocity,
+    UnlockPlanet, UnlockPlanetSequence, UnlockSequencePlayed, UnlockSequencePlayedTail, UnlockSelect, UnlockVisual,
+    UnlockXmasEvent, UnlockXmasSelect, UnlockGalaxy, UnlockGalaxySequence, UnlockGalaxyTarget, UnlockGalaxyTargetSequence,
+    GuardLevelSilhouette, GuardLevelUnlock, GuardLevelSequence, GuardLevelEntered, GuardLevelCleared,
+    GuardLevelClearedReset, GuardLevelClearSequence, GuardLevelCompleteSequence, GuardLevelBotHelper, GuardLevelDiorama,
+    GuardLevelReset, GuardWorldUnlock, GuardWorldSequence, GuardWorldIntro, GuardBotRescued, GuardBotSequence,
+    GuardShipPiece, GuardShipPieceFixed, GuardShipPieceFlag, GuardSymbol, GuardSymbolSequence, GuardFacility,
+    GuardPuzzlePiece, GuardPuzzlePieceSequence, GuardFinalShooting, GuardBossFinal, GuardCredits, GuardActivityEntry,
+    GuardLevelLoad,
+};
+inline constexpr size_t kHookCount = 46;
 
 struct HookSite {
     const char* name;
@@ -246,6 +358,47 @@ inline constexpr HookSite kHookSites[] = {
     {"no-clip collision", HookFeature::NoClip, {0x060f8cb1u, 8, -1, 0, {0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff}}},
     {"coin magnet", HookFeature::CoinMagnet, {0x05d0e207u, 5, -1, 0, {0xc5, 0xf8, 0x5c, 0x45, 0xa0}}},
     {"no-clip velocity", HookFeature::NoClip, {0x060f8c43u, 5, -1, 0, {0xc4, 0xc1, 0x78, 0x10, 0x06}}},
+    {"unlock planet", HookFeature::UnlockQueries, {0x06d2b176u, 5, -1, 1, {0xe8, 0x35, 0xaf, 0x01, 0xfe}}},
+    {"unlock planet sequence", HookFeature::UnlockQueries, {0x06d2b18au, 5, -1, 1, {0xe9, 0x71, 0xa5, 0x01, 0xfe}, true}},
+    {"unlock sequence played", HookFeature::UnlockQueries, {0x06d3b953u, 5, -1, 1, {0xe8, 0x58, 0xa7, 0x00, 0xfe}}},
+    {"unlock sequence played tail", HookFeature::UnlockQueries, {0x06d3b965u, 5, -1, 1, {0xe9, 0x96, 0x9d, 0x00, 0xfe}, true}},
+    {"unlock select", HookFeature::UnlockQueries, {0x06d393f5u, 5, -1, 1, {0xe8, 0xb6, 0xcc, 0x00, 0xfe}}},
+    {"unlock visual", HookFeature::UnlockQueries, {0x06d9f019u, 5, -1, 1, {0xe8, 0x92, 0x70, 0xfa, 0xfd}}},
+    {"unlock winter wonder event", HookFeature::UnlockQueries, {0x06c49f49u, 5, -1, 1, {0xe8, 0x62, 0xc1, 0x0f, 0xfe}}},
+    {"unlock winter wonder select", HookFeature::UnlockQueries, {0x06e08295u, 6, 2, 0, {0x0f, 0x84, 0xc5, 0x02, 0x00, 0x00}}},
+    {"unlock galaxy", HookFeature::UnlockQueries, {0x06c4991au, 5, -1, 1, {0xe8, 0x71, 0x23, 0x10, 0xfe}}},
+    {"unlock galaxy sequence", HookFeature::UnlockQueries, {0x06c49925u, 5, -1, 1, {0xe8, 0x96, 0x26, 0x10, 0xfe}}},
+    {"unlock galaxy target", HookFeature::UnlockQueries, {0x06da8c39u, 5, -1, 1, {0xe8, 0x52, 0x30, 0xfa, 0xfd}}},
+    {"unlock galaxy target sequence", HookFeature::UnlockQueries, {0x06da8c49u, 5, -1, 1, {0xe8, 0x72, 0x33, 0xfa, 0xfd}}},
+    {"guard level silhouette", HookFeature::UnlockGuard, {0x04d46029u, 5, -1, 1, {0xe8, 0xb2, 0x8e, 0x42, 0xfc}}},
+    {"guard level unlock", HookFeature::UnlockGuard, {0x04d46399u, 5, -1, 1, {0xe8, 0x42, 0x8b, 0x42, 0xfc}}},
+    {"guard level sequence", HookFeature::UnlockGuard, {0x04d466fau, 5, -1, 1, {0xe8, 0xe1, 0x87, 0x42, 0xfc}}},
+    {"guard level entered", HookFeature::UnlockGuard, {0x04d46a6au, 5, -1, 1, {0xe8, 0x71, 0x84, 0x42, 0xfc}}},
+    {"guard level cleared", HookFeature::UnlockGuard, {0x04d46ddau, 5, -1, 1, {0xe8, 0x01, 0x81, 0x42, 0xfc}}},
+    {"guard level cleared reset", HookFeature::UnlockGuard, {0x04d46f8au, 5, -1, 1, {0xe8, 0x51, 0x7f, 0x42, 0xfc}}},
+    {"guard level clear sequence", HookFeature::UnlockGuard, {0x04d4762au, 5, -1, 1, {0xe8, 0xb1, 0x78, 0x42, 0xfc}}},
+    {"guard level complete sequence", HookFeature::UnlockGuard, {0x04d4799au, 5, -1, 1, {0xe8, 0x41, 0x75, 0x42, 0xfc}}},
+    {"guard level bot helper", HookFeature::UnlockGuard, {0x04d47d0au, 5, -1, 1, {0xe8, 0xd1, 0x71, 0x42, 0xfc}}},
+    {"guard level diorama", HookFeature::UnlockGuard, {0x04d48389u, 5, -1, 1, {0xe8, 0x52, 0x6b, 0x42, 0xfc}}},
+    {"guard level reset", HookFeature::UnlockGuard, {0x04d4657au, 5, -1, 1, {0xe8, 0x61, 0x89, 0x42, 0xfc}}},
+    {"guard world unlock", HookFeature::UnlockGuard, {0x04d4bbe4u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard world sequence", HookFeature::UnlockGuard, {0x04d4bf14u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard world intro", HookFeature::UnlockGuard, {0x04d4c244u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard bot rescued", HookFeature::UnlockGuard, {0x04d48b04u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard bot sequence", HookFeature::UnlockGuard, {0x04d48fa4u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard ship piece", HookFeature::UnlockGuard, {0x04d50974u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard ship piece fixed", HookFeature::UnlockGuard, {0x04d50ca4u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard ship piece flag", HookFeature::UnlockGuard, {0x04d50fd4u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard symbol", HookFeature::UnlockGuard, {0x04d51434u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard symbol sequence", HookFeature::UnlockGuard, {0x04d51764u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard facility", HookFeature::UnlockGuard, {0x04d51a94u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard puzzle piece", HookFeature::UnlockGuard, {0x04d4a904u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard puzzle piece sequence", HookFeature::UnlockGuard, {0x04d4ac34u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard final shooting", HookFeature::UnlockGuard, {0x04d4dcb4u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard boss final", HookFeature::UnlockGuard, {0x04d4ddf4u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard credits", HookFeature::UnlockGuard, {0x04d4df34u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
+    {"guard activity entry", HookFeature::UnlockGuard, {0x066e9e2au, 5, -1, 0, {0x41, 0x80, 0x7d, 0x26, 0x00}}},
+    {"guard level load", HookFeature::UnlockGuard, {0x066e8085u, 5, -1, 1, {0xe8, 0x46, 0x76, 0xbb, 0xf9}}},
 };
 static_assert(std::size(kHookSites) == kHookCount);
 
@@ -255,6 +408,47 @@ inline constexpr HookSite kHookSites21564[] = {
     {"no-clip collision", HookFeature::NoClip, {0x06128521u, 8, -1, 0, {0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff}}},
     {"coin magnet", HookFeature::CoinMagnet, {0x05d35fb7u, 5, -1, 0, {0xc5, 0xf8, 0x5c, 0x45, 0xa0}}},
     {"no-clip velocity", HookFeature::NoClip, {0x061284b3u, 5, -1, 0, {0xc4, 0xc1, 0x78, 0x10, 0x06}}},
+    {"unlock planet", HookFeature::UnlockQueries, {0x06d75f66u, 5, -1, 1, {0xe8, 0x05, 0xec, 0xfd, 0xfd}}},
+    {"unlock planet sequence", HookFeature::UnlockQueries, {0x06d75f7au, 5, -1, 1, {0xe9, 0xe1, 0xe4, 0xfd, 0xfd}, true}},
+    {"unlock sequence played", HookFeature::UnlockQueries, {0x06d86be3u, 5, -1, 1, {0xe8, 0x88, 0xdf, 0xfc, 0xfd}}},
+    {"unlock sequence played tail", HookFeature::UnlockQueries, {0x06d86bf5u, 5, -1, 1, {0xe9, 0x66, 0xd8, 0xfc, 0xfd}, true}},
+    {"unlock select", HookFeature::UnlockQueries, {0x06d846c5u, 5, -1, 1, {0xe8, 0xa6, 0x04, 0xfd, 0xfd}}},
+    {"unlock visual", HookFeature::UnlockQueries, {0x06deb579u, 5, -1, 1, {0xe8, 0xf2, 0x95, 0xf6, 0xfd}}},
+    {"unlock winter wonder event", HookFeature::UnlockQueries, {}},
+    {"unlock winter wonder select", HookFeature::UnlockQueries, {}},
+    {"unlock galaxy", HookFeature::UnlockQueries, {0x06c935cau, 5, -1, 1, {0xe8, 0xe1, 0x6a, 0x0c, 0xfe}}},
+    {"unlock galaxy sequence", HookFeature::UnlockQueries, {0x06c935d5u, 5, -1, 1, {0xe8, 0x06, 0x6e, 0x0c, 0xfe}}},
+    {"unlock galaxy target", HookFeature::UnlockQueries, {0x06df57c9u, 5, -1, 1, {0xe8, 0xe2, 0x48, 0xf6, 0xfd}}},
+    {"unlock galaxy target sequence", HookFeature::UnlockQueries, {0x06df57d9u, 5, -1, 1, {0xe8, 0x02, 0x4c, 0xf6, 0xfd}}},
+    {"guard level silhouette", HookFeature::UnlockGuard, {0x04d54ae9u, 5, -1, 1, {0xe8, 0x52, 0x68, 0x3f, 0xfc}}},
+    {"guard level unlock", HookFeature::UnlockGuard, {0x04d54e59u, 5, -1, 1, {0xe8, 0xe2, 0x64, 0x3f, 0xfc}}},
+    {"guard level sequence", HookFeature::UnlockGuard, {0x04d551bau, 5, -1, 1, {0xe8, 0x81, 0x61, 0x3f, 0xfc}}},
+    {"guard level entered", HookFeature::UnlockGuard, {0x04d5552au, 5, -1, 1, {0xe8, 0x11, 0x5e, 0x3f, 0xfc}}},
+    {"guard level cleared", HookFeature::UnlockGuard, {0x04d5589au, 5, -1, 1, {0xe8, 0xa1, 0x5a, 0x3f, 0xfc}}},
+    {"guard level cleared reset", HookFeature::UnlockGuard, {0x04d55a4au, 5, -1, 1, {0xe8, 0xf1, 0x58, 0x3f, 0xfc}}},
+    {"guard level clear sequence", HookFeature::UnlockGuard, {0x04d560eau, 5, -1, 1, {0xe8, 0x51, 0x52, 0x3f, 0xfc}}},
+    {"guard level complete sequence", HookFeature::UnlockGuard, {0x04d5645au, 5, -1, 1, {0xe8, 0xe1, 0x4e, 0x3f, 0xfc}}},
+    {"guard level bot helper", HookFeature::UnlockGuard, {0x04d567cau, 5, -1, 1, {0xe8, 0x71, 0x4b, 0x3f, 0xfc}}},
+    {"guard level diorama", HookFeature::UnlockGuard, {0x04d56e49u, 5, -1, 1, {0xe8, 0xf2, 0x44, 0x3f, 0xfc}}},
+    {"guard level reset", HookFeature::UnlockGuard, {0x04d5503au, 5, -1, 1, {0xe8, 0x01, 0x63, 0x3f, 0xfc}}},
+    {"guard world unlock", HookFeature::UnlockGuard, {0x04d5a004u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard world sequence", HookFeature::UnlockGuard, {0x04d5a334u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard world intro", HookFeature::UnlockGuard, {0x04d5a664u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard bot rescued", HookFeature::UnlockGuard, {0x04d575c4u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard bot sequence", HookFeature::UnlockGuard, {0x04d57a64u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard ship piece", HookFeature::UnlockGuard, {0x04d5eb14u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard ship piece fixed", HookFeature::UnlockGuard, {0x04d5ee44u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard ship piece flag", HookFeature::UnlockGuard, {0x04d5f174u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard symbol", HookFeature::UnlockGuard, {0x04d5f5d4u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard symbol sequence", HookFeature::UnlockGuard, {0x04d5f904u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard facility", HookFeature::UnlockGuard, {0x04d5fd64u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard puzzle piece", HookFeature::UnlockGuard, {0x04d58d24u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard puzzle piece sequence", HookFeature::UnlockGuard, {0x04d59054u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard final shooting", HookFeature::UnlockGuard, {0x04d5c0d4u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard boss final", HookFeature::UnlockGuard, {0x04d5c214u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard credits", HookFeature::UnlockGuard, {0x04d5c354u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
+    {"guard activity entry", HookFeature::UnlockGuard, {0x0671c2eau, 5, -1, 0, {0x41, 0x80, 0x7d, 0x26, 0x00}}},
+    {"guard level load", HookFeature::UnlockGuard, {0x0671a545u, 5, -1, 1, {0xe8, 0x06, 0x4f, 0xb8, 0xf9}}},
 };
 static_assert(std::size(kHookSites21564) == kHookCount);
 
@@ -268,12 +462,13 @@ struct BuildProfile {
     std::span<const HookCheck> hook_checks;
     std::span<const HookSite> sites;
     CoinLayout coin;
+    UnlockLayout unlock;
 };
 
 inline constexpr BuildProfile kProfiles[] = {
-    {"PPSA21567", "01.019", kImageChecks, kGlobals21567, kDoubleJumpRva, kHookChecks, kHookSites, kCoin21567},
+    {"PPSA21567", "01.019", kImageChecks, kGlobals21567, kDoubleJumpRva, kHookChecks, kHookSites, kCoin21567, kUnlock21567},
     {"PPSA21564", "01.007", kImageChecks21564, kGlobals21564, kDoubleJumpRva21564, kHookChecks21564, kHookSites21564,
-     kCoin21564},
+     kCoin21564, kUnlock21564},
 };
 
 constexpr const BuildProfile* ProfileFor(std::string_view title, std::string_view version) {
@@ -303,9 +498,23 @@ constexpr bool SiteInsideCheck(const BuildProfile& profile, const HookSite& hook
     return false;
 }
 
-// Every site is inside a verified window of its own feature and one aligned block, the sites keep their
-// order and feature, each table matches the other build's row for row, and every supported build has
-// exactly one profile with every cheat.
+constexpr bool Present(const detour::Site& site) {
+    return site.length != 0;
+}
+
+constexpr bool Present(const HookCheck& check) {
+    return !check.bytes.bytes.empty();
+}
+
+// PPSA21564 01.007.000 does not include Winter Wonder.
+constexpr bool MayBeAbsent(HookId id) {
+    return id == HookId::UnlockXmasEvent || id == HookId::UnlockXmasSelect;
+}
+
+constexpr bool MayBeAbsent(const HookCheck& check) {
+    return std::string_view(check.bytes.name).starts_with("Winter Wonder ");
+}
+
 constexpr bool ProfileConsistent(const BuildProfile& profile) {
     if (profile.sites.size() != kHookCount || profile.image_checks.size() != std::size(kImageChecks) ||
         profile.hook_checks.size() != std::size(kHookChecks)) {
@@ -313,13 +522,21 @@ constexpr bool ProfileConsistent(const BuildProfile& profile) {
     }
     for (size_t i = 0; i < kHookCount; ++i) {
         const HookSite& hook = profile.sites[i];
-        if (hook.feature != kHookSites[i].feature || !SiteInsideCheck(profile, hook) ||
-            (hook.site.rva % detour::kAtomicBlock) + hook.site.length > detour::kAtomicBlock) {
+        if (hook.feature != kHookSites[i].feature || std::string_view(hook.name) != kHookSites[i].name) return false;
+        if (!Present(hook.site)) {
+            if (!MayBeAbsent(static_cast<HookId>(i))) return false;
+            continue;
+        }
+        if (!SiteInsideCheck(profile, hook) || (hook.site.rva % detour::kAtomicBlock) + hook.site.length > detour::kAtomicBlock) {
             return false;
         }
     }
     for (size_t i = 0; i < profile.hook_checks.size(); ++i) {
-        if (profile.hook_checks[i].feature != kHookChecks[i].feature) return false;
+        const HookCheck& check = profile.hook_checks[i];
+        if (check.feature != kHookChecks[i].feature || std::string_view(check.bytes.name) != kHookChecks[i].bytes.name ||
+            (!Present(check) && !MayBeAbsent(check))) {
+            return false;
+        }
     }
     return true;
 }
@@ -334,6 +551,52 @@ constexpr bool ProfilesMatchBuilds() {
     return std::size(kProfiles) == std::size(kBuilds);
 }
 static_assert(ProfilesMatchBuilds());
+
+enum class UnlockSite : uint8_t {
+    None,
+    LevelQuery,
+    WorldQuery,
+    ClearedRequirement,
+    LevelSetter,
+    IdSetter,
+    FinalFlag,
+    ActivityEntry,
+    LevelLoad,
+};
+
+constexpr UnlockSite UnlockSiteOf(HookId id) {
+    const auto at = [id](HookId first, HookId last) { return id >= first && id <= last; };
+    if (at(HookId::UnlockPlanet, HookId::UnlockXmasEvent)) return UnlockSite::LevelQuery;
+    if (id == HookId::UnlockXmasSelect) return UnlockSite::ClearedRequirement;
+    if (at(HookId::UnlockGalaxy, HookId::UnlockGalaxyTargetSequence)) return UnlockSite::WorldQuery;
+    if (at(HookId::GuardLevelSilhouette, HookId::GuardLevelReset)) return UnlockSite::LevelSetter;
+    if (at(HookId::GuardWorldUnlock, HookId::GuardPuzzlePieceSequence)) return UnlockSite::IdSetter;
+    if (at(HookId::GuardFinalShooting, HookId::GuardCredits)) return UnlockSite::FinalFlag;
+    if (id == HookId::GuardActivityEntry) return UnlockSite::ActivityEntry;
+    if (id == HookId::GuardLevelLoad) return UnlockSite::LevelLoad;
+    return UnlockSite::None;
+}
+
+constexpr GuardWrite GuardWriteOf(HookId id) {
+    switch (id) {
+    case HookId::GuardLevelSilhouette:
+    case HookId::GuardLevelUnlock:
+    case HookId::GuardWorldUnlock: return GuardWrite::Unlock;
+    case HookId::GuardLevelEntered: return GuardWrite::Entry;
+    case HookId::GuardWorldSequence:
+    case HookId::GuardWorldIntro:
+    case HookId::GuardActivityEntry: return GuardWrite::Progress;
+    default: return UnlockSiteOf(id) == UnlockSite::LevelSetter ? GuardWrite::Progress : GuardWrite::Collect;
+    }
+}
+
+constexpr bool GuardsWorld(HookId id) {
+    return id == HookId::GuardWorldUnlock || id == HookId::GuardWorldSequence || id == HookId::GuardWorldIntro;
+}
+
+constexpr size_t FinalFlagIndex(HookId id) {
+    return static_cast<size_t>(id) - static_cast<size_t>(HookId::GuardFinalShooting);
+}
 
 // Air jumps: a mid-air press is a double jump; holding on after it hands over to the native hover, once
 // per press. The dispatcher passes the gate on every air-state check, so this sees each frame.

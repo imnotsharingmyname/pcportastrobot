@@ -1,12 +1,14 @@
 # Cheats
 
-AstroHybrid has eight optional gameplay cheats. They are off by default and intended for
-offline and local play.
+AstroHybrid has nine optional cheats: eight gameplay cheats and one progression unlock. They
+are off by default and intended for offline and local play.
 
 ## Launcher
 
-Open the **Cheats** tab in the sidebar, below **Controller**. Each row has the same values
-as the in-game menu. **Reset All Cheats** returns every row to **Off** and saves it.
+Open the **Cheats** tab in the sidebar, below **Controller**. **Unlock All Planets & Levels**
+sits in its own block at the top of the page (startup-only: changes require restarting the
+game). The eight gameplay cheats sit in the block below it and share the same values as the
+in-game F10 menu. **Reset All Cheats** returns every option to **Off** and saves it.
 
 The launcher saves these keys in `Build/astrohybrid-settings.json`:
 
@@ -20,14 +22,17 @@ The launcher saves these keys in `Build/astrohybrid-settings.json`:
 | Infinite Air Jumps | `cheatInfiniteAirJumps` | `0` Off, `1` On |
 | No Clip | `cheatNoClip` | `0` Off, `1` On |
 | Coin Magnet | `cheatCoinMagnet` | `0` Off, `1` On |
+| Unlock All Planets & Levels | `cheatUnlockAllLevels` | `0` Off, `1` On |
 
 An old settings file without these keys starts with the missing cheats Off. An invalid value is
 treated as Off.
 
 ## In-game menu
 
-Press **F10** while playing to open or close the menu. It uses the same ImGui context as
-the performance overlay and works when the FPS counter is off.
+Press **F10** while playing to open or close the menu. It displays only the eight gameplay
+cheats in their original order (**Unlock All Planets & Levels** is launcher-only and does not
+appear in F10 or the Control Centre). It uses the same ImGui context as the performance
+overlay and works when the FPS counter is off.
 
 The menu sits at the top right, directly below the performance overlay: its top edge is the
 overlay's real bottom edge plus a small gap, and the right edges line up. With the overlay
@@ -111,6 +116,19 @@ in the Cheats tab. **Reset All Cheats** is available on the launcher's Cheats ta
   The balance is never written, each coin is collected once, and **Coin Multiplier**
   applies normally. Off puts every coin that was pulled but not collected back where the
   game had it, unless the game has moved it since.
+- **Unlock All Planets & Levels** is configured exclusively in the launcher and loaded once
+  at startup; it cannot be changed during gameplay and does not appear in F10 or the Control
+  Centre. When enabled at startup, it intercepts only the galaxy map, planet, and level
+  availability queries for records that exist in the installed build, returning unlocked for
+  the session without mutating save data. On PPSA21567 01.019.000 it also unlocks **Winter
+  Wonder** by answering both its `XmasStartEventFlag` query (`0x6c49f49`) and its top-layer
+  `world_map_trigger` select requirement (`0x6e08295`, leaving the comet triggers untouched);
+  PPSA21564 01.007.000 has no Winter Wonder and skips those two sites. A 29-site save guard is
+  installed before any query is answered: entering or loading any cheat-unlocked level starts
+  session-only practice mode, blocking all progression, collectible, and final-flag writes
+  (including autosave) until the player enters a legitimately unlocked level from the map.
+  Legitimate play in already-unlocked levels continues to save normally. Restarting with
+  Unlock Off restores the game's original access rules with only legitimate progress saved.
 
 All values are gated by the verified build mask. Without a verified parameter block the
 row shows **Unavailable** and stays Off.
@@ -119,8 +137,8 @@ row shows **Unavailable** and stays Off.
 
 | Build | Cheats |
 |---|---|
-| PPSA21567 01.019.000 | All eight; played on Windows (Intel setup) with build 054 |
-| PPSA21564 01.007.000 | All eight; verified against the real executables and in headless tests, not played yet |
+| PPSA21567 01.019.000 | All nine; first eight played on Windows (Intel setup); Unlock All + Winter Wonder verified in headless and real-binary checks |
+| PPSA21564 01.007.000 | All nine (excluding Winter Wonder, which does not exist in 01.007); verified in headless tests, not played yet |
 | Other builds | Unavailable |
 
 Each supported build has its own profile (`kProfiles` in `astro_hooks.h`): its 43 image

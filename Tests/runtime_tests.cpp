@@ -11,6 +11,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -18,6 +21,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using astro::cheats::Cheat;
 namespace cheats = astro::cheats;
@@ -139,6 +143,35 @@ bool Is(cheats::Availability availability) {
     return runtime::Status() == availability;
 }
 
+constexpr uint32_t kAllFeatures = (uint32_t{1} << cheats::kHookFeatureCount) - 1u;
+
+bool OnlyUnlockReady() {
+    return Is(cheats::Availability::Partial) && runtime::SupportedMask() == cheats::Bit(Cheat::UnlockAllLevels);
+}
+
+bool IsUnlockSite(size_t i) {
+    if (!cheats::Present(P().sites[i].site)) return false;
+    const cheats::HookFeature feature = P().sites[i].feature;
+    return feature == cheats::HookFeature::UnlockQueries || feature == cheats::HookFeature::UnlockGuard;
+}
+
+int Hooked(const FakeImage& image, cheats::HookFeature feature) {
+    int in = 0;
+    int out = 0;
+    int other = 0;
+    for (size_t i = 0; i < cheats::kHookCount; ++i) {
+        if (P().sites[i].feature != feature || !cheats::Present(P().sites[i].site)) continue;
+        const int state = image.Hook(static_cast<cheats::HookId>(i));
+        (state == 1 ? in : state == 0 ? out : other) += 1;
+    }
+    return other == 0 && out == 0 ? 1 : other == 0 && in == 0 ? 0 : -1;
+}
+
+bool RelaunchUnlock(int value) {
+    runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, value);
+    return runtime::MenuValue(Cheat::UnlockAllLevels) == value;
+}
+
 void SetBuild(const cheats::BuildProfile& profile) {
     fake_image::SetEnv("ASTROHYBRID_GAME_TITLE_ID", std::string(profile.title).c_str());
     fake_image::SetEnv("ASTROHYBRID_GAME_VERSION", fake_image::VersionOf(profile));
@@ -202,7 +235,7 @@ void TestUnavailability(const fake_game::TreeAddresses& tree) {
               "a signature page that is not mapped yet is reported");
         late.Commit(hash.rva, hash.bytes.size());
         std::memcpy(late.base + hash.rva, hash.bytes.data(), hash.bytes.size());
-        Check(PumpUntil([] { return Is(cheats::Availability::TreeNotReady); }),
+        Check(PumpUntil([] { return OnlyUnlockReady(); }),
               "an unreadable page is retried instead of rejecting the image for the session");
         runtime::UseImageForTesting(0);
     }
@@ -215,7 +248,7 @@ void TestUnavailability(const fake_game::TreeAddresses& tree) {
         SetBuild(P());
         // The build is final for a process; a new image is the only way the gate is evaluated again.
         runtime::UseImageForTesting(intel.Base());
-        Check(PumpUntil([] { return Is(cheats::Availability::TreeNotReady); }),
+        Check(PumpUntil([] { return OnlyUnlockReady(); }),
               "the Intel-converted layout is verified like the AMD one");
         Check(StatusText().starts_with("Unavailable: Invincibility, Infinite Glide") &&
                   StatusText().find("(parameter tree not ready)") != std::string::npos,
@@ -241,7 +274,7 @@ void TestUnavailability(const fake_game::TreeAddresses& tree) {
         runtime::UseImageForTesting(named_other.Base());
         Check(PumpUntil([] { return Is(cheats::Availability::TreeNotReady) || Is(cheats::Availability::Partial); }),
               "an executable started without a build name is matched to its own profile");
-        Check(runtime::HookFeatures() == 0xfu, "its detour windows are the ones of its own profile");
+        Check(runtime::HookFeatures() == kAllFeatures, "its detour windows are the ones of its own profile");
         SetBuild(P());
         runtime::UseImageForTesting(0);
         Pump(3);
@@ -255,7 +288,7 @@ void TestUnavailability(const fake_game::TreeAddresses& tree) {
         PublishGameplayRoots(no_clip_changed, tree);
         runtime::UseImageForTesting(no_clip_changed.Base());
         Check(PumpUntil([] { return runtime::Usable(Cheat::InfiniteHealth); }), "the image with changed No Clip code is verified");
-        Check(runtime::HookFeatures() == (0xfu & ~cheats::FeatureBit(cheats::HookFeature::NoClip)),
+        Check(runtime::HookFeatures() == (kAllFeatures & ~cheats::FeatureBit(cheats::HookFeature::NoClip)),
               "only the No Clip detour is refused");
         Check(!runtime::Usable(Cheat::NoClip) && runtime::Usable(Cheat::InfiniteAirJumps) && runtime::Usable(Cheat::CoinMagnet),
               "No Clip is unavailable while the other detour cheats are offered");
@@ -278,7 +311,7 @@ void TestUnavailability(const fake_game::TreeAddresses& tree) {
         PublishGameplayRoots(velocity_changed, tree);
         runtime::UseImageForTesting(velocity_changed.Base());
         Check(PumpUntil([] { return runtime::Usable(Cheat::InfiniteHealth); }), "the image with a changed resolver is verified");
-        Check(runtime::HookFeatures() == (0xfu & ~cheats::FeatureBit(cheats::HookFeature::NoClip)) && !runtime::Usable(Cheat::NoClip),
+        Check(runtime::HookFeatures() == (kAllFeatures & ~cheats::FeatureBit(cheats::HookFeature::NoClip)) && !runtime::Usable(Cheat::NoClip),
               "a changed resolver velocity offset refuses No Clip alone");
         Check(velocity_changed.Hook(cheats::HookId::NoClipCollision) == 0 && velocity_changed.Hook(cheats::HookId::NoClipVelocity) == 0 &&
                   velocity_changed.Hook(cheats::HookId::CoinMagnet) == 1,
@@ -1000,9 +1033,10 @@ int RunIdle() {
 
     // F10 at the title screen: only the coin counter exists, and the open menu keeps looking at a bounded rate.
     MenuFrames(1);
-    Check(runtime::SupportedMask() == cheats::Bit(Cheat::CoinMultiplier) && Is(cheats::Availability::Partial),
-          "F10 at the title screen offers the coin multiplier only");
-    Check(runtime::HookFeatures() == 0xfu && image.NoHook(), "the first look verifies the detour code without installing any");
+    Check(runtime::SupportedMask() == (cheats::Bit(Cheat::CoinMultiplier) | cheats::Bit(Cheat::UnlockAllLevels)) &&
+              Is(cheats::Availability::Partial),
+          "F10 at the title screen offers Coin Multiplier and Unlock All");
+    Check(runtime::HookFeatures() == kAllFeatures && image.NoHook(), "the first look verifies the detour code without installing any");
     Check(Take().queries > idle.queries, "the probe sees the runtime's memory queries");
     const uint64_t title_walks = runtime::Counters().discoveries;
     for (int i = 0; i < 90; ++i) {
@@ -1214,6 +1248,33 @@ int RunIdle() {
         Check(runtime::PendingWork() == 0, "and the runtime is idle");
     }
 
+    // Unlock All is startup-only: runtime::Change cannot enable it during gameplay, and Off returns to idle fast path.
+    {
+        MenuFrames(1);
+        runtime::Change(Cheat::UnlockAllLevels, 0);
+        MenuFrames(1);
+        Check(runtime::MenuValue(Cheat::UnlockAllLevels) == 0 && image.NoHook(),
+              "idle test: runtime::Change cannot enable Unlock All during gameplay");
+        runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, 1);
+        MenuFrames(1);
+        Check(Hooked(image, cheats::HookFeature::UnlockGuard) == 1 && Hooked(image, cheats::HookFeature::UnlockQueries) == 1,
+              "idle test: startup Unlock All installs guard and query detours");
+        runtime::Change(Cheat::UnlockAllLevels, 0);
+        runtime::ResetAll();
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::UnlockAllLevels) == 1 &&
+                  Hooked(image, cheats::HookFeature::UnlockGuard) == 1 &&
+                  Hooked(image, cheats::HookFeature::UnlockQueries) == 1,
+              "idle test: runtime::Change and ResetAll cannot disable Unlock All during gameplay");
+        runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, 0);
+        Pump(2);
+        Check(image.NoHook() && runtime::PendingWork() == 0,
+              "idle test: restart with Unlock All Off removes all detours and returns to idle fast path");
+        idle = Take();
+        for (int i = 0; i < 5000; ++i) runtime::GameThreadTick();
+        Check(Untouched(idle), "idle test: Unlock All Off has zero per-tick cost");
+    }
+
     // Shutdown with a change still pending: the next tick restores everything and writes nothing new.
     {
         MenuFrames(1);
@@ -1244,6 +1305,545 @@ int RunIdle() {
     return 0;
 }
 
+struct Regs {
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r12, r13, r14, r15, target, rflags;
+};
+static_assert(offsetof(Regs, target) == 0x70 && offsetof(Regs, rflags) == 0x78);
+using RunSite = void(__attribute__((sysv_abi))*)(Regs* regs);
+
+struct UnlockRun {
+    FakeImage& image;
+    uint8_t* code = nullptr;
+
+    explicit UnlockRun(FakeImage& owner) : image(owner) {
+        static const uint8_t kRun[] = {
+            0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x57,
+            0x4c, 0x8b, 0x5f, 0x70, 0x48, 0x8b, 0x07, 0x48, 0x8b, 0x5f, 0x08, 0x48, 0x8b, 0x4f, 0x10, 0x48, 0x8b, 0x57, 0x18,
+            0x48, 0x8b, 0x77, 0x20, 0x48, 0x8b, 0x6f, 0x30, 0x4c, 0x8b, 0x47, 0x38, 0x4c, 0x8b, 0x4f, 0x40, 0x4c, 0x8b, 0x57, 0x48,
+            0x4c, 0x8b, 0x67, 0x50, 0x4c, 0x8b, 0x6f, 0x58, 0x4c, 0x8b, 0x77, 0x60, 0x4c, 0x8b, 0x7f, 0x68, 0x48, 0x8b, 0x7f, 0x28,
+            0x41, 0xff, 0xd3,
+            0x48, 0x87, 0x3c, 0x24, 0x9c, 0x48, 0x89, 0x07, 0x58, 0x48, 0x89, 0x47, 0x78,
+            0x48, 0x89, 0x5f, 0x08, 0x48, 0x89, 0x4f, 0x10, 0x48, 0x89, 0x57, 0x18, 0x48, 0x89, 0x77, 0x20, 0x48, 0x89, 0x6f, 0x30,
+            0x4c, 0x89, 0x47, 0x38, 0x4c, 0x89, 0x4f, 0x40, 0x4c, 0x89, 0x57, 0x48, 0x4c, 0x89, 0x67, 0x50, 0x4c, 0x89, 0x6f, 0x58,
+            0x4c, 0x89, 0x77, 0x60, 0x4c, 0x89, 0x7f, 0x68, 0x58, 0x48, 0x89, 0x47, 0x28,
+            0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3};
+        code = fake_image::Reserve(0, 0x1000);
+        fake_image::Protect(reinterpret_cast<uintptr_t>(code), 0x1000, Access::ReadWrite);
+        std::memcpy(code, kRun, sizeof(kRun));
+        fake_image::Protect(reinterpret_cast<uintptr_t>(code), 0x1000, Access::ReadExecute);
+    }
+    ~UnlockRun() { fake_image::Release(code, 0x1000); }
+    UnlockRun(const UnlockRun&) = delete;
+    UnlockRun& operator=(const UnlockRun&) = delete;
+
+    void Executable(uint32_t rva, size_t size) {
+        image.Commit(rva, size);
+        fake_image::Protect(image.Base() + rva, size, Access::ReadWriteExecute);
+    }
+
+    void Put(uint32_t rva, const std::vector<uint8_t>& bytes) {
+        Executable(rva, bytes.size());
+        std::memcpy(image.base + rva, bytes.data(), bytes.size());
+    }
+
+    Regs Run(cheats::HookId id, Regs regs, uint32_t before = 0) const {
+        regs.target = image.Base() + image.SiteOf(id).rva - before;
+        reinterpret_cast<RunSite>(code)(&regs);
+        return regs;
+    }
+};
+
+enum Level : size_t { kHome, kLocked, kSecret, kMissing, kXmas, kLevelCount };
+constexpr uint32_t kXmasWorld = 10;
+enum NodeOf : uint32_t { kProgress = 0x08, kUnlockNode = 0x10, kEntered = 0x18 };
+constexpr uint32_t kIdTables = 13;
+constexpr uint32_t kIdsPerTable = 16;
+constexpr uint32_t kTableOffset = 0x1000;
+
+class UnlockSave {
+public:
+    explicit UnlockSave(const cheats::UnlockLayout& layout) : memory_(0x8000), layout_(layout) {
+        user_ = memory_.Base();
+        block_ = memory_.Base() + 0x3400;
+        keys_ = memory_.Base() + 0x5000;
+        next_ = memory_.Base() + 0x5200;
+        Write<uintptr_t>(user_ + layout.user_save, block_);
+        for (size_t level = 0; level < kLevelCount; ++level) {
+            const uintptr_t key = Key(static_cast<Level>(level));
+            Write<uint8_t>(key, level != kMissing ? 1 : 0);
+            Write<uint8_t>(key + 1, level == kHome ? 1 : 0);
+            for (const NodeOf node : {kProgress, kUnlockNode, kEntered}) Write<uintptr_t>(key + node, NewNode());
+        }
+        Set(Node(kHome, kUnlockNode), 1);
+        for (uint32_t table = 0; table < kIdTables; ++table) {
+            for (uint32_t id = 1; id < 8; ++id) {
+                if (table != 0 || id != 3) Write<uintptr_t>(Table(table) + id * 8, NewNode());
+            }
+        }
+        for (uint32_t table = 0; table < 2; ++table) Write<uintptr_t>(Table(table) + kXmasWorld * 8, NewNode());
+        Set(IdNode(cheats::HookId::GuardWorldUnlock, 1), 1);
+        for (const uint32_t offset : layout.final_flags) Write<uintptr_t>(block_ + offset, NewNode());
+    }
+    UnlockSave(const UnlockSave&) = delete;
+    UnlockSave& operator=(const UnlockSave&) = delete;
+
+    uintptr_t User() const { return user_; }
+    uintptr_t Key(Level level) const { return keys_ + level * 0x40; }
+    uintptr_t Node(Level level, NodeOf node) const { return Read<uintptr_t>(Key(level) + node); }
+    uintptr_t Table(uint32_t table) const { return block_ + kTableOffset + table * kIdsPerTable * 8; }
+    uintptr_t IdNode(cheats::HookId id, uint32_t value) const { return Read<uintptr_t>(Table(TableOf(id)) + value * 8); }
+    uintptr_t FinalNode(size_t i) const { return Read<uintptr_t>(block_ + layout_.final_flags[i]); }
+    uint8_t Value(Level level, NodeOf node) const { return ValueOf(Node(level, node)); }
+
+    static uint32_t TableOf(cheats::HookId id) {
+        return static_cast<uint32_t>(id) - static_cast<uint32_t>(cheats::HookId::GuardWorldUnlock);
+    }
+    static uint8_t ValueOf(uintptr_t node) { return Read<uint8_t>(node + cheats::kSaveNodeValue); }
+    static void Set(uintptr_t node, uint8_t value) { Write<uint8_t>(node + cheats::kSaveNodeValue, value); }
+
+    std::string Bytes() const {
+        std::string bytes;
+        for (const uintptr_t node : nodes_) bytes.push_back(static_cast<char>(ValueOf(node)));
+        return bytes;
+    }
+    bool Load(const std::string& bytes) {
+        if (bytes.size() != nodes_.size()) return false;
+        for (size_t i = 0; i < nodes_.size(); ++i) Set(nodes_[i], static_cast<uint8_t>(bytes[i]));
+        return true;
+    }
+    void Clear() {
+        for (const uintptr_t node : nodes_) Set(node, 0);
+    }
+
+private:
+    uintptr_t NewNode() {
+        const uintptr_t node = next_;
+        next_ += 0x30;
+        nodes_.push_back(node);
+        return node;
+    }
+
+    RealMemory memory_;
+    const cheats::UnlockLayout& layout_;
+    uintptr_t user_ = 0;
+    uintptr_t block_ = 0;
+    uintptr_t keys_ = 0;
+    uintptr_t next_ = 0;
+    std::vector<uintptr_t> nodes_;
+};
+
+size_t Differences(const std::string& a, const std::string& b) {
+    size_t count = a.size() > b.size() ? a.size() - b.size() : b.size() - a.size();
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) count += a[i] != b[i] ? 1 : 0;
+    return count;
+}
+
+class TempSaveDir {
+public:
+    TempSaveDir() {
+        namespace fs = std::filesystem;
+        std::error_code error;
+        const fs::path temp = fs::temp_directory_path(error);
+        if (error || temp.empty()) return;
+        const fs::path root = fs::canonical(temp, error);
+        if (error || root.empty() || root == root.root_path()) return;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path name = "astro_unlock_saves_" + std::to_string(stamp);
+        if (!fs::create_directory(root / name, error) || error) return;
+        const fs::path made = fs::canonical(root / name, error);
+        if (!error && made.parent_path() == root && made.filename() == name) dir_ = made;
+    }
+    ~TempSaveDir() {
+        std::error_code error;
+        for (const std::string& name : written_) {
+            const std::filesystem::path file = Path(name);
+            if (!file.empty() && std::filesystem::canonical(file, error).parent_path() == dir_) std::filesystem::remove(file, error);
+        }
+        if (!dir_.empty()) std::filesystem::remove(dir_, error);
+    }
+    TempSaveDir(const TempSaveDir&) = delete;
+    TempSaveDir& operator=(const TempSaveDir&) = delete;
+
+    bool Ready() const { return !dir_.empty(); }
+
+    bool Write(const std::string& name, const std::string& bytes) {
+        const std::filesystem::path file = Path(name);
+        if (file.empty()) return false;
+        if (std::find(written_.begin(), written_.end(), name) == written_.end()) written_.push_back(name);
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        return !out.fail();
+    }
+
+    std::string Read(const std::string& name) const {
+        const std::filesystem::path file = Path(name);
+        if (file.empty()) return {};
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+
+private:
+    std::filesystem::path Path(const std::string& name) const {
+        const std::filesystem::path file(name);
+        if (dir_.empty() || name.empty() || name == "." || name == ".." || file != file.filename()) return {};
+        return dir_ / file;
+    }
+
+    std::filesystem::path dir_;
+    std::vector<std::string> written_;
+};
+
+void Append(std::vector<uint8_t>& code, std::initializer_list<uint8_t> bytes) {
+    code.insert(code.end(), bytes.begin(), bytes.end());
+}
+
+void AppendLittle(std::vector<uint8_t>& code, uint64_t value, size_t size) {
+    for (size_t i = 0; i < size; ++i) code.push_back(static_cast<uint8_t>(value >> (8 * i)));
+}
+
+std::vector<uint8_t> WorldGetter(uintptr_t table, bool unlocked) {
+    std::vector<uint8_t> code = {0x89, 0xf8, 0x83, 0xf8, 0x10, 0x73, static_cast<uint8_t>(unlocked ? 0x18 : 0x0f), 0x48, 0xb9};
+    AppendLittle(code, table, 8);
+    Append(code, {0x48, 0x8b, 0x04, 0xc1});
+    if (unlocked) Append(code, {0x48, 0x85, 0xc0, 0x74, 0x05, 0x0f, 0xb6, 0x40, 0x26});
+    Append(code, {0xc3, 0x31, 0xc0, 0xc3});
+    return code;
+}
+
+void PutUnlockStandIns(UnlockRun& run, const UnlockSave& save) {
+    using cheats::HookId;
+    const cheats::UnlockLayout& unlock = P().unlock;
+    for (size_t i = 0; i < cheats::kHookCount; ++i) {
+        if (IsUnlockSite(i)) run.Executable(P().sites[i].site.rva & ~0xfffu, 0x2000);
+    }
+    run.Put(unlock.level_record, {0x0f, 0xb6, 0x07, 0xc3});
+    run.Put(unlock.level_unlocked, {0x48, 0x8b, 0x47, 0x10, 0x0f, 0xb6, 0x40, 0x26, 0xc3});
+    run.Put(fake_image::BranchTarget(run.image.SiteOf(HookId::UnlockPlanetSequence)), {0x0f, 0xb6, 0x47, 0x01, 0xc3});
+    run.Put(fake_image::BranchTarget(run.image.SiteOf(HookId::UnlockGalaxySequence)), {0x31, 0xc0, 0xc3});
+    run.Put(unlock.world_record, WorldGetter(save.Table(0), false));
+    run.Put(unlock.world_unlocked, WorldGetter(save.Table(0), true));
+    run.Put(fake_image::BranchTarget(run.image.SiteOf(HookId::GuardLevelEntered)),
+            {0x48, 0x89, 0xd0, 0x80, 0x3a, 0x00, 0x75, 0x02, 0x31, 0xc0, 0xc3});
+    run.Put(fake_image::BranchTarget(run.image.SiteOf(HookId::GuardLevelLoad)), {0xc3});
+    for (size_t i = 0; i < cheats::kHookCount; ++i) {
+        const auto id = static_cast<HookId>(i);
+        const cheats::detour::Site& site = run.image.SiteOf(id);
+        const uint32_t after = site.rva + site.length;
+        std::vector<uint8_t> code;
+        switch (cheats::UnlockSiteOf(id)) {
+        case cheats::UnlockSite::LevelQuery:
+        case cheats::UnlockSite::WorldQuery:
+            if (!site.skip_returns) code = {0xc3};
+            break;
+        case cheats::UnlockSite::ClearedRequirement:
+            if (cheats::Present(site)) {
+                int32_t disp = 0;
+                std::memcpy(&disp, site.original.data() + 2, 4);
+                const uint32_t target = static_cast<uint32_t>(static_cast<int64_t>(site.rva) + site.length + disp);
+                run.Put(target, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});
+                code = {0x31, 0xc0, 0xc3};
+            }
+            break;
+        case cheats::UnlockSite::LevelSetter: {
+            const NodeOf node = cheats::GuardWriteOf(id) == cheats::GuardWrite::Unlock ? kUnlockNode
+                                : id == HookId::GuardLevelEntered                   ? kEntered
+                                                                                    : kProgress;
+            code = {0x48, 0x85, 0xc0, 0x74, 0x0d, 0x48, 0x8b, 0x40, static_cast<uint8_t>(node),
+                    0x48, 0x85, 0xc0, 0x74, 0x04, 0xc6, 0x40, 0x26, 0x01, 0xc3};
+            break;
+        }
+        case cheats::UnlockSite::IdSetter:
+            code = {0x41, 0x83, 0xfe, 0x10, 0x73, 0x11, 0x4a, 0x8b, 0x8c, 0xf0};
+            AppendLittle(code, kTableOffset + UnlockSave::TableOf(id) * kIdsPerTable * 8, 4);
+            Append(code, {0x48, 0x85, 0xc9, 0x74, 0x04, 0xc6, 0x41, 0x26, 0x01, 0xc3});
+            break;
+        case cheats::UnlockSite::FinalFlag:
+            code = {0x4c, 0x8b, 0xb8};
+            AppendLittle(code, unlock.final_flags[cheats::FinalFlagIndex(id)], 4);
+            Append(code, {0x45, 0x38, 0x77, 0x26, 0x74, 0x04, 0x45, 0x88, 0x77, 0x26, 0xc3});
+            break;
+        case cheats::UnlockSite::ActivityEntry:
+            code = {0x75, 0x05, 0x41, 0xc6, 0x45, 0x26, 0x01, 0xc3};
+            break;
+        case cheats::UnlockSite::LevelLoad:
+            code = {0xc3};
+            break;
+        case cheats::UnlockSite::None:
+            break;
+        }
+        if (!code.empty()) run.Put(after, code);
+    }
+}
+
+uint8_t Ask(const UnlockRun& run, cheats::HookId id, uint64_t key_or_world) {
+    Regs regs{};
+    regs.rdi = key_or_world;
+    return static_cast<uint8_t>(run.Run(id, regs).rax);
+}
+
+uint8_t TriggerBlocked(const UnlockRun& run, uintptr_t trigger, bool cleared) {
+    Regs regs{};
+    regs.rax = cleared ? 1 : 0;
+    regs.r15 = trigger;
+    return static_cast<uint8_t>(run.Run(cheats::HookId::UnlockXmasSelect, regs, 2).rax);
+}
+
+void SetLevel(const UnlockRun& run, cheats::HookId id, uintptr_t key, const uintptr_t* frame) {
+    Regs regs{};
+    regs.rdx = key;
+    regs.rbp = reinterpret_cast<uintptr_t>(frame);
+    run.Run(id, regs);
+}
+
+void SetById(const UnlockRun& run, const UnlockSave& save, cheats::HookId id, uint32_t value) {
+    Regs regs{};
+    regs.rax = save.User();
+    regs.r14 = value;
+    run.Run(id, regs);
+}
+
+void LoadLevel(const UnlockRun& run, uintptr_t key) {
+    Regs regs{};
+    regs.rsi = key;
+    run.Run(cheats::HookId::GuardLevelLoad, regs);
+}
+
+void OpenActivity(const UnlockRun& run, const UnlockSave& save, Level level) {
+    Regs regs{};
+    regs.rbx = save.Key(level) + cheats::kActivityKeyBelowRbx;
+    regs.r13 = save.Node(level, kEntered);
+    run.Run(cheats::HookId::GuardActivityEntry, regs);
+}
+
+struct Frames {
+    alignas(16) uintptr_t from_map[2];
+    alignas(16) uintptr_t in_level[2];
+};
+
+Frames FramesOf(const FakeImage& image) {
+    return {{0, image.Base() + P().unlock.map_entry_return}, {0, 0}};
+}
+
+void TestUnlockFailure() {
+    for (const cheats::HookId broken : {cheats::HookId::UnlockGalaxySequence, cheats::HookId::GuardCredits}) {
+        FakeImage image(P());
+        runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, 1);
+        runtime::UseImageForTesting(image.Base());
+        Check(PumpUntil([] { return runtime::Usable(Cheat::UnlockAllLevels); }), "Unlock All is usable on clean image");
+        Pump(2);
+        Check(Hooked(image, cheats::HookFeature::UnlockGuard) == 1 && Hooked(image, cheats::HookFeature::UnlockQueries) == 1,
+              "Unlock All installs guard and queries");
+        runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, 0);
+        Pump(2);
+        Check(image.NoHook(), "Off removes all Unlock All hooks");
+        const cheats::detour::Site& site = image.SiteOf(broken);
+        const std::vector<uint8_t> foreign(site.length, 0x90);
+        Overwrite(image.Base() + site.rva, foreign.data(), foreign.size());
+        runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, 1);
+        Pump(2);
+        bool clean = std::memcmp(image.base + site.rva, foreign.data(), foreign.size()) == 0;
+        for (size_t i = 0; i < cheats::kHookCount; ++i) {
+            const auto id = static_cast<cheats::HookId>(i);
+            if (id != broken) clean = clean && image.Hook(id) == 0;
+        }
+        Check(clean && !runtime::Usable(Cheat::UnlockAllLevels) && runtime::MenuValue(Cheat::UnlockAllLevels) == 0,
+              "incompatible bytes roll back all Unlock All hooks and withdraw the cheat");
+        Check(CheatText(Cheat::UnlockAllLevels) == "Unlock All Planets & Levels: detour installation failed.",
+              "runtime diagnostics name the Unlock All installation failure");
+        Check(StatusText().find("Unlock All Planets & Levels") == std::string::npos,
+              "F10 status summary omits launcher-only Unlock All");
+        Overwrite(image.Base() + site.rva, site.original.data(), site.length);
+        runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, 0);
+        runtime::UseImageForTesting(0);
+        Pump(2);
+    }
+}
+
+void TestUnlockAll(FakeImage& image, const UnlockRun& run, UnlockSave& save, TempSaveDir& files) {
+    using cheats::HookId;
+    const Frames frames = FramesOf(image);
+    const uintptr_t home = save.Key(kHome);
+    const uintptr_t locked = save.Key(kLocked);
+    const uintptr_t secret = save.Key(kSecret);
+    const uintptr_t missing = save.Key(kMissing);
+    Check(files.Ready(), "isolated temp directory for save integrity tests exists");
+    Check(runtime::MenuValue(Cheat::UnlockAllLevels) == 0, "Unlock All defaults to Off");
+    runtime::Change(Cheat::UnlockAllLevels, 0);
+    runtime::Change(Cheat::UnlockAllLevels, 1);
+    Pump(2);
+    Check(runtime::MenuValue(Cheat::UnlockAllLevels) == 0 && Hooked(image, cheats::HookFeature::UnlockQueries) == 0 &&
+              Hooked(image, cheats::HookFeature::UnlockGuard) == 0,
+          "Unlock All cannot be enabled dynamically during gameplay");
+
+    Check(RelaunchUnlock(1), "Unlock All enabled at startup via launcher");
+    Pump(2);
+    Check(Hooked(image, cheats::HookFeature::UnlockQueries) == 1 && Hooked(image, cheats::HookFeature::UnlockGuard) == 1,
+          "Unlock All guard and query detours are installed");
+    runtime::Change(Cheat::UnlockAllLevels, 0);
+    runtime::Change(Cheat::UnlockAllLevels, -1);
+    runtime::ResetAll();
+    Pump(2);
+    Check(runtime::MenuValue(Cheat::UnlockAllLevels) == 1 &&
+              Hooked(image, cheats::HookFeature::UnlockQueries) == 1 &&
+              Hooked(image, cheats::HookFeature::UnlockGuard) == 1,
+          "Unlock All remains fixed On during gameplay despite Change or ResetAll");
+    const std::string baseline = save.Bytes();
+    Check(files.Write("baseline.sav", baseline) && files.Read("baseline.sav") == baseline, "baseline save written");
+
+    // Temporary unlock of known levels/worlds; nonexistent content stays locked.
+    Check(Ask(run, HookId::UnlockPlanet, locked) == 1 && Ask(run, HookId::UnlockSelect, secret) == 1 &&
+              Ask(run, HookId::UnlockVisual, locked) == 1 && Ask(run, HookId::UnlockSequencePlayed, secret) == 1 &&
+              Ask(run, HookId::UnlockPlanetSequence, locked) == 1 && Ask(run, HookId::UnlockSequencePlayedTail, secret) == 1,
+          "known locked planets and secret levels become temporarily available");
+    Check(Ask(run, HookId::UnlockPlanet, missing) == 0 && Ask(run, HookId::UnlockSelect, missing) == 0 &&
+              Ask(run, HookId::UnlockPlanetSequence, missing) == 0,
+          "content nonexistent in this installation stays locked");
+    Check(Ask(run, HookId::UnlockGalaxy, 2) == 1 && Ask(run, HookId::UnlockGalaxySequence, 4) == 1 &&
+              Ask(run, HookId::UnlockGalaxyTarget, 4) == 1 && Ask(run, HookId::UnlockGalaxyTargetSequence, 4) == 1 &&
+              Ask(run, HookId::UnlockGalaxy, 3) == 0 && Ask(run, HookId::UnlockGalaxy, 12) == 0,
+          "known galaxies open and are targetable; nonexistent worlds stay locked");
+    Check(save.Bytes() == baseline, "answering unlock queries never mutates save state");
+
+    // Repeated startup relaunches Off/On restore original rules cleanly.
+    for (int i = 0; i < 2; ++i) {
+        Check(RelaunchUnlock(0), "relaunch Off");
+        Pump(2);
+        Check(Hooked(image, cheats::HookFeature::UnlockQueries) == 0 && Hooked(image, cheats::HookFeature::UnlockGuard) == 0 &&
+                  Ask(run, HookId::UnlockPlanet, locked) == 0 && Ask(run, HookId::UnlockGalaxy, 2) == 0 &&
+                  Ask(run, HookId::UnlockPlanet, home) == 1,
+              "startup Off restores original access rules");
+        Check(RelaunchUnlock(1), "relaunch On");
+        Pump(2);
+        Check(Ask(run, HookId::UnlockPlanet, locked) == 1 && Ask(run, HookId::UnlockGalaxy, 2) == 1,
+              "startup On restores temporary unlock");
+    }
+
+    // Enter locked level -> practice mode blocks all save writes and autosave stays byte-identical.
+    SetLevel(run, HookId::GuardLevelEntered, locked, frames.from_map);
+    SetLevel(run, HookId::GuardLevelSequence, locked, frames.in_level);
+    OpenActivity(run, save, kSecret);
+    for (const HookId id : {HookId::GuardLevelCleared, HookId::GuardLevelClearedReset, HookId::GuardLevelClearSequence,
+                            HookId::GuardLevelCompleteSequence, HookId::GuardLevelBotHelper, HookId::GuardLevelDiorama,
+                            HookId::GuardLevelReset}) {
+        SetLevel(run, id, locked, frames.in_level);
+    }
+    SetLevel(run, HookId::GuardLevelUnlock, secret, frames.in_level);
+    SetLevel(run, HookId::GuardLevelSilhouette, secret, frames.in_level);
+    for (uint32_t i = 0; i < kIdTables; ++i) {
+        SetById(run, save, static_cast<HookId>(static_cast<uint32_t>(HookId::GuardWorldUnlock) + i), 2);
+    }
+    for (const HookId id : {HookId::GuardFinalShooting, HookId::GuardBossFinal, HookId::GuardCredits}) SetById(run, save, id, 1);
+    Check(save.Bytes() == baseline, "all save writes during cheat-reached level are blocked");
+    Check(files.Write("autosave.sav", save.Bytes()) && files.Read("autosave.sav") == baseline,
+          "autosave with Unlock active is byte-identical to baseline");
+
+    // Practice mode keeps save guard active until entering a legitimately unlocked level from map.
+    Check(RelaunchUnlock(0), "guard retention check while in practice");
+    Pump(2);
+    Check(Hooked(image, cheats::HookFeature::UnlockQueries) == 0 && Hooked(image, cheats::HookFeature::UnlockGuard) == 1,
+          "save guard stays active for practice");
+    SetLevel(run, HookId::GuardLevelCleared, locked, frames.in_level);
+    SetById(run, save, HookId::GuardBotRescued, 3);
+    Check(save.Bytes() == baseline, "finishing cheat-reached level still writes nothing");
+    SetLevel(run, HookId::GuardLevelEntered, home, frames.from_map);
+    Pump(2);
+    Check(save.Value(kHome, kEntered) == 1 && Hooked(image, cheats::HookFeature::UnlockGuard) == 0,
+          "entering a legitimately unlocked level ends practice and removes guard");
+
+    // Legitimate progress with Unlock On is preserved.
+    Check(RelaunchUnlock(1), "startup On for legitimate play");
+    Pump(2);
+    SetLevel(run, HookId::GuardLevelCleared, home, frames.in_level);
+    SetLevel(run, HookId::GuardLevelUnlock, locked, frames.in_level);
+    SetById(run, save, HookId::GuardBotRescued, 5);
+    SetById(run, save, HookId::GuardWorldUnlock, 2);
+    SetById(run, save, HookId::GuardPuzzlePiece, 3);
+    Check(save.Value(kHome, kProgress) == 1 && save.Value(kLocked, kUnlockNode) == 1 &&
+              UnlockSave::ValueOf(save.IdNode(HookId::GuardBotRescued, 5)) == 1 &&
+              UnlockSave::ValueOf(save.IdNode(HookId::GuardWorldUnlock, 2)) == 1 &&
+              UnlockSave::ValueOf(save.IdNode(HookId::GuardPuzzlePiece, 3)) == 1,
+          "legitimate progress in unlocked levels is saved while Unlock is On");
+
+    // Direct level load into locked level starts practice before first write.
+    const std::string before_load = save.Bytes();
+    LoadLevel(run, secret);
+    SetById(run, save, HookId::GuardPuzzlePiece, 6);
+    SetById(run, save, HookId::GuardBotRescued, 4);
+    Check(save.Bytes() == before_load, "loading a locked level via any route starts practice before first write");
+    SetLevel(run, HookId::GuardLevelEntered, home, frames.from_map);
+    Pump(2);
+
+    // Restart with Unlock Off preserves only legitimate progress.
+    const std::string legit = save.Bytes();
+    Check(files.Write("shutdown.sav", legit), "shutdown save written");
+    save.Clear();
+    Check(save.Load(files.Read("shutdown.sav")), "restarted save loaded");
+    Check(RelaunchUnlock(0), "restarted with Unlock Off");
+    Pump(2);
+    Check(Ask(run, HookId::UnlockPlanet, home) == 1 && Ask(run, HookId::UnlockPlanet, locked) == 1 &&
+              Ask(run, HookId::UnlockPlanet, secret) == 0 && Ask(run, HookId::UnlockGalaxy, 2) == 1 &&
+              Ask(run, HookId::UnlockGalaxy, 4) == 0 && Differences(baseline, legit) == 6,
+          "restart with Unlock Off retains only legitimate progress");
+}
+
+void TestWinterWonder(FakeImage& image, const UnlockRun& run, UnlockSave& save, TempSaveDir& files) {
+    using cheats::HookId;
+    if (!cheats::Present(image.SiteOf(HookId::UnlockXmasEvent))) {
+        Check(P().title == "PPSA21564", "only PPSA21564 lacks Winter Wonder sites");
+        return;
+    }
+    const Frames frames = FramesOf(image);
+    const uintptr_t xmas = save.Key(kXmas);
+    const uintptr_t missing = save.Key(kMissing);
+    RealMemory triggers(0x3000);
+    const uintptr_t select = triggers.Base();
+    const uintptr_t comet = select + 0x1000;
+    const uintptr_t unknown = select + 0x2000;
+    Write<uint8_t>(select + cheats::kTriggerRequiredLevel, 1);
+    Write<uint8_t>(comet + cheats::kTriggerRequiredLevel, 1);
+    Write<uint64_t>(comet + cheats::kTriggerLockedLevelLength, 9);
+    const std::string before = save.Bytes();
+    Check(files.Write("ww_before.sav", before), "Winter Wonder baseline save written");
+
+    Check(RelaunchUnlock(0), "WW Off");
+    Pump(2);
+    Check(Ask(run, HookId::UnlockXmasEvent, xmas) == 0 && Ask(run, HookId::UnlockPlanet, xmas) == 0 &&
+              Ask(run, HookId::UnlockGalaxy, kXmasWorld) == 0 && TriggerBlocked(run, select, false) == 1 &&
+              TriggerBlocked(run, select, true) == 0,
+          "WW Off: event off, planet locked, select trigger requires boss_final cleared");
+
+    Check(RelaunchUnlock(1), "WW On");
+    Pump(2);
+    Check(Ask(run, HookId::UnlockXmasEvent, xmas) == 1 && Ask(run, HookId::UnlockPlanet, xmas) == 1 &&
+              Ask(run, HookId::UnlockSelect, xmas) == 1 && Ask(run, HookId::UnlockVisual, xmas) == 1 &&
+              Ask(run, HookId::UnlockGalaxy, kXmasWorld) == 1 && Ask(run, HookId::UnlockGalaxyTarget, kXmasWorld) == 1 &&
+              Ask(run, HookId::UnlockXmasEvent, missing) == 0,
+          "WW On: XmasStartEventFlag on, planet visible/selectable, world targetable");
+    Check(TriggerBlocked(run, select, false) == 0 && TriggerBlocked(run, comet, false) == 1 &&
+              TriggerBlocked(run, unknown, false) == 1,
+          "WW On: select trigger passes without boss_final cleared while comet and unknown triggers stay untouched");
+    Check(save.Bytes() == before, "WW On: queries write nothing to save");
+
+    SetLevel(run, HookId::GuardLevelEntered, xmas, frames.from_map);
+    LoadLevel(run, xmas);
+    SetById(run, save, HookId::GuardBotRescued, 1);
+    SetById(run, save, HookId::GuardPuzzlePiece, 1);
+    SetLevel(run, HookId::GuardLevelCleared, xmas, frames.in_level);
+    SetLevel(run, HookId::GuardLevelUnlock, xmas, frames.in_level);
+    SetById(run, save, HookId::GuardWorldUnlock, kXmasWorld);
+    for (const HookId id : {HookId::GuardFinalShooting, HookId::GuardBossFinal, HookId::GuardCredits}) SetById(run, save, id, 1);
+    Check(save.Bytes() == before && files.Write("ww_autosave.sav", save.Bytes()) && files.Read("ww_autosave.sav") == before,
+          "WW: entry, play, collectibles, final flags and autosave leave save byte-identical");
+
+    Check(RelaunchUnlock(0), "WW Off after play");
+    SetLevel(run, HookId::GuardLevelEntered, save.Key(kHome), frames.from_map);
+    Pump(2);
+    Check(Hooked(image, cheats::HookFeature::UnlockGuard) == 0 && Hooked(image, cheats::HookFeature::UnlockQueries) == 0 &&
+              Ask(run, HookId::UnlockXmasEvent, xmas) == 0 && TriggerBlocked(run, select, false) == 1,
+          "WW: Off and restart restore original locked state");
+}
+
 int RunWithLauncherValues() {
     fake_image::SetEnv("ASTROHYBRID_CHEAT_JUMP_HEIGHT", "2");
     fake_image::SetEnv("ASTROHYBRID_CHEAT_INFINITE_GLIDE", "1");
@@ -1269,12 +1869,14 @@ int RunWithLauncherValues() {
 
     runtime::Initialize();
     TestUnavailability(tree);
+    TestUnlockFailure();
     runtime::UseImageForTesting(image.Base());
 
-    // Title screen: the game has built no gameplay block yet; only the coin counter exists.
+    // Title screen: the game has built no gameplay block yet; only Coin Multiplier and Unlock All exist.
     PumpUntil([] { return runtime::SupportedMask() != 0; });
-    Check(runtime::HookFeatures() == 0xfu, "every detour window of the synthetic executable is verified and has a stub");
-    Check(runtime::SupportedMask() == cheats::Bit(Cheat::CoinMultiplier), "before a level only the coin multiplier is available");
+    Check(runtime::HookFeatures() == kAllFeatures, "every detour window of the synthetic executable is verified and has a stub");
+    Check(runtime::SupportedMask() == (cheats::Bit(Cheat::CoinMultiplier) | cheats::Bit(Cheat::UnlockAllLevels)),
+          "before a level only Coin Multiplier and Unlock All are available");
     Check(!runtime::Usable(Cheat::JumpHeight) && !runtime::Usable(Cheat::MovementSpeed) &&
               !runtime::Usable(Cheat::InfiniteGlide) && !runtime::Usable(Cheat::InfiniteHealth) &&
               !runtime::Usable(Cheat::NoClip) && !runtime::Usable(Cheat::CoinMagnet),
@@ -1538,6 +2140,23 @@ int RunWithLauncherValues() {
     Check(runtime::Usable(Cheat::NoClip) && runtime::Usable(Cheat::InfiniteAirJumps) && runtime::Usable(Cheat::JumpHeight),
           "the other cheats stay available");
     Overwrite(image.Base() + magnet_site.rva, magnet_site.original.data(), magnet_site.length);
+
+    {
+        UnlockSave save(P().unlock);
+        UnlockRun run(image);
+        TempSaveDir files;
+        PutUnlockStandIns(run, save);
+        TestUnlockAll(image, run, save, files);
+        TestWinterWonder(image, run, save, files);
+        if (runtime::MenuValue(Cheat::NoClip) == 0) runtime::Change(Cheat::NoClip, 0);
+        if (runtime::MenuValue(Cheat::InfiniteAirJumps) == 0) runtime::Change(Cheat::InfiniteAirJumps, 0);
+        Check(RelaunchUnlock(1), "Unlock All On alongside existing cheats");
+        Pump(2);
+        Check(Hooked(image, cheats::HookFeature::UnlockGuard) == 1 && Hooked(image, cheats::HookFeature::UnlockQueries) == 1 &&
+                  image.Hook(cheats::HookId::NoClipCollision) == 1 && image.Hook(cheats::HookId::NoClipVelocity) == 1 &&
+                  image.Hook(cheats::HookId::AirJumpGate) == 1,
+              "Unlock All coexists cleanly with No Clip and Air Jumps");
+    }
 
     TestPartialInstall(image, tree);
 

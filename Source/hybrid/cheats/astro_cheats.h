@@ -23,8 +23,14 @@ enum class Cheat : uint8_t {
     InfiniteAirJumps,
     NoClip,
     CoinMagnet,
+    UnlockAllLevels,
 };
-inline constexpr size_t kCheatCount = 8;
+inline constexpr size_t kCheatCount = 9;
+inline constexpr size_t kMenuCheatCount = 8;
+
+constexpr bool IsStartupOnly(Cheat cheat) {
+    return cheat == Cheat::UnlockAllLevels;
+}
 
 constexpr size_t Index(Cheat cheat) {
     return static_cast<size_t>(cheat);
@@ -84,6 +90,9 @@ inline constexpr CheatInfo kCheats[] = {
     {Cheat::CoinMagnet, "cheatCoinMagnet", "Coin Magnet",
      "Nearby coins fly to Astro and are collected by the game's own pickup. Each coin still counts once.",
      kOffOn, "ASTROHYBRID_CHEAT_COIN_MAGNET"},
+    {Cheat::UnlockAllLevels, "cheatUnlockAllLevels", "Unlock All Planets & Levels",
+     "Temporarily unlock all available planets and levels without modifying your save game. Only applies during gameplay while enabled.",
+     kOffOn, "ASTROHYBRID_CHEAT_UNLOCK_ALL_LEVELS"},
 };
 static_assert(std::size(kCheats) == kCheatCount);
 
@@ -95,8 +104,8 @@ constexpr bool CheatsInOrder() {
 }
 static_assert(CheatsInOrder());
 
-// Display order in the launcher and F10 menu; internal Cheat enum values and bitmasks stay stable.
-inline constexpr std::array<Cheat, kCheatCount> kDisplayOrder = {
+// Display order of the F10 menu and launcher gameplay cheats; internal enum values and bitmasks stay stable.
+inline constexpr std::array<Cheat, kMenuCheatCount> kDisplayOrder = {
     Cheat::InfiniteHealth,
     Cheat::InfiniteGlide,
     Cheat::JumpHeight,
@@ -188,11 +197,13 @@ public:
     Session() { Reset(); }
 
     int Effective(Cheat cheat, int saved) const {
+        if (IsStartupOnly(cheat)) return Listed(cheat, saved);
         const int changed = changed_[Index(cheat)].load(std::memory_order_relaxed);
         return changed == kFollowsSaved ? Listed(cheat, saved) : changed;
     }
 
     int Change(Cheat cheat, int saved, int direction) {
+        if (IsStartupOnly(cheat)) return Listed(cheat, saved);
         const int next = NextValue(cheat, Effective(cheat, saved), direction);
         changed_[Index(cheat)].store(next == Listed(cheat, saved) ? kFollowsSaved : next,
                                      std::memory_order_relaxed);
@@ -200,10 +211,12 @@ public:
     }
 
     bool Overridden(Cheat cheat) const {
+        if (IsStartupOnly(cheat)) return false;
         return changed_[Index(cheat)].load(std::memory_order_relaxed) != kFollowsSaved;
     }
 
     void Set(Cheat cheat, int saved, int value) {
+        if (IsStartupOnly(cheat)) return;
         const int listed = Listed(cheat, value);
         changed_[Index(cheat)].store(listed == Listed(cheat, saved) ? kFollowsSaved : listed,
                                      std::memory_order_relaxed);
@@ -233,6 +246,7 @@ struct BuildSupport {
 };
 
 inline constexpr uint32_t kAllCheats = (uint32_t{1} << kCheatCount) - 1u;
+inline constexpr uint32_t kMenuCheats = (uint32_t{1} << kMenuCheatCount) - 1u;
 
 // Each build has its own verified profile (astro_hooks.h); any other build keeps every cheat Off.
 inline constexpr BuildSupport kBuilds[] = {
@@ -602,7 +616,7 @@ constexpr Availability AvailabilityFor(uint32_t mask) {
     return mask == kAllCheats ? Availability::Ready : Availability::Partial;
 }
 
-inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/8";
+inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/9";
 inline constexpr char kMenuTitle[] = "CHEATS";
 inline constexpr char kMenuNote[] = "Not saved to the launcher";
 inline constexpr char kMenuHelp[] = "Changes apply only to this session. F10 closes.";

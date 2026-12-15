@@ -57,58 +57,76 @@ public partial class CheatsView : UserControl, IPageRefresh
 
     private void BuildRows()
     {
+        foreach (var info in CheatCatalog.StartupOrdered)
+        {
+            UnlockAllPanel.Children.Add(BuildRow(info));
+        }
         foreach (var info in CheatCatalog.Ordered)
         {
-            var grid = new Grid
-            {
-                ColumnDefinitions = new ColumnDefinitions("*,Auto"),
-                RowDefinitions = new RowDefinitions("Auto,Auto")
-            };
-            var text = new StackPanel { Spacing = 3, Margin = new Thickness(0, 0, 20, 0) };
+            RowsPanel.Children.Add(BuildRow(info));
+        }
+    }
+
+    private Grid BuildRow(CheatDefinition info)
+    {
+        var grid = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            RowDefinitions = new RowDefinitions("Auto,Auto")
+        };
+        var text = new StackPanel { Spacing = 3, Margin = new Thickness(0, 0, 20, 0) };
+        text.Children.Add(new TextBlock
+        {
+            Text = info.Label,
+            FontWeight = FontWeight.SemiBold,
+            TextWrapping = TextWrapping.Wrap
+        });
+        text.Children.Add(new TextBlock
+        {
+            Text = info.Help,
+            Classes = { "muted" },
+            TextWrapping = TextWrapping.Wrap
+        });
+        if (!string.IsNullOrEmpty(info.Note))
+        {
             text.Children.Add(new TextBlock
             {
-                Text = info.Label,
-                FontWeight = FontWeight.SemiBold,
-                TextWrapping = TextWrapping.Wrap
-            });
-            text.Children.Add(new TextBlock
-            {
-                Text = info.Help,
+                Text = info.Note,
                 Classes = { "muted" },
                 TextWrapping = TextWrapping.Wrap
             });
-            var status = new TextBlock
-            {
-                Foreground = new SolidColorBrush(Color.Parse("#FFAA00")),
-                FontSize = 11.5,
-                TextWrapping = TextWrapping.Wrap,
-                IsVisible = false
-            };
-            text.Children.Add(status);
-            Grid.SetColumn(text, 0);
-            grid.Children.Add(text);
-            _status[info.Id] = status;
-
-            var combo = new ComboBox
-            {
-                ItemsSource = CheatCatalog.Labels(info.Id),
-                MinWidth = 120,
-                MaxWidth = 180,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Top
-            };
-            combo.SelectedIndex = CheatCatalog.IndexOf(info.Id, Value(info.Id));
-            combo.SelectionChanged += (_, _) =>
-            {
-                if (combo.SelectedIndex < 0) return;
-                SetValue(info.Id, CheatCatalog.ValueAt(info.Id, combo.SelectedIndex));
-                _backend!.SaveSettings(_settings!);
-            };
-            Grid.SetColumn(combo, 1);
-            grid.Children.Add(combo);
-            _combos[info.Id] = combo;
-            RowsPanel.Children.Add(grid);
         }
+        var status = new TextBlock
+        {
+            Foreground = new SolidColorBrush(Color.Parse("#FFAA00")),
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            IsVisible = false
+        };
+        text.Children.Add(status);
+        Grid.SetColumn(text, 0);
+        grid.Children.Add(text);
+        _status[info.Id] = status;
+
+        var combo = new ComboBox
+        {
+            ItemsSource = CheatCatalog.Labels(info.Id),
+            MinWidth = 120,
+            MaxWidth = 180,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top
+        };
+        combo.SelectedIndex = CheatCatalog.IndexOf(info.Id, Value(info.Id));
+        combo.SelectionChanged += (_, _) =>
+        {
+            if (combo.SelectedIndex < 0) return;
+            SetValue(info.Id, CheatCatalog.ValueAt(info.Id, combo.SelectedIndex));
+            _backend!.SaveSettings(_settings!);
+        };
+        Grid.SetColumn(combo, 1);
+        grid.Children.Add(combo);
+        _combos[info.Id] = combo;
+        return grid;
     }
 
     private string UnavailableReason => CheatCatalog.UnavailableReason(_build.TitleId);
@@ -129,6 +147,7 @@ public partial class CheatsView : UserControl, IPageRefresh
         CheatId.InfiniteAirJumps => _settings!.CheatInfiniteAirJumps,
         CheatId.NoClip => _settings!.CheatNoClip,
         CheatId.CoinMagnet => _settings!.CheatCoinMagnet,
+        CheatId.UnlockAllLevels => _settings!.CheatUnlockAllLevels,
         _ => 0
     };
 
@@ -145,6 +164,7 @@ public partial class CheatsView : UserControl, IPageRefresh
             case CheatId.InfiniteAirJumps: _settings!.CheatInfiniteAirJumps = value; break;
             case CheatId.NoClip: _settings!.CheatNoClip = value; break;
             case CheatId.CoinMagnet: _settings!.CheatCoinMagnet = value; break;
+            case CheatId.UnlockAllLevels: _settings!.CheatUnlockAllLevels = value; break;
         }
     }
 

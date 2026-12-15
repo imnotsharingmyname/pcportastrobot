@@ -11,6 +11,8 @@ namespace astro::cheats::runtime {
 void Initialize();
 // Headless tests point the runtime at a synthetic image instead of the process executable.
 void UseImageForTesting(uintptr_t base);
+// Headless tests stand in for a relaunch with another launcher value.
+void UseLauncherValueForTesting(Cheat cheat, int value);
 // The host's donate_guest_range callback; detour stubs need it when the host arena holds every range
 // near the executable.
 using HostDonate = int (*)(void* user, uint64_t size, uint64_t* base);

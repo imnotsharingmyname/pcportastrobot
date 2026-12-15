@@ -21,7 +21,7 @@ void Same<T>(T expected, T actual, string name)
     }
 }
 
-Same(8, CheatCatalog.All.Length, "registry count");
+Same(9, CheatCatalog.All.Length, "registry count");
 Same(CheatId.JumpHeight, CheatCatalog.All[0].Id, "internal id: jump");
 Same(CheatId.InfiniteGlide, CheatCatalog.All[1].Id, "internal id: glide");
 Same(CheatId.InfiniteHealth, CheatCatalog.All[2].Id, "internal id: health");
@@ -30,6 +30,7 @@ Same(CheatId.CoinMultiplier, CheatCatalog.All[4].Id, "internal id: coins");
 Same(CheatId.InfiniteAirJumps, CheatCatalog.All[5].Id, "internal id: air jumps");
 Same(CheatId.NoClip, CheatCatalog.All[6].Id, "internal id: no clip");
 Same(CheatId.CoinMagnet, CheatCatalog.All[7].Id, "internal id: coin magnet");
+Same(CheatId.UnlockAllLevels, CheatCatalog.All[8].Id, "internal id: unlock all levels");
 Same("Invincibility", CheatCatalog.Get(CheatId.InfiniteHealth).Label, "Invincibility label");
 Same("cheatInfiniteHealth", CheatCatalog.Get(CheatId.InfiniteHealth).Key, "Invincibility key preserved");
 Same("ASTROHYBRID_CHEAT_INFINITE_HEALTH", CheatCatalog.Get(CheatId.InfiniteHealth).EnvironmentVariable,
@@ -44,7 +45,7 @@ Check(CheatCatalog.DisplayOrder.SequenceEqual(new[]
     CheatId.InfiniteAirJumps,
     CheatId.NoClip,
     CheatId.CoinMagnet
-}), "display order: the five original cheats, then Infinite Air Jumps, No Clip, Coin Magnet");
+}), "display order: eight conventional gameplay cheats in original order");
 Check(CheatCatalog.Ordered.Select(c => c.Label).SequenceEqual(new[]
 {
     "Invincibility",
@@ -55,7 +56,21 @@ Check(CheatCatalog.Ordered.Select(c => c.Label).SequenceEqual(new[]
     "Infinite Air Jumps",
     "No Clip",
     "Coin Magnet"
-}), "ordered labels match display order");
+}), "ordered labels match the eight conventional gameplay cheats");
+Check(CheatCatalog.StartupOrder.SequenceEqual(new[] { CheatId.UnlockAllLevels }),
+    "startup-only order holds Unlock All Planets & Levels");
+Same(CheatCatalog.All.Length, CheatCatalog.DisplayOrder.Length + CheatCatalog.StartupOrder.Length,
+    "launcher has 9 total options: 1 startup-only + 8 gameplay cheats");
+var unlockInfo = CheatCatalog.Get(CheatId.UnlockAllLevels);
+Check(unlockInfo.StartupOnly, "Unlock All is startup-only");
+Same("Temporarily unlock all available planets and levels without modifying your save game. Only applies during gameplay while enabled.",
+    unlockInfo.Help, "Unlock All description");
+Same("Requires restarting the game to apply changes.", unlockInfo.Note, "Unlock All restart note");
+foreach (var id in CheatCatalog.DisplayOrder)
+{
+    Check(!CheatCatalog.Get(id).StartupOnly && string.IsNullOrEmpty(CheatCatalog.Get(id).Note),
+        id + ": conventional cheat is not startup-only");
+}
 
 foreach (var info in CheatCatalog.All)
 {
@@ -85,7 +100,7 @@ foreach (var info in CheatCatalog.All)
 Check(CheatCatalog.Labels(CheatId.JumpHeight).SequenceEqual(new[] { "Off", "1.5x", "2x", "3x", "4x", "6x", "10x" }), "jump labels");
 Check(CheatCatalog.Labels(CheatId.CoinMultiplier).SequenceEqual(new[] { "Off", "2x", "5x", "10x", "50x", "100x" }), "coin labels");
 Check(CheatCatalog.Labels(CheatId.InfiniteGlide).SequenceEqual(new[] { "Off", "On" }), "glide labels");
-foreach (var id in new[] { CheatId.InfiniteAirJumps, CheatId.NoClip, CheatId.CoinMagnet })
+foreach (var id in new[] { CheatId.InfiniteAirJumps, CheatId.NoClip, CheatId.CoinMagnet, CheatId.UnlockAllLevels })
 {
     Check(CheatCatalog.Labels(id).SequenceEqual(new[] { "Off", "On" }), id + ": Off/On labels");
     Same(CheatKind.Toggle, CheatCatalog.Get(id).Kind, id + ": toggle");
@@ -120,17 +135,19 @@ Same(0, oldFile.CheatCoinMultiplier, "old file coin default");
 Same(0, oldFile.CheatInfiniteAirJumps, "old file air jumps default");
 Same(0, oldFile.CheatNoClip, "old file no clip default");
 Same(0, oldFile.CheatCoinMagnet, "old file coin magnet default");
+Same(0, oldFile.CheatUnlockAllLevels, "old file unlock all levels default");
 var fiveCheatFile = JsonSerializer.Deserialize<AstroHybrid.App.Models.AppSettings>(
     "{\"cheatJumpHeight\":20,\"cheatCoinMultiplier\":10}", jsonOptions)!;
 fiveCheatFile.Sanitize();
 Same(20, fiveCheatFile.CheatJumpHeight, "a settings file from before the new cheats keeps its values");
-Check(fiveCheatFile.CheatInfiniteAirJumps == 0 && fiveCheatFile.CheatNoClip == 0 && fiveCheatFile.CheatCoinMagnet == 0,
+Check(fiveCheatFile.CheatInfiniteAirJumps == 0 && fiveCheatFile.CheatNoClip == 0 && fiveCheatFile.CheatCoinMagnet == 0 &&
+      fiveCheatFile.CheatUnlockAllLevels == 0,
     "a settings file from before the new cheats starts them Off");
 
 var invalid = JsonSerializer.Deserialize<AstroHybrid.App.Models.AppSettings>(
     "{\"cheatJumpHeight\":999,\"cheatInfiniteGlide\":7,\"cheatInfiniteHealth\":-4," +
     "\"cheatMovementSpeed\":31,\"cheatCoinMultiplier\":101,\"cheatInfiniteAirJumps\":2," +
-    "\"cheatNoClip\":-1,\"cheatCoinMagnet\":5}", jsonOptions)!;
+    "\"cheatNoClip\":-1,\"cheatCoinMagnet\":5,\"cheatUnlockAllLevels\":3}", jsonOptions)!;
 invalid.Sanitize();
 Same(0, invalid.CheatJumpHeight, "invalid jump sanitized");
 Same(0, invalid.CheatInfiniteGlide, "invalid glide sanitized");
@@ -140,6 +157,7 @@ Same(0, invalid.CheatCoinMultiplier, "invalid coin sanitized");
 Same(0, invalid.CheatInfiniteAirJumps, "invalid air jumps sanitized");
 Same(0, invalid.CheatNoClip, "invalid no clip sanitized");
 Same(0, invalid.CheatCoinMagnet, "invalid coin magnet sanitized");
+Same(0, invalid.CheatUnlockAllLevels, "invalid unlock all levels sanitized");
 
 var valid = new AstroHybrid.App.Models.AppSettings
 {
@@ -149,7 +167,8 @@ var valid = new AstroHybrid.App.Models.AppSettings
     CheatMovementSpeed = 30,
     CheatCoinMultiplier = 50,
     CheatInfiniteAirJumps = 1,
-    CheatCoinMagnet = 1
+    CheatCoinMagnet = 1,
+    CheatUnlockAllLevels = 1
 };
 valid.Sanitize();
 Same(20, valid.CheatJumpHeight, "valid jump kept");
@@ -159,6 +178,7 @@ Same(30, valid.CheatMovementSpeed, "valid speed kept");
 Same(50, valid.CheatCoinMultiplier, "valid coin kept");
 Same(1, valid.CheatInfiniteAirJumps, "valid air jumps kept");
 Same(1, valid.CheatCoinMagnet, "valid coin magnet kept");
+Same(1, valid.CheatUnlockAllLevels, "valid unlock all levels kept");
 
 string roundTripJson = JsonSerializer.Serialize(valid, new JsonSerializerOptions { WriteIndented = true });
 var roundTrip = JsonSerializer.Deserialize<AstroHybrid.App.Models.AppSettings>(roundTripJson, jsonOptions)!;
@@ -170,6 +190,7 @@ Same(valid.CheatMovementSpeed, roundTrip.CheatMovementSpeed, "round-trip speed")
 Same(valid.CheatCoinMultiplier, roundTrip.CheatCoinMultiplier, "round-trip coin");
 Same(valid.CheatInfiniteAirJumps, roundTrip.CheatInfiniteAirJumps, "round-trip air jumps");
 Same(valid.CheatCoinMagnet, roundTrip.CheatCoinMagnet, "round-trip coin magnet");
+Same(valid.CheatUnlockAllLevels, roundTrip.CheatUnlockAllLevels, "round-trip unlock all levels");
 
 // Reset All returns every row to Off; the JSON names are the contract with the native header.
 string resetJson = JsonSerializer.Serialize(new AstroHybrid.App.Models.AppSettings());
@@ -178,8 +199,8 @@ foreach (var info in CheatCatalog.All)
     Check(resetJson.Contains("\"" + info.Key + "\"", StringComparison.Ordinal), info.Key + ": saved in JSON");
 }
 
-// Each displayed row reads and writes only its own saved key, whatever its position.
-foreach (var id in CheatCatalog.DisplayOrder)
+// Each launcher option reads and writes only its own saved key, whatever its position.
+foreach (var id in CheatCatalog.All.Select(c => c.Id))
 {
     var info = CheatCatalog.Get(id);
     var single = new AstroHybrid.App.Models.AppSettings();
@@ -198,12 +219,50 @@ foreach (var id in CheatCatalog.DisplayOrder)
 var launcherReset = new AstroHybrid.App.Models.AppSettings
 {
     CheatJumpHeight = 100, CheatInfiniteGlide = 1, CheatInfiniteHealth = 1, CheatMovementSpeed = 40, CheatCoinMultiplier = 100,
-    CheatInfiniteAirJumps = 1, CheatNoClip = 1, CheatCoinMagnet = 1
+    CheatInfiniteAirJumps = 1, CheatNoClip = 1, CheatCoinMagnet = 1, CheatUnlockAllLevels = 1
 };
 foreach (var info in CheatCatalog.All) launcherReset.SetCheat(info.Id, CheatCatalog.OffValue(info.Id));
 foreach (var info in CheatCatalog.All)
 {
     Check(CheatCatalog.IsOff(info.Id, launcherReset.GetCheat(info.Id)), info.Key + ": launcher reset turns it Off");
+}
+
+// Static layout, navigation, tab order and recomplauncher.json checks.
+string? repoRoot = Directory.GetCurrentDirectory();
+while (repoRoot != null && !File.Exists(Path.Combine(repoRoot, "recomplauncher.json")))
+{
+    repoRoot = Directory.GetParent(repoRoot)?.FullName;
+}
+Check(repoRoot != null, "located repository root for static launcher checks");
+if (repoRoot != null)
+{
+    string wpfXaml = File.ReadAllText(Path.Combine(repoRoot, "AstroHybrid.App", "Views", "CheatsSettingsView.xaml"));
+    int wpfIntro = wpfXaml.IndexOf("Text=\"Cheats\"", StringComparison.Ordinal);
+    int wpfUnlock = wpfXaml.IndexOf("UnlockAll.Label", StringComparison.Ordinal);
+    int wpfRows = wpfXaml.IndexOf("ItemsSource=\"{Binding Rows}\"", StringComparison.Ordinal);
+    Check(wpfIntro >= 0 && wpfUnlock > wpfIntro && wpfRows > wpfUnlock,
+        "WPF CheatsSettingsView places Unlock All block below intro and above conventional cheats");
+    Check(wpfXaml.Contains("UnlockAll.Note", StringComparison.Ordinal) &&
+          wpfXaml.Contains("HorizontalScrollBarVisibility=\"Disabled\"", StringComparison.Ordinal) &&
+          wpfXaml.Contains("MinWidth=\"120\" MaxWidth=\"180\"", StringComparison.Ordinal),
+        "WPF CheatsSettingsView preserves wrapping, scroll and combobox width constraints");
+
+    string avaloniaAxaml = File.ReadAllText(Path.Combine(repoRoot, "AstroHybrid.App.Avalonia", "Views", "CheatsView.axaml"));
+    int avIntro = avaloniaAxaml.IndexOf("Text=\"Cheats\"", StringComparison.Ordinal);
+    int avUnlock = avaloniaAxaml.IndexOf("x:Name=\"UnlockAllPanel\"", StringComparison.Ordinal);
+    int avRows = avaloniaAxaml.IndexOf("x:Name=\"RowsPanel\"", StringComparison.Ordinal);
+    Check(avIntro >= 0 && avUnlock > avIntro && avRows > avUnlock,
+        "Avalonia CheatsView places Unlock All block below intro and above conventional cheats");
+    Check(avaloniaAxaml.Contains("HorizontalScrollBarVisibility=\"Disabled\"", StringComparison.Ordinal),
+        "Avalonia CheatsView disables horizontal scrollbar for DPI scaling");
+
+    using var recompDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(repoRoot, "recomplauncher.json")));
+    var unlockEntry = recompDoc.RootElement.GetProperty("settings").EnumerateArray()
+        .First(e => e.GetProperty("id").GetString() == "cheat-unlock-all-levels");
+    string recompHelp = unlockEntry.GetProperty("help").GetString() ?? "";
+    Check(recompHelp.Contains("Requires restarting the game to apply changes.", StringComparison.Ordinal) &&
+          !recompHelp.Contains("F10", StringComparison.Ordinal),
+        "recomplauncher.json describes Unlock All as startup-only without F10");
 }
 
 foreach (var info in CheatCatalog.All)

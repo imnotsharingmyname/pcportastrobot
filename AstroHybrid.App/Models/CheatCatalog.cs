@@ -19,7 +19,8 @@ namespace AstroHybrid.App.Models
         CoinMultiplier,
         InfiniteAirJumps,
         NoClip,
-        CoinMagnet
+        CoinMagnet,
+        UnlockAllLevels
     }
 
     public sealed class CheatChoice
@@ -39,7 +40,7 @@ namespace AstroHybrid.App.Models
     public sealed class CheatDefinition
     {
         public CheatDefinition(CheatId id, string key, string label, string help, CheatKind kind,
-            CheatChoice[] choices, string environmentVariable)
+            CheatChoice[] choices, string environmentVariable, bool startupOnly = false, string note = "")
         {
             Id = id;
             Key = key;
@@ -48,6 +49,8 @@ namespace AstroHybrid.App.Models
             Kind = kind;
             Choices = choices;
             EnvironmentVariable = environmentVariable;
+            StartupOnly = startupOnly;
+            Note = note;
         }
 
         public CheatId Id { get; }
@@ -57,6 +60,8 @@ namespace AstroHybrid.App.Models
         public CheatKind Kind { get; }
         public CheatChoice[] Choices { get; }
         public string EnvironmentVariable { get; }
+        public bool StartupOnly { get; }
+        public string Note { get; }
     }
 
     // The launcher-side copy of the native registry in Source/hybrid/cheats/astro_cheats.h.
@@ -151,7 +156,18 @@ namespace AstroHybrid.App.Models
                     new CheatChoice(0, "0", "Off"),
                     new CheatChoice(1, "1", "On")
                 },
-                "ASTROHYBRID_CHEAT_COIN_MAGNET")
+                "ASTROHYBRID_CHEAT_COIN_MAGNET"),
+            new CheatDefinition(CheatId.UnlockAllLevels, "cheatUnlockAllLevels", "Unlock All Planets & Levels",
+                "Temporarily unlock all available planets and levels without modifying your save game. Only applies during gameplay while enabled.",
+                CheatKind.Toggle,
+                new[]
+                {
+                    new CheatChoice(0, "0", "Off"),
+                    new CheatChoice(1, "1", "On")
+                },
+                "ASTROHYBRID_CHEAT_UNLOCK_ALL_LEVELS",
+                startupOnly: true,
+                note: "Requires restarting the game to apply changes.")
         };
 
         public static readonly CheatId[] DisplayOrder =
@@ -166,7 +182,13 @@ namespace AstroHybrid.App.Models
             CheatId.CoinMagnet
         };
 
+        public static readonly CheatId[] StartupOrder =
+        {
+            CheatId.UnlockAllLevels
+        };
+
         public static IEnumerable<CheatDefinition> Ordered => DisplayOrder.Select(Get);
+        public static IEnumerable<CheatDefinition> StartupOrdered => StartupOrder.Select(Get);
 
         public static CheatDefinition Get(CheatId id) => All[(int)id];
 

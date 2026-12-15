@@ -83,8 +83,29 @@ void TestRegistry() {
          "Invincibility env preserved");
     Check(CheatAtRow(0) == Cheat::InfiniteHealth && CheatAtRow(1) == Cheat::InfiniteGlide &&
               CheatAtRow(2) == Cheat::JumpHeight && CheatAtRow(3) == Cheat::MovementSpeed &&
-              CheatAtRow(4) == Cheat::CoinMultiplier,
-          "display order: Invincibility, Infinite Glide, Jump Height, Movement Speed, Coin Multiplier");
+              CheatAtRow(4) == Cheat::CoinMultiplier && CheatAtRow(5) == Cheat::InfiniteAirJumps &&
+              CheatAtRow(6) == Cheat::NoClip && CheatAtRow(7) == Cheat::CoinMagnet,
+          "F10 display order: eight conventional gameplay cheats in original order");
+    Same(size_t{9}, kCheatCount, "nine cheats in the registry");
+    Same(size_t{8}, kMenuCheatCount, "eight cheats in the F10 menu");
+    Same(size_t{8}, menu::kRowCount, "eight F10 menu rows");
+    Same(uint32_t{0x1ff}, kAllCheats, "the full mask has nine bits");
+    Same(uint32_t{0xff}, kMenuCheats, "the F10 menu mask has eight bits");
+    Same(uint32_t{0x100}, Bit(Cheat::UnlockAllLevels), "Unlock All takes bit 8; the first eight keep theirs");
+    Check(IsStartupOnly(Cheat::UnlockAllLevels), "Unlock All is startup-only");
+    for (Cheat cheat : kDisplayOrder) Check(!IsStartupOnly(cheat) && cheat != Cheat::UnlockAllLevels, "F10 menu excludes Unlock All");
+    Same(std::string_view("Unlock All Planets & Levels"), std::string_view(Info(Cheat::UnlockAllLevels).label), "Unlock All label");
+    Same(std::string_view("cheatUnlockAllLevels"), std::string_view(Info(Cheat::UnlockAllLevels).key), "Unlock All key");
+    Same(std::string_view("ASTROHYBRID_CHEAT_UNLOCK_ALL_LEVELS"), std::string_view(Info(Cheat::UnlockAllLevels).environment),
+         "Unlock All env");
+    Check(IsToggle(Cheat::UnlockAllLevels), "Unlock All is Off/On");
+    Same(1, ValueFromSaved(Cheat::UnlockAllLevels, "1"), "Unlock All saved on");
+    Same(0, ValueFromSaved(Cheat::UnlockAllLevels, "2"), "Unlock All saved invalid is Off");
+    Same(340.0f, menu::kMenuWidth, "F10 menu width is restored to 340px");
+    size_t longest = 0;
+    for (Cheat cheat : kDisplayOrder) longest = std::max(longest, std::string_view(Info(cheat).label).size());
+    Check((static_cast<float>(longest + std::string_view(kUnavailable).size()) + 4.0f) * 8.6f + 20.0f <= menu::kMenuWidth,
+          "the longest F10 label fits beside its value in the 340px menu");
     Same(1, ValueFromSaved(Cheat::InfiniteGlide, "1"), "glide saved on");
     Same(1, ValueFromSaved(Cheat::InfiniteGlide, "true"), "glide saved true");
     Same(0, ValueFromSaved(Cheat::InfiniteGlide, "yes?"), "glide saved invalid");
@@ -124,6 +145,14 @@ void TestSession() {
     Check(!session.Overridden(Cheat::InfiniteGlide), "reset clears override");
     session.Set(Cheat::CoinMultiplier, 10, 50);
     Same(50, session.Effective(Cheat::CoinMultiplier, 10), "explicit session value");
+    Same(0, session.Change(Cheat::UnlockAllLevels, 0, 0), "startup-only Unlock ignores Change from Off");
+    Same(0, session.Effective(Cheat::UnlockAllLevels, 0), "startup-only Unlock stays Off");
+    Check(!session.Overridden(Cheat::UnlockAllLevels), "startup-only Unlock is never overridden");
+    session.Set(Cheat::UnlockAllLevels, 0, 1);
+    Same(0, session.Effective(Cheat::UnlockAllLevels, 0), "startup-only Unlock ignores Set to On");
+    Same(1, session.Change(Cheat::UnlockAllLevels, 1, 0), "startup-only Unlock ignores Change from On");
+    session.Set(Cheat::UnlockAllLevels, 1, 0);
+    Same(1, session.Effective(Cheat::UnlockAllLevels, 1), "startup-only Unlock ignores Set to Off");
 }
 
 void TestGating() {
@@ -194,13 +223,28 @@ void TestBuilds() {
               "the 01.007 image checks match the 01.019 ones row for row");
     }
     for (size_t i = 0; i < std::size(kHookChecks); ++i) {
+        Check(Present(kHookChecks[i]), "every 01.019 detour check is present");
+        if (!Present(kHookChecks21564[i])) {
+            Check(MayBeAbsent(kHookChecks21564[i]), "01.007 lacks only the Winter Wonder checks");
+            continue;
+        }
         Check(std::string_view(kHookChecks[i].bytes.name) == kHookChecks21564[i].bytes.name &&
                   kHookChecks[i].bytes.bytes.size() == kHookChecks21564[i].bytes.bytes.size(),
               "the 01.007 detour checks match the 01.019 ones row for row");
     }
     for (size_t i = 0; i < kHookCount; ++i) {
-        Check(std::memcmp(kHookSites[i].site.original.data(), kHookSites21564[i].site.original.data(), kHookSites[i].site.length) == 0 &&
-                  kHookSites[i].site.length == kHookSites21564[i].site.length,
+        Check(Present(kHookSites[i].site), "every 01.019 site is present");
+        if (!Present(kHookSites21564[i].site)) {
+            Check(MayBeAbsent(static_cast<HookId>(i)), "01.007 lacks only the Winter Wonder sites");
+            continue;
+        }
+        const UnlockSite kind = UnlockSiteOf(static_cast<HookId>(i));
+        const bool moves = kHookSites[i].site.relative_branch != 0 || kind == UnlockSite::IdSetter || kind == UnlockSite::FinalFlag;
+        const size_t same = !moves ? kHookSites[i].site.length : kHookSites[i].site.relative_branch != 0 ? 1 : 3;
+        Check(std::memcmp(kHookSites[i].site.original.data(), kHookSites21564[i].site.original.data(), same) == 0 &&
+                  kHookSites[i].site.length == kHookSites21564[i].site.length &&
+                  kHookSites[i].site.skip_returns == kHookSites21564[i].site.skip_returns &&
+                  std::string_view(kHookSites[i].name) == kHookSites21564[i].name,
               "each 01.007 site is the same instruction as in 01.019");
     }
 }
@@ -573,13 +617,20 @@ void TestHookTables() {
             features |= FeatureBit(check.feature);
             Check(check.bytes.bytes.size() + (check.bytes.global_rva != 0 ? 4 : 0) <= 96, "hook check fits the runtime read buffer");
         }
-        Same(FeatureBit(HookFeature::AirJumps) | FeatureBit(HookFeature::AirJumpHeight) | FeatureBit(HookFeature::NoClip) |
-                 FeatureBit(HookFeature::CoinMagnet),
-             features, "every detour feature has its own checks");
+        Same((uint32_t{1} << kHookFeatureCount) - 1u, features, "every detour feature has its own checks");
         for (const HookSite& hook : profile.sites) {
+            if (!Present(hook.site)) continue;
             Check(hook.site.length >= 5 && hook.site.rva % detour::kAtomicBlock + hook.site.length <= detour::kAtomicBlock,
                   "each site is one jump inside one aligned block");
-            Check(hook.site.relative_branch == 0 || hook.site.original[0] == 0xe8, "a moved branch is a call rel32");
+            Check(hook.site.relative_branch == 0 || hook.site.original[0] == (hook.site.skip_returns ? 0xe9 : 0xe8),
+                  "a moved branch is a call rel32, or a tail jmp rel32 the stub can return from");
+        }
+        for (size_t i = 0; i < kHookCount; ++i) {
+            for (size_t j = i + 1; j < kHookCount; ++j) {
+                if (!Present(profile.sites[i].site) || !Present(profile.sites[j].site)) continue;
+                Check(profile.sites[i].site.rva / detour::kAtomicBlock != profile.sites[j].site.rva / detour::kAtomicBlock,
+                      "no two sites share an aligned block");
+            }
         }
         // The air-jump type call keeps calling the build's own SecondJump.Type() from its stub.
         const detour::Site& type = Site(profile, HookId::AirJumpType).site;
@@ -592,6 +643,64 @@ void TestHookTables() {
         }
         Check(getter_follows, "the type call reaches the SecondJump.Type getter of the same build");
     }
+}
+
+void TestUnlockGuard() {
+    using W = GuardWrite;
+    const auto verdict = [](bool on, bool practice, W write, bool unlocked, bool from_map) {
+        const GuardVerdict v = DecideGuard(on, practice, write, unlocked, from_map);
+        return (v.block ? 2 : 0) | (v.practice ? 1 : 0);
+    };
+    for (W write : {W::Unlock, W::Progress, W::Entry, W::Collect}) {
+        for (bool unlocked : {false, true}) {
+            Same(0, verdict(false, false, write, unlocked, false), "with the cheat Off and no practice the game saves as usual");
+            Same(3, verdict(false, true, write, unlocked, false), "a cheat-reached level records nothing, even after Off");
+            Same(3, verdict(true, true, write, unlocked, false), "practice with cheat On records nothing");
+        }
+    }
+    Same(3, verdict(true, false, W::Entry, false, true), "entering a locked planet from the map starts practice and blocks");
+    Same(3, verdict(true, false, W::Progress, false, false), "clearing a locked level is blocked");
+    Same(3, verdict(true, false, W::Entry, false, false), "an entry flag of a locked level is blocked");
+    Same(0, verdict(true, false, W::Progress, true, false), "progress in a legitimately unlocked level is kept with cheat On");
+    Same(0, verdict(true, false, W::Unlock, false, false), "a legitimate unlock earned with cheat On is kept");
+    Same(0, verdict(true, false, W::Collect, true, false), "collectibles from a legitimate level are kept with cheat On");
+    Same(0, verdict(true, true, W::Entry, true, true), "entering an unlocked planet from the map ends practice");
+    Same(0, verdict(false, true, W::Entry, true, true), "entering an unlocked planet from the map with cheat Off ends practice");
+    Same(0, verdict(false, true, W::Entry, false, true), "with cheat Off a map entry ends practice");
+    Same(3, verdict(true, true, W::Entry, false, true), "entering another locked planet keeps practice");
+    Check(PracticeOnLoad(true, false, true) && !PracticeOnLoad(true, false, false) && !PracticeOnLoad(false, false, true) &&
+              PracticeOnLoad(false, true, false) && PracticeOnLoad(true, true, false),
+          "loading a cheat-unlocked level starts practice before any write");
+    Check(GrantQuery(true, true) && !GrantQuery(true, false) && !GrantQuery(false, true),
+          "a query is granted only when On and the save has a record");
+
+    Same(FeatureBit(HookFeature::UnlockQueries) | FeatureBit(HookFeature::UnlockGuard), HookFeaturesOf(Cheat::UnlockAllLevels),
+         "Unlock All needs queries and save guard");
+    Same(FeatureBit(HookFeature::NoClip), HookFeaturesOf(Cheat::NoClip), "No Clip needs only its own feature");
+    Same(0u, HookFeaturesOf(Cheat::JumpHeight), "a tree cheat needs no detour");
+    size_t queries = 0;
+    size_t guards = 0;
+    for (size_t i = 0; i < kHookCount; ++i) {
+        const HookId id = static_cast<HookId>(i);
+        const HookFeature feature = kHookSites[i].feature;
+        const UnlockSite site = UnlockSiteOf(id);
+        const bool query = site == UnlockSite::LevelQuery || site == UnlockSite::WorldQuery || site == UnlockSite::ClearedRequirement;
+        Check((feature == HookFeature::UnlockQueries) == query, "every query site has a query handler");
+        Check((feature == HookFeature::UnlockGuard) == (site != UnlockSite::None && !query), "every guard site has a guard handler");
+        queries += query ? 1 : 0;
+        guards += feature == HookFeature::UnlockGuard ? 1 : 0;
+    }
+    Same(size_t{12}, queries, "12 unlock query sites including Winter Wonder event and select trigger");
+    Check(UnlockSiteOf(HookId::UnlockXmasEvent) == UnlockSite::LevelQuery, "Winter Wonder event is a level query");
+    Check(UnlockSiteOf(HookId::UnlockXmasSelect) == UnlockSite::ClearedRequirement, "Winter Wonder select is a cleared requirement");
+    Check(Present(Site(kProfiles[0], HookId::UnlockXmasEvent).site) && !Present(Site(kProfiles[1], HookId::UnlockXmasEvent).site) &&
+              Present(Site(kProfiles[0], HookId::UnlockXmasSelect).site) && !Present(Site(kProfiles[1], HookId::UnlockXmasSelect).site),
+          "only PPSA21567 has Winter Wonder sites");
+    Same(size_t{29}, guards, "29 save guard sites");
+    Check(Site(kProfiles[0], HookId::UnlockPlanetSequence).site.skip_returns &&
+              Site(kProfiles[0], HookId::UnlockSequencePlayedTail).site.skip_returns &&
+              !Site(kProfiles[0], HookId::UnlockPlanet).site.skip_returns,
+          "only tail-jump query sites return from their stub");
 }
 
 // The engine on a private executable page: refusals write nothing and an installed site restores exactly.
@@ -616,6 +725,13 @@ void TestDetourEngine() {
     Check(!detour::Prepare(&hook, page - 0x100000000ll, site, stub), "a stub out of rel32 reach is refused");
     Check(detour::BuildStub(stub, detour::kStubSize, page - 0x100000000ll, site, handler) == 0,
           "a relocation out of rel32 reach is refused");
+    detour::Site returning = site;
+    returning.skip_returns = true;
+    Check(detour::BuildStub(stub, detour::kStubSize, page, returning, handler) == 0, "only a tail jmp can return from its stub");
+    returning.original[0] = 0xe9;
+    Check(detour::BuildStub(stub, detour::kStubSize, page, returning, handler) > 0, "a tail jmp can return from its stub");
+    returning.relative_branch = 0;
+    Check(detour::BuildStub(stub, detour::kStubSize, page, returning, handler) == 0, "tail jmp requires relative_branch");
 
     Check(detour::Prepare(&hook, page, site, stub), "prepare");
     Same(0, detour::State(hook), "original before install");
@@ -773,8 +889,8 @@ void TestAvailabilityReasons() {
 }
 
 void TestMenuList() {
-    Same(kCheatCount, menu::kRowCount, "F10 menu has one row per cheat (no Reset All Cheats row)");
-    const uint32_t all = (uint32_t{1} << kCheatCount) - 1u;
+    Same(kMenuCheatCount, menu::kRowCount, "F10 menu has one row per gameplay cheat (8 rows, no Unlock All)");
+    const uint32_t all = kAllCheats;
     menu::MenuList list;
     list.Open(all);
     Same(0, list.selected, "opens on the first row (Invincibility)");
@@ -783,9 +899,11 @@ void TestMenuList() {
     list.Step(-1, all);
     Same(0, list.selected, "up returns to first row");
     list.Step(-1, all);
-    Same(static_cast<int>(kCheatCount - 1), list.selected, "up wraps to last row (Coin Multiplier)");
+    Same(static_cast<int>(kMenuCheatCount - 1), list.selected, "up wraps to last F10 row (Coin Magnet)");
     list.Step(1, all);
     Same(0, list.selected, "down wraps back to first row (Invincibility)");
+    list.Open(Bit(Cheat::UnlockAllLevels));
+    Same(-1, list.selected, "Unlock All alone does not open any F10 row");
 
     const uint32_t only_coin = Bit(Cheat::CoinMultiplier);
     list.Open(only_coin);
@@ -1061,6 +1179,37 @@ void TestLayout() {
     Same(0.0f, menu::ScrollToShowRow(10.0f, 30.0f, 0.0f, 100.0f), "a visible row does not scroll");
     Same(-5.0f, menu::ScrollToShowRow(-5.0f, 15.0f, 0.0f, 100.0f), "a row above scrolls up");
     Same(20.0f, menu::ScrollToShowRow(90.0f, 120.0f, 0.0f, 100.0f), "a row below scrolls down");
+
+    // Static layout and 9-row navigation validation for 100%, 150%, and 225% display scales.
+    struct ScaleCase {
+        const char* name;
+        float width;
+        float height;
+        float overlay_bottom;
+    };
+    const ScaleCase cases[] = {
+        {"100%", 1920.0f, 1080.0f, 130.0f},
+        {"150%", 2880.0f, 1620.0f, 195.0f},
+        {"225%", 4320.0f, 2430.0f, 292.5f},
+    };
+    for (const ScaleCase& sc : cases) {
+        const auto l = ComputeLayout(sc.width, sc.height, sc.overlay_bottom);
+        Check(l.x >= l.margin && l.x + l.width <= sc.width - l.margin + 0.001f, sc.name);
+        Check(l.top >= sc.overlay_bottom + l.gap - 0.001f && l.top + l.max_height <= sc.height - l.margin + 0.001f, sc.name);
+        const float estimated_rows_height = (8.0f * 26.0f + 120.0f) * l.scale;
+        Check(estimated_rows_height <= l.max_height, sc.name);
+    }
+    menu::MenuList nav_list;
+    nav_list.Open(kAllCheats);
+    Same(0, nav_list.selected, "8-row F10 navigation starts at row 0");
+    for (size_t i = 1; i < menu::kRowCount; ++i) {
+        nav_list.Step(1, kAllCheats);
+        Same(static_cast<int>(i), nav_list.selected, "8-row F10 navigation steps through every row");
+    }
+    Same(static_cast<int>(Cheat::CoinMagnet), static_cast<int>(CheatAtRow(static_cast<size_t>(nav_list.selected))),
+         "last F10 row is Coin Magnet");
+    nav_list.Step(1, kAllCheats);
+    Same(0, nav_list.selected, "8-row F10 navigation wraps back to row 0");
 }
 
 bool ReadFile(const std::string& path, std::vector<unsigned char>* data) {
@@ -1549,7 +1698,11 @@ void TestStaticImage(const std::string& path) {
         if (section.virtual_address == 0x10000u) code_segment = &section;
     }
     Check(code_segment != nullptr, "the guest code starts 0x10000 above the image base");
+    size_t hooks_present = 0;
+    size_t sites_present = 0;
     for (const HookCheck& hook : profile->hook_checks) {
+        if (!Present(hook)) continue;
+        ++hooks_present;
         const ImageBytes& check = hook.bytes;
         const size_t length = CheckLength(check);
         const ImageSection* code = SectionHolding(layout, check.rva, length, image.size_of_image);
@@ -1570,14 +1723,15 @@ void TestStaticImage(const std::string& path) {
     }
     Check(no_conversion_jump, "no detour window jumps into converted code");
     for (const HookSite& hook : profile->sites) {
+        if (!Present(hook.site)) continue;
+        ++sites_present;
         const ImageSection* code = SectionHolding(layout, hook.site.rva, hook.site.length, image.size_of_image);
         const int64_t offset = image.Offset(hook.site.rva);
         Check(code != nullptr && offset >= 0 &&
                   std::memcmp(image.data.data() + offset, hook.site.original.data(), hook.site.length) == 0,
               "each detour site holds its instruction");
     }
-    std::printf("HOOKS|%s|signatures=%d/%zu|sites=%zu\n", path.c_str(), hooks_matched, profile->hook_checks.size(),
-                profile->sites.size());
+    std::printf("HOOKS|%s|signatures=%d/%zu|sites=%zu\n", path.c_str(), hooks_matched, hooks_present, sites_present);
 
     // DoubleJump{VelocityY (+0x50)}: the double-jump action reads its launch speed from this node only.
     const ImageBytes* velocity_getter = HookCheckNamed(*profile, "DoubleJump.VelocityY getter");
@@ -1614,6 +1768,18 @@ void TestStaticImage(const std::string& path) {
     }
     const uint32_t magnet = Site(*profile, HookId::CoinMagnet).site.rva;
     Check(magnet > coin.check_player_got_rva && magnet - coin.check_player_got_rva < 0x200, "the magnet site is in CheckPlayerGot");
+
+    const detour::Site& xmas = Site(*profile, HookId::UnlockXmasEvent).site;
+    const detour::Site& xmas_select = Site(*profile, HookId::UnlockXmasSelect).site;
+    if (profile->title == "PPSA21567") {
+        Check(Present(xmas) && Present(xmas_select) && image.FindString("XmasStartEventFlag"),
+              "PPSA21567 has Winter Wonder event and select trigger sites");
+        Same(profile->unlock.level_unlocked, CallTarget(image, xmas.rva), "Winter Wonder event calls LevelUnlocked");
+        Same(0x04d46af0u, CallTarget(image, xmas_select.rva - 7), "Winter Wonder select follows LevelCleared");
+    } else {
+        Check(!Present(xmas) && !Present(xmas_select) && !image.FindString("XmasStartEventFlag"),
+              "PPSA21564 has no Winter Wonder sites or XmasStartEventFlag");
+    }
 
     for (const char* name : {"Hero", "Move", "Speed", "BaseSpeed", "MaxSpeed", "Jump", "HeightMin", "HeightMax",
                              "MaxSpeedY", "Hover", "Debug", "Invincible", "Continuous", "MaxDuration",
@@ -1656,6 +1822,7 @@ int main(int argc, char** argv) {
     TestImageBytes();
     TestImageLayout();
     TestHookTables();
+    TestUnlockGuard();
     TestDetourEngine();
     TestAirJumpTracker();
     TestMagnetTable();
