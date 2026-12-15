@@ -1,0 +1,380 @@
+From 8aa5d8efe0434495bd1c1f91166a5078dad153d9 Mon Sep 17 00:00:00 2001
+From: AstroHybrid-contributors <noreply@localhost>
+Date: Tue, 15 Dec 2026 20:55:10 +0100
+Subject: [PATCH] fix(pipeline): match portable color writes to the active
+ device
+
+CreatePipelineInternal chains the color-write structure whenever the extension is enabled, but adds its dynamic state only for pipelines with color attachments. Match both before hashing and creating an imported pipeline. Preserve static masks, raster state and local journals.
+
+Extend the snapshot and list replay tests for both directions, including depth-only pipelines, state ordering, malformed input and the decoder limit.
+---
+ .../renderer/pipeline/pipelineCache.cpp       |  6 +-
+ .../renderer/pipeline/pipelineLibrary.h       |  9 ++-
+ .../renderer/pipeline/pipelineReplay.h        |  4 +-
+ .../renderer/pipeline/pipelineSnapshot.cpp    | 32 ++++++--
+ tests/PipelineListTests.cpp                   | 52 ++++++++-----
+ tests/PipelineSnapshotTests.cpp               | 74 ++++++++++++++-----
+ 6 files changed, 128 insertions(+), 49 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index a70da498..75cf866a 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -5299,8 +5299,10 @@ struct PipelineCache::JournalReplay {
+ 		}
+ 		const auto layouts = AcquirePipelineLayout(cache.m_graphics, bindings, vk::ShaderStageFlags(signature[2]),
+ 		                                           signature[3]);
+-		const auto snapshot = item.RestoreSnapshot(snapshot_words, modules, layouts.pipeline_layout,
+-		                                           cache.m_graphics.attachment_feedback_loop_enabled);
++		const auto snapshot = item.RestoreSnapshot(
++		    snapshot_words, modules, layouts.pipeline_layout,
++		    {.feedback = cache.m_graphics.attachment_feedback_loop_enabled,
++		     .color_write = cache.m_graphics.color_write_enable_enabled});
+ 		vk::Pipeline pipeline = nullptr;
+ 		bool         ok       = false;
+ 		if (snapshot != nullptr) {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineLibrary.h b/src/graphics/host_gpu/renderer/pipeline/pipelineLibrary.h
+index 33680df0..1bdb8643 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineLibrary.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineLibrary.h
+@@ -58,6 +58,11 @@ struct GraphicContext;
+ // KYTY_PIPELINE_LIBRARY_PROBE=0 skips the driver-cache probe (links even cached pipelines).
+ [[nodiscard]] bool PipelineLibraryRequested();
+ 
++struct PipelineListFeatures {
++	bool feedback    = false;
++	bool color_write = false;
++};
++
+ // Deep copy of a monolithic graphics pipeline create info, restricted to the structures the
+ // renderer uses (pipeline/shaders.cpp). The copy owns everything it points to and does not move.
+ class GraphicsPipelineSnapshot {
+@@ -80,12 +85,12 @@ public:
+ 	using ModuleHashFn = std::function<uint64_t(vk::ShaderModule)>;
+ 	[[nodiscard]] bool Serialize(std::vector<uint32_t>& out, const ModuleHashFn& module_hash) const;
+ 	// The snapshot Serialize wrote, with the modules `module_for` gives for the hashes and `layout`.
+-	// Only portable lists supply the target device's feedback state. Local journals replay verbatim.
++	// Only portable lists supply target device features. Local journals replay verbatim.
+ 	// Null when the words are malformed or a module is missing (null).
+ 	using ModuleLookupFn = std::function<vk::ShaderModule(uint64_t)>;
+ 	[[nodiscard]] static std::unique_ptr<GraphicsPipelineSnapshot>
+ 	Deserialize(std::span<const uint32_t> words, const ModuleLookupFn& module_for, vk::PipelineLayout layout,
+-	            std::optional<bool> list_feedback = std::nullopt);
++	            std::optional<PipelineListFeatures> list_features = std::nullopt);
+ 	// The module hashes Serialize wrote (vertex first), without looking modules up.
+ 	[[nodiscard]] static std::vector<uint64_t> SerializedModules(std::span<const uint32_t> words);
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineReplay.h b/src/graphics/host_gpu/renderer/pipeline/pipelineReplay.h
+index b01ded0a..84ca6c7d 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineReplay.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineReplay.h
+@@ -25,7 +25,7 @@ struct PipelineReplayItem {
+ 
+ 	[[nodiscard]] std::unique_ptr<GraphicsPipelineSnapshot>
+ 	RestoreSnapshot(std::span<const uint32_t> words, std::span<const std::pair<uint64_t, vk::ShaderModule>> modules,
+-	                vk::PipelineLayout layout, bool feedback_enabled) const {
++	                vk::PipelineLayout layout, PipelineListFeatures features) const {
+ 		// List records have every hash 0: look up their pinned modules by stage index.
+ 		uint32_t lookup = 0;
+ 		return GraphicsPipelineSnapshot::Deserialize(
+@@ -38,7 +38,7 @@ struct PipelineReplayItem {
+ 			    }
+ 			    return vk::ShaderModule {};
+ 		    },
+-		    layout, from_list ? std::optional {feedback_enabled} : std::nullopt);
++		    layout, from_list ? std::optional {features} : std::nullopt);
+ 	}
+ 
+ 	PipelineJournal::Record record;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp
+index f5f9fa84..eac8e124 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp
+@@ -444,7 +444,7 @@ bool GraphicsPipelineSnapshot::Serialize(std::vector<uint32_t>& out, const Modul
+ 
+ std::unique_ptr<GraphicsPipelineSnapshot>
+ GraphicsPipelineSnapshot::Deserialize(std::span<const uint32_t> words, const ModuleLookupFn& module_for,
+-                                      vk::PipelineLayout layout, std::optional<bool> list_feedback) {
++                                      vk::PipelineLayout layout, std::optional<PipelineListFeatures> list_features) {
+ 	std::unique_ptr<GraphicsPipelineSnapshot> copy(new GraphicsPipelineSnapshot());
+ 	auto&                                     s = *copy;
+ 	WordReader                                r(words);
+@@ -553,15 +553,31 @@ GraphicsPipelineSnapshot::Deserialize(std::span<const uint32_t> words, const Mod
+ 	for (auto n = r.Count(MaxDynamicStates); n != 0; --n) s.m_dynamic_states.push_back(r.Enum<vk::DynamicState>());
+ 	s.m_create.basePipelineIndex = static_cast<int32_t>(r.U32());
+ 	if (r.U32() != SnapshotEnd || r.Failed() || !r.AtEnd()) return nullptr;
+-	if (list_feedback.has_value()) {
+-		// CreatePipelineInternal appends this device-dependent state last. Match both the
+-		// Vulkan create info and its key before Wire() takes pointers into the vector.
++	if (list_features) {
++		constexpr auto write    = vk::DynamicState::eColorWriteEnableEXT;
+ 		constexpr auto feedback = vk::DynamicState::eAttachmentFeedbackLoopEnableEXT;
+-		if (std::erase(s.m_dynamic_states, feedback) > 1) return nullptr;
+-		if (*list_feedback) {
+-			if (s.m_dynamic_states.size() >= MaxDynamicStates) return nullptr;
+-			s.m_dynamic_states.push_back(feedback);
++		// Only adapt the renderer's paired dynamic state and pNext, never static write disables.
++		auto&      states          = s.m_dynamic_states;
++		const auto colors          = s.m_color_formats.size();
++		const auto recorded_count  = s.m_has_color_write ? colors : 0;
++		const auto write_states    = std::erase(states, write);
++		const auto feedback_states = std::erase(states, feedback);
++		if (s.m_blend_attachments.size() != colors || s.m_color_write_enables.size() != recorded_count ||
++		    write_states != (recorded_count != 0 ? 1u : 0u) || feedback_states > 1) {
++			return nullptr;
++		}
++
++		// Match CreatePipelineInternal before Wire() takes pointers. Even without attachments
++		// an enabled device chains the empty color-write structure. Keep the static masks intact.
++		const bool dynamic_write = list_features->color_write && colors != 0;
++		if (states.size() + dynamic_write + list_features->feedback > MaxDynamicStates) return nullptr;
++		s.m_has_color_write = list_features->color_write;
++		s.m_color_write_enables.assign(s.m_has_color_write ? colors : 0, VK_TRUE);
++		if (dynamic_write) {
++			// The optional dynamic raster group starts with cull mode.
++			states.insert(std::find(states.begin(), states.end(), vk::DynamicState::eCullMode), write);
+ 		}
++		if (list_features->feedback) states.push_back(feedback);
+ 	}
+ 	s.m_create.layout = layout;
+ 	s.Wire();
+diff --git a/tests/PipelineListTests.cpp b/tests/PipelineListTests.cpp
+index b380b653..1ab3e8a4 100644
+--- a/tests/PipelineListTests.cpp
++++ b/tests/PipelineListTests.cpp
+@@ -47,13 +47,14 @@ struct Example {
+ 	vk::PipelineMultisampleStateCreateInfo   multisample {};
+ 	vk::PipelineColorBlendAttachmentState    blend {};
+ 	vk::PipelineColorBlendStateCreateInfo    color_blend {};
+-	vk::DynamicState                         dynamic_states[3] = {vk::DynamicState::eViewportWithCount,
+-	                                                              vk::DynamicState::eScissorWithCount,
+-	                                                              vk::DynamicState::eAttachmentFeedbackLoopEnableEXT};
++	vk::Bool32                               enable = VK_TRUE;
++	vk::PipelineColorWriteCreateInfoEXT      color_write {};
++	vk::DynamicState                         dynamic_states[4] = {vk::DynamicState::eViewportWithCount,
++	                                                              vk::DynamicState::eScissorWithCount};
+ 	vk::PipelineDynamicStateCreateInfo       dynamic {};
+ 	vk::GraphicsPipelineCreateInfo           info {};
+ 
+-	explicit Example(vk::PrimitiveTopology topology, bool feedback) {
++	explicit Example(vk::PrimitiveTopology topology, PipelineListFeatures features) {
+ 		rendering.colorAttachmentCount    = 1;
+ 		rendering.pColorAttachmentFormats = colors;
+ 		stages[0].stage                   = vk::ShaderStageFlagBits::eVertex;
+@@ -74,8 +75,17 @@ struct Example {
+ 		blend.colorWriteMask                         = vk::ColorComponentFlagBits::eR;
+ 		color_blend.attachmentCount                  = 1;
+ 		color_blend.pAttachments                     = &blend;
+-		dynamic.dynamicStateCount                    = feedback ? 3 : 2;
++		dynamic.dynamicStateCount                    = 2;
+ 		dynamic.pDynamicStates                       = dynamic_states;
++		if (features.color_write) {
++			color_write.attachmentCount    = 1;
++			color_write.pColorWriteEnables = &enable;
++			color_blend.pNext              = &color_write;
++			dynamic_states[dynamic.dynamicStateCount++] = vk::DynamicState::eColorWriteEnableEXT;
++		}
++		if (features.feedback) {
++			dynamic_states[dynamic.dynamicStateCount++] = vk::DynamicState::eAttachmentFeedbackLoopEnableEXT;
++		}
+ 		info.pNext               = &rendering;
+ 		info.stageCount          = 2;
+ 		info.pStages             = stages;
+@@ -95,8 +105,9 @@ uint64_t ModuleHash(vk::ShaderModule module) {
+ }
+ 
+ // Snapshot words with SPIR-V-like module hashes, then a layout signature (pipeline/shaders.cpp layout).
+-std::vector<uint32_t> PipelineWords(vk::PrimitiveTopology topology, uint32_t& snapshot_words, bool feedback = false) {
+-	const Example example(topology, feedback);
++std::vector<uint32_t> PipelineWords(vk::PrimitiveTopology topology, uint32_t& snapshot_words,
++                                    PipelineListFeatures features = {}) {
++	const Example example(topology, features);
+ 	const auto    snapshot = GraphicsPipelineSnapshot::Capture(example.info);
+ 	std::vector<uint32_t> words;
+ 	if (snapshot == nullptr || !snapshot->Serialize(words, ModuleHash)) return {};
+@@ -164,7 +175,7 @@ struct Recording {
+ 
+ // Two shaders (VS, PS), two VS permutations, one PS permutation, and pipelines over them.
+ Recording MakeRecording(const std::string& level, vk::PrimitiveTopology topology, uint32_t pixel_seed = 2,
+-                        bool feedback = false) {
++                        PipelineListFeatures features = {}) {
+ 	Recording r;
+ 	r.sources.push_back(SourceOf(Code(1, 300), ShaderJournal::Kind::Vertex, 1, InputSizes[0]));
+ 	r.sources.push_back(SourceOf(Code(pixel_seed, 200), ShaderJournal::Kind::Pixel, 2, InputSizes[1]));
+@@ -172,7 +183,7 @@ Recording MakeRecording(const std::string& level, vk::PrimitiveTopology topology
+ 	r.entries.push_back({0, 8, {1, 2, 3}});
+ 	r.entries.push_back({1, 0, {9}});
+ 	uint32_t   snapshot_words = 0;
+-	const auto words          = PipelineWords(topology, snapshot_words, feedback);
++	const auto words          = PipelineWords(topology, snapshot_words, features);
+ 	for (const auto vs: {0, 1}) {
+ 		const std::vector<std::pair<uint64_t, uint64_t>> identities = {
+ 		    {PermutationIdentity(r.sources[0], r.entries[vs]), 0x51},
+@@ -486,12 +497,11 @@ void TestReplayInput() {
+ 	      journal.Entries()[3].source == 1);
+ }
+ 
+-// Replay one recording both locally and through a portable list on the opposite device.
++// Replay one recording both locally and through a portable list on another device.
+ // Only the list should match the live device. Compare the full input to the key hash.
+-void TestReplayFeedback(bool producer_feedback) {
++void TestReplayFeatures(PipelineListFeatures producer, PipelineListFeatures target) {
+ 	constexpr auto topology = vk::PrimitiveTopology::eTriangleList;
+-	const bool target_feedback = !producer_feedback;
+-	const auto recording = MakeRecording("level_a", topology, 2, producer_feedback);
++	const auto recording = MakeRecording("level_a", topology, 2, producer);
+ 	std::vector<uint64_t> offsets;
+ 	const auto image = Image(recording.sources, offsets);
+ 	PipelineList::Builder builder(TestInfo());
+@@ -507,7 +517,7 @@ void TestReplayFeedback(bool producer_feedback) {
+ 	CHECK(DecodePipelineJournalPayload(local.record.payload, original));
+ 	const PipelineReplayItem imported(std::move(list.pipelines.front()), original.identities);
+ 	CHECK(local.rank > imported.rank && imported.rank == 1 && imported.list_levels.size() == 1);
+-	const Example live(topology, target_feedback);
++	const Example live(topology, target);
+ 	const auto replay = [&](const PipelineReplayItem& item) -> std::vector<uint32_t> {
+ 		PipelineJournalPayload payload;
+ 		if (!DecodePipelineJournalPayload(item.record.payload, payload)) return {};
+@@ -517,7 +527,7 @@ void TestReplayFeedback(bool producer_feedback) {
+ 		if (hashes.size() != live.info.stageCount) return {};
+ 		std::vector<std::pair<uint64_t, vk::ShaderModule>> modules;
+ 		for (size_t i = 0; i < hashes.size(); ++i) modules.emplace_back(hashes[i], live.stages[i].module);
+-		const auto snapshot = item.RestoreSnapshot(words, modules, live.info.layout, target_feedback);
++		const auto snapshot = item.RestoreSnapshot(words, modules, live.info.layout, target);
+ 		if (!snapshot) return {};
+ 		const auto captured = GraphicsPipelineSnapshot::Capture(snapshot->Info());
+ 		std::vector<uint32_t> result;
+@@ -526,7 +536,7 @@ void TestReplayFeedback(bool producer_feedback) {
+ 		return result;
+ 	};
+ 	uint32_t count = 0;
+-	const auto expected = PipelineWords(topology, count, target_feedback);
++	const auto expected = PipelineWords(topology, count, target);
+ 	CHECK(!expected.empty() && expected != original.words);
+ 	CHECK(replay(imported) == expected);
+ 	CHECK(replay(local) == original.words);
+@@ -558,8 +568,14 @@ int main() {
+ 	TestMergedStage();
+ 	TestMerge();
+ 	TestReplayInput();
+-	TestReplayFeedback(false);
+-	TestReplayFeedback(true);
++	TestReplayFeatures({}, {.feedback = true});
++	TestReplayFeatures({.feedback = true}, {});
++	TestReplayFeatures({}, {.color_write = true});
++	TestReplayFeatures({.color_write = true}, {});
++	TestReplayFeatures({.feedback = true}, {.color_write = true});
++	TestReplayFeatures({.color_write = true}, {.feedback = true});
++	TestReplayFeatures({}, {.feedback = true, .color_write = true});
++	TestReplayFeatures({.feedback = true, .color_write = true}, {});
+ 	TestRewrite();
+ 	if (g_failed != 0) {
+ 		std::printf("PipelineListTests: %d check(s) failed\n", g_failed);
+diff --git a/tests/PipelineSnapshotTests.cpp b/tests/PipelineSnapshotTests.cpp
+index d3466cf4..c290af07 100644
+--- a/tests/PipelineSnapshotTests.cpp
++++ b/tests/PipelineSnapshotTests.cpp
+@@ -195,18 +195,27 @@ int main() {
+ 	// Imported lists must describe the same create info as a fresh capture on the target device.
+ 	// Re-capture through Info() to check both the dynamic state array and its wired pointer/count.
+ 	{
++		constexpr PipelineListFeatures off {}, on {.feedback = true}, color {.color_write = true};
++		constexpr PipelineListFeatures both {.feedback = true, .color_write = true};
+ 		constexpr auto feedback = vk::DynamicState::eAttachmentFeedbackLoopEnableEXT;
+-		const auto capture = [](const std::vector<vk::DynamicState>& states) {
++		constexpr auto write    = vk::DynamicState::eColorWriteEnableEXT;
++		const auto capture = [](const std::vector<vk::DynamicState>& states, bool has_write = false,
++		                        uint32_t colors = 2) {
+ 			Example source;
+-			source.dynamic.dynamicStateCount = static_cast<uint32_t>(states.size());
+-			source.dynamic.pDynamicStates    = states.data();
++			source.rendering.colorAttachmentCount = colors;
++			source.color_blend.attachmentCount    = colors;
++			source.color_blend.pNext              = has_write ? &source.color_write : nullptr;
++			source.color_write.attachmentCount    = colors;
++			source.write_enables[1]               = VK_TRUE;
++			source.dynamic.dynamicStateCount      = static_cast<uint32_t>(states.size());
++			source.dynamic.pDynamicStates         = states.data();
+ 			const auto snapshot = GraphicsPipelineSnapshot::Capture(source.info);
+ 			std::vector<uint32_t> out;
+ 			CHECK(snapshot && snapshot->Serialize(out, HashOf));
+ 			return out;
+ 		};
+-		const auto round_trip = [&](const auto& source, std::optional<bool> enabled) {
+-			const auto copy = GraphicsPipelineSnapshot::Deserialize(source, ModuleFor, layout, enabled);
++		const auto round_trip = [&](const auto& source, std::optional<PipelineListFeatures> features) {
++			const auto copy = GraphicsPipelineSnapshot::Deserialize(source, ModuleFor, layout, features);
+ 			std::vector<uint32_t> out;
+ 			if (copy != nullptr) {
+ 				const auto captured = GraphicsPipelineSnapshot::Capture(copy->Info());
+@@ -217,27 +226,58 @@ int main() {
+ 			return out;
+ 		};
+ 		const auto& [a, b, c] = example.dynamic_states;
++		const auto plain = capture({a, b, c});
+ 		const auto native = capture({a, b, c, feedback});
+-		CHECK(native != words);
+-		CHECK(round_trip(words, true) == native);
+-		CHECK(round_trip(native, false) == words);
+-		CHECK(round_trip(native, true) == native);
+-		CHECK(round_trip(words, false) == words);
++		CHECK(native != plain);
++		CHECK(round_trip(plain, on) == native);
++		CHECK(round_trip(native, off) == plain);
++		CHECK(round_trip(native, on) == native);
++		CHECK(round_trip(plain, off) == plain);
+ 		const auto middle = capture({a, feedback, b, c});
+ 		CHECK(round_trip(middle, std::nullopt) == middle);
+-		CHECK(round_trip(middle, true) == native);
+-		CHECK(round_trip(middle, false) == words);
+-		CHECK(round_trip(capture({b, a, c}), true) == capture({b, a, c, feedback}));
++		CHECK(round_trip(middle, on) == native);
++		CHECK(round_trip(middle, off) == plain);
++		CHECK(round_trip(capture({b, a, c}), on) == capture({b, a, c, feedback}));
++
++		// Color write precedes dynamic raster state (cull mode here); feedback is always last.
++		const auto with_write = capture({a, b, write, c}, true);
++		const auto with_both = capture({a, b, write, c, feedback}, true);
++		CHECK(round_trip(plain, both) == with_both);
++		CHECK(round_trip(with_both, off) == plain);
++		CHECK(round_trip(native, color) == with_write);
++		CHECK(round_trip(with_write, on) == native);
++		CHECK(round_trip(with_both, both) == with_both);
++		CHECK(round_trip(capture({a, b, c, write}, true), color) == with_write);
++		CHECK(round_trip(with_write, std::nullopt) == with_write);
++		// A depth-only pipeline still chains the empty color-write structure, but not the dynamic state.
++		const auto depth = capture({a, b}, false, 0);
++		const auto depth_write = capture({a, b}, true, 0);
++		CHECK(round_trip(depth, color) == depth_write);
++		CHECK(round_trip(depth_write, off) == depth);
+ 
+ 		const auto duplicate = capture({a, feedback, b, c, feedback});
+-		CHECK(GraphicsPipelineSnapshot::Deserialize(duplicate, ModuleFor, layout, true) == nullptr);
+-		CHECK(GraphicsPipelineSnapshot::Deserialize(duplicate, ModuleFor, layout, false) == nullptr);
++		CHECK(round_trip(duplicate, on).empty());
++		CHECK(round_trip(duplicate, off).empty());
++		CHECK(round_trip(capture({a, write, write}, true), color).empty());
++		CHECK(round_trip(capture({a, write}), off).empty());
++		CHECK(round_trip(words, color).empty()); // Static per-attachment disables cannot be discarded.
++		Example inconsistent;
++		inconsistent.dynamic_states[2]           = write;
++		inconsistent.color_write.attachmentCount = 1;
++		const auto malformed = GraphicsPipelineSnapshot::Capture(inconsistent.info);
++		std::vector<uint32_t> bad_count;
++		CHECK(malformed && malformed->Serialize(bad_count, HashOf));
++		CHECK(round_trip(bad_count, off).empty());
+ 		// Synthetic states exercise the decoder's count limit without a Vulkan device.
+ 		std::vector<vk::DynamicState> full(64, a);
+-		CHECK(GraphicsPipelineSnapshot::Deserialize(capture(full), ModuleFor, layout, true) == nullptr);
++		CHECK(round_trip(capture(full), on).empty());
++		CHECK(round_trip(capture(full), color).empty());
+ 		full.back() = feedback;
+ 		const auto at_limit = capture(full);
+-		CHECK(round_trip(at_limit, true) == at_limit);
++		CHECK(round_trip(at_limit, on) == at_limit);
++		CHECK(round_trip(at_limit, both).empty());
++		full.back() = write;
++		CHECK(round_trip(at_limit, color) == capture(full, true));
+ 	}
+ 
+ 	// Equal create infos serialize equally; any state difference changes the words.
