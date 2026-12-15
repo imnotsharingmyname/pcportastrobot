@@ -109,6 +109,19 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void UnpreparedRunsSkipDrawsUnlessThePlayerChose()
+        {
+            var variables = new Dictionary<string, string> { ["KYTY_UNIFORM_BUFFERS"] = "1" };
+            var digest = ShaderPrep.SwitchDigest(variables);
+            Assert.True(ShaderPrep.SkipDrawsWhileUnprepared(variables));
+            Assert.Equal("1", variables[ShaderPrep.SkipSwitch]);
+            Assert.Equal(digest, ShaderPrep.SwitchDigest(variables));   // runtime only: the marker stays valid
+            var chosen = new Dictionary<string, string> { [ShaderPrep.SkipSwitch] = "0" };
+            Assert.False(ShaderPrep.SkipDrawsWhileUnprepared(chosen));
+            Assert.Equal("0", chosen[ShaderPrep.SkipSwitch]);
+        }
+
+        [Fact]
         public void ParseEnvironmentReadsSetOutput()
         {
             var environment = ShaderPrep.ParseEnvironment(new[]

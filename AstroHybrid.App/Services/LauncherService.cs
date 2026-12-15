@@ -77,6 +77,11 @@ namespace AstroHybrid.App.Services
                     proceed = app.Dispatcher.Invoke(() => ShaderPrepWindow.PrepareBeforePlay(this, envVars));
                 }
                 if (!proceed) return 0;
+                if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))) &&
+                    ShaderPrep.SkipDrawsWhileUnprepared(envVars))
+                {
+                    AppendDebugLog("Shader preparation not finished: this run skips draws while their pipeline builds (KYTY_PIPELINE_SKIP=1).");
+                }
             }
 
             var psi = new ProcessStartInfo

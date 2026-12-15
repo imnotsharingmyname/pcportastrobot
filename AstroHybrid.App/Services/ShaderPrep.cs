@@ -33,7 +33,9 @@ namespace AstroHybrid.App.Services
         {
             "KYTY_GPU_WIDTH", "KYTY_GPU_HEIGHT", "KYTY_GPU_FULLSCREEN", "KYTY_GPU_PRESENT_MODE", "KYTY_GPU_HOST_MODULE",
             "KYTY_CP_PRIORITY", "KYTY_SUBMIT_WAIT_BEFORE_SIGNAL", "KYTY_HANG_WATCHDOG",
-            "KYTY_PIPELINE_LIST", "KYTY_PIPELINE_LIST_CROSS", "KYTY_PIPELINE_LIST_PREPARE"
+            "KYTY_PIPELINE_LIST", "KYTY_PIPELINE_LIST_CROSS", "KYTY_PIPELINE_LIST_PREPARE",
+            // Whether a draw waits for its new pipeline or is skipped meanwhile: nothing it builds changes.
+            SkipSwitch
         };
 
         public static string ListPath(string runHybrid) => Path.Combine(runHybrid, "PipelineLists", "PPSA21567.kyplst");
@@ -234,6 +236,22 @@ namespace AstroHybrid.App.Services
 
         // Logs\shader-prep.log: the helper's preparation lines (list, shader, pipeline, cache and summary lines).
         public const string LogFile = "shader-prep.log";
+
+        public const string SkipSwitch = "KYTY_PIPELINE_SKIP";
+
+        // Kyty's preset never skips a draw while its new pipeline builds (KYTY_PIPELINE_SKIP=0, Kyty patch
+        // 0174): once prepared, a pipeline the lists missed is a driver-cache hit or a fast unoptimized build of
+        // 1-2 ms. A game started without a finished preparation ("Play now", a closed or failed preparation, no
+        // window to show it) builds most new pipelines from nothing, about 0.2 s each on an RTX 5070 Ti and
+        // hundreds at a level start, so for that run draws that only change the picture are skipped while their
+        // pipeline builds, as in 1.2.41. A value the player set is kept. True when the switch was set.
+        public static bool SkipDrawsWhileUnprepared(IDictionary<string, string> variables)
+        {
+            if (variables.ContainsKey(SkipSwitch) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(SkipSwitch)))
+                return false;
+            variables[SkipSwitch] = "1";
+            return true;
+        }
 
         private static readonly string[] LoggedPrefixes =
         {
