@@ -28,9 +28,7 @@ namespace AstroHybrid.App.Services
             new Site("tier width tables", "800700008009000080090000000D0000000F0000",
                 3, width, height, new[] { 0, 4, 8, 12, 16 }, Array.Empty<int>()),
             new Site("tier height tables", "3804000058050000580500005007000070080000",
-                3, width, height, Array.Empty<int>(), new[] { 0, 4, 8, 12, 16 }),
-            LightTileSite(NativeUltrawidePatcher.Standard16By9Tiers, Enumerable.Repeat((width, height), 5).ToArray(),
-                allowMissing: true)
+                3, width, height, Array.Empty<int>(), new[] { 0, 4, 8, 12, 16 })
         };
 
         private static Site LightTileSite((int Width, int Height)[] sourceTiers, (int Width, int Height)[] targetTiers,

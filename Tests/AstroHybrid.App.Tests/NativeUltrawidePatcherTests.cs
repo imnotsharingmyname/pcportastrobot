@@ -261,7 +261,6 @@ namespace AstroHybrid.App.Tests
         }
 
         [Theory]
-        [InlineData(16, 67)]
         [InlineData(21, 67)]
         [InlineData(32, 58)]
         public void ScaledVariantsStrideLightTilesByTheRenderSize(int aspectRatio, int percent)

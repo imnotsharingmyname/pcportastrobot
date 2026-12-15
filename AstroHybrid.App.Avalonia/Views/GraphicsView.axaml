@@ -29,11 +29,11 @@
                       Content="Ultrawide 21:9 rendering (experimental, has bugs)" IsCheckedChanged="OnCheckCommitted" />
             <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" TextWrapping="Wrap" />
 
-            <TextBlock Grid.Row="6" Grid.Column="0" Text="Costados de pantallas 16:9"
+            <TextBlock Grid.Row="6" Grid.Column="0" Text="16:9 screen sides"
                        Classes="body" TextWrapping="Wrap" VerticalAlignment="Center" />
             <ComboBox Grid.Row="6" Grid.Column="1" x:Name="UltrawideSideFillBox" Width="300"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted"
-                      AutomationProperties.Name="Costados de pantallas 16:9" />
+                      AutomationProperties.Name="16:9 screen sides" />
 
             <TextBlock Grid.Row="7" Grid.Column="0" Text="Graphics card" Classes="body"
                        VerticalAlignment="Center" />

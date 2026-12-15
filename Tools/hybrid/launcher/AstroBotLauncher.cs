@@ -357,7 +357,7 @@ static class AstroBotLauncher
         var ultrawide = new CheckBox { Text = "Ultrawide 21:9 rendering (experimental, has bugs)", AutoSize = true, Checked = ReadBool(json, "ultrawide", false), Location = new Point(150, y) };
         form.Controls.Add(ultrawide);
         y += 34;
-        var sideFill = AddRow(form, "Costados 16:9", new[] { "Automático", "Negro" },
+        var sideFill = AddRow(form, "16:9 sides", new[] { "Auto", "Black" },
             ReadInt(json, "ultrawidesidefill", 0, 2), ref y);
         sideFill.Enabled = ultrawide.Checked;
         ultrawide.CheckedChanged += (s, e) => sideFill.Enabled = ultrawide.Checked;
