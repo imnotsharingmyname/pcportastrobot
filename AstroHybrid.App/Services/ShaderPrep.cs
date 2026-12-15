@@ -239,12 +239,12 @@ namespace AstroHybrid.App.Services
 
         public const string SkipSwitch = "KYTY_PIPELINE_SKIP";
 
-        // Kyty's preset never skips a draw while its new pipeline builds (KYTY_PIPELINE_SKIP=0, Kyty patch
-        // 0174): once prepared, a pipeline the lists missed is a driver-cache hit or a fast unoptimized build of
-        // 1-2 ms. A game started without a finished preparation ("Play now", a closed or failed preparation, no
-        // window to show it) builds most new pipelines from nothing, about 0.2 s each on an RTX 5070 Ti and
-        // hundreds at a level start, so for that run draws that only change the picture are skipped while their
-        // pipeline builds, as in 1.2.41. A value the player set is kept. True when the switch was set.
+        // Kyty's preset (KYTY_PIPELINE_SKIP=auto, Kyty patch 0174) keeps every draw while new pipelines build quickly,
+        // as they do once prepared (a driver-cache hit or a 1-2 ms unoptimized build), and starts skipping draws that
+        // only change the picture at the first build of 50 ms or more. A game started without a finished preparation
+        // ("Play now", a closed or failed preparation, no window to show it) builds most new pipelines from nothing,
+        // 0.2-1.3 s each on an RTX 5070 Ti, so that run skips from the start (=1, as in 1.2.41) instead of after a
+        // first stall. A value the player set is kept. True when the switch was set.
         public static bool SkipDrawsWhileUnprepared(IDictionary<string, string> variables)
         {
             if (variables.ContainsKey(SkipSwitch) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(SkipSwitch)))
