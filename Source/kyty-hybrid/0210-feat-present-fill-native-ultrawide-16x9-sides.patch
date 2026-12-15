@@ -1,20 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
-Subject: [PATCH] feat(present): fill verified 16:9 sides inside native
- ultrawide
+Subject: [PATCH] feat(present): fill verified 16:9 sides inside native ultrawide
+
+Detect and fill both flat symmetric 16:9 gutters (e.g. cyan logo screen) and
+dark-framed 16:9 menus with stray outer side bands (such as 21:9 pause stripes and
+the asymmetric 32:9 pure white right edge), replacing them cleanly without touching
+wide scenes, HDR, or FSR Frame Generation swapchains.
 
 ---
- CMakeLists.txt                                |   4 +
- .../shaders/gpu_video_out_side_fill.frag      |  38 +++++
- .../shaders/gpu_video_out_side_fill.vert      |  75 ++++++++++
- .../presentation/window/menuSideFill.h        |  54 +++++++
- .../presentation/window/swapchain.cpp         | 139 ++++++++++++++++--
- .../presentation/window/windowInternal.h      |  15 ++
- tests/ShaderRecompilerComputeTests.cpp        | 109 ++++++++++++++
- 7 files changed, 423 insertions(+), 11 deletions(-)
- create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.frag
- create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
- create mode 100644 src/graphics/presentation/window/menuSideFill.h
+ CMakeLists.txt                                     |   4 +
+ .../host_gpu/shaders/gpu_video_out_side_fill.frag  |  38 ++++++
+ .../host_gpu/shaders/gpu_video_out_side_fill.vert  | 119 ++++++++++++++++++
+ src/graphics/presentation/window/menuSideFill.h    |  54 ++++++++
+ src/graphics/presentation/window/swapchain.cpp     | 139 +++++++++++++++++++--
+ src/graphics/presentation/window/windowInternal.h  |  15 +++
+ tests/ShaderRecompilerComputeTests.cpp             | 134 ++++++++++++++++++++
+ 7 files changed, 492 insertions(+), 11 deletions(-)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 76c7b49..562dcf5 100644
@@ -84,10 +85,10 @@ index 0000000..275a432
 +}
 diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
 new file mode 100644
-index 0000000..30db011
+index 0000000..668833a
 --- /dev/null
 +++ b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,119 @@
 +#version 450
 +
 +layout(binding = 0) uniform sampler2D source;
@@ -110,8 +111,10 @@ index 0000000..30db011
 +}
 +
 +void main() {
-+	// Cull the triangle unless the frame has two matching, flat gutters and a
-+	// visible seam at both edges of the centred 16:9 content.
++	// Cull the triangle unless the frame has either:
++	//  (1) two matching, flat non-black gutters and a visible seam at both 16:9 edges (e.g. logo screen), or
++	//  (2) a dark-framed 16:9 menu (e.g. pause/options) whose inner margins outside 16:9 are uniformly near-black
++	//      while stray outer bands (such as blue stripes or the 32:9 white right edge) appear further out.
 +	gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
 +	side = gl_InstanceIndex;
 +	solid = vec4(0.0, 0.0, 0.0, 1.0);
@@ -119,47 +122,89 @@ index 0000000..30db011
 +	const int left = source_center.x;
 +	const int right = left + source_center.z;
 +	const int height = source_center.w;
++	const int min_gutter = min(left, width - right);
 +	const vec3 background = pixel(0, height / 2);
 +	const float tolerance = 5.0 / 255.0;
-+	// Black bands already provide the intended cinematic presentation.
-+	if (difference(background, vec3(0.0)) <= 2.0 / 255.0 ||
-+	    difference(background, pixel(width - 1, height / 2)) > tolerance) {
-+		return;
-+	}
-+	// Ignore the pixels immediately around the seam, where scaling or chroma
-+	// reconstruction can mix the clear and picture colors.
-+	const int gutter_inset = min(8, min(left, width - right) / 2);
++	const int gutter_inset = min(8, min_gutter / 2);
 +	const int inset = min(4, source_center.z / 4);
 +	const int edge = side == 0 ? left : right - 1;
 +	const int direction = side == 0 ? 1 : -1;
-+	const vec3 edge_color = pixel(edge + direction * inset, height / 2);
-+	vec3 flat_color = edge_color;
++
++	bool matched_flat = difference(background, vec3(0.0)) > 2.0 / 255.0 &&
++	                    difference(background, pixel(width - 1, height / 2)) <= tolerance;
++	vec3 flat_color = vec3(0.0);
 +	bool flat_edge = true;
-+	int left_seam = 0;
-+	int right_seam = 0;
-+	for (int row = 0; row < 9; ++row) {
-+		const int y = row * (height - 1) / 8;
-+		if (difference(background, pixel(0, y)) > tolerance ||
-+		    difference(background, pixel(left / 2, y)) > tolerance ||
-+		    difference(background, pixel(left - gutter_inset, y)) > tolerance ||
-+		    difference(background, pixel(right + gutter_inset - 1, y)) > tolerance ||
-+		    difference(background, pixel((right + width) / 2, y)) > tolerance ||
-+		    difference(background, pixel(width - 1, y)) > tolerance) {
-+			return;
++	if (matched_flat) {
++		const vec3 edge_color = pixel(edge + direction * inset, height / 2);
++		flat_color = edge_color;
++		int left_seam = 0;
++		int right_seam = 0;
++		for (int row = 0; row < 9; ++row) {
++			const int y = row * (height - 1) / 8;
++			if (difference(background, pixel(0, y)) > tolerance ||
++			    difference(background, pixel(left / 2, y)) > tolerance ||
++			    difference(background, pixel(left - gutter_inset, y)) > tolerance ||
++			    difference(background, pixel(right + gutter_inset - 1, y)) > tolerance ||
++			    difference(background, pixel((right + width) / 2, y)) > tolerance ||
++			    difference(background, pixel(width - 1, y)) > tolerance) {
++				matched_flat = false;
++				break;
++			}
++			left_seam += int(difference(background, pixel(left + inset, y)) >= 12.0 / 255.0);
++			right_seam += int(difference(background, pixel(right - 1 - inset, y)) >= 12.0 / 255.0);
++			const vec3 inner_edge = pixel(edge + direction * inset, y);
++			flat_edge = flat_edge && difference(edge_color, inner_edge) <= tolerance &&
++			            difference(edge_color, pixel(edge + direction * inset * 2, y)) <= tolerance;
++			flat_color = min(flat_color, inner_edge);
 +		}
-+		left_seam += int(difference(background, pixel(left + inset, y)) >= 12.0 / 255.0);
-+		right_seam += int(difference(background, pixel(right - 1 - inset, y)) >= 12.0 / 255.0);
-+		const vec3 inner_edge = pixel(edge + direction * inset, y);
-+		flat_edge = flat_edge && difference(edge_color, inner_edge) <= tolerance &&
-+		            difference(edge_color, pixel(edge + direction * inset * 2, y)) <= tolerance;
-+		flat_color = min(flat_color, inner_edge);
++		if (min(left_seam, right_seam) < 8) {
++			matched_flat = false;
++		}
 +	}
-+	if (min(left_seam, right_seam) < 8) {
++	if (matched_flat) {
++		if (black == 0) {
++			solid = vec4(flat_color, flat_edge ? 1.0 : 0.0);
++		}
++		const vec2 corners = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
++		gl_Position = vec4(2.0 * corners - 1.0, 0.0, 1.0);
 +		return;
 +	}
-+	if (black == 0) {
-+		solid = vec4(flat_color, flat_edge ? 1.0 : 0.0);
++
++	// Dark-framed 16:9 menu with stray outer side bands (pause/options in 21:9 and 32:9).
++	if (min_gutter < 8) {
++		return;
 +	}
++	const int m0 = max(2, min(6, min_gutter / 8));
++	const int m1 = max(m0 + 1, min(12, min_gutter / 4));
++	const int m2 = max(m1 + 1, min(24, min_gutter / 2));
++	const int inner_probe = min(16, source_center.z / 4);
++	float stray_outer = 0.0;
++	int left_in = 0;
++	int right_in = 0;
++	for (int row = 0; row < 9; ++row) {
++		const int y = row * (height - 1) / 8;
++		if (difference(pixel(left - m0, y), vec3(0.0)) > 20.0 / 255.0 ||
++		    difference(pixel(left - m1, y), vec3(0.0)) > 20.0 / 255.0 ||
++		    difference(pixel(left - m2, y), vec3(0.0)) > 20.0 / 255.0 ||
++		    difference(pixel(right + m0 - 1, y), vec3(0.0)) > 20.0 / 255.0 ||
++		    difference(pixel(right + m1 - 1, y), vec3(0.0)) > 20.0 / 255.0 ||
++		    difference(pixel(right + m2 - 1, y), vec3(0.0)) > 20.0 / 255.0) {
++			return;
++		}
++		stray_outer = max(stray_outer, difference(pixel(0, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel(left / 4, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel(left / 2, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel(width - 1, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel(right + (width - right) * 3 / 4, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel((right + width) / 2, y), vec3(0.0)));
++		left_in += int(difference(pixel(left + inner_probe, y), vec3(0.0)) >= 18.0 / 255.0);
++		right_in += int(difference(pixel(right - 1 - inner_probe, y), vec3(0.0)) >= 18.0 / 255.0);
++	}
++	if (stray_outer < 28.0 / 255.0 || max(left_in, right_in) < 4) {
++		return;
++	}
++	// Extend the dark pause frame cleanly to black on both sides.
++	solid = vec4(0.0, 0.0, 0.0, 1.0);
 +	const vec2 corners = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
 +	gl_Position = vec4(2.0 * corners - 1.0, 0.0, 1.0);
 +}
@@ -480,10 +525,10 @@ index f5b0e78..04c6487 100644
  	SDL_Event        event {};
  	bool             need_exit = false;
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index b327bf7..c474c25 100644
+index b327bf7..4e4e98a 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
-@@ -22587,6 +22587,110 @@ public:
+@@ -22587,6 +22587,135 @@ public:
              "the picture area was not filtered like a full target");
    }
  
@@ -586,6 +631,31 @@ index b327bf7..c474c25 100644
 +              "matching 16:9 edges hid an existing ultrawide scene");
 +      paint(cyan, dark);
 +      expect_fill(dark, automatic);
++      // Dark-framed 16:9 pause menu with banded gutters and asymmetric 32:9 white right edge.
++      const u32 gutter = static_cast<u32>(plan.left_end);
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = 0; x < width; ++x) {
++          if (in_center(x)) {
++            frame[y * width + x] = flat;
++          } else if ((x < gutter && gutter - x <= gutter / 2 + 2) ||
++                     (x >= static_cast<u32>(plan.right_begin) &&
++                      x - static_cast<u32>(plan.right_begin) < gutter / 2 + 2)) {
++            frame[y * width + x] = 0xff0c0c0cu;
++          } else {
++            frame[y * width + x] = x >= static_cast<u32>(plan.right_begin) ? 0xffffffffu : 0xff883d01u;
++          }
++        }
++      }
++      expect_fill(dark, automatic);
++      expect_fill(dark, black);
++      // If one inner margin outside 16:9 has bright scene content, leave the wide frame untouched.
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 dx = 2; dx <= 8; ++dx) {
++          frame[y * width + gutter - dx] = 0xff90a0b0u;
++        }
++      }
++      Require(name, "dark-frame guard", run(frame, automatic) == frame,
++              "dark-framed pause detector modified a wide scene");
 +    }
 +    side_fill.Release(m_device);
 +    std::printf("[gpu]     %-32s ok\n", name);
@@ -594,7 +664,7 @@ index b327bf7..c474c25 100644
    void CheckSamplerBorderColors() {
      constexpr const char *name = "SamplerBorderColors";
      auto &context = RuntimeRenderer();
-@@ -59361,6 +59465,11 @@ int main(int argc, char **argv) {
+@@ -59361,6 +59490,11 @@ int main(int argc, char **argv) {
      vulkan.CheckPresentBoxDownscale();
      return 0;
    }

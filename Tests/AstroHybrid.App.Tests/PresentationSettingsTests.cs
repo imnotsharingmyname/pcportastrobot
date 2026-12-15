@@ -83,6 +83,7 @@ namespace AstroHybrid.App.Tests
             var env = launcher.BuildEnvironmentVariables(settings, null, "NVIDIA");
             Assert.Equal("1", env["ASTROHYBRID_NATIVE_ULTRAWIDE"]);
             Assert.Equal(expected, env[PresentationOptions.SideFillVariable]);
+            Assert.Equal(new[] { "Auto", "Black" }, PresentationOptions.SideFillLabels);
 
             settings.Ultrawide = false;
             settings.Size = 3;

@@ -12,7 +12,7 @@ namespace AstroHybrid.App.Models
             "NGX default", "Preset E", "Preset F", "Preset J", "Preset K", "Preset L", "Preset M"
         };
         public const string SideFillVariable = "ASTROHYBRID_UW_16X9_SIDES";
-        public static readonly string[] SideFillLabels = { "Automático", "Negro" };
+        public static readonly string[] SideFillLabels = { "Auto", "Black" };
         public static int SideFillIndex(int value) => value == 1 ? 1 : 0;
         public static string SideFill(int value) => SideFillIndex(value) == 1 ? "black" : "auto";
 
