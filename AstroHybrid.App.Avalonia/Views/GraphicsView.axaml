@@ -26,8 +26,8 @@
             <TextBlock Grid.Row="3" Grid.Column="1" x:Name="WindowSizeNote" Classes="muted" TextWrapping="Wrap" />
 
             <CheckBox Grid.Row="4" Grid.Column="1" x:Name="UltrawideBox"
-                      Content="Ultrawide 21:9 rendering" IsCheckedChanged="OnCheckCommitted" />
-            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" />
+                      Content="Ultrawide 21:9 rendering (experimental, has bugs)" IsCheckedChanged="OnCheckCommitted" />
+            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" TextWrapping="Wrap" />
 
             <TextBlock Grid.Row="6" Grid.Column="0" Text="Graphics card" Classes="body"
                        VerticalAlignment="Center" />

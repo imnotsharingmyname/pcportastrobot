@@ -354,7 +354,7 @@ static class AstroBotLauncher
         var fullscreen = new CheckBox { Text = "Start in fullscreen", AutoSize = true, Checked = ReadBool(json, "fullscreen", true), Location = new Point(150, y) };
         form.Controls.Add(fullscreen);
         y += 34;
-        var ultrawide = new CheckBox { Text = "Ultrawide 21:9 rendering", AutoSize = true, Checked = ReadBool(json, "ultrawide", false), Location = new Point(150, y) };
+        var ultrawide = new CheckBox { Text = "Ultrawide 21:9 rendering (experimental, has bugs)", AutoSize = true, Checked = ReadBool(json, "ultrawide", false), Location = new Point(150, y) };
         form.Controls.Add(ultrawide);
         y += 34;
         form.Controls.Add(new Label { Text = "Upscaling and NVIDIA RTX", Font = new Font("Segoe UI", 9f, FontStyle.Bold), AutoSize = true, Location = new Point(18, y) });

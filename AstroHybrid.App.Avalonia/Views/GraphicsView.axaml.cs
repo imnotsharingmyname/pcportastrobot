@@ -94,7 +94,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
 
         UltrawideBox.IsEnabled = ultrawideAvailable;
         UltrawideNote.Text = ultrawideAvailable
-            ? "Renders at the 21:9 aspect; 16:9 users keep the original framing."
+            ? "Experimental: new bugs, crashes and visual problems are still being found and fixed. If something looks wrong or the game crashes, turn ultrawide off. Renders at the 21:9 aspect; 16:9 users keep the original framing."
             : "The 21:9 patch is not in this runtime; re-run setup to build it.";
 
         var fsr4Ready = _backend.Fsr4ProviderReady;
@@ -237,7 +237,10 @@ public partial class GraphicsView : UserControl, IPageRefresh
     {
         RenderScalePanel.IsVisible = _settings.Fixed4K;
         int percent = (int)RenderScaleSlider.Value;
-        var size = AstroHybrid.App.Services.RenderResolutionPatcher.Scaled4KRenderSize(percent);
+        int aspectRatio = _settings.Ultrawide
+            ? (_settings.Width > 0 && _settings.Height > 0 && (double)_settings.Width / _settings.Height >= 3.0 ? 32 : 21)
+            : 16;
+        var size = AstroHybrid.App.Services.RenderResolutionPatcher.Scaled4KRenderSize(percent, aspectRatio);
         RenderScaleText.Text = $"{percent}% ({size.Width} × {size.Height})";
     }
 

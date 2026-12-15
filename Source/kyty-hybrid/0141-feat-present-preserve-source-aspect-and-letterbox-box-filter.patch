@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Fri, 11 Dec 2026 21:53:07 -0300
+Subject: [PATCH] feat(present): preserve physical source aspect and support
+ letterboxed box filter
+
+---
+ CMakeLists.txt                                |   5 +
+ src/graphics/host_gpu/renderer/fsr.cpp        |  12 +-
+ .../presentation/window/swapchain.cpp         |  20 ++--
+ src/graphics/presentation/window/windowFit.h  |  14 +++
+ tests/PresentGeometryTests.cpp                | 113 ++++++++++++++++++
+ tests/ShaderRecompilerComputeTests.cpp        |  54 +++++----
+ 6 files changed, 181 insertions(+), 37 deletions(-)
+ create mode 100644 tests/PresentGeometryTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431be..1116c55 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -876,6 +876,9 @@ add_executable(swapchain_acquire_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Swapc
+ target_link_libraries(swapchain_acquire_tests PRIVATE Vulkan::Headers)
+ target_include_directories(swapchain_acquire_tests PRIVATE "${KYTY_SOURCE_DIR}")
+ 
++add_executable(present_geometry_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PresentGeometryTests.cpp")
++target_include_directories(present_geometry_tests PRIVATE "${KYTY_SOURCE_DIR}")
++
+ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
+@@ -1293,6 +1296,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME present_box_downscale
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-box-downscale-only)
+ 	add_test(NAME swapchain_acquire COMMAND $<TARGET_FILE:swapchain_acquire_tests>)
++	add_test(NAME present_geometry COMMAND $<TARGET_FILE:present_geometry_tests>)
+ 	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
+ 	add_test(NAME image_gpu_keep_device
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
+@@ -2560,6 +2564,7 @@ if(BUILD_TESTING)
+ 		vram_budget_tests
+ 		device_compat_tests
+ 		swapchain_acquire_tests
++		present_geometry_tests
+ 		shader_precompile_tests
+ 		shader_vertex_metadata_tests
+ 		resource_materialization_tests
+diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
+index 6fccb24..58685a1 100644
+--- a/src/graphics/host_gpu/renderer/fsr.cpp
++++ b/src/graphics/host_gpu/renderer/fsr.cpp
+@@ -1364,7 +1364,11 @@ void PresentStart(uint64_t frame) {
+ 	config.flags = s.debug ? FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES
+ 	                       : 0u;
+ 	config.onlyPresentGenerated = false;
+-	config.generationRect       = {0, 0, static_cast<int32_t>(s.display.width), static_cast<int32_t>(s.display.height)};
++	const auto picture = Libs::Graphics::WindowFit::FitSourcePicture(
++	    static_cast<int>(s.hud_frame_width), static_cast<int>(s.hud_frame_height),
++	    static_cast<int>(Config::GetScreenWidth()), static_cast<int>(Config::GetScreenHeight()),
++	    static_cast<int>(s.display.width), static_cast<int>(s.display.height));
++	config.generationRect       = {picture.x, picture.y, picture.width, picture.height};
+ 	config.frameID              = frame;
+ 	// The presented frame without its HUD (fsr.h), when one was taken for it at this size.
+ 	const auto hud = std::exchange(s.present_hud, HudImage {});
+@@ -1634,10 +1638,12 @@ void CaptureHudless(VkCommandBuffer cmd, VkImage source, VkFormat format, uint32
+ 	Barrier(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+ 	        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+ 	// The same placement as the presented picture (swapchain.cpp): letterbox bars are black in both.
+-	const auto picture = Libs::Graphics::WindowFit::FitPicture(
++	const auto picture = Libs::Graphics::WindowFit::FitSourcePicture(
++	    static_cast<int>(width), static_cast<int>(height),
+ 	    static_cast<int>(Config::GetScreenWidth()), static_cast<int>(Config::GetScreenHeight()),
+ 	    static_cast<int>(display_width), static_cast<int>(display_height));
+-	if (picture.width != static_cast<int>(display_width) || picture.height != static_cast<int>(display_height)) {
++	if (Libs::Graphics::WindowFit::IsLetterboxed(picture, static_cast<int>(display_width),
++	                                             static_cast<int>(display_height))) {
+ 		const VkClearColorValue       black {};
+ 		const VkImageSubresourceRange range {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+ 		d.vkCmdClearColorImage(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index 38637f8..ad8d544 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -432,12 +432,13 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
+ 	EXIT("no supported UNORM swapchain format\n");
+ }
+ 
+-// The picture keeps the shape of the configured output inside the swapchain image. The game's frames are 16:9 buffers
+-// whatever that shape is (the ultrawide executables widen the projection only), so the shape comes from the
+-// configuration, not from the frame.
+-static WindowFit::Rect PicturePlacement(vk::Extent2D target) {
+-	return WindowFit::FitPicture(static_cast<int>(Config::GetScreenWidth()), static_cast<int>(Config::GetScreenHeight()),
+-	                             static_cast<int>(target.width), static_cast<int>(target.height));
++// The picture keeps the physical aspect ratio of the rendered VideoOut frame inside the swapchain
++// image, adding black bars instead of stretching whenever the frame and window shapes differ.
++static WindowFit::Rect PicturePlacement(vk::Extent2D source, vk::Extent2D target) {
++	return WindowFit::FitSourcePicture(
++	    static_cast<int>(source.width), static_cast<int>(source.height),
++	    static_cast<int>(Config::GetScreenWidth()), static_cast<int>(Config::GetScreenHeight()),
++	    static_cast<int>(target.width), static_cast<int>(target.height));
+ }
+ 
+ /// Creates the Vulkan swapchain for the current window surface.
+@@ -1127,9 +1128,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	const vk::Extent2D source_extent =
+ 	    source != nullptr ? vk::Extent2D {source->image.extent.width, source->image.extent.height}
+ 	                      : vk::Extent2D {};
+-	const auto picture      = PicturePlacement(m_extent);
+-	const bool letterboxed  = picture.width != static_cast<int>(m_extent.width) ||
+-	                          picture.height != static_cast<int>(m_extent.height);
++	const auto picture = PicturePlacement(source_extent, m_extent);
++	const bool letterboxed = WindowFit::IsLetterboxed(
++	    picture, static_cast<int>(m_extent.width), static_cast<int>(m_extent.height));
+ 	// FSR's HUD-less frame uses the blit; keep both pictures on the same scaling path.
+ 	const bool fsr_swapchain_owner = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
+ 	const auto filter_mode = PresentFilterMode();
+@@ -1189,6 +1190,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 		m_filter.Record(m_window.graphic_ctx.device, vk_command, source->view, 0, source_extent,
+ 		                m_image_views[m_image_index], m_format, m_extent, picture_area,
+ 		                filter_mode == PresentFilterPolicy::Mode::Box, letterboxed);
++		picture_extent = picture_area.extent;
+ 	} else if (source != nullptr) {
+ 		if (letterboxed) {
+ 			const vk::ClearColorValue black {};
+diff --git a/src/graphics/presentation/window/windowFit.h b/src/graphics/presentation/window/windowFit.h
+index 912e3f3..c673494 100644
+--- a/src/graphics/presentation/window/windowFit.h
++++ b/src/graphics/presentation/window/windowFit.h
+@@ -91,6 +91,20 @@ inline Rect FitPicture(int picture_w, int picture_h, int target_w, int target_h)
+ 	return fit;
+ }
+ 
++// Preserves the physical aspect ratio of the rendered source frame inside the target surface;
++// falls back to the configured output size only when no source frame extent is available.
++inline Rect FitSourcePicture(int source_w, int source_h, int fallback_w, int fallback_h,
++                             int target_w, int target_h) {
++	if (source_w > 0 && source_h > 0) {
++		return FitPicture(source_w, source_h, target_w, target_h);
++	}
++	return FitPicture(fallback_w, fallback_h, target_w, target_h);
++}
++
++inline bool IsLetterboxed(Rect picture, int target_w, int target_h) noexcept {
++	return picture.x != 0 || picture.y != 0 || picture.width != target_w || picture.height != target_h;
++}
++
+ } // namespace Libs::Graphics::WindowFit
+ 
+ #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WINDOWFIT_H_
+diff --git a/tests/PresentGeometryTests.cpp b/tests/PresentGeometryTests.cpp
+new file mode 100644
+index 0000000..1f1167c
+--- /dev/null
++++ b/tests/PresentGeometryTests.cpp
+@@ -0,0 +1,113 @@
++#include "graphics/presentation/window/presentFilterPolicy.h"
++#include "graphics/presentation/window/windowFit.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace {
++
++using Libs::Graphics::PresentFilterPolicy::Mode;
++using Libs::Graphics::PresentFilterPolicy::UsesFilter;
++using namespace Libs::Graphics::WindowFit;
++
++void Check(bool condition, const char* label) {
++	if (!condition) {
++		std::fprintf(stderr, "PresentGeometryTests failed: %s\n", label);
++		std::exit(1);
++	}
++}
++
++void CheckRect(Rect got, Rect expected, const char* label) {
++	if (got.x != expected.x || got.y != expected.y || got.width != expected.width ||
++	    got.height != expected.height) {
++		std::fprintf(stderr,
++		             "PresentGeometryTests failed (%s): got (%d,%d %dx%d), expected (%d,%d %dx%d)\n",
++		             label, got.x, got.y, got.width, got.height, expected.x, expected.y,
++		             expected.width, expected.height);
++		std::exit(1);
++	}
++}
++
++} // namespace
++
++int main() {
++	// 16:9 regression: identical full-target rects, 2:1 exact blit vs 1.5:1 box filter.
++	{
++		const auto r1080 = FitSourcePicture(3840, 2160, 1920, 1080, 1920, 1080);
++		CheckRect(r1080, {0, 0, 1920, 1080}, "16:9 4K -> 1080p");
++		Check(!IsLetterboxed(r1080, 1920, 1080), "16:9 4K -> 1080p not letterboxed");
++		Check(!UsesFilter(Mode::Box, 3840, 2160, r1080.width, r1080.height), "exact 2:1 skips box filter");
++
++		const auto r1440 = FitSourcePicture(3840, 2160, 2560, 1440, 2560, 1440);
++		CheckRect(r1440, {0, 0, 2560, 1440}, "16:9 4K -> 1440p");
++		Check(!IsLetterboxed(r1440, 2560, 1440), "16:9 4K -> 1440p not letterboxed");
++		Check(UsesFilter(Mode::Box, 3840, 2160, r1440.width, r1440.height), "1.5:1 uses box filter");
++
++		const auto r4k = FitSourcePicture(3840, 2160, 3840, 2160, 3840, 2160);
++		CheckRect(r4k, {0, 0, 3840, 2160}, "16:9 4K -> 4K");
++		Check(!UsesFilter(Mode::Box, 3840, 2160, r4k.width, r4k.height), "1:1 skips box filter");
++	}
++
++	// 16:9 source presented to 21:9 and 32:9 targets: pillarboxed, never stretched, box filter enabled.
++	{
++		const auto r21 = FitSourcePicture(3840, 2160, 3440, 1440, 3440, 1440);
++		CheckRect(r21, {440, 0, 2560, 1440}, "16:9 4K -> 3440x1440 pillarbox");
++		Check(IsLetterboxed(r21, 3440, 1440), "16:9 -> 21:9 is pillarboxed");
++		Check(UsesFilter(Mode::Box, 3840, 2160, r21.width, r21.height), "16:9 4K -> 2560x1440 uses box filter");
++
++		const auto r32 = FitSourcePicture(3840, 2160, 5120, 1440, 5120, 1440);
++		CheckRect(r32, {1280, 0, 2560, 1440}, "16:9 4K -> 5120x1440 pillarbox");
++		Check(IsLetterboxed(r32, 5120, 1440), "16:9 -> 32:9 is pillarboxed");
++		Check(UsesFilter(Mode::Box, 3840, 2160, r32.width, r32.height), "16:9 4K -> 2560x1440 in 32:9 uses box filter");
++	}
++
++	// 21:9 native source (3440x1440) presented to 21:9, constrained window, 16:9, and 32:9 targets.
++	{
++		const auto rFull = FitSourcePicture(3440, 1440, 3440, 1440, 3440, 1440);
++		CheckRect(rFull, {0, 0, 3440, 1440}, "21:9 native -> 3440x1440");
++		Check(!IsLetterboxed(rFull, 3440, 1440), "21:9 native -> 3440x1440 full");
++		Check(!UsesFilter(Mode::Box, 3440, 1440, rFull.width, rFull.height), "21:9 1:1 skips box filter");
++
++		const auto rWin = FitSourcePicture(3440, 1440, 3440, 1440, 3232, 1353);
++		CheckRect(rWin, {0, 0, 3232, 1353}, "21:9 native -> 3232x1353");
++		Check(!IsLetterboxed(rWin, 3232, 1353), "21:9 native -> 3232x1353 within tolerance");
++		Check(UsesFilter(Mode::Box, 3440, 1440, rWin.width, rWin.height), "21:9 windowed downscale uses box filter");
++
++		const auto r16 = FitSourcePicture(3440, 1440, 3440, 1440, 2560, 1440);
++		CheckRect(r16, {0, 184, 2560, 1072}, "21:9 native -> 2560x1440 letterbox");
++		Check(IsLetterboxed(r16, 2560, 1440), "21:9 -> 16:9 is letterboxed");
++		Check(UsesFilter(Mode::Box, 3440, 1440, r16.width, r16.height), "21:9 -> 16:9 letterbox uses box filter");
++
++		const auto r32 = FitSourcePicture(3440, 1440, 3440, 1440, 5120, 1440);
++		CheckRect(r32, {840, 0, 3440, 1440}, "21:9 native -> 5120x1440 pillarbox");
++		Check(IsLetterboxed(r32, 5120, 1440), "21:9 -> 32:9 is pillarboxed");
++		Check(!UsesFilter(Mode::Box, 3440, 1440, r32.width, r32.height), "21:9 1:1 in 32:9 skips box filter");
++	}
++
++	// 32:9 native source (5120x1440) presented to 32:9, 21:9, and 16:9 targets.
++	{
++		const auto rFull = FitSourcePicture(5120, 1440, 5120, 1440, 5120, 1440);
++		CheckRect(rFull, {0, 0, 5120, 1440}, "32:9 native -> 5120x1440");
++		Check(!IsLetterboxed(rFull, 5120, 1440), "32:9 native full");
++		Check(!UsesFilter(Mode::Box, 5120, 1440, rFull.width, rFull.height), "32:9 1:1 skips box filter");
++
++		const auto r21 = FitSourcePicture(5120, 1440, 5120, 1440, 3440, 1440);
++		CheckRect(r21, {0, 236, 3440, 968}, "32:9 native -> 3440x1440 letterbox");
++		Check(IsLetterboxed(r21, 3440, 1440), "32:9 -> 21:9 is letterboxed");
++		Check(UsesFilter(Mode::Box, 5120, 1440, r21.width, r21.height), "32:9 -> 21:9 letterbox uses box filter");
++
++		const auto r16 = FitSourcePicture(5120, 1440, 5120, 1440, 2560, 1440);
++		CheckRect(r16, {0, 360, 2560, 720}, "32:9 native -> 2560x1440 letterbox");
++		Check(IsLetterboxed(r16, 2560, 1440), "32:9 -> 16:9 is letterboxed");
++		Check(!UsesFilter(Mode::Box, 5120, 1440, r16.width, r16.height), "32:9 -> 16:9 exact 2:1 skips box filter");
++	}
++
++	// Fallback when source extent is zero (blank frame).
++	{
++		const auto rFallback = FitSourcePicture(0, 0, 1920, 1080, 3440, 1440);
++		CheckRect(rFallback, {440, 0, 2560, 1440}, "zero source falls back to configured output");
++	}
++
++	std::printf("PresentGeometryTests: all checks passed\n");
++	return 0;
++}
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index b327bf7..a951067 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -22552,39 +22552,43 @@ public:
+     Require(name, "near area", near_area < near_blit,
+             "the area filter kept as much of the checkerboard beat as the blit");
+ 
+-    // Letterboxed: the picture drawn into a centred area of a wider target keeps the bars around
+-    // it and filters like the full-target case.
++    // A picture drawn into a centred area of a wider target filters like the full-target case.
++    // The caller can preserve its background or clear it to black for the swapchain.
+     constexpr u32 bar = 16;
+     const u32 wide_width = near_target.width + 2 * bar;
+     auto source = CreateImage2D(name, width, height, vk::Format::eR8G8B8A8Unorm,
+                                 vk::ImageUsageFlagBits::eSampled, checker, 1,
+                                 vk::ImageLayout::eShaderReadOnlyOptimal);
+-    auto wide = CreateImage2D(
+-        name, wide_width, near_target.height, vk::Format::eR8G8B8A8Unorm,
+-        vk::ImageUsageFlagBits::eColorAttachment,
+-        std::vector<u32>(static_cast<size_t>(wide_width) * near_target.height, 0xff0000ffu), 1,
+-        vk::ImageLayout::eColorAttachmentOptimal);
+     PresentFilter present_filter;
+-    auto cmd = BeginCommands(name, "letterboxed present");
+-    present_filter.Record(m_device, cmd, source.view, 0, {width, height}, wide.view,
+-                          vk::Format::eR8G8B8A8Unorm, {wide_width, near_target.height},
+-                          vk::Rect2D{{static_cast<int32_t>(bar), 0}, near_target}, true);
+-    EndSubmitAndFree(name, "letterboxed present", cmd);
+-    present_filter.Release(m_device);
+-    const auto pixels = ReadImage(name, &wide);
+-    DestroyImage(&wide);
+-    DestroyImage(&source);
+-    bool bars_kept = true;
+-    for (u32 y = 0; y < near_target.height; y++) {
+-      for (u32 x = 0; x < bar; x++) {
+-        bars_kept = bars_kept && pixels[y * wide_width + x] == 0xff0000ffu &&
+-                    pixels[y * wide_width + wide_width - 1 - x] == 0xff0000ffu;
++    constexpr u32 red = 0xff0000ffu;
++    for (const bool clear_background : {false, true}) {
++      auto wide = CreateImage2D(
++          name, wide_width, near_target.height, vk::Format::eR8G8B8A8Unorm,
++          vk::ImageUsageFlagBits::eColorAttachment,
++          std::vector<u32>(static_cast<size_t>(wide_width) * near_target.height, red), 1,
++          vk::ImageLayout::eColorAttachmentOptimal);
++      auto cmd = BeginCommands(name, "letterboxed present");
++      present_filter.Record(m_device, cmd, source.view, 0, {width, height}, wide.view,
++                            vk::Format::eR8G8B8A8Unorm, {wide_width, near_target.height},
++                            vk::Rect2D{{static_cast<int32_t>(bar), 0}, near_target}, true,
++                            clear_background);
++      EndSubmitAndFree(name, "letterboxed present", cmd);
++      const auto pixels = ReadImage(name, &wide);
++      DestroyImage(&wide);
++      const u32 expected_bar = clear_background ? 0u : red;
++      bool bars_match = true;
++      for (u32 y = 0; y < near_target.height; y++) {
++        for (u32 x = 0; x < bar; x++) {
++          bars_match = bars_match && pixels[y * wide_width + x] == expected_bar &&
++                       pixels[y * wide_width + wide_width - 1 - x] == expected_bar;
++        }
+       }
++      Require(name, "letterbox bars", bars_match, "the bars did not match the requested background");
++      Require(name, "letterbox filter", deviation_of(pixels, wide_width, bar) <= 2,
++              "the picture area was not filtered like a full target");
+     }
+-    Require(name, "letterbox bars", bars_kept,
+-            "the presentation filter wrote outside its picture area");
+-    Require(name, "letterbox filter", deviation_of(pixels, wide_width, bar) <= 2,
+-            "the picture area was not filtered like a full target");
++    present_filter.Release(m_device);
++    DestroyImage(&source);
+   }
+ 
+   void CheckSamplerBorderColors() {
+-- 
+2.56.1.windows.2
+
