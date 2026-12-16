@@ -49,6 +49,20 @@ if ($lock.agent -ne $Agent -or $lock.resources -notcontains 'game') { throw 'The
 if ($root.Length -gt 99) { throw "Game installation path too long: $root" }
 if (Get-Process AstroBot* -ErrorAction SilentlyContinue) { throw 'An Astro Bot process is already running' }
 
+# Check after acquisition. A build may have run while this request was waiting in the queue.
+$lastBuild = Get-TestQueue | Where-Object { $_.resources -contains 'heavy-build' -and $_.finished_utc } |
+    ForEach-Object { [DateTimeOffset]::Parse($_.finished_utc).UtcDateTime } | Sort-Object | Select-Object -Last 1
+if ($lastBuild) {
+    $readyAt = $lastBuild.AddMinutes(10)
+    $remaining = ($readyAt - [DateTime]::UtcNow).TotalSeconds
+    if ($remaining -gt 0) { Write-Host "Waiting $([int][Math]::Ceiling($remaining)) s for the post-build cooldown" }
+    while ($remaining -gt 0) {
+        if (Test-Path -LiteralPath $GL_Pause) { exit 2 }
+        Start-Sleep -Seconds ([Math]::Min(10, [Math]::Ceiling($remaining)))
+        $remaining = ($readyAt - [DateTime]::UtcNow).TotalSeconds
+    }
+}
+
 foreach ($dir in @($root, (Join-Path $root 'Build'), $run)) {
     if ((Test-Path -LiteralPath $dir) -and
         ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -377,6 +391,7 @@ function Invoke-Scene($case) {
     'steady_clock_us,reads,read_bytes' | Set-Content -LiteralPath $ioPath -Encoding ascii
     $nextFocusCheck = 0
     try {
+        if (Test-Path -LiteralPath $GL_Pause) { throw [OperationCanceledException]::new('Benchmark paused by the user') }
         if (Test-Path -LiteralPath $PresentMon -PathType Leaf) {
             $session = 'AstroHybrid-Camera-' + [Guid]::NewGuid().ToString('N')
             $pmArgs = '--process_name "{0}" --output_file "{1}" --session_name {2} --qpc_time_ms --v2_metrics --track_frame_type --no_console_stats --terminate_on_proc_exit --terminate_after_timed --timed {3}' -f
@@ -399,6 +414,7 @@ function Invoke-Scene($case) {
             -RedirectStandardOutput (Join-Path $out 'gpu.csv') -RedirectStandardError (Join-Path $out 'gpu.err')
         while (-not $process.HasExited -and $elapsed.Elapsed.TotalSeconds -lt $case.seconds) {
             if ($elapsed.Elapsed.TotalSeconds -ge $nextMarkerCheck) {
+                if (Test-Path -LiteralPath $GL_Pause) { throw [OperationCanceledException]::new('Benchmark paused by the user') }
                 $nextMarkerCheck = $elapsed.Elapsed.TotalSeconds + 1
                 try {
                     $starts = @(Select-String -LiteralPath $log -Pattern '^GAME: Level has started: (\S+)' -ErrorAction Stop)
@@ -616,6 +632,7 @@ try {
     New-Item -ItemType Directory -Path $rawRoot | Out-Null
     $failed = 0
     foreach ($case in $cases) {
+        if (Test-Path -LiteralPath $GL_Pause) { exit 2 }
         $out = Join-Path $rawRoot $case.name
         if (Test-Path -LiteralPath $out) { throw "Case already attempted: $($case.name)" }
         try {
@@ -624,7 +641,8 @@ try {
             $failed++
             Write-Warning "$($case.name) failed. $($_.Exception.Message)"
             if (Test-Path -LiteralPath $out) { $_.Exception.Message | Set-Content -LiteralPath (Join-Path $out 'error.txt') }
-            if ($_.Exception -is [BenchmarkDisplayException] -or $case.name -eq $cases[0].name) { break }
+            if ($_.Exception -is [OperationCanceledException] -or $_.Exception -is [BenchmarkDisplayException] -or
+                $case.name -eq $cases[0].name) { break }
         }
     }
     if ($failed) { exit 1 }
