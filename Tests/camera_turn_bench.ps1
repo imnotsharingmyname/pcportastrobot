@@ -530,6 +530,7 @@ function Invoke-Scene($case) {
         if ($flicker) {
             'stop' | Set-Content -LiteralPath $flickerStop -Encoding ascii
             if (-not $flicker.WaitForExit(10000)) { $flicker.Kill(); $flicker.WaitForExit() }
+            $flicker.ExitCode | Set-Content -LiteralPath (Join-Path $out 'flicker-exit.txt') -Encoding ascii
         }
         if ($smi -and -not $smi.HasExited) { $smi.Kill(); $smi.WaitForExit() }
         if ($gameProcess -and -not $gameProcess.HasExited) {
@@ -575,12 +576,23 @@ if (!$cases.Count) { throw 'The camera plan is empty' }
 if ($cases | Where-Object { $_.name -notmatch '^[A-Za-z0-9_-]+$' }) { throw 'Invalid case name in the plan' }
 if (Test-Path -LiteralPath $rawRoot) { throw "Results directory already exists: $rawRoot" }
 $suiteLaunch = Join-Path $rawRoot 'circuit-launch.txt'
+$suiteComplete = 'circuit-completed.txt'
 # A complete circuit counts once even though each point starts a fresh process.
-$previousLaunches = @(Get-ChildItem -LiteralPath $resultsRoot -Directory | Where-Object {
-    (Test-Path -LiteralPath (Join-Path $_.FullName 'circuit-launch.txt')) -or
-    ($_.Name -eq 'raw-calibracion' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'pilot-sky\launch.txt')))
-}).Count
-if ($previousLaunches -ge $MaxLaunches) { throw "The $MaxLaunches-circuit budget is already used" }
+$requiredPoints = @('W', 'M', 'H', 'bathhouse', 'penguin', 'gadget')
+$completeCircuit = $cases.Count -eq $requiredPoints.Count -and
+    -not (Compare-Object -ReferenceObject $requiredPoints -DifferenceObject @($cases | ForEach-Object point))
+$previousLaunches = 0
+foreach ($recorded in Get-ChildItem -LiteralPath $resultsRoot -Directory) {
+    if (Test-Path -LiteralPath (Join-Path $recorded.FullName $suiteComplete)) {
+        $previousLaunches++
+    } else {
+        $previousLaunches += @(Get-ChildItem -LiteralPath $recorded.FullName -Directory | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_.FullName 'launch.txt')
+        }).Count
+    }
+}
+$plannedLaunches = if ($completeCircuit) { 1 } else { $cases.Count }
+if ($previousLaunches + $plannedLaunches -gt $MaxLaunches) { throw "This plan exceeds the $MaxLaunches-run budget" }
 $keepScript = Join-Path $perf 'r2-cpmt\keep_display.ps1'
 $keep = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru `
     -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Hours 2' -f $keepScript)
@@ -616,6 +628,7 @@ try {
         }
     }
     if ($failed) { exit 1 }
+    if ($completeCircuit) { (Get-Date).ToUniversalTime().ToString('o') | Set-Content -LiteralPath (Join-Path $rawRoot $suiteComplete) -Encoding ascii }
 } finally {
     if (-not $keep.HasExited) { $keep.Kill(); $keep.WaitForExit() }
 }

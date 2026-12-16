@@ -277,7 +277,17 @@ def case_report(folder):
         output = {"rendered": stats, "focus_fraction": fraction, "qualified_focus": fraction is not None and fraction >= 0.97,
                   "camera": camera_sweep(stream_rows), "process_io": process_io_between(process_io, lo, hi),
                   "vram_peak_usage_bytes": max((usage for usage, _ in reported), default=None),
-                  "vram_min_budget_bytes": min((budget for _, budget in reported), default=None)}
+                  "vram_min_budget_bytes": min((budget for _, budget in reported), default=None),
+                  "vram_over_budget_flips": sum(usage > budget for usage, budget in reported) if reported else None}
+        if stream_rows and "dlssg_presents" in stream_rows[0]:
+            presents = sum(int(row["dlssg_presents"]) for row in stream_rows)
+            reported_frames = sum(int(row["dlssg_reported_frames"]) for row in stream_rows)
+            output["frame_generation"] = {
+                "game_presents": presents,
+                "plugin_reported_frames": reported_frames,
+                "frames_per_game_present": reported_frames / presents if presents else None,
+                "missing_inputs": sum(int(row["dlssg_missing_inputs"]) for row in stream_rows),
+            }
         result["windows"][name] = output
         if stats is None:
             continue

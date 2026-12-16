@@ -65,8 +65,9 @@ class CameraTurnTest(unittest.TestCase):
             (trace / "transfers.csv").write_text("t_ms,kind,bytes\n100,image-upload,4860000000\n")
             with (trace / "streaming_frames.csv").open("w", newline="") as f:
                 csv.writer(f).writerows([
-                    ("t_us", "steady_clock_us", "upload_ring_wait_ns", "image-upload_bytes"),
-                    (10_000, 1_010_000, 0, 0), (100_000, 1_100_000, 65_000_000, 8912),
+                    ("t_us", "steady_clock_us", "upload_ring_wait_ns", "image-upload_bytes",
+                     "dlssg_presents", "dlssg_reported_frames", "dlssg_missing_inputs"),
+                    (10_000, 1_010_000, 0, 0, 1, 3, 0), (100_000, 1_100_000, 65_000_000, 8912, 1, 1, 1),
                 ])
             result = case_report(root)
             self.assertEqual(result["clock"], "steady_clock")
@@ -74,6 +75,8 @@ class CameraTurnTest(unittest.TestCase):
             self.assertEqual(len(stalls), 1)
             self.assertEqual(stalls[0]["streaming"]["image-upload_bytes"], 8912)
             self.assertEqual(stalls[0]["cause_candidate"], "upload_ring_wait")
+            self.assertEqual(result["windows"]["quiet"]["frame_generation"]["frames_per_game_present"], 3)
+            self.assertEqual(result["windows"]["warm-fast-right"]["frame_generation"]["missing_inputs"], 1)
             self.assertFalse(result["warm_turns"]["all_full_turns_observed"])
             self.assertFalse(result["warm_turns"]["meets_cold_thresholds"])
 
