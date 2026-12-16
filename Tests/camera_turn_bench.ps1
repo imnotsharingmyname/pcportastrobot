@@ -17,7 +17,7 @@ param(
     [string]$Agent = 'IA-GIRO-CAMARA',
     [string]$PresentMon,
     [string]$FlickerBinary,
-    [string]$Dump = 'C:\Users\mauro\Downloads\PPSA21567\PPSA21567-app',
+    [string]$Dump = (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads\PPSA21567\PPSA21567-app'),
     [ValidateRange(1, 20)][int]$MaxLaunches = 20
 )
 
@@ -565,7 +565,7 @@ function Invoke-Scene($case) {
         # A guest crash can leave the window open until the end, so exited_early alone misses it.
         $stderrCopy = Join-Path $out 'stderr.log'
         $fatal = (Test-Path -LiteralPath $stderrCopy) -and
-            [bool](Select-String -LiteralPath $stderrCopy -SimpleMatch -Quiet 'FATAL: unhandled exception')
+            [bool](Select-String -LiteralPath $stderrCopy -Quiet -Pattern '^FATAL:')
         "exited_early=$early elapsed=$($elapsed.Elapsed.TotalSeconds) fatal=$fatal" | Set-Content -LiteralPath (Join-Path $out 'result.txt')
         "t=end $(& python.exe -I (Join-Path $shaderTools 'hdr-state.py'))" | Add-Content -LiteralPath (Join-Path $out 'hdr-state.txt')
     }
@@ -593,6 +593,12 @@ if ($cases | Where-Object { $_.name -notmatch '^[A-Za-z0-9_-]+$' }) { throw 'Inv
 if (Test-Path -LiteralPath $rawRoot) { throw "Results directory already exists: $rawRoot" }
 $suiteLaunch = Join-Path $rawRoot 'circuit-launch.txt'
 $suiteComplete = 'circuit-completed.txt'
+function Get-CaseLaunchCount([string]$resultDirectory) {
+    return @(Get-ChildItem -LiteralPath $resultDirectory -Directory | Where-Object {
+        Test-Path -LiteralPath (Join-Path $_.FullName 'launch.txt')
+    }).Count
+}
+
 # A complete circuit counts once even though each point starts a fresh process.
 $requiredPoints = @('W', 'M', 'H', 'bathhouse', 'penguin', 'gadget')
 $completeCircuit = $cases.Count -eq $requiredPoints.Count -and
@@ -602,9 +608,7 @@ foreach ($recorded in Get-ChildItem -LiteralPath $resultsRoot -Directory) {
     if (Test-Path -LiteralPath (Join-Path $recorded.FullName $suiteComplete)) {
         $previousLaunches++
     } else {
-        $previousLaunches += @(Get-ChildItem -LiteralPath $recorded.FullName -Directory | Where-Object {
-            Test-Path -LiteralPath (Join-Path $_.FullName 'launch.txt')
-        }).Count
+        $previousLaunches += Get-CaseLaunchCount $recorded.FullName
     }
 }
 $plannedLaunches = if ($completeCircuit) { 1 } else { $cases.Count }
@@ -633,6 +637,10 @@ try {
     $failed = 0
     foreach ($case in $cases) {
         if (Test-Path -LiteralPath $GL_Pause) { exit 2 }
+        if ($failed -and ($previousLaunches + (Get-CaseLaunchCount $rawRoot)) -ge $MaxLaunches) {
+            Write-Warning 'The partial circuit has used the remaining run budget'
+            break
+        }
         $out = Join-Path $rawRoot $case.name
         if (Test-Path -LiteralPath $out) { throw "Case already attempted: $($case.name)" }
         try {
