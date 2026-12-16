@@ -77,6 +77,9 @@ public sealed class AppSettings
     public int CheatNoClip { get; set; }
     public int CheatCoinMagnet { get; set; }
     public int CheatUnlockAllLevels { get; set; }
+    public int CheatInfiniteTime { get; set; }
+    public int CheatTimerMultiplier { get; set; } = 1;
+    public int CheatOneHitKill { get; set; }
 
     public void NormalizeCheats()
     {
@@ -89,6 +92,9 @@ public sealed class AppSettings
         CheatNoClip = CheatCatalog.Sanitize(CheatId.NoClip, CheatNoClip);
         CheatCoinMagnet = CheatCatalog.Sanitize(CheatId.CoinMagnet, CheatCoinMagnet);
         CheatUnlockAllLevels = CheatCatalog.Sanitize(CheatId.UnlockAllLevels, CheatUnlockAllLevels);
+        CheatInfiniteTime = CheatCatalog.Sanitize(CheatId.InfiniteTime, CheatInfiniteTime);
+        CheatTimerMultiplier = CheatCatalog.Sanitize(CheatId.TimerMultiplier, CheatTimerMultiplier);
+        CheatOneHitKill = CheatCatalog.Sanitize(CheatId.OneHitKill, CheatOneHitKill);
     }
 
     // Trophies
@@ -453,6 +459,15 @@ public sealed class Backend
         arguments.Add("--env");
         arguments.Add(CheatCatalog.Get(CheatId.UnlockAllLevels).EnvironmentVariable);
         arguments.Add(CheatCatalog.SavedText(CheatId.UnlockAllLevels, settings.CheatUnlockAllLevels));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.InfiniteTime).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.InfiniteTime, settings.CheatInfiniteTime));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.TimerMultiplier).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.TimerMultiplier, settings.CheatTimerMultiplier));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.OneHitKill).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.OneHitKill, settings.CheatOneHitKill));
         if (settings.GpuIndex >= 0)
         {
             arguments.Add("--env");

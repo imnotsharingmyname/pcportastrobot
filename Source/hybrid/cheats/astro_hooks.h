@@ -4,6 +4,7 @@
 
 #include "hybrid/cheats/astro_cheats.h"
 #include "hybrid/cheats/astro_detour.h"
+#include "hybrid/cheats/astro_timer_combat.h"
 #include "hybrid/cheats/astro_unlock.h"
 
 #include <array>
@@ -17,8 +18,8 @@
 
 namespace astro::cheats {
 
-enum class HookFeature : uint8_t { AirJumps, AirJumpHeight, NoClip, CoinMagnet, UnlockQueries, UnlockGuard };
-inline constexpr size_t kHookFeatureCount = 6;
+enum class HookFeature : uint8_t { AirJumps, AirJumpHeight, NoClip, CoinMagnet, UnlockQueries, UnlockGuard, Timer, OneHitKill };
+inline constexpr size_t kHookFeatureCount = 8;
 
 constexpr uint32_t FeatureBit(HookFeature feature) {
     return uint32_t{1} << static_cast<uint32_t>(feature);
@@ -32,6 +33,8 @@ constexpr const char* FeatureName(HookFeature feature) {
     case HookFeature::CoinMagnet: return "coin magnet";
     case HookFeature::UnlockQueries: return "level unlock";
     case HookFeature::UnlockGuard: return "save guard";
+    case HookFeature::Timer: return "challenge timer";
+    case HookFeature::OneHitKill: return "one hit kill";
     }
     return "unknown";
 }
@@ -57,8 +60,16 @@ constexpr bool HookFeatureOf(Cheat cheat, HookFeature* feature) {
     case Cheat::NoClip: *feature = HookFeature::NoClip; return true;
     case Cheat::CoinMagnet: *feature = HookFeature::CoinMagnet; return true;
     case Cheat::UnlockAllLevels: *feature = HookFeature::UnlockQueries; return true;
-    default: return false;
+    case Cheat::InfiniteTime:
+    case Cheat::TimerMultiplier: *feature = HookFeature::Timer; return true;
+    case Cheat::OneHitKill: *feature = HookFeature::OneHitKill; return true;
+    case Cheat::JumpHeight:
+    case Cheat::InfiniteGlide:
+    case Cheat::InfiniteHealth:
+    case Cheat::MovementSpeed:
+    case Cheat::CoinMultiplier: return false;
     }
+    return false;
 }
 
 constexpr uint32_t HookFeaturesOf(Cheat cheat) {
@@ -227,6 +238,13 @@ inline constexpr HookCheck kHookChecks[] = {
     {HookFeature::UnlockQueries, {"Winter Wonder event query", 0x06c49f42u, kXmasEventQuery21567, 0}},
     {HookFeature::UnlockQueries, {"Winter Wonder select trigger", 0x06e0826eu, kXmasSelectTrigger21567, 0}},
     {HookFeature::UnlockQueries, {"Winter Wonder select lock test", 0x06e0832eu, kXmasSelectLockTest21567, 0}},
+    {HookFeature::Timer, {"TimeAttack2 start", 0x022662aeu, kTimeAttackStart21567, 0}},
+    {HookFeature::Timer, {"TimeAttack2 tick", 0x02266e7du, kTimeAttackTick21567, 0}},
+    {HookFeature::Timer, {"TimeAttack2 finish tick", 0x02266cacu, kTimeAttackFinishTick21567, 0}},
+    {HookFeature::Timer, {"TimeAttack2 bird tick", 0x02257b6du, kTimeAttackBirdTick21567, 0}},
+    {HookFeature::Timer, {"TimeAttack2 record score", 0x022623ddu, kTimeAttackRecordScore21567, 0}},
+    {HookFeature::OneHitKill, {"SendDamage copy", 0x064145cdu, kSendDamageCopy21567, 0}},
+    {HookFeature::OneHitKill, {"GorillaBoss Eye HP", 0x03862b67u, kGorillaEyeHp21567, 0}},
 };
 
 inline constexpr uint32_t kDoubleJumpRva21564 = 0x0ebe0580u;
@@ -329,6 +347,13 @@ inline constexpr HookCheck kHookChecks21564[] = {
     {HookFeature::UnlockQueries, {"Winter Wonder event query", 0, {}, 0}},
     {HookFeature::UnlockQueries, {"Winter Wonder select trigger", 0, {}, 0}},
     {HookFeature::UnlockQueries, {"Winter Wonder select lock test", 0, {}, 0}},
+    {HookFeature::Timer, {"TimeAttack2 start", 0, {}, 0}},
+    {HookFeature::Timer, {"TimeAttack2 tick", 0, {}, 0}},
+    {HookFeature::Timer, {"TimeAttack2 finish tick", 0, {}, 0}},
+    {HookFeature::Timer, {"TimeAttack2 bird tick", 0, {}, 0}},
+    {HookFeature::Timer, {"TimeAttack2 record score", 0, {}, 0}},
+    {HookFeature::OneHitKill, {"SendDamage copy", 0, {}, 0}},
+    {HookFeature::OneHitKill, {"GorillaBoss Eye HP", 0, {}, 0}},
 };
 static_assert(std::size(kHookChecks21564) == std::size(kHookChecks));
 
@@ -342,8 +367,10 @@ enum class HookId : uint8_t {
     GuardShipPiece, GuardShipPieceFixed, GuardShipPieceFlag, GuardSymbol, GuardSymbolSequence, GuardFacility,
     GuardPuzzlePiece, GuardPuzzlePieceSequence, GuardFinalShooting, GuardBossFinal, GuardCredits, GuardActivityEntry,
     GuardLevelLoad,
+    TimeAttackStart, TimeAttackTick, TimeAttackFinishTick, TimeAttackBirdTick, TimeAttackRecordScore,
+    OneHitKillSendDamage, OneHitKillGorillaEye,
 };
-inline constexpr size_t kHookCount = 46;
+inline constexpr size_t kHookCount = 53;
 
 struct HookSite {
     const char* name;
@@ -399,6 +426,13 @@ inline constexpr HookSite kHookSites[] = {
     {"guard credits", HookFeature::UnlockGuard, {0x04d4df34u, 7, -1, 0, {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00}}},
     {"guard activity entry", HookFeature::UnlockGuard, {0x066e9e2au, 5, -1, 0, {0x41, 0x80, 0x7d, 0x26, 0x00}}},
     {"guard level load", HookFeature::UnlockGuard, {0x066e8085u, 5, -1, 1, {0xe8, 0x46, 0x76, 0xbb, 0xf9}}},
+    {"time attack start", HookFeature::Timer, {0x022662b2u, 7, -1, 0, {0xc6, 0x83, 0x64, 0x07, 0x00, 0x00, 0x00}}},
+    {"time attack tick", HookFeature::Timer, {0x02266e85u, 8, -1, 0, {0xc5, 0xfa, 0x11, 0x8b, 0x60, 0x07, 0x00, 0x00}}},
+    {"time attack finish tick", HookFeature::Timer, {0x02266cb7u, 8, -1, 0, {0xc5, 0xfa, 0x11, 0x8b, 0x60, 0x07, 0x00, 0x00}}},
+    {"time attack bird tick", HookFeature::Timer, {0x02257b72u, 9, -1, 0, {0xc4, 0xc1, 0x7a, 0x58, 0x86, 0x88, 0x00, 0x00, 0x00}}},
+    {"time attack record score", HookFeature::Timer, {0x022623e7u, 7, -1, 0, {0x80, 0xbf, 0x65, 0x07, 0x00, 0x00, 0x00}}},
+    {"one hit kill send damage", HookFeature::OneHitKill, {0x064145d7u, 7, -1, 0, {0x48, 0x89, 0x9d, 0xb0, 0xfe, 0xff, 0xff}}},
+    {"one hit kill gorilla eye", HookFeature::OneHitKill, {0x03862b71u, 7, 3, 0, {0x0f, 0xb6, 0x05, 0xe0, 0xde, 0xa3, 0x0b}}},
 };
 static_assert(std::size(kHookSites) == kHookCount);
 
@@ -449,6 +483,13 @@ inline constexpr HookSite kHookSites21564[] = {
     {"guard credits", HookFeature::UnlockGuard, {0x04d5c354u, 7, -1, 0, {0x48, 0x8b, 0x80, 0xf8, 0x2e, 0x00, 0x00}}},
     {"guard activity entry", HookFeature::UnlockGuard, {0x0671c2eau, 5, -1, 0, {0x41, 0x80, 0x7d, 0x26, 0x00}}},
     {"guard level load", HookFeature::UnlockGuard, {0x0671a545u, 5, -1, 1, {0xe8, 0x06, 0x4f, 0xb8, 0xf9}}},
+    {"time attack start", HookFeature::Timer, {}},
+    {"time attack tick", HookFeature::Timer, {}},
+    {"time attack finish tick", HookFeature::Timer, {}},
+    {"time attack bird tick", HookFeature::Timer, {}},
+    {"time attack record score", HookFeature::Timer, {}},
+    {"one hit kill send damage", HookFeature::OneHitKill, {}},
+    {"one hit kill gorilla eye", HookFeature::OneHitKill, {}},
 };
 static_assert(std::size(kHookSites21564) == kHookCount);
 
@@ -506,13 +547,18 @@ constexpr bool Present(const HookCheck& check) {
     return !check.bytes.bytes.empty();
 }
 
-// PPSA21564 01.007.000 does not include Winter Wonder.
+// PPSA21564 01.007.000 does not include Winter Wonder, and timer/combat sites are verified on PPSA21567 only.
 constexpr bool MayBeAbsent(HookId id) {
-    return id == HookId::UnlockXmasEvent || id == HookId::UnlockXmasSelect;
+    return id == HookId::UnlockXmasEvent || id == HookId::UnlockXmasSelect ||
+           id == HookId::TimeAttackStart || id == HookId::TimeAttackTick ||
+           id == HookId::TimeAttackFinishTick || id == HookId::TimeAttackBirdTick ||
+           id == HookId::TimeAttackRecordScore ||
+           id == HookId::OneHitKillSendDamage || id == HookId::OneHitKillGorillaEye;
 }
 
 constexpr bool MayBeAbsent(const HookCheck& check) {
-    return std::string_view(check.bytes.name).starts_with("Winter Wonder ");
+    return std::string_view(check.bytes.name).starts_with("Winter Wonder ") ||
+           check.feature == HookFeature::Timer || check.feature == HookFeature::OneHitKill;
 }
 
 constexpr bool ProfileConsistent(const BuildProfile& profile) {
@@ -543,7 +589,7 @@ constexpr bool ProfileConsistent(const BuildProfile& profile) {
 
 constexpr bool ProfilesMatchBuilds() {
     for (const BuildProfile& profile : kProfiles) {
-        if (!ProfileConsistent(profile) || SupportedForBuild(profile.title, profile.version_prefix) != kAllCheats) return false;
+        if (!ProfileConsistent(profile) || SupportedForBuild(profile.title, profile.version_prefix) == 0) return false;
     }
     for (const BuildSupport& build : kBuilds) {
         if (ProfileFor(build.title, build.version_prefix) == nullptr) return false;

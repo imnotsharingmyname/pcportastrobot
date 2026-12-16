@@ -24,9 +24,12 @@ enum class Cheat : uint8_t {
     NoClip,
     CoinMagnet,
     UnlockAllLevels,
+    InfiniteTime,
+    TimerMultiplier,
+    OneHitKill,
 };
-inline constexpr size_t kCheatCount = 9;
-inline constexpr size_t kMenuCheatCount = 8;
+inline constexpr size_t kCheatCount = 12;
+inline constexpr size_t kMenuCheatCount = 11;
 
 constexpr bool IsStartupOnly(Cheat cheat) {
     return cheat == Cheat::UnlockAllLevels;
@@ -55,6 +58,9 @@ inline constexpr Choice kJumpChoices[] = {
 inline constexpr Choice kCoinChoices[] = {
     {0, "0", "Off"}, {2, "2", "2x"}, {5, "5", "5x"}, {10, "10", "10x"}, {50, "50", "50x"},
     {100, "100", "100x"}};
+inline constexpr Choice kTimerChoices[] = {
+    {1, "1", "1x - Normal Time"}, {2, "2", "2x - Double Time"},
+    {5, "5", "5x - 5x More Time"}, {10, "10", "10x - 10x More Time"}};
 
 struct CheatInfo {
     Cheat cheat;
@@ -93,6 +99,15 @@ inline constexpr CheatInfo kCheats[] = {
     {Cheat::UnlockAllLevels, "cheatUnlockAllLevels", "Unlock All Planets & Levels",
      "Temporarily unlock all available planets and levels without modifying your save game. Only applies during gameplay while enabled.",
      kOffOn, "ASTROHYBRID_CHEAT_UNLOCK_ALL_LEVELS"},
+    {Cheat::InfiniteTime, "cheatInfiniteTime", "Infinite Time",
+     "Take as long as you want to finish speedrun challenges. The timer and racing birds will stop, allowing you to finish with zero time on the clock.",
+     kOffOn, "ASTROHYBRID_CHEAT_INFINITE_TIME"},
+    {Cheat::TimerMultiplier, "cheatTimerMultiplier", "Extra Time",
+     "Get more time to complete speedrun challenges and rescue the Bots without rushing.",
+     kTimerChoices, "ASTROHYBRID_CHEAT_TIMER_MULTIPLIER"},
+    {Cheat::OneHitKill, "cheatOneHitKill", "One Hit Kill",
+     "Defeat enemies with a single hit. Bosses still require their normal weak points and battle stages.",
+     kOffOn, "ASTROHYBRID_CHEAT_ONE_HIT_KILL"},
 };
 static_assert(std::size(kCheats) == kCheatCount);
 
@@ -114,6 +129,9 @@ inline constexpr std::array<Cheat, kMenuCheatCount> kDisplayOrder = {
     Cheat::InfiniteAirJumps,
     Cheat::NoClip,
     Cheat::CoinMagnet,
+    Cheat::InfiniteTime,
+    Cheat::TimerMultiplier,
+    Cheat::OneHitKill,
 };
 
 constexpr Cheat CheatAtRow(size_t row) {
@@ -246,12 +264,14 @@ struct BuildSupport {
 };
 
 inline constexpr uint32_t kAllCheats = (uint32_t{1} << kCheatCount) - 1u;
-inline constexpr uint32_t kMenuCheats = (uint32_t{1} << kMenuCheatCount) - 1u;
+inline constexpr uint32_t kMenuCheats = kAllCheats & ~Bit(Cheat::UnlockAllLevels);
+inline constexpr uint32_t kPpsa21564Cheats =
+    kAllCheats & ~(Bit(Cheat::InfiniteTime) | Bit(Cheat::TimerMultiplier) | Bit(Cheat::OneHitKill));
 
 // Each build has its own verified profile (astro_hooks.h); any other build keeps every cheat Off.
 inline constexpr BuildSupport kBuilds[] = {
     {"PPSA21567", "01.019", kAllCheats},
-    {"PPSA21564", "01.007", kAllCheats},
+    {"PPSA21564", "01.007", kPpsa21564Cheats},
 };
 
 constexpr uint32_t SupportedForBuild(std::string_view title, std::string_view version) {
@@ -266,7 +286,8 @@ constexpr uint32_t SupportedForBuild(std::string_view title, std::string_view ve
 
 // A saved multiplier is stored in tenths (15 = 1.5x). Coin multipliers are stored directly.
 constexpr bool HasMultiplier(Cheat cheat) {
-    return cheat == Cheat::JumpHeight || cheat == Cheat::MovementSpeed || cheat == Cheat::CoinMultiplier;
+    return cheat == Cheat::JumpHeight || cheat == Cheat::MovementSpeed || cheat == Cheat::CoinMultiplier ||
+           cheat == Cheat::TimerMultiplier;
 }
 
 constexpr float SpeedMultiplier(int value) {
@@ -616,7 +637,7 @@ constexpr Availability AvailabilityFor(uint32_t mask) {
     return mask == kAllCheats ? Availability::Ready : Availability::Partial;
 }
 
-inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/9";
+inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/10";
 inline constexpr char kMenuTitle[] = "CHEATS";
 inline constexpr char kMenuNote[] = "Not saved to the launcher";
 inline constexpr char kMenuHelp[] = "Changes apply only to this session. F10 closes.";

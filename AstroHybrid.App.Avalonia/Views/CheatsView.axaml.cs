@@ -148,6 +148,9 @@ public partial class CheatsView : UserControl, IPageRefresh
         CheatId.NoClip => _settings!.CheatNoClip,
         CheatId.CoinMagnet => _settings!.CheatCoinMagnet,
         CheatId.UnlockAllLevels => _settings!.CheatUnlockAllLevels,
+        CheatId.InfiniteTime => _settings!.CheatInfiniteTime,
+        CheatId.TimerMultiplier => _settings!.CheatTimerMultiplier,
+        CheatId.OneHitKill => _settings!.CheatOneHitKill,
         _ => 0
     };
 
@@ -165,6 +168,9 @@ public partial class CheatsView : UserControl, IPageRefresh
             case CheatId.NoClip: _settings!.CheatNoClip = value; break;
             case CheatId.CoinMagnet: _settings!.CheatCoinMagnet = value; break;
             case CheatId.UnlockAllLevels: _settings!.CheatUnlockAllLevels = value; break;
+            case CheatId.InfiniteTime: _settings!.CheatInfiniteTime = value; break;
+            case CheatId.TimerMultiplier: _settings!.CheatTimerMultiplier = value; break;
+            case CheatId.OneHitKill: _settings!.CheatOneHitKill = value; break;
         }
     }
 

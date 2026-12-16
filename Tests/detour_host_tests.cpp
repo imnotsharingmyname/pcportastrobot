@@ -642,9 +642,17 @@ int main(int argc, char** argv) {
     const uint32_t height_only = cheats::FeatureBit(cheats::HookFeature::AirJumpHeight);
     Check(PumpUntil([&] { return runtime::HookFeatures() == height_only; }), "as in build 052, only air jump height is left");
     Check(CheatText(Cheat::InfiniteAirJumps) == "Infinite Air Jumps: stub allocation failed.", "F10 names the allocation failure");
-    Check(StatusText().find("Infinite Air Jumps, No Clip, Coin Magnet (stub allocation failed)") != std::string::npos &&
+    const std::string expected_alloc =
+        g_profile->title == "PPSA21564"
+            ? "Infinite Air Jumps, No Clip, Coin Magnet (stub allocation failed)"
+            : "Infinite Air Jumps, No Clip, Coin Magnet, Infinite Time, Extra Time, One Hit Kill (stub allocation failed)";
+    Check(StatusText().find(expected_alloc) != std::string::npos &&
               StatusText().find("Unlock All Planets & Levels") == std::string::npos,
-          "the F10 summary groups the three F10 detour cheats and omits launcher-only Unlock All");
+          "the F10 summary groups the F10 detour cheats and omits launcher-only Unlock All");
+    if (g_profile->title == "PPSA21564") {
+        Check(StatusText().find("Infinite Time, Extra Time, One Hit Kill (unsupported game build)") != std::string::npos,
+              "PPSA21564 groups timer and combat cheats as unsupported build");
+    }
     Check(CheatText(Cheat::UnlockAllLevels) == "Unlock All Planets & Levels: stub allocation failed.",
           "the runtime reports why Unlock All is unavailable");
     Check(CheatText(Cheat::JumpHeight) == "Jump Height: parameter tree not ready.", "a tree cheat keeps its own reason");

@@ -206,6 +206,15 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("cheatUnlockAllLevels")]
         public int CheatUnlockAllLevels { get; set; } = 0;
 
+        [JsonPropertyName("cheatInfiniteTime")]
+        public int CheatInfiniteTime { get; set; } = 0;
+
+        [JsonPropertyName("cheatTimerMultiplier")]
+        public int CheatTimerMultiplier { get; set; } = 1;
+
+        [JsonPropertyName("cheatOneHitKill")]
+        public int CheatOneHitKill { get; set; } = 0;
+
         public int GetCheat(CheatId id) => id switch
         {
             CheatId.JumpHeight => CheatJumpHeight,
@@ -217,6 +226,9 @@ namespace AstroHybrid.App.Models
             CheatId.NoClip => CheatNoClip,
             CheatId.CoinMagnet => CheatCoinMagnet,
             CheatId.UnlockAllLevels => CheatUnlockAllLevels,
+            CheatId.InfiniteTime => CheatInfiniteTime,
+            CheatId.TimerMultiplier => CheatTimerMultiplier,
+            CheatId.OneHitKill => CheatOneHitKill,
             _ => throw new ArgumentOutOfRangeException(nameof(id))
         };
 
@@ -233,6 +245,9 @@ namespace AstroHybrid.App.Models
                 case CheatId.NoClip: CheatNoClip = value; break;
                 case CheatId.CoinMagnet: CheatCoinMagnet = value; break;
                 case CheatId.UnlockAllLevels: CheatUnlockAllLevels = value; break;
+                case CheatId.InfiniteTime: CheatInfiniteTime = value; break;
+                case CheatId.TimerMultiplier: CheatTimerMultiplier = value; break;
+                case CheatId.OneHitKill: CheatOneHitKill = value; break;
                 default: throw new ArgumentOutOfRangeException(nameof(id));
             }
         }
@@ -434,6 +449,9 @@ namespace AstroHybrid.App.Models
             CheatNoClip = CheatCatalog.Sanitize(CheatId.NoClip, CheatNoClip);
             CheatCoinMagnet = CheatCatalog.Sanitize(CheatId.CoinMagnet, CheatCoinMagnet);
             CheatUnlockAllLevels = CheatCatalog.Sanitize(CheatId.UnlockAllLevels, CheatUnlockAllLevels);
+            CheatInfiniteTime = CheatCatalog.Sanitize(CheatId.InfiniteTime, CheatInfiniteTime);
+            CheatTimerMultiplier = CheatCatalog.Sanitize(CheatId.TimerMultiplier, CheatTimerMultiplier);
+            CheatOneHitKill = CheatCatalog.Sanitize(CheatId.OneHitKill, CheatOneHitKill);
             if (Controller < 0 || Controller > 4) Controller = 0;
             if (ControllerPrompts < 0 || ControllerPrompts > 1) ControllerPrompts = 0;
             DualSenseSpeakerVolume = Math.Max(0, Math.Min(100, DualSenseSpeakerVolume));

@@ -1,14 +1,15 @@
 # Cheats
 
-AstroHybrid has nine optional cheats: eight gameplay cheats and one progression unlock. They
+AstroHybrid has twelve optional cheats: eleven gameplay cheats and one progression unlock. They
 are off by default and intended for offline and local play.
 
 ## Launcher
 
 Open the **Cheats** tab in the sidebar, below **Controller**. **Unlock All Planets & Levels**
 sits in its own block at the top of the page (startup-only: changes require restarting the
-game). The eight gameplay cheats sit in the block below it and share the same values as the
-in-game F10 menu. **Reset All Cheats** returns every option to **Off** and saves it.
+game). The eleven gameplay cheats sit in the block below it and share the same values as the
+in-game F10 menu. **Reset All Cheats** returns every option to its default (**Off** or **1x - Normal Time**)
+and saves it.
 
 The launcher saves these keys in `Build/astrohybrid-settings.json`:
 
@@ -22,6 +23,9 @@ The launcher saves these keys in `Build/astrohybrid-settings.json`:
 | Infinite Air Jumps | `cheatInfiniteAirJumps` | `0` Off, `1` On |
 | No Clip | `cheatNoClip` | `0` Off, `1` On |
 | Coin Magnet | `cheatCoinMagnet` | `0` Off, `1` On |
+| Infinite Time | `cheatInfiniteTime` | `0` Off, `1` On |
+| Extra Time | `cheatTimerMultiplier` | `1` 1x - Normal Time, `2` 2x - Double Time, `5` 5x - 5x More Time, `10` 10x - 10x More Time |
+| One Hit Kill | `cheatOneHitKill` | `0` Off, `1` On |
 | Unlock All Planets & Levels | `cheatUnlockAllLevels` | `0` Off, `1` On |
 
 An old settings file without these keys starts with the missing cheats Off. An invalid value is
@@ -29,8 +33,8 @@ treated as Off.
 
 ## In-game menu
 
-Press **F10** while playing to open or close the menu. It displays only the eight gameplay
-cheats in their original order (**Unlock All Planets & Levels** is launcher-only and does not
+Press **F10** while playing to open or close the menu. It displays only the eleven gameplay
+cheats in their display order (**Unlock All Planets & Levels** is launcher-only and does not
 appear in F10 or the Control Centre). It uses the same ImGui context as the performance
 overlay and works when the FPS counter is off.
 
@@ -129,6 +133,44 @@ in the Cheats tab. **Reset All Cheats** is available on the launcher's Cheats ta
   (including autosave) until the player enters a legitimately unlocked level from the map.
   Legitimate play in already-unlocked levels continues to save normally. Restarting with
   Unlock Off restores the game's original access rules with only legitimate progress saved.
+- **Infinite Time** pauses the timed challenge clock and racing birds in Stellar Speedway and
+  Vicious Void speedruns during the active race, then records a valid positive finish time on
+  crossing the goal. Astro, enemies, platforms, physics, animations and cutscenes stay at normal
+  speed, and local stage completion and Bot rescues work normally. Online leaderboard uploads are
+  blocked for any run assisted by **Infinite Time** or **Extra Time**.
+- **Extra Time** (`1x - Normal Time`, `2x - Double Time`, `5x - 5x More Time`, `10x - 10x More Time`)
+  gives you more time to finish speedrun challenges and rescue the Bots without rushing. Astro
+  moves at normal speed while the challenge clock and racing birds move more slowly. **Infinite
+  Time** takes priority over **Extra Time** when both are enabled; turning **Infinite Time** Off
+  mid-run resumes at the selected **Extra Time** setting without an instant timeout jump. Assisted
+  speedrun results are not submitted to online leaderboards.
+- **One Hit Kill** lets valid player attacks defeat enemies in a single hit while leaving Astro,
+  Bots, NPCs and puzzle objects untouched. Bosses still require their normal weak points and battle
+  stages (for **Mighty Chewy**, a valid eye hit completes that eye's phase immediately).
+
+### Extra Time in practice
+
+- **Normal Time**: Play with the original time limit.
+- **Double Time**: Get twice as much time to finish.
+- **5x More Time**: Get five times as much time to finish.
+- **10x More Time**: Get ten times as much time to finish.
+- **Infinite Time**: Finish without any time pressure.
+
+If a challenge normally gives you 30 seconds to rescue a Bot:
+
+- **Normal Time**: 30 seconds
+- **Double Time**: 60 seconds
+- **5x More Time**: 150 seconds
+- **10x More Time**: 300 seconds
+- **Infinite Time**: Unlimited time
+
+Astro moves at normal speed while the racing birds move more slowly. **Infinite Time** takes
+priority over **Extra Time** when both are enabled, and assisted speedrun results are not
+submitted to online leaderboards.
+
+**Building Speed** in **Stellar Speedway** is a recommended level to try **Extra Time** and
+**Infinite Time**. **Infinite Time** was manually confirmed in gameplay to allow finishing a
+challenge with zero time on the clock.
 
 All values are gated by the verified build mask. Without a verified parameter block the
 row shows **Unavailable** and stays Off.
@@ -137,8 +179,8 @@ row shows **Unavailable** and stays Off.
 
 | Build | Cheats |
 |---|---|
-| PPSA21567 01.019.000 | All nine; first eight played on Windows (Intel setup); Unlock All + Winter Wonder verified in headless and real-binary checks |
-| PPSA21564 01.007.000 | All nine (excluding Winter Wonder, which does not exist in 01.007); verified in headless tests, not played yet |
+| PPSA21567 01.019.000 | All twelve; first eight played on Windows (Intel setup); Infinite Time manually confirmed to finish a challenge with zero time on the clock; Unlock All + Winter Wonder, Extra Time and One Hit Kill verified in headless and real-binary checks |
+| PPSA21564 01.007.000 | First nine (excluding Winter Wonder, Infinite Time, Extra Time and One Hit Kill, which have no verified 01.007 binary profile yet); verified in headless tests, not played yet |
 | Other builds | Unavailable |
 
 Each supported build has its own profile (`kProfiles` in `astro_hooks.h`): its 43 image
@@ -274,6 +316,8 @@ detour installation failed and unavailable in the current game state.
 | Infinite Air Jumps | `Hero.SecondJump.OnlyOnce` (`SecondJump+0x60`); detours at RVA `0x6144e13` (press gate) and `0x6144e71` (`Type` call); `DoubleJump.VelocityY` (`DoubleJump+0x50`) for Jump Height | `SecondJump` root at PE RVA `0x0f2a8908`, constructed by `0x1d48430`; `Type` lists `kNone`, `kHover`, `kDoubleJump`, `kFlipJump`. The mid-air dispatcher at `0x6144d70` (r15 hero, rbx controller) checks the press flag `hero+0x73d`, `OnlyOnce`, then reads `Type` (getter `0x61451f0`); the hover keeps running while `hero+0x73e` is set (`0x61aaa4f`). `DoubleJump` root at PE RVA `0x0f2a8928`, `VelocityY` getter `0x436c7a0` called by the double-jump action |
 | No Clip | detours at RVA `0x60f8c43` (`vmovups xmm0, [r14]` before the collision step's first resolver call) and `0x60f8cb1` (`vsubps xmm0, xmm0, [rbp-0x140]` after its third) | The hero update `0x60f6fd0` reads the target position at `hero+0xc90` (`0x60f71ed`), calls the collision step `0x60f8490` (`0x60f7a75`) with a pointer to it and writes the result back (`0x60f80eb`); the commit `0x60fcb20` copies it to the position `hero+0xc70`. The step keeps the requested target at `[rbp-0x140]` and passes it through the resolver `0x3044d30` three times (`0x60f8c77`, `0x60f8c8f`, `0x60f8ca7`). The resolver takes the hero controller in `rdi` (`hero+0xc50`), keeps a pointer to its velocity `+0x60` (`0x304534e`) and writes `v - n(n.v)` there for each hit (`0x3046512`, `0x30466ba`). Y is up; the step's parameters are `Hero.Move.Collision` (global `0xf2a85f8`) |
 | Coin Magnet | detour at RVA `0x5d0e207` (`vsubps` of the reach test) | `PriCoin::CheckPlayerGot` (`0x5d0e080`, vtable slot `0x298` of the four PriCoin vtables) keeps the coin position at `[rbp-0x60]` (from `GetPosition`, slot `0x108`) and the squared reach at `[rbp-0x40]`, and collects when `distance^2 < reach^2`. The coin is moved with its own `SetPosition` (`0x33ccf0`, slot `0x110`), which writes `+0x170`, marks it dirty and propagates it |
+| Infinite Time & Extra Time | detours at RVA `0x022662b2` (race start), `0x02266e85` (clock tick), `0x02266cb7` (finish tick), `0x02257b72` (race bird timer), `0x022623e7` (native taint check before `RecordScore`) | `PriTimeAttackManager2` resets `[rbx+0x764]`/`[rbx+0x760]` at State `0x09` Enter (`0x022662b2`) and stores the elapsed race clock at `[rbx+0x760]` during active racing only. Each Race Bird FSM tracks its state ID at `[r14+0x78]` (`1` = racing, `2` = post-race landing) and elapsed timer at `[r14+0x88]`, so bird scaling is restricted strictly to active racing while State `2` landing runs natively. Blocking assisted runs clears ZF at `0x022623e7` (`cmp byte ptr [rdi+0x765], 0`) so the manager takes its native offline tainted branch (`0x26523f0`: `SetActivityEnd`, no `RecordScore` call, `[rbx+0x793]` kept `1`, no `"DEBUG"` watermark) |
+| One Hit Kill | detours at RVA `0x064145d7` (`SendDamage` post-gate payload) and `0x03862b71` (`PriEnemyGorillaBoss` eye damage) | `SendDamage` (`0x06414490`) runs `CanReceiveDamage` (`0x06414090`) and copies `DamageInfo+0x4c` to `[rbp-0x7c]`; target and attacker handles are filtered via the actor reflection hash table (`[obj+0xe0]`: count at `+0xd8`, hashes at `+0xc0`). Mighty Chewy's eye subtracts parameter HP loss directly from `[rbx+0x2738]` before its `hp <= 0` phase-transition branch |
 
 The table gives the PPSA21567 01.019.000 addresses. PPSA21564 01.007.000 has the same code
 at other addresses (for example the air-jump sites at RVA `0x6171c43` and `0x6171ca1`, No

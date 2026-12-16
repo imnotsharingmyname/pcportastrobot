@@ -116,6 +116,7 @@ if ($LASTEXITCODE -ne 0) { throw 'native cheat tests failed' }
 Write-Host '==> No temporary diagnostics'
 $diagnosticFiles = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'Source\hybrid\cheats') -File) +
     @(Get-Item -LiteralPath (Join-Path $RepoRoot 'Source\kyty-hybrid\0101-feat-hybrid-gameplay-cheats-and-f10-menu.patch'),
+        (Join-Path $RepoRoot 'Source\kyty-hybrid\0141-timer-and-one-hit-kill-cheats.patch'),
         (Join-Path $RepoRoot 'AstroHybrid.App\Services\LauncherService.cs'),
         (Join-Path $RepoRoot 'Docs\CHEATS.md'))
 foreach ($file in $diagnosticFiles) {
@@ -143,9 +144,9 @@ if ($LASTEXITCODE -ne 0) { throw 'launcher cheat tests failed' }
 Write-Host '==> Launcher/native registry parity'
 $nativeParity = @($nativeOutput | Where-Object { $_ -match '^PARITY\|' })
 $launcherParity = @($launcherOutput | Where-Object { $_ -match '^PARITY\|' })
-if ($nativeParity.Count -ne 9) { throw "expected 9 native PARITY rows, got $($nativeParity.Count)" }
-if ($launcherParity.Count -ne 9) { throw "expected 9 launcher PARITY rows, got $($launcherParity.Count)" }
-for ($i = 0; $i -lt 9; $i++) {
+if ($nativeParity.Count -ne 12) { throw "expected 12 native PARITY rows, got $($nativeParity.Count)" }
+if ($launcherParity.Count -ne 12) { throw "expected 12 launcher PARITY rows, got $($launcherParity.Count)" }
+for ($i = 0; $i -lt 12; $i++) {
     if ($nativeParity[$i] -ne $launcherParity[$i]) {
         throw "registry mismatch at row $i`n  native:   $($nativeParity[$i])`n  launcher: $($launcherParity[$i])"
     }
@@ -200,7 +201,8 @@ else {
     if (Test-Path -LiteralPath $localBuild) {
         $buildText = Get-Content -LiteralPath $localBuild -Raw
         if ($buildText -match 'not \$LauncherOnly -and \(\$Run') { throw 'build.ps1 still gates the Kyty runtime update on -Run' }
-        if ($buildText -notmatch '\$kytyPatches\.Count -gt 0 -and -not \$LauncherOnly\)') {
+        if ($buildText -notmatch 'if\s*\(-not \$LauncherOnly\)\s*\{\s*Update-KytyRuntime\b' -or
+            $buildText -notmatch 'function Update-KytyRuntime[\s\S]*?\$KytyPatchDir') {
             throw 'build.ps1 must update the Kyty runtime unless -LauncherOnly is given'
         }
     }
@@ -278,7 +280,7 @@ else {
             $previous = [byte[]](0x4d, 0x5a) + [byte[]](1..200)
             [IO.File]::WriteAllBytes($installed, $previous)
             $record = [ordered]@{
-                runtimeId = $RuntimeId; patchFingerprint = Get-PatchFingerprint; patchCount = (Get-PatchList).Count
+                runtimeId = $plan.Requirements.RuntimeId; patchFingerprint = Get-PatchFingerprint; patchCount = (Get-PatchList).Count
                 sourceCommit = $KytyCommit; sourceTag = $KytyTag; sourceTree = (Read-State).appliedTree
                 dllSha256 = $linkedImage.Sha256; dllSize = $linkedImage.Size
             }

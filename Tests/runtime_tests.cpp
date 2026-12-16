@@ -145,8 +145,20 @@ bool Is(cheats::Availability availability) {
 
 constexpr uint32_t kAllFeatures = (uint32_t{1} << cheats::kHookFeatureCount) - 1u;
 
+uint32_t ExpectedAllMask() {
+    return P().title == "PPSA21564" ? cheats::kPpsa21564Cheats : cheats::kAllCheats;
+}
+
+uint32_t ExpectedNonTreeMask() {
+    uint32_t mask = cheats::Bit(Cheat::UnlockAllLevels);
+    if (P().title != "PPSA21564") {
+        mask |= cheats::Bit(Cheat::InfiniteTime) | cheats::Bit(Cheat::TimerMultiplier) | cheats::Bit(Cheat::OneHitKill);
+    }
+    return mask;
+}
+
 bool OnlyUnlockReady() {
-    return Is(cheats::Availability::Partial) && runtime::SupportedMask() == cheats::Bit(Cheat::UnlockAllLevels);
+    return Is(cheats::Availability::Partial) && runtime::SupportedMask() == ExpectedNonTreeMask();
 }
 
 bool IsUnlockSite(size_t i) {
@@ -854,6 +866,356 @@ void TestHandlers(FakeImage& image) {
 // A feature whose second site cannot be installed must not leave its first site running alone until the
 // next refresh (60 ticks): the gate comes out in the same tick and the cheat is withdrawn at once, while
 // the other cheats keep their detours.
+struct TimerRegs {
+    uint64_t rax;
+    uint64_t rbx;
+    uint64_t rdi;
+    uint64_t rbp;
+    uint64_t r14;
+    uint64_t target;
+    uint64_t rflags;
+    float xmm0;
+    float xmm1;
+};
+static_assert(offsetof(TimerRegs, target) == 0x28 && offsetof(TimerRegs, rflags) == 0x30 &&
+              offsetof(TimerRegs, xmm0) == 0x38 && offsetof(TimerRegs, xmm1) == 0x3c);
+using RunTimerSite = void(__attribute__((sysv_abi))*)(TimerRegs* regs);
+
+struct TimerRun {
+    FakeImage& image;
+    uint8_t* code = nullptr;
+
+    explicit TimerRun(FakeImage& owner) : image(owner) {
+        static const uint8_t kRun[] = {
+            0x55, 0x53, 0x41, 0x56, 0x41, 0x57, 0x57,
+            0x4c, 0x8b, 0x5f, 0x28, 0x48, 0x8b, 0x07, 0x48, 0x8b, 0x5f, 0x08, 0x48, 0x8b, 0x6f, 0x18,
+            0x4c, 0x8b, 0x77, 0x20, 0xc5, 0xfa, 0x10, 0x47, 0x38, 0xc5, 0xfa, 0x10, 0x4f, 0x3c,
+            0x48, 0x8b, 0x7f, 0x10, 0x41, 0xff, 0xd3,
+            0x48, 0x87, 0x3c, 0x24, 0x9c, 0x48, 0x89, 0x07, 0x58, 0x48, 0x89, 0x47, 0x30,
+            0x48, 0x89, 0x5f, 0x08, 0x48, 0x89, 0x6f, 0x18, 0x4c, 0x89, 0x77, 0x20,
+            0xc5, 0xfa, 0x11, 0x47, 0x38, 0xc5, 0xfa, 0x11, 0x4f, 0x3c,
+            0x58, 0x48, 0x89, 0x47, 0x10,
+            0x41, 0x5f, 0x41, 0x5e, 0x5b, 0x5d, 0xc3};
+        code = fake_image::Reserve(0, 0x1000);
+        fake_image::Protect(reinterpret_cast<uintptr_t>(code), 0x1000, Access::ReadWrite);
+        std::memcpy(code, kRun, sizeof(kRun));
+        fake_image::Protect(reinterpret_cast<uintptr_t>(code), 0x1000, Access::ReadExecute);
+    }
+    ~TimerRun() { fake_image::Release(code, 0x1000); }
+    TimerRun(const TimerRun&) = delete;
+    TimerRun& operator=(const TimerRun&) = delete;
+
+    void Executable(uint32_t rva, size_t size) {
+        image.Commit(rva, size);
+        fake_image::Protect(image.Base() + rva, size, Access::ReadWriteExecute);
+    }
+
+    void Put(uint32_t rva, const std::vector<uint8_t>& bytes) {
+        Executable(rva, bytes.size());
+        std::memcpy(image.base + rva, bytes.data(), bytes.size());
+    }
+
+    TimerRegs Call(uint32_t rva, TimerRegs regs) const {
+        regs.target = image.Base() + rva;
+        reinterpret_cast<RunTimerSite>(code)(&regs);
+        return regs;
+    }
+};
+
+// Executes the real PPSA21567 timer detours headlessly across start, active race, zero-time and Extra Time
+// finishes, post-finish Race Bird landing, offline RecordScore branching, mid-run/post-finish toggles, retry,
+// and level-exit cleanup.
+void TestTimerFlow() {
+    if (P().title == "PPSA21564") return;
+    FakeImage image(P());
+    TimerRun run(image);
+
+    for (const cheats::HookId id : {cheats::HookId::TimeAttackStart, cheats::HookId::TimeAttackTick,
+                                    cheats::HookId::TimeAttackFinishTick, cheats::HookId::TimeAttackBirdTick,
+                                    cheats::HookId::TimeAttackRecordScore, cheats::HookId::GuardLevelLoad}) {
+        run.Executable(image.SiteOf(id).rva & ~0xfffu, 0x2000);
+    }
+    // Stand-in returns/targets placed strictly outside verified signature windows before verification.
+    run.Put(0x022662c3u, {0xc3});  // after TimeAttackStart window
+    run.Put(0x02266e8du, {0xc3});  // after TimeAttackTick window
+    run.Put(0x022611d0u, {0xc3});  // call target of TimeAttackFinishTick
+    run.Put(0x02266cc4u, {0xc3});  // after TimeAttackFinishTick window
+    run.Put(0x02257b89u, {0xc3});  // after TimeAttackBirdTick window
+    // SetActivityEnd stand-in at 0x02260090: inc dword ptr [rdi+0x7a0]; ret.
+    run.Put(0x02260090u, {0xff, 0x87, 0xa0, 0x07, 0x00, 0x00, 0xc3});
+    // Native offline tainted completion epilogue at 0x022624e5: [rbx+0x764]=1, [rbx+0x794]=1, eax=1, ret.
+    run.Put(0x022624e5u, {0xc6, 0x83, 0x64, 0x07, 0x00, 0x00, 0x01, 0xc6, 0x83, 0x94, 0x07, 0x00, 0x00, 0x01,
+                          0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});
+    // Native online submit branch at 0x022623fd: eax=2, ret.
+    run.Put(0x022623fdu, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});
+    // GuardLevelLoad call target and return.
+    run.Put(fake_image::BranchTarget(image.SiteOf(cheats::HookId::GuardLevelLoad)), {0xc3});
+    run.Put(image.SiteOf(cheats::HookId::GuardLevelLoad).rva + image.SiteOf(cheats::HookId::GuardLevelLoad).length, {0xc3});
+
+    runtime::UseLauncherValueForTesting(Cheat::InfiniteTime, 0);
+    runtime::UseLauncherValueForTesting(Cheat::TimerMultiplier, 1);
+    runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, 0);
+    runtime::UseImageForTesting(image.Base());
+    Check(PumpUntil([] { return runtime::Usable(Cheat::InfiniteTime) && runtime::Usable(Cheat::TimerMultiplier); }),
+          "timer flow image verifies all five Timer sites");
+    // Stand-in for UnlockGame::LevelHasRecord so GuardLevelLoad can execute cleanly when UnlockAllLevels is On.
+    run.Put(P().unlock.level_record, {0x31, 0xc0, 0xc3});
+
+    struct alignas(16) FakeTimeAttackManager {
+        uint8_t pad[0x7b0]{};
+        float& Elapsed() { return *reinterpret_cast<float*>(pad + cheats::kTimeAttackElapsedOffset); }
+        uint8_t& Finished() { return pad[cheats::kTimeAttackFinishedFlagOffset]; }
+        uint8_t& NativeTaint() { return pad[cheats::kTimeAttackNativeTaintOffset]; }
+        uint8_t& ResultOk() { return pad[cheats::kTimeAttackResultOkOffset]; }
+        uint8_t& Recorded() { return pad[0x794]; }
+        uint32_t& ActivityEndCalls() { return *reinterpret_cast<uint32_t*>(pad + 0x7a0); }
+    };
+    struct alignas(16) FakeBirdFsm {
+        uint8_t pad[0xa0]{};
+        uint32_t& State() { return *reinterpret_cast<uint32_t*>(pad + cheats::kTimeAttackBirdStateOffset); }
+        float& Elapsed() { return *reinterpret_cast<float*>(pad + cheats::kTimeAttackBirdElapsedOffset); }
+    };
+    alignas(16) uint8_t bird_frame[0x100]{};
+    const uintptr_t bird_rbp = reinterpret_cast<uintptr_t>(bird_frame) + 0x80;
+
+    auto run_start = [&](FakeTimeAttackManager& mgr) {
+        TimerRegs r{};
+        r.rbx = reinterpret_cast<uintptr_t>(&mgr);
+        run.Call(0x022662b2u, r);
+    };
+    auto run_tick = [&](FakeTimeAttackManager& mgr, float dt) {
+        TimerRegs r{};
+        r.rbx = reinterpret_cast<uintptr_t>(&mgr);
+        r.xmm0 = dt;
+        run.Call(0x02266e7du, r);
+    };
+    auto run_finish = [&](FakeTimeAttackManager& mgr, float dt) {
+        TimerRegs r{};
+        r.rbx = reinterpret_cast<uintptr_t>(&mgr);
+        r.xmm0 = dt;
+        run.Call(0x02266cacu, r);
+    };
+    auto run_bird = [&](FakeBirdFsm& bird, float dt) {
+        TimerRegs r{};
+        r.r14 = reinterpret_cast<uintptr_t>(&bird);
+        r.rbp = bird_rbp;
+        r.xmm0 = dt;
+        run.Call(0x02257b72u, r);
+    };
+    auto run_record = [&](FakeTimeAttackManager& mgr) -> uint32_t {
+        TimerRegs r{};
+        r.rdi = reinterpret_cast<uintptr_t>(&mgr);
+        return static_cast<uint32_t>(run.Call(0x022623ddu, r).rax);
+    };
+
+    // 1. Infinite Time: start -> zero-time finish -> post-finish bird landing & animation timers preserved ->
+    //    native offline tainted RecordScore preserves [mgr+0x793]=1 and calls SetActivityEnd without upload.
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    Check(Hooked(image, cheats::HookFeature::Timer) == 1, "Infinite Time installs all five Timer detours");
+    FakeTimeAttackManager mgr{};
+    FakeBirdFsm bird{};
+    mgr.Finished() = 1;
+    mgr.Elapsed() = 42.0f;
+    run_start(mgr);
+    Check(mgr.Finished() == 0 && Near(mgr.Elapsed(), 0.0f), "TimeAttackStart replays reset cleanly");
+
+    bird.State() = cheats::kTimeAttackBirdStateWaiting;
+    bird.Elapsed() = 0.0f;
+    run_bird(bird, 0.25f);
+    Check(Near(bird.Elapsed(), 0.25f), "Bird state 0 (waiting) timer runs natively under Infinite Time");
+
+    for (int i = 0; i < 10; ++i) run_tick(mgr, 0.5f);
+    Check(Near(mgr.Elapsed(), 0.0f), "Infinite Time keeps active race clock at 0.0s");
+
+    bird.State() = cheats::kTimeAttackBirdStateRacing;
+    bird.Elapsed() = 0.0f;
+    for (int i = 0; i < 10; ++i) run_bird(bird, 0.5f);
+    Check(Near(bird.Elapsed(), 0.0f), "Infinite Time freezes Bird state 1 (active racing)");
+
+    run_finish(mgr, 0.25f);
+    Check(Near(mgr.Elapsed(), 0.25f), "Infinite Time finish crossing records positive native frame delta (never 0.0s)");
+
+    // Post-finish: Infinite Time is STILL ON, yet Bird landing (state 2), finished (state 3), and even a
+    // stale state-1 tick after finish run at full native 1.0x dt.
+    bird.State() = cheats::kTimeAttackBirdStateLanding;
+    bird.Elapsed() = 0.0f;
+    run_bird(bird, 0.1f);
+    run_bird(bird, 0.1f);
+    run_bird(bird, 0.1f);
+    Check(Near(bird.Elapsed(), 0.3f), "Bird state 2 (post-race landing) runs natively while Infinite Time stays On");
+    bird.State() = cheats::kTimeAttackBirdStateFinished;
+    bird.Elapsed() = 0.0f;
+    run_bird(bird, 0.2f);
+    Check(Near(bird.Elapsed(), 0.2f), "Bird state 3 (finished) runs natively while Infinite Time stays On");
+    bird.State() = cheats::kTimeAttackBirdStateRacing;
+    bird.Elapsed() = 0.0f;
+    run_bird(bird, 0.2f);
+    Check(Near(bird.Elapsed(), 0.2f), "Bird timer is restored immediately after finish line crossing");
+
+    const uint32_t branch_inf = run_record(mgr);
+    Check(branch_inf == 1 && mgr.ActivityEndCalls() == 1 && mgr.ResultOk() == 1 && mgr.NativeTaint() == 0 &&
+              mgr.Finished() == 1 && mgr.Recorded() == 1,
+          "assisted zero-time run takes native offline taint path, keeps [mgr+0x793]=1, calls SetActivityEnd, no upload");
+
+    // Post-finish tick when [mgr+0x764]=1 is never altered by Infinite Time.
+    mgr.Elapsed() = 5.0f;
+    run_tick(mgr, 0.5f);
+    Check(Near(mgr.Elapsed(), 5.5f), "post-finish clock tick with finished flag set is untouched");
+
+    // 2. Extra Time 2x, 5x, 10x: active race & racing bird scale, post-finish landing runs natively, RecordScore blocked.
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    for (const int expected_mult : {2, 5, 10}) {
+        runtime::Change(Cheat::TimerMultiplier, 1);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::TimerMultiplier) == expected_mult, "Extra Time cycles to expected multiplier");
+        FakeTimeAttackManager emgr{};
+        FakeBirdFsm ebird{};
+        run_start(emgr);
+        run_tick(emgr, 1.0f);
+        Check(Near(emgr.Elapsed(), 1.0f / static_cast<float>(expected_mult)), "Extra Time scales active race clock");
+        ebird.State() = cheats::kTimeAttackBirdStateRacing;
+        run_bird(ebird, 1.0f);
+        Check(Near(ebird.Elapsed(), 1.0f / static_cast<float>(expected_mult)), "Extra Time scales Bird state 1");
+        run_finish(emgr, 1.0f);
+        Check(Near(emgr.Elapsed(), 2.0f / static_cast<float>(expected_mult)), "Extra Time scales finish crossing");
+        ebird.State() = cheats::kTimeAttackBirdStateLanding;
+        ebird.Elapsed() = 0.0f;
+        run_bird(ebird, 0.3f);
+        Check(Near(ebird.Elapsed(), 0.3f), "Extra Time leaves post-finish Bird state 2 landing unscaled");
+        Check(run_record(emgr) == 1 && emgr.ActivityEndCalls() == 1 && emgr.ResultOk() == 1,
+              "Extra Time run blocks leaderboard via native offline path with [mgr+0x793]=1");
+    }
+    runtime::Change(Cheat::TimerMultiplier, 0);  // direction 0 wraps 10x back to 1x
+    Pump(2);
+    Check(runtime::MenuValue(Cheat::TimerMultiplier) == 1 && Hooked(image, cheats::HookFeature::Timer) == 0,
+          "Extra Time back to 1x after completed run removes all Timer detours");
+
+    // 3. Disabling Infinite Time BEFORE finish while elapsed is still 0.0s restores native timer sites
+    //    immediately while keeping Start + RecordScore (and exit diagnostics) armed for LeaderboardGuard.
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    FakeTimeAttackManager mid_mgr{};
+    run_start(mid_mgr);
+    run_tick(mid_mgr, 0.5f);
+    Check(Near(mid_mgr.Elapsed(), 0.0f), "assisted run holds 0.0s before mid-run disable");
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    Check(image.Hook(cheats::HookId::TimeAttackTick) == 0 && image.Hook(cheats::HookId::TimeAttackFinishTick) == 0 &&
+              image.Hook(cheats::HookId::TimeAttackBirdTick) == 0 &&
+              image.Hook(cheats::HookId::TimeAttackStart) == 1 &&
+              image.Hook(cheats::HookId::TimeAttackRecordScore) == 1,
+          "disabling Infinite Time mid-run at 0.0s restores native timer sites while keeping guard armed");
+    run_tick(mid_mgr, 0.5f);
+    Check(Near(mid_mgr.Elapsed(), 0.5f), "race clock runs natively after mid-run disable");
+    run_finish(mid_mgr, 0.25f);
+    Check(Near(mid_mgr.Elapsed(), 0.75f), "finish tick runs natively after mid-run disable");
+    Check(run_record(mid_mgr) == 1 && mid_mgr.ActivityEndCalls() == 1 && mid_mgr.ResultOk() == 1,
+          "mid-run disabled assisted run is still blocked from leaderboard with [mgr+0x793]=1");
+    Pump(2);
+    Check(Hooked(image, cheats::HookFeature::Timer) == 0,
+          "Timer detours uninstall and restore original instructions once guarded RecordScore finishes");
+
+    // 4. Disabling Infinite Time AFTER finish line (before RecordScore) still blocks RecordScore.
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    FakeTimeAttackManager post_mgr{};
+    run_start(post_mgr);
+    run_tick(post_mgr, 0.5f);
+    run_finish(post_mgr, 0.25f);
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    Check(image.Hook(cheats::HookId::TimeAttackRecordScore) == 1 && image.Hook(cheats::HookId::TimeAttackTick) == 0,
+          "disabling Infinite Time after finish restores tick site while keeping guard until RecordScore runs");
+    Check(run_record(post_mgr) == 1 && post_mgr.ActivityEndCalls() == 1 && post_mgr.ResultOk() == 1,
+          "post-finish disabled assisted run still blocks leaderboard cleanly");
+    Pump(2);
+    Check(Hooked(image, cheats::HookFeature::Timer) == 0,
+          "post-finish guarded RecordScore cleanly removes Timer detours");
+
+    // 5. Level restart (Retry) clears dirty state and allows a subsequent unassisted run to submit natively.
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    FakeTimeAttackManager retry_mgr{};
+    run_start(retry_mgr);
+    run_tick(retry_mgr, 0.5f);
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    Check(image.Hook(cheats::HookId::TimeAttackStart) == 1 && image.Hook(cheats::HookId::TimeAttackRecordScore) == 1,
+          "aborted assisted run keeps guard armed until restart");
+    run_start(retry_mgr);  // Retry!
+    Pump(2);
+    Check(Hooked(image, cheats::HookFeature::Timer) == 0, "Retry clears guard and restores original instructions");
+    run_tick(retry_mgr, 1.0f);
+    run_finish(retry_mgr, 0.5f);
+    Check(run_record(retry_mgr) == 2 && retry_mgr.ActivityEndCalls() == 0 && retry_mgr.ResultOk() == 1,
+          "clean retried run reaches native online submit path unhooked");
+
+    // 6. Return to map (GuardLevelLoad) cleans dirty timer state and next race initializes cleanly.
+    runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, 1);
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    Check(Hooked(image, cheats::HookFeature::UnlockGuard) == 1 && Hooked(image, cheats::HookFeature::Timer) == 1,
+          "UnlockGuard and Timer detours install together before map return check");
+    FakeTimeAttackManager map_mgr{};
+    run_start(map_mgr);
+    run_tick(map_mgr, 0.5f);
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    Check(image.Hook(cheats::HookId::TimeAttackRecordScore) == 1, "assisted run stays guarded before map return");
+    {
+        TimerRegs lr{};
+        run.Call(image.SiteOf(cheats::HookId::GuardLevelLoad).rva, lr);
+    }
+    Pump(2);
+    Check(Hooked(image, cheats::HookFeature::Timer) == 0, "returning to map cleans timer guard state");
+    runtime::UseLauncherValueForTesting(Cheat::UnlockAllLevels, 0);
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    FakeTimeAttackManager next_mgr{};
+    FakeBirdFsm next_bird{};
+    run_start(next_mgr);
+    next_bird.State() = cheats::kTimeAttackBirdStateRacing;
+    run_bird(next_bird, 0.5f);
+    Check(Near(next_bird.Elapsed(), 0.0f), "next race after returning to map initializes and freezes racing bird");
+    runtime::Change(Cheat::InfiniteTime, 0);
+    Pump(2);
+    run_record(next_mgr);
+    Pump(2);
+    Check(image.NoHook(), "all detours cleanly removed at end of timer flow test");
+    // 7. Infinite Time + Extra Time 2x simultaneously: Infinite Time takes priority during race,
+    //    positive finish time is recorded, and disabling both restores all 5 Timer detours cleanly.
+    runtime::Change(Cheat::InfiniteTime, 0);
+    runtime::Change(Cheat::TimerMultiplier, 1);  // 2x alongside InfiniteTime
+    Pump(2);
+    Check(runtime::MenuValue(Cheat::InfiniteTime) == 1 && runtime::MenuValue(Cheat::TimerMultiplier) == 2 &&
+              Hooked(image, cheats::HookFeature::Timer) == 1,
+          "Infinite Time + Extra Time 2x install all five Timer detours together");
+    {
+        FakeTimeAttackManager combo_mgr{};
+        run_start(combo_mgr);
+        run_tick(combo_mgr, 1.0f);
+        Check(Near(combo_mgr.Elapsed(), 0.0f), "Infinite Time takes priority over Extra Time 2x during active race");
+        run_finish(combo_mgr, 0.036f);
+        Check(Near(combo_mgr.Elapsed(), 0.036f), "Infinite Time + Extra Time 2x records positive finish time");
+        Check(run_record(combo_mgr) == 1 && combo_mgr.ActivityEndCalls() == 1 && combo_mgr.ResultOk() == 1,
+              "Infinite Time + Extra Time 2x run blocks leaderboard via native offline path");
+    }
+    runtime::Change(Cheat::InfiniteTime, 0);
+    runtime::Change(Cheat::TimerMultiplier, 0);  // 2x -> 5x
+    runtime::Change(Cheat::TimerMultiplier, 0);  // 5x -> 10x
+    runtime::Change(Cheat::TimerMultiplier, 0);  // 10x -> 1x (direction 0 wraps cleanly)
+    Pump(2);
+    Check(runtime::MenuValue(Cheat::InfiniteTime) == 0 && runtime::MenuValue(Cheat::TimerMultiplier) == 1 &&
+              Hooked(image, cheats::HookFeature::Timer) == 0,
+          "all five Timer detours restore original bytes cleanly when disabled");
+    // No ResetAll here: its session overrides would turn off the launcher values the next scenario relies on.
+    Check(image.NoHook(), "no detour is left after the combined Infinite Time and Extra Time run");
+    runtime::UseImageForTesting(0);
+    Pump(2);
+}
+
 void TestPartialInstall(FakeImage& image, const fake_game::TreeAddresses& tree) {
     runtime::ResetAll();
     Pump(2);
@@ -1031,11 +1393,11 @@ int RunIdle() {
     Check(Untouched(idle) && runtime::PendingWork() == 0,
           "20000 idle submits at the title screen do no tick, query, read or write while the manager moves");
 
-    // F10 at the title screen: only the coin counter exists, and the open menu keeps looking at a bounded rate.
+    // F10 at the title screen: only the coin counter and non-tree hooks exist, and the open menu keeps looking at a bounded rate.
     MenuFrames(1);
-    Check(runtime::SupportedMask() == (cheats::Bit(Cheat::CoinMultiplier) | cheats::Bit(Cheat::UnlockAllLevels)) &&
+    Check(runtime::SupportedMask() == (cheats::Bit(Cheat::CoinMultiplier) | ExpectedNonTreeMask()) &&
               Is(cheats::Availability::Partial),
-          "F10 at the title screen offers Coin Multiplier and Unlock All");
+          "F10 at the title screen offers Coin Multiplier and verified non-tree cheats");
     Check(runtime::HookFeatures() == kAllFeatures && image.NoHook(), "the first look verifies the detour code without installing any");
     Check(Take().queries > idle.queries, "the probe sees the runtime's memory queries");
     const uint64_t title_walks = runtime::Counters().discoveries;
@@ -1059,10 +1421,10 @@ int RunIdle() {
     }
     Check(Untouched(idle) && runtime::PendingWork() == 0, "level changes with every cheat Off do no tick, query, read or write");
 
-    // F10 after the long idle: one walk finds all eight, and an open menu over a complete tree does not walk again.
+    // F10 after the long idle: one walk finds all verified cheats, and an open menu over a complete tree does not walk again.
     MenuFrames(1);
-    Check(runtime::SupportedMask() == cheats::kAllCheats && Is(cheats::Availability::Ready),
-          "F10 opened after a long idle offers all eight cheats");
+    Check(runtime::SupportedMask() == ExpectedAllMask() && Is(cheats::Availability::Ready),
+          "F10 opened after a long idle offers all verified cheats");
     const Snapshot open = Take();
     for (int i = 0; i < 90; ++i) {
         level_update();
@@ -1870,13 +2232,14 @@ int RunWithLauncherValues() {
     runtime::Initialize();
     TestUnavailability(tree);
     TestUnlockFailure();
+    TestTimerFlow();
     runtime::UseImageForTesting(image.Base());
 
-    // Title screen: the game has built no gameplay block yet; only Coin Multiplier and Unlock All exist.
+    // Title screen: the game has built no gameplay block yet; only Coin Multiplier and verified non-tree hooks exist.
     PumpUntil([] { return runtime::SupportedMask() != 0; });
     Check(runtime::HookFeatures() == kAllFeatures, "every detour window of the synthetic executable is verified and has a stub");
-    Check(runtime::SupportedMask() == (cheats::Bit(Cheat::CoinMultiplier) | cheats::Bit(Cheat::UnlockAllLevels)),
-          "before a level only Coin Multiplier and Unlock All are available");
+    Check(runtime::SupportedMask() == (cheats::Bit(Cheat::CoinMultiplier) | ExpectedNonTreeMask()),
+          "before a level only Coin Multiplier and verified non-tree cheats are available");
     Check(!runtime::Usable(Cheat::JumpHeight) && !runtime::Usable(Cheat::MovementSpeed) &&
               !runtime::Usable(Cheat::InfiniteGlide) && !runtime::Usable(Cheat::InfiniteHealth) &&
               !runtime::Usable(Cheat::NoClip) && !runtime::Usable(Cheat::CoinMagnet),
@@ -1890,8 +2253,8 @@ int RunWithLauncherValues() {
     // also resolve via Hero.
     PublishGameplayRoots(image, tree);
     Pump(4);
-    Check(runtime::SupportedMask() == cheats::kAllCheats,
-          "every cheat resolves from its roots even before lazy Speed/Jump globals are cached");
+    Check(runtime::SupportedMask() == ExpectedAllMask(),
+          "every verified cheat resolves from its roots even before lazy Speed/Jump globals are cached");
 
     // A Move global that holds another group is rejected by its hash; the Hero child is used instead.
     image.SetGlobal(globals.move, tree.hover);
@@ -1905,7 +2268,7 @@ int RunWithLauncherValues() {
     image.SetGlobal(globals.speed, tree.speed);
     image.SetGlobal(globals.jump, tree.jump);
     Pump(4);
-    Check(runtime::SupportedMask() == cheats::kAllCheats, "every cheat is available once the blocks exist");
+    Check(runtime::SupportedMask() == ExpectedAllMask(), "every verified cheat is available once the blocks exist");
     Check(Is(cheats::Availability::Ready) && StatusText() == "Every cheat is available.", "a ready runtime says so");
 
     // The launcher's values apply at once: 2x speed, 2x jump height, glide, invincibility, and the
@@ -2159,6 +2522,113 @@ int RunWithLauncherValues() {
     }
 
     TestPartialInstall(image, tree);
+
+    // Timer & One Hit Kill hook lifecycle on PPSA21567, and clean unavailability on PPSA21564.
+    if (P().title == "PPSA21564") {
+        Check(!runtime::Usable(Cheat::InfiniteTime) && !runtime::Usable(Cheat::TimerMultiplier) &&
+                  !runtime::Usable(Cheat::OneHitKill),
+              "PPSA21564 marks Infinite Time, Timer Multiplier and One Hit Kill unavailable");
+        Check(CheatText(Cheat::InfiniteTime) == "Infinite Time: unsupported game build." &&
+                  CheatText(Cheat::TimerMultiplier) == "Extra Time: unsupported game build." &&
+                  CheatText(Cheat::OneHitKill) == "One Hit Kill: unsupported game build.",
+              "PPSA21564 reports unsupported game build for timer and combat cheats");
+        runtime::Change(Cheat::InfiniteTime, 0);
+        runtime::Change(Cheat::TimerMultiplier, 1);
+        runtime::Change(Cheat::OneHitKill, 0);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::InfiniteTime) == 0 && runtime::MenuValue(Cheat::TimerMultiplier) == 1 &&
+                  runtime::MenuValue(Cheat::OneHitKill) == 0,
+              "PPSA21564 keeps timer and combat cheats at Off defaults");
+    } else {
+        Check(runtime::Usable(Cheat::InfiniteTime) && runtime::Usable(Cheat::TimerMultiplier) &&
+                  runtime::Usable(Cheat::OneHitKill),
+              "PPSA21567 marks Infinite Time, Timer Multiplier and One Hit Kill usable");
+        Check(Hooked(image, cheats::HookFeature::Timer) == 0 && Hooked(image, cheats::HookFeature::OneHitKill) == 0,
+              "Timer and One Hit Kill detours stay uninstalled while Off");
+
+        runtime::Change(Cheat::TimerMultiplier, 1);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::TimerMultiplier) == 2 && Hooked(image, cheats::HookFeature::Timer) == 1,
+              "Timer Multiplier 2x installs all five Timer detours");
+        runtime::Change(Cheat::InfiniteTime, 0);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::InfiniteTime) == 1 && Hooked(image, cheats::HookFeature::Timer) == 1,
+              "Infinite Time On keeps Timer detours installed alongside Timer Multiplier");
+        runtime::Change(Cheat::InfiniteTime, 0);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::InfiniteTime) == 0 && runtime::MenuValue(Cheat::TimerMultiplier) == 2 &&
+                  Hooked(image, cheats::HookFeature::Timer) == 1,
+              "turning Infinite Time Off keeps Timer detours active for Timer Multiplier 2x");
+        runtime::Change(Cheat::TimerMultiplier, -1);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::TimerMultiplier) == 1 && Hooked(image, cheats::HookFeature::Timer) == 0,
+              "returning Timer Multiplier to 1x removes all Timer detours");
+
+        // Reverse shared-hook order: disabling Timer Multiplier keeps Timer detours active for Infinite Time.
+        runtime::Change(Cheat::InfiniteTime, 0);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::InfiniteTime) == 1 && Hooked(image, cheats::HookFeature::Timer) == 1,
+              "Infinite Time On alone installs all five Timer detours");
+        runtime::Change(Cheat::TimerMultiplier, 1);
+        runtime::Change(Cheat::TimerMultiplier, 1);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::TimerMultiplier) == 5 && Hooked(image, cheats::HookFeature::Timer) == 1,
+              "Timer Multiplier 5x coexists with Infinite Time On");
+        runtime::Change(Cheat::TimerMultiplier, -1);
+        runtime::Change(Cheat::TimerMultiplier, -1);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::TimerMultiplier) == 1 && runtime::MenuValue(Cheat::InfiniteTime) == 1 &&
+                  Hooked(image, cheats::HookFeature::Timer) == 1,
+              "returning Timer Multiplier to 1x keeps Timer detours active for Infinite Time On");
+        runtime::Change(Cheat::InfiniteTime, 0);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::InfiniteTime) == 0 && Hooked(image, cheats::HookFeature::Timer) == 0,
+              "turning Infinite Time Off removes all Timer detours when Timer Multiplier is 1x");
+
+        runtime::Change(Cheat::OneHitKill, 0);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::OneHitKill) == 1 && Hooked(image, cheats::HookFeature::OneHitKill) == 1,
+              "One Hit Kill On installs both combat detours");
+        runtime::Change(Cheat::OneHitKill, 0);
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::OneHitKill) == 0 && Hooked(image, cheats::HookFeature::OneHitKill) == 0,
+              "One Hit Kill Off removes both combat detours");
+
+        // ResetAll clears all three new cheats and removes their detours without disturbing parameter slots.
+        runtime::Change(Cheat::InfiniteTime, 0);
+        runtime::Change(Cheat::TimerMultiplier, 1);
+        runtime::Change(Cheat::OneHitKill, 0);
+        Pump(2);
+        Check(Hooked(image, cheats::HookFeature::Timer) == 1 && Hooked(image, cheats::HookFeature::OneHitKill) == 1,
+              "Timer and One Hit Kill detours run together");
+        runtime::ResetAll();
+        Pump(2);
+        Check(runtime::MenuValue(Cheat::InfiniteTime) == 0 && runtime::MenuValue(Cheat::TimerMultiplier) == 1 &&
+                  runtime::MenuValue(Cheat::OneHitKill) == 0 && Hooked(image, cheats::HookFeature::Timer) == 0 &&
+                  Hooked(image, cheats::HookFeature::OneHitKill) == 0,
+              "ResetAll turns off Timer and One Hit Kill and removes their detours");
+
+        // Partial install failure on a shared Timer site withdraws both Infinite Time and Timer Multiplier.
+        const cheats::detour::Site& score_site = image.SiteOf(cheats::HookId::TimeAttackRecordScore);
+        const std::vector<uint8_t> foreign_score(score_site.length, 0x90);
+        Overwrite(image.Base() + score_site.rva, foreign_score.data(), foreign_score.size());
+        runtime::Change(Cheat::TimerMultiplier, 1);
+        runtime::GameThreadTick();
+        Pump(1);
+        Check(image.Hook(cheats::HookId::TimeAttackStart) == 0 &&
+                  image.Hook(cheats::HookId::TimeAttackTick) == 0 &&
+                  image.Hook(cheats::HookId::TimeAttackFinishTick) == 0 &&
+                  image.Hook(cheats::HookId::TimeAttackBirdTick) == 0 &&
+                  std::memcmp(image.base + score_site.rva, foreign_score.data(), foreign_score.size()) == 0,
+              "a failing shared Timer site rolls back all other Timer sites in the same tick");
+        Check(!runtime::Usable(Cheat::InfiniteTime) && !runtime::Usable(Cheat::TimerMultiplier) &&
+                  runtime::Usable(Cheat::OneHitKill),
+              "shared Timer installation failure withdraws both Infinite Time and Timer Multiplier alone");
+        Check(CheatText(Cheat::InfiniteTime) == "Infinite Time: detour installation failed." &&
+                  CheatText(Cheat::TimerMultiplier) == "Extra Time: detour installation failed.",
+              "F10 reports detour installation failure for both shared Timer cheats");
+        Overwrite(image.Base() + score_site.rva, score_site.original.data(), score_site.length);
+    }
 
     // Shutdown restores on the next tick.
     runtime::Shutdown();

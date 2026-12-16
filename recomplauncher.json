@@ -368,6 +368,41 @@
         { "label": "On", "set": { "cheatCoinMagnet": "1" } }
       ],
       "defaults": { "cheatCoinMagnet": "0" }
+    },
+    {
+      "id": "cheat-infinite-time",
+      "label": "Infinite Time",
+      "help": "Take as long as you want to finish speedrun challenges. The timer and racing birds will stop, allowing you to finish with zero time on the clock. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatInfiniteTime": "0" } },
+        { "label": "On", "set": { "cheatInfiniteTime": "1" } }
+      ],
+      "defaults": { "cheatInfiniteTime": "0" }
+    },
+    {
+      "id": "cheat-timer-multiplier",
+      "label": "Extra Time",
+      "help": "Get more time to complete speedrun challenges and rescue the Bots without rushing. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "1x - Normal Time", "set": { "cheatTimerMultiplier": "1" } },
+        { "label": "2x - Double Time", "set": { "cheatTimerMultiplier": "2" } },
+        { "label": "5x - 5x More Time", "set": { "cheatTimerMultiplier": "5" } },
+        { "label": "10x - 10x More Time", "set": { "cheatTimerMultiplier": "10" } }
+      ],
+      "defaults": { "cheatTimerMultiplier": "1" }
+    },
+    {
+      "id": "cheat-one-hit-kill",
+      "label": "One Hit Kill",
+      "help": "Defeat enemies with a single hit. Bosses still require their normal weak points and battle stages. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatOneHitKill": "0" } },
+        { "label": "On", "set": { "cheatOneHitKill": "1" } }
+      ],
+      "defaults": { "cheatOneHitKill": "0" }
     }
   ],
   "groups": [
