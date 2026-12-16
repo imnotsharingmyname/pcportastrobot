@@ -147,9 +147,9 @@ def main():
     parser.add_argument("--point", choices=(*LEVELS, "S"), action="append")
     parser.add_argument("--fg", type=int, choices=(0, 1, 2, 3), default=2,
                         help="Generated frames per rendered frame. 2 selects 3x.")
-    parser.add_argument("--slow-ms", type=int, default=10500,
+    parser.add_argument("--slow-ms", type=int, default=13500,
                         help="Milliseconds per turn at right-stick X=204. The report checks the observed yaw.")
-    parser.add_argument("--fast-ms", type=int, default=6500,
+    parser.add_argument("--fast-ms", type=int, default=4700,
                         help="Milliseconds per turn at full right stick. The report checks the observed yaw.")
     parser.add_argument("--salt", type=int, default=0)
     parser.add_argument("--renderer", default="official", help="DLL path relative to .agent-workspace.")
