@@ -45,7 +45,7 @@ namespace AstroHybrid.App.Services
         public static bool SamePath(string? left, string? right)
         {
             if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right)) return false;
-            return string.Equals(Path.GetFullPath(Normalize(left!)), Path.GetFullPath(Normalize(right!)), StringComparison.OrdinalIgnoreCase);
+            return string.Equals(NormalizeFullPath(left!), NormalizeFullPath(right!), StringComparison.OrdinalIgnoreCase);
         }
 
         // Materializes only what the relinker/startup requires. Optional data remains in the original archive.
@@ -173,5 +173,18 @@ namespace AstroHybrid.App.Services
         }
 
         private static string Normalize(string path) => path.Trim().Trim('"').Trim();
+
+        private static string NormalizeFullPath(string path)
+        {
+            var full = Path.GetFullPath(Normalize(path));
+            var rootLength = Path.GetPathRoot(full)?.Length ?? 0;
+            var length = full.Length;
+            while (length > rootLength &&
+                   (full[length - 1] == Path.DirectorySeparatorChar || full[length - 1] == Path.AltDirectorySeparatorChar))
+            {
+                length--;
+            }
+            return length == full.Length ? full : full.Substring(0, length);
+        }
     }
 }
