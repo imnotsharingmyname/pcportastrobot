@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] feat(physics): real-time game step from 7 to 240 Hz
+
+Floor: ASTROHYBRID_MIN_GAME_STEP_HZ (7..30, default 30) lets the game keep
+real-time speed below 30 FPS. The launcher sets it only when the delta-time
+physics fixes are in the game executable; without the variable the floor of
+patch 0064 stays (#188, #227).
+
+Ceiling: 120 -> 240 Hz (ASTROHYBRID_MAX_GAME_STEP_HZ, 60..240). The step
+stopped at 1/120 s, so above 120 FPS every frame advanced more game time than
+had passed: 240 FPS ran the game at twice its speed.
+
+The range, the held limit and the speed scale are now in gameStep.h, with
+tests. Between 30 and 120 FPS the values handed to the game are the same.
+The floor is from Randomgamerw's PR 612 (its patch 0141), renumbered.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                         |  5 ++
+ src/graphics/presentation/gameStep.h   | 51 +++++++++++++++++
+ src/graphics/presentation/videoOut.cpp | 16 +++---
+ tests/GameStepTests.cpp                | 78 ++++++++++++++++++++++++++
+ 4 files changed, 143 insertions(+), 7 deletions(-)
+ create mode 100644 src/graphics/presentation/gameStep.h
+ create mode 100644 tests/GameStepTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431be..32ba3cd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1106,6 +1106,9 @@ endif()
+ add_executable(vblank_frame_limit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VblankFrameLimitTests.cpp")
+ target_include_directories(vblank_frame_limit_tests PRIVATE "${KYTY_SOURCE_DIR}")
+ 
++add_executable(game_step_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GameStepTests.cpp")
++target_include_directories(game_step_tests PRIVATE "${KYTY_SOURCE_DIR}")
++
+ add_executable(eop_timestamp_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/EopTimestampTests.cpp"
+ )
+@@ -1282,6 +1285,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME eop_timestamp COMMAND $<TARGET_FILE:eop_timestamp_tests>)
+ 	add_test(NAME host_input_pulse COMMAND $<TARGET_FILE:host_input_pulse_tests>)
+ 	add_test(NAME vblank_frame_limit COMMAND $<TARGET_FILE:vblank_frame_limit_tests>)
++	add_test(NAME game_step COMMAND $<TARGET_FILE:game_step_tests>)
+ 	add_test(NAME repeat_trace COMMAND $<TARGET_FILE:repeat_trace_tests>)
+ 	add_test(NAME binding_path COMMAND $<TARGET_FILE:binding_path_tests>)
+ 	add_test(NAME cp_recorder COMMAND $<TARGET_FILE:cp_recorder_tests>)
+@@ -2587,6 +2591,7 @@ if(BUILD_TESTING)
+ 		save_data_dialog_tests
+ 		http_uri_parse_tests
+ 		vblank_frame_limit_tests
++		game_step_tests
+ 	)
+ endif()
+ 
+diff --git a/src/graphics/presentation/gameStep.h b/src/graphics/presentation/gameStep.h
+new file mode 100644
+index 0000000..be7bca0
+--- /dev/null
++++ b/src/graphics/presentation/gameStep.h
+@@ -0,0 +1,51 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_GAMESTEP_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_GAMESTEP_H_
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++
++namespace Libs::VideoOut {
++
++// Real-time speed (ASTROHYBRID_GAME_SPEED=1, videoOut.cpp UpdateGameStep): the rates the game step may take. Outside
++// the range the game no longer runs in real time: slower below `min`, faster above `max`.
++struct GameStepRange {
++	double min = 30.0;
++	double max = 240.0;
++};
++
++// ASTROHYBRID_MIN_GAME_STEP_HZ (7..30, default 30) and ASTROHYBRID_MAX_GAME_STEP_HZ (60..240, default 240). Anything
++// that is not a number keeps the default.
++[[nodiscard]] inline GameStepRange ParseGameStepRange(const char* min_hz, const char* max_hz) {
++	const auto parse = [](const char* text, double low, double high, double fallback) {
++		if (text == nullptr) {
++			return fallback;
++		}
++		char*        end   = nullptr;
++		const double value = std::strtod(text, &end);
++		return end == text || *end != '\0' || !std::isfinite(value) ? fallback : std::clamp(value, low, high);
++	};
++	GameStepRange range;
++	range.min = parse(min_hz, 7.0, 30.0, range.min);
++	range.max = parse(max_hz, 60.0, 240.0, range.max);
++	return range;
++}
++
++// The rate to hand to the game for a measured one: the frame-rate limit itself while the cadence holds it, inside the
++// range, divided by the speed scale.
++[[nodiscard]] inline double GameStepRate(double measured, uint32_t limit, const GameStepRange& range, double scale) {
++	if (limit != 0 && std::abs(measured - limit) <= limit * 0.06) {
++		measured = limit;
++	}
++	return std::clamp(measured, range.min, range.max) / scale;
++}
++
++// Small changes are not written: 0.75 Hz from 30 Hz up, and 2.5% below, where 0.75 Hz would be up to a tenth of the step.
++[[nodiscard]] inline bool GameStepChanged(double rate, double current) {
++	return std::abs(rate - current) >= std::min(0.75, rate * 0.025);
++}
++
++} // namespace Libs::VideoOut
++
++#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_GAMESTEP_H_
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 4b55ddf..7e13967 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -30,6 +30,7 @@
+ #include "graphics/host_gpu/renderer/image/imageInfo.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/presentation/gameStep.h"
+ #include "graphics/presentation/performanceOverlay.h"
+ #include "graphics/presentation/presenter.h"
+ #include "graphics/presentation/vblankFrameLimit.h"
+@@ -950,7 +951,7 @@ std::atomic<bool> g_game_step_available {false};
+ // present writes the measured frame rate there; ASTROHYBRID_GAME_SPEED_PERCENT (25..150, default 100)
+ // scales the result (90 = 10% slower). Every
+ // present writes the measured frame rate there (the limit itself when the cadence holds it), clamped
+-// to 20..120. ASTROHYBRID_GAME_STEP_ADDR overrides the address; the block is checked first.
++// to 30..240 (gameStep.h). ASTROHYBRID_GAME_STEP_ADDR overrides the address; the block is checked first.
+ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t limit) {
+ 	static const bool enabled = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_GAME_SPEED");
+@@ -1004,14 +1005,15 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 		}
+ 		return;
+ 	}
+-	double rate = step.ema;
+-	if (limit != 0 && std::abs(rate - limit) <= limit * 0.06) {
+-		rate = limit;
+-	}
+ 	// Cap max physics/gameplay dt at 1/30 s (min rate 30 Hz) so heavy laptop/FG drops to 20-28 FPS
+ 	// do not break spawners, disappearing bridges/scarecrows (#188, #227), or collision triggers.
+-	rate = std::clamp(rate, 30.0, 120.0) / step.scale;
+-	if (std::abs(rate - *step.fps) < 0.75) {
++	// ASTROHYBRID_MIN_GAME_STEP_HZ (7..30) lowers the floor; the launcher sets it only when the
++	// delta-time physics fixes are patched into the game executable. The ceiling is 240 Hz
++	// (ASTROHYBRID_MAX_GAME_STEP_HZ): at 120 Hz the game ran up to twice as fast on faster displays.
++	static const GameStepRange range =
++	    ParseGameStepRange(std::getenv("ASTROHYBRID_MIN_GAME_STEP_HZ"), std::getenv("ASTROHYBRID_MAX_GAME_STEP_HZ"));
++	const double rate = GameStepRate(step.ema, limit, range, step.scale);
++	if (!GameStepChanged(rate, *step.fps)) {
+ 		return;
+ 	}
+ 	*step.fps = rate;
+diff --git a/tests/GameStepTests.cpp b/tests/GameStepTests.cpp
+new file mode 100644
+index 0000000..bf2947e
+--- /dev/null
++++ b/tests/GameStepTests.cpp
+@@ -0,0 +1,78 @@
++// Real-time game speed (graphics/presentation/gameStep.h): the range of the game step, its two variables, the frame-rate
++// limit, the speed scale, and that game time follows real time inside the range.
++#include "graphics/presentation/gameStep.h"
++
++#include <cmath>
++#include <cstdio>
++#include <string>
++
++namespace {
++
++using Libs::VideoOut::GameStepChanged;
++using Libs::VideoOut::GameStepRange;
++using Libs::VideoOut::GameStepRate;
++using Libs::VideoOut::ParseGameStepRange;
++
++int g_failures = 0;
++
++void Check(bool value, const std::string& text) {
++	if (!value) {
++		std::fprintf(stderr, "FAILED: %s\n", text.c_str());
++		g_failures++;
++	}
++}
++
++void CheckNear(double value, double expected, const std::string& text) {
++	Check(std::abs(value - expected) < 1e-9, text + ": " + std::to_string(value) + ", expected " + std::to_string(expected));
++}
++
++void TestRange() {
++	const auto defaults = ParseGameStepRange(nullptr, nullptr);
++	CheckNear(defaults.min, 30.0, "default floor");
++	CheckNear(defaults.max, 240.0, "default ceiling");
++	CheckNear(ParseGameStepRange("7", nullptr).min, 7.0, "floor 7");
++	CheckNear(ParseGameStepRange("1", nullptr).min, 7.0, "a floor below 7 is 7");
++	CheckNear(ParseGameStepRange("90", nullptr).min, 30.0, "a floor above 30 is 30");
++	CheckNear(ParseGameStepRange(nullptr, "120").max, 120.0, "ceiling 120, as before");
++	CheckNear(ParseGameStepRange(nullptr, "1000").max, 240.0, "a ceiling above 240 is 240");
++	CheckNear(ParseGameStepRange(nullptr, "10").max, 60.0, "a ceiling below 60 is 60");
++	for (const char* bad: {"", "abc", "7x", "nan", "inf"}) {
++		const auto range = ParseGameStepRange(bad, bad);
++		CheckNear(range.min, 30.0, std::string("floor from '") + bad + "'");
++		CheckNear(range.max, 240.0, std::string("ceiling from '") + bad + "'");
++	}
++}
++
++void TestRate() {
++	const GameStepRange range;
++	CheckNear(GameStepRate(60.0, 0, range, 1.0), 60.0, "60 FPS");
++	CheckNear(GameStepRate(29.0, 30, range, 1.0), 30.0, "a held limit is the limit");
++	CheckNear(GameStepRate(45.0, 60, range, 1.0), 45.0, "a limit that is not reached is not used");
++	CheckNear(GameStepRate(20.0, 0, range, 1.0), 30.0, "the floor without the physics fixes");
++	CheckNear(GameStepRate(20.0, 0, ParseGameStepRange("7", nullptr), 1.0), 20.0, "20 FPS with the floor at 7");
++	CheckNear(GameStepRate(60.0, 0, range, 0.75), 80.0, "75% speed at 60 FPS");
++	// Above 120 FPS the step used to stay at 1/120 s: at 240 FPS the game ran twice as fast.
++	for (const double fps: {90.0, 120.0, 144.0, 165.0, 200.0, 240.0}) {
++		CheckNear(fps / GameStepRate(fps, 0, range, 1.0), 1.0, "game seconds per second at " + std::to_string(fps));
++	}
++	CheckNear(240.0 / GameStepRate(240.0, 0, ParseGameStepRange(nullptr, "120"), 1.0), 2.0, "the old ceiling at 240 FPS");
++}
++
++void TestChanged() {
++	Check(!GameStepChanged(60.7, 60.0), "0.7 Hz at 60 is not written");
++	Check(GameStepChanged(60.8, 60.0), "0.8 Hz at 60 is written");
++	Check(!GameStepChanged(30.7, 30.0), "0.7 Hz at 30 is not written");
++	Check(GameStepChanged(10.5, 10.0), "0.5 Hz at 10 is written");
++}
++
++} // namespace
++
++int main() {
++	TestRange();
++	TestRate();
++	TestChanged();
++	if (g_failures == 0) {
++		std::puts("game step: all checks passed");
++	}
++	return g_failures == 0 ? 0 : 1;
++}
+-- 
+2.56.1.windows.2
+

@@ -27,6 +27,9 @@ namespace AstroHybrid.App.Services
         public bool Ultrawide { get; set; }
         // 32:9 render-space patch, used by the 5120x1440 preset.
         public bool SuperUltrawide { get; set; }
+        // The delta-time physics fixes (Services/ForkPatches.cs) are in the executables; the game step may then run down
+        // to 7 FPS instead of 30 (ASTROHYBRID_MIN_GAME_STEP_HZ).
+        public bool PhysicsFixes { get; set; }
         // Guest address of the game's frame-rate block (f64 60.0, f32 1/60, u64 16666 microseconds), found by
         // those values in AstroBot.exe; 0 = not found. Passed to the engine as ASTROHYBRID_GAME_STEP_ADDR.
         public ulong GameStepAddress { get; set; }
@@ -220,7 +223,11 @@ namespace AstroHybrid.App.Services
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
             bool progressPatched = ApplyProgressGuards(baseBytes, Log);
-            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || progressPatched)
+            // Physics fixes: found by pattern in this game version, before the variants are made, so every executable
+            // gets them.
+            Report(82, "Applying the physics fixes...");
+            features.PhysicsFixes = ApplyPhysicsFixes(ref baseBytes, version, Log);
+            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || progressPatched || features.PhysicsFixes)
                 File.WriteAllBytes(basePath, baseBytes);
             ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
@@ -263,6 +270,70 @@ namespace AstroHybrid.App.Services
             {
                 // Non-fatal if metadata write fails right before launch.
             }
+        }
+
+        private static bool ApplyPhysicsFixes(ref byte[] exe, string version, Action<string> log)
+        {
+            var state = ForkPatches.Resolve(exe, version, log);
+            var withFixes = state == null ? null : ForkPatches.ApplyFixes(exe, state, log);
+            if (withFixes == null) return false;
+            exe = withFixes;
+            return true;
+        }
+
+        private const string PhysicsMarker = "astrohybrid-upgrades-physics.txt";
+
+        // Puts the physics fixes in one executable, or takes them out again byte for byte. Each executable is changed by
+        // itself, never made again from AstroBot.exe: the upgrades below are recorded per executable and would be lost.
+        // The marker lists the executables the patterns do not fit, so a launch does not search them again. Returns
+        // whether the executable has the fixes now.
+        public bool SetPhysicsFixes(string exeName, bool enable, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            bool has = ForkPatches.FileHasFixes(path);
+            if (has == enable) return has;
+            var marker = Path.Combine(_runHybrid, PhysicsMarker);
+            if (enable && File.Exists(marker) && File.ReadAllLines(marker).Contains(exeName, StringComparer.OrdinalIgnoreCase))
+                return false;
+            var bytes = File.ReadAllBytes(path);
+            if (enable)
+            {
+                if (!ApplyPhysicsFixes(ref bytes, GameFeatures.Load(_runHybrid)?.Version ?? "", log))
+                {
+                    File.AppendAllLines(marker, new[] { exeName });
+                    return false;
+                }
+            }
+            else
+            {
+                var without = ForkPatches.RemoveFixes(bytes, log);
+                if (without == null) return true;
+                bytes = without;
+            }
+            // A new file, then a swap: a launch that is cut short never leaves half an executable.
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(temporary, bytes);
+                File.Replace(temporary, path, null);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
+            return enable;
+        }
+
+        // What Run-AstroHybrid-Linux.sh reads, since it starts the game without the launcher.
+        public void RecordPhysicsFixes(bool present)
+        {
+            var features = GameFeatures.Load(_runHybrid);
+            if (features == null || features.PhysicsFixes == present) return;
+            features.PhysicsFixes = present;
+            File.WriteAllText(Path.Combine(_runHybrid, GameFeatures.FileName),
+                JsonSerializer.Serialize(features, new JsonSerializerOptions { WriteIndented = true }));
         }
 
         private void ApplyVariantPatches(byte[] baseBytes, GameFeatures features, bool overwriteExisting, Action<string> log)
