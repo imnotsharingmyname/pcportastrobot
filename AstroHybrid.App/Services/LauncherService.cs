@@ -541,6 +541,12 @@ namespace AstroHybrid.App.Services
                     : RenderResolutionPatcher.CreateFixed1080pVariant(path);
             }
 
+            // Modded graphics dropdowns: bring the executable that is about to start to the chosen state.
+            {
+                var target = env.TryGetValue("ASTROHYBRID_EXE", out string exeName) ? exeName : "AstroBot.exe";
+                AppendDebugLog(ModdedGraphics.Apply(runHybrid, Path.Combine(runHybrid, target), settings.ModdedGraphics));
+            }
+
             // FPS limit
             var fpsValues = new[] { "30", "35", "45", "50", "55", "60", "unlimited" };
             if (settings.Fps >= 0 && settings.Fps < fpsValues.Length)
@@ -555,6 +561,10 @@ namespace AstroHybrid.App.Services
             env["ASTROHYBRID_GAME_SPEED"] = (settings.RealSpeed && (features == null || features.RealTimeSpeed)) ? "1" : "0";
             if (features != null && features.GameStepAddress != 0)
                 env["ASTROHYBRID_GAME_STEP_ADDR"] = "0x" + features.GameStepAddress.ToString("x");
+            // The game step normally stays at 30 Hz or more (below that bridges and scarecrows disappear). With the
+            // delta-time physics fixes in the game (Services/ForkPatches.cs) it keeps real-time speed down to 7 FPS.
+            if (features != null && features.PhysicsFixes)
+                env["ASTROHYBRID_MIN_GAME_STEP_HZ"] = "7";
             var speedValues = new[] { "100", "95", "90", "85", "80", "75" };
             if (settings.Speed >= 0 && settings.Speed < speedValues.Length)
             {

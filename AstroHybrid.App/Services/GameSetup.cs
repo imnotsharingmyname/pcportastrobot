@@ -27,6 +27,9 @@ namespace AstroHybrid.App.Services
         public bool Ultrawide { get; set; }
         // 32:9 render-space patch, used by the 5120x1440 preset.
         public bool SuperUltrawide { get; set; }
+        // The delta-time physics fixes (Services/ForkPatches.cs) are in every executable; the launcher then lets the
+        // game step run down to 7 fps instead of 30 (ASTROHYBRID_MIN_GAME_STEP_HZ).
+        public bool PhysicsFixes { get; set; }
         // Guest address of the game's frame-rate block (f64 60.0, f32 1/60, u64 16666 microseconds), found by
         // those values in AstroBot.exe; 0 = not found. Passed to the engine as ASTROHYBRID_GAME_STEP_ADDR.
         public ulong GameStepAddress { get; set; }
@@ -219,7 +222,11 @@ namespace AstroHybrid.App.Services
             bool havokPatched = ApplyHavokContactShapeNullGuard(baseBytes, Log);
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
-            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched)
+            // Physics fixes and the modded graphics: found by pattern in this game version (before the variants are
+            // made, so every executable gets them).
+            Report(82, "Applying the physics fixes...");
+            features.PhysicsFixes = ApplyForkPatches(ref baseBytes, version, Log);
+            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || features.PhysicsFixes)
                 File.WriteAllBytes(basePath, baseBytes);
             ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
@@ -247,7 +254,14 @@ namespace AstroHybrid.App.Services
             var logFn = log ?? (_ => { });
             var baseBytes = File.ReadAllBytes(basePath);
             var features = GameFeatures.Load(_runHybrid) ?? new GameFeatures { SetupAt = DateTime.UtcNow };
-            ApplyVariantPatches(baseBytes, features, overwriteExisting: false, logFn);
+            // Installations set up before the physics fixes existed get them once, in every executable.
+            bool upgraded = false;
+            if (!features.PhysicsFixes && ForkPatches.State.Load(_runHybrid) == null && !ForkPatches.HasPatchSection(baseBytes))
+            {
+                upgraded = features.PhysicsFixes = ApplyForkPatches(ref baseBytes, features.Version, logFn);
+                if (upgraded) File.WriteAllBytes(basePath, baseBytes);
+            }
+            ApplyVariantPatches(baseBytes, features, overwriteExisting: upgraded, logFn);
             if (features.GameStepAddress == 0)
             {
                 features.GameStepAddress = FindGameStepBlock(baseBytes, logFn);
@@ -262,6 +276,26 @@ namespace AstroHybrid.App.Services
             {
                 // Non-fatal if metadata write fails right before launch.
             }
+        }
+
+        // Resolves the fork patches in the clean executable, adds the physics fixes and saves what the modded graphics
+        // need at launch. False (logged) leaves the executable as it was.
+        private bool ApplyForkPatches(ref byte[] baseBytes, string version, Action<string> log)
+        {
+            var statePath = Path.Combine(_runHybrid, ForkPatches.StateFileName);
+            if (File.Exists(statePath)) File.Delete(statePath);
+            var state = ForkPatches.Resolve(baseBytes, version, log);
+            var withFixes = state == null ? null : ForkPatches.ApplyFixes(baseBytes, state, log);
+            if (state == null || withFixes == null)
+            {
+                // remembered, so a launch does not search again; Setup tries again
+                new ForkPatches.State { Version = version, PhysicsFixes = false }.Save(_runHybrid);
+                return false;
+            }
+            baseBytes = withFixes;
+            state.PhysicsFixes = true;
+            state.Save(_runHybrid);
+            return true;
         }
 
         private void ApplyVariantPatches(byte[] baseBytes, GameFeatures features, bool overwriteExisting, Action<string> log)

@@ -69,6 +69,10 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("fixed1080p")]
         public bool Fixed1080p { get; set; } = false;
 
+        // Modded graphics dropdowns (Services/ModdedGraphics.cs): setting key -> choice index, 0 = vanilla.
+        [JsonPropertyName("moddedGraphics")]
+        public Dictionary<string, int> ModdedGraphics { get; set; } = new Dictionary<string, int>();
+
         [JsonPropertyName("fixed4K")]
         public bool Fixed4K { get; set; } = false;
 

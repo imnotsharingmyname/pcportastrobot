@@ -87,6 +87,40 @@
                 </StackPanel>
             </Border>
 
+            <!-- Modded graphics (Services/ModdedGraphics.cs): KytyPS5 performance patches, one dropdown each. -->
+            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Modded Graphics" Style="{StaticResource SectionHeaderStyle}" VerticalAlignment="Center"/>
+                        <Button Grid.Column="1" Content="All Vanilla" Command="{Binding ModdedGraphicsVanillaCommand}"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                ToolTip="Sets every modded graphics option back to the original game."/>
+                    </Grid>
+                    <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,6,0,12" TextWrapping="Wrap"
+                               Text="Performance patches for game version 01.018.000. Applied when you press Play; Vanilla is the original game."/>
+                    <ItemsControl ItemsSource="{Binding ModdedGraphicsItems}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid ToolTip="{Binding Tooltip}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Style="{StaticResource BodyTextStyle}" Text="{Binding Label}" VerticalAlignment="Center" Width="150"/>
+                                    <ComboBox Grid.Column="1" Margin="0,0,0,10"
+                                              ItemsSource="{Binding Choices}" SelectedIndex="{Binding SelectedIndex}"
+                                              Style="{StaticResource ModernComboBoxStyle}" HorizontalAlignment="Left" Width="400"/>
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </Border>
+
             <!-- AMD FSR frame generation (ASTROHYBRID_FSRFG): any graphics card, with any upscaling choice. -->
             <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
                 <StackPanel>
