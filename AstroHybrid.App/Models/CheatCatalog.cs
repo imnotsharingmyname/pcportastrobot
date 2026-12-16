@@ -19,7 +19,11 @@ namespace AstroHybrid.App.Models
         CoinMultiplier,
         InfiniteAirJumps,
         NoClip,
-        CoinMagnet
+        CoinMagnet,
+        UnlockAllLevels,
+        InfiniteTime,
+        TimerMultiplier,
+        OneHitKill
     }
 
     public sealed class CheatChoice
@@ -39,7 +43,7 @@ namespace AstroHybrid.App.Models
     public sealed class CheatDefinition
     {
         public CheatDefinition(CheatId id, string key, string label, string help, CheatKind kind,
-            CheatChoice[] choices, string environmentVariable)
+            CheatChoice[] choices, string environmentVariable, bool startupOnly = false, string note = "")
         {
             Id = id;
             Key = key;
@@ -48,6 +52,8 @@ namespace AstroHybrid.App.Models
             Kind = kind;
             Choices = choices;
             EnvironmentVariable = environmentVariable;
+            StartupOnly = startupOnly;
+            Note = note;
         }
 
         public CheatId Id { get; }
@@ -57,6 +63,8 @@ namespace AstroHybrid.App.Models
         public CheatKind Kind { get; }
         public CheatChoice[] Choices { get; }
         public string EnvironmentVariable { get; }
+        public bool StartupOnly { get; }
+        public string Note { get; }
     }
 
     // The launcher-side copy of the native registry in Source/hybrid/cheats/astro_cheats.h.
@@ -151,7 +159,47 @@ namespace AstroHybrid.App.Models
                     new CheatChoice(0, "0", "Off"),
                     new CheatChoice(1, "1", "On")
                 },
-                "ASTROHYBRID_CHEAT_COIN_MAGNET")
+                "ASTROHYBRID_CHEAT_COIN_MAGNET"),
+            new CheatDefinition(CheatId.UnlockAllLevels, "cheatUnlockAllLevels", "Unlock All Planets & Levels",
+                "Temporarily unlock all available planets and levels without modifying your save game. Only applies during gameplay while enabled.",
+                CheatKind.Toggle,
+                new[]
+                {
+                    new CheatChoice(0, "0", "Off"),
+                    new CheatChoice(1, "1", "On")
+                },
+                "ASTROHYBRID_CHEAT_UNLOCK_ALL_LEVELS",
+                startupOnly: true,
+                note: "Requires restarting the game to apply changes."),
+            new CheatDefinition(CheatId.InfiniteTime, "cheatInfiniteTime", "Infinite Time",
+                "Take as long as you want to finish speedrun challenges. The timer and racing birds will stop, allowing you to finish with zero time on the clock.",
+                CheatKind.Toggle,
+                new[]
+                {
+                    new CheatChoice(0, "0", "Off"),
+                    new CheatChoice(1, "1", "On")
+                },
+                "ASTROHYBRID_CHEAT_INFINITE_TIME"),
+            new CheatDefinition(CheatId.TimerMultiplier, "cheatTimerMultiplier", "Extra Time",
+                "Get more time to complete speedrun challenges and rescue the Bots without rushing.",
+                CheatKind.Multiplier,
+                new[]
+                {
+                    new CheatChoice(1, "1", "1x - Normal Time"),
+                    new CheatChoice(2, "2", "2x - Double Time"),
+                    new CheatChoice(5, "5", "5x - 5x More Time"),
+                    new CheatChoice(10, "10", "10x - 10x More Time")
+                },
+                "ASTROHYBRID_CHEAT_TIMER_MULTIPLIER"),
+            new CheatDefinition(CheatId.OneHitKill, "cheatOneHitKill", "One Hit Kill",
+                "Defeat enemies with a single hit. Bosses still require their normal weak points and battle stages.",
+                CheatKind.Toggle,
+                new[]
+                {
+                    new CheatChoice(0, "0", "Off"),
+                    new CheatChoice(1, "1", "On")
+                },
+                "ASTROHYBRID_CHEAT_ONE_HIT_KILL")
         };
 
         public static readonly CheatId[] DisplayOrder =
@@ -163,10 +211,19 @@ namespace AstroHybrid.App.Models
             CheatId.CoinMultiplier,
             CheatId.InfiniteAirJumps,
             CheatId.NoClip,
-            CheatId.CoinMagnet
+            CheatId.CoinMagnet,
+            CheatId.InfiniteTime,
+            CheatId.TimerMultiplier,
+            CheatId.OneHitKill
+        };
+
+        public static readonly CheatId[] StartupOrder =
+        {
+            CheatId.UnlockAllLevels
         };
 
         public static IEnumerable<CheatDefinition> Ordered => DisplayOrder.Select(Get);
+        public static IEnumerable<CheatDefinition> StartupOrdered => StartupOrder.Select(Get);
 
         public static CheatDefinition Get(CheatId id) => All[(int)id];
 
@@ -231,22 +288,27 @@ namespace AstroHybrid.App.Models
             return index >= 0 && index < choices.Length ? choices[index].Value : OffValue(id);
         }
 
+        private static uint Bit(CheatId id) => 1u << (int)id;
+        private static readonly uint AllCheatsMask = (1u << All.Length) - 1u;
+        private static readonly uint Ppsa21564Mask =
+            AllCheatsMask & ~(Bit(CheatId.InfiniteTime) | Bit(CheatId.TimerMultiplier) | Bit(CheatId.OneHitKill));
+
         // The builds the native runtime has a verified profile for (astro_cheats.h kBuilds); the runtime
         // still checks the executable itself at launch.
-        private static readonly (string TitleId, string VersionPrefix)[] Builds =
+        private static readonly (string TitleId, string VersionPrefix, uint Mask)[] Builds =
         {
-            ("PPSA21567", "01.019"),
-            ("PPSA21564", "01.007"),
+            ("PPSA21567", "01.019", AllCheatsMask),
+            ("PPSA21564", "01.007", Ppsa21564Mask),
         };
 
         public static uint SupportedMask(string? titleId, string? version)
         {
-            foreach (var (title, prefix) in Builds)
+            foreach (var (title, prefix, mask) in Builds)
             {
                 if (string.Equals(titleId, title, StringComparison.OrdinalIgnoreCase) &&
                     (version ?? "").StartsWith(prefix, StringComparison.Ordinal))
                 {
-                    return (1u << All.Length) - 1u;
+                    return mask;
                 }
             }
             return 0;

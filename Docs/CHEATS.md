@@ -1,12 +1,15 @@
 # Cheats
 
-AstroHybrid has eight optional gameplay cheats. They are off by default and intended for
-offline and local play.
+AstroHybrid has twelve optional cheats: eleven gameplay cheats and one progression unlock. They
+are off by default and intended for offline and local play.
 
 ## Launcher
 
-Open the **Cheats** tab in the sidebar, below **Controller**. Each row has the same values
-as the in-game menu. **Reset All Cheats** returns every row to **Off** and saves it.
+Open the **Cheats** tab in the sidebar, below **Controller**. **Unlock All Planets & Levels**
+sits in its own block at the top of the page (startup-only: changes require restarting the
+game). The eleven gameplay cheats sit in the block below it and share the same values as the
+in-game F10 menu. **Reset All Cheats** returns every option to its default (**Off** or **1x - Normal Time**)
+and saves it.
 
 The launcher saves these keys in `Build/astrohybrid-settings.json`:
 
@@ -20,14 +23,20 @@ The launcher saves these keys in `Build/astrohybrid-settings.json`:
 | Infinite Air Jumps | `cheatInfiniteAirJumps` | `0` Off, `1` On |
 | No Clip | `cheatNoClip` | `0` Off, `1` On |
 | Coin Magnet | `cheatCoinMagnet` | `0` Off, `1` On |
+| Infinite Time | `cheatInfiniteTime` | `0` Off, `1` On |
+| Extra Time | `cheatTimerMultiplier` | `1` 1x - Normal Time, `2` 2x - Double Time, `5` 5x - 5x More Time, `10` 10x - 10x More Time |
+| One Hit Kill | `cheatOneHitKill` | `0` Off, `1` On |
+| Unlock All Planets & Levels | `cheatUnlockAllLevels` | `0` Off, `1` On |
 
 An old settings file without these keys starts with the missing cheats Off. An invalid value is
 treated as Off.
 
 ## In-game menu
 
-Press **F10** while playing to open or close the menu. It uses the same ImGui context as
-the performance overlay and works when the FPS counter is off.
+Press **F10** while playing to open or close the menu. It displays only the eleven gameplay
+cheats in their display order (**Unlock All Planets & Levels** is launcher-only and does not
+appear in F10 or the Control Centre). It uses the same ImGui context as the performance
+overlay and works when the FPS counter is off.
 
 The menu sits at the top right, directly below the performance overlay: its top edge is the
 overlay's real bottom edge plus a small gap, and the right edges line up. With the overlay
@@ -90,14 +99,20 @@ in the Cheats tab. **Reset All Cheats** is available on the launcher's Cheats ta
   (`DoubleJump.VelocityY`, 3.0) is scaled by `sqrt(multiplier)` like the normal jump. Off
   removes both detours and restores `OnlyOnce` and `VelocityY`; the game's `Type` parameter
   is never written.
-- **No Clip** is horizontal only. The hero update hands the velocity of the frame to the
-  game's collision step, which clips it with the resolver and writes the result back to the
-  hero. While No Clip is on, one detour right after the resolver puts the horizontal part
-  (X and Z) back to what the controls asked for and keeps the resolver's vertical part (Y), so
-  walls, closed doors and side obstacles no longer stop Astro while floors, slopes, ceilings,
-  gravity and jumps keep the game's own response. Nothing is written to the game's
-  parameters, and no state is entered. Off removes the detour; the next frame is the game's
-  own collision, whose resolver pushes Astro out of any geometry he was left in.
+- **No Clip** is horizontal only. The hero update hands the target position of the frame to
+  the game's collision step, whose resolver clips it and also slides the hero controller's
+  velocity along every surface it hits; the next frame moves on from that velocity. While No
+  Clip is on, one detour just before the resolver keeps the velocity and target of the frame,
+  and one right after it puts the horizontal part (X and Z) of both back to what they were and
+  keeps the resolver's vertical part (Y), so walls, closed doors and side obstacles no longer
+  stop or slow Astro while floors, slopes, ceilings, gravity and jumps keep the game's own
+  response. The unused fourth lane of the game's vectors is neither validated nor written.
+  Every pointer and memory range is checked before it is read or written; an invalid address,
+  unreadable page or non-finite X, Y or Z skips that frame fail-closed and the next valid frame
+  resumes automatically. A velocity the resolver made longer (a bounce) stays the game's.
+  Nothing is written to the game's parameters, and no state is entered. Off removes both
+  detours and forgets what they kept; the next frame is the game's own collision, whose
+  resolver pushes Astro out of any geometry he was left in.
 - **Coin Magnet** works inside the game's coin pickup check (`PriCoin::CheckPlayerGot`).
   A coin within 10 times its pickup reach is moved part of the way toward Astro each time
   the game checks it, through the coin's own `SetPosition`, so it visibly travels; the
@@ -105,6 +120,57 @@ in the Cheats tab. **Reset All Cheats** is available on the launcher's Cheats ta
   The balance is never written, each coin is collected once, and **Coin Multiplier**
   applies normally. Off puts every coin that was pulled but not collected back where the
   game had it, unless the game has moved it since.
+- **Unlock All Planets & Levels** is configured exclusively in the launcher and loaded once
+  at startup; it cannot be changed during gameplay and does not appear in F10 or the Control
+  Centre. When enabled at startup, it intercepts only the galaxy map, planet, and level
+  availability queries for records that exist in the installed build, returning unlocked for
+  the session without mutating save data. On PPSA21567 01.019.000 it also unlocks **Winter
+  Wonder** by answering both its `XmasStartEventFlag` query (`0x6c49f49`) and its top-layer
+  `world_map_trigger` select requirement (`0x6e08295`, leaving the comet triggers untouched);
+  PPSA21564 01.007.000 has no Winter Wonder and skips those two sites. A 29-site save guard is
+  installed before any query is answered: entering or loading any cheat-unlocked level starts
+  session-only practice mode, blocking all progression, collectible, and final-flag writes
+  (including autosave) until the player enters a legitimately unlocked level from the map.
+  Legitimate play in already-unlocked levels continues to save normally. Restarting with
+  Unlock Off restores the game's original access rules with only legitimate progress saved.
+- **Infinite Time** pauses the timed challenge clock and racing birds in Stellar Speedway and
+  Vicious Void speedruns during the active race, then records a valid positive finish time on
+  crossing the goal. Astro, enemies, platforms, physics, animations and cutscenes stay at normal
+  speed, and local stage completion and Bot rescues work normally. Online leaderboard uploads are
+  blocked for any run assisted by **Infinite Time** or **Extra Time**.
+- **Extra Time** (`1x - Normal Time`, `2x - Double Time`, `5x - 5x More Time`, `10x - 10x More Time`)
+  gives you more time to finish speedrun challenges and rescue the Bots without rushing. Astro
+  moves at normal speed while the challenge clock and racing birds move more slowly. **Infinite
+  Time** takes priority over **Extra Time** when both are enabled; turning **Infinite Time** Off
+  mid-run resumes at the selected **Extra Time** setting without an instant timeout jump. Assisted
+  speedrun results are not submitted to online leaderboards.
+- **One Hit Kill** lets valid player attacks defeat enemies in a single hit while leaving Astro,
+  Bots, NPCs and puzzle objects untouched. Bosses still require their normal weak points and battle
+  stages (for **Mighty Chewy**, a valid eye hit completes that eye's phase immediately).
+
+### Extra Time in practice
+
+- **Normal Time**: Play with the original time limit.
+- **Double Time**: Get twice as much time to finish.
+- **5x More Time**: Get five times as much time to finish.
+- **10x More Time**: Get ten times as much time to finish.
+- **Infinite Time**: Finish without any time pressure.
+
+If a challenge normally gives you 30 seconds to rescue a Bot:
+
+- **Normal Time**: 30 seconds
+- **Double Time**: 60 seconds
+- **5x More Time**: 150 seconds
+- **10x More Time**: 300 seconds
+- **Infinite Time**: Unlimited time
+
+Astro moves at normal speed while the racing birds move more slowly. **Infinite Time** takes
+priority over **Extra Time** when both are enabled, and assisted speedrun results are not
+submitted to online leaderboards.
+
+**Building Speed** in **Stellar Speedway** is a recommended level to try **Extra Time** and
+**Infinite Time**. **Infinite Time** was manually confirmed in gameplay to allow finishing a
+challenge with zero time on the clock.
 
 All values are gated by the verified build mask. Without a verified parameter block the
 row shows **Unavailable** and stays Off.
@@ -113,12 +179,12 @@ row shows **Unavailable** and stays Off.
 
 | Build | Cheats |
 |---|---|
-| PPSA21567 01.019.000 | All eight; played on Windows (Intel setup) with build 054 |
-| PPSA21564 01.007.000 | All eight; verified against the real executables and in headless tests, not played yet |
+| PPSA21567 01.019.000 | All twelve; first eight played on Windows (Intel setup); Infinite Time manually confirmed to finish a challenge with zero time on the clock; Unlock All + Winter Wonder, Extra Time and One Hit Kill verified in headless and real-binary checks |
+| PPSA21564 01.007.000 | First nine (excluding Winter Wonder, Infinite Time, Extra Time and One Hit Kill, which have no verified 01.007 binary profile yet); verified in headless tests, not played yet |
 | Other builds | Unavailable |
 
 Each supported build has its own profile (`kProfiles` in `astro_hooks.h`): its 43 image
-signatures, its seven globals, its 19 detour signatures, its four detour sites and the
+signatures, its seven globals, its 20 detour signatures, its five detour sites and the
 PriCoin vtable layout. Only those addresses and a few struct offsets differ between the two
 builds; the cheat logic is shared. No address is assumed to carry over from one build to
 another: when the launcher names a build, the executable is checked against that build's
@@ -133,7 +199,7 @@ game's code and globals at the same RVAs, so the runtime never compares `SizeOfI
 It checks that each signature lies in an executable section and each global in a writable,
 non-executable one, then compares the 43 signatures.
 
-The detour cheats (Air Jumps, No Clip, Coin Magnet and the double-jump height) have 19 more
+The detour cheats (Air Jumps, No Clip, Coin Magnet and the double-jump height) have 20 more
 signatures covering each window of code they hook or rely on, checked per feature: a
 mismatch withdraws only that cheat (`Cheats: coin magnet withdrawn: signature mismatch
 (...)`) and leaves the others available. No window jumps into `.amdstub` or out of the
@@ -148,7 +214,7 @@ runs; the runtime reads them from memory after that.
 
 Every variant GameSetup and `patch_game.py` write (RT, NonRT, SoftAssert, 21:9, 32:9, and the
 01.007 community patch of older launchers) changes other bytes only. The tests check the 43
-and 19 signatures in each of them (see Tests).
+and 20 signatures in each of them (see Tests).
 
 The game log (`hybrid-run.err.log`) records the runtime and game version, the executable and
 its verification result (`SizeOfImage`, section count, whether the `.amdstub` conversion is
@@ -183,7 +249,7 @@ detour installation failed and unavailable in the current game state.
   child's parent pointer; a float leaf is never read as a group.
 - The F10 menu and runtime live in the Kyty hybrid patch
   `Source/kyty-hybrid/0101-feat-hybrid-gameplay-cheats-and-f10-menu.patch`. The runtime
-  reads and writes verified parameter values and the coin counter, and installs four
+  reads and writes verified parameter values and the coin counter, and installs five
   one-instruction detours (`astro_detour.h`, the engine of the Sons of Sparta port) only
   while the cheat that needs them is on. Each site is one instruction inside one aligned
   16-byte block, swapped with a single locked `cmpxchg16b` only when it holds exactly the
@@ -248,13 +314,16 @@ detour installation failed and unavailable in the current game state.
 | Movement Speed | `Hero.Move.Speed.BaseSpeed` (`Speed+0x50`), `Hero.Move.Speed.MaxSpeed` (`Speed+0x60`) | `Move` root at PE RVA `0x0f2a85e8` (built by the Hero constructor through `0x2124850`), `Speed` root at PE RVA `0x0f2a8628`, constructed by `0x2126b10`; getters at VA `0x477aa00` and `0x64e39b0`; the movement update stores MaxSpeed into the hero controller at VA `0x64d8b4d` |
 | Coin Multiplier | `CoinCounter` pending count (`+4`) | `GameManager` global at RVA `0x0f363078`, counter at `+0x128`; `StoreCoins` `0x5d61c30`, flush `0x5d61be0` and `SetTotal` `0x5d61c10` move or set the counters and clamp at `99999` |
 | Infinite Air Jumps | `Hero.SecondJump.OnlyOnce` (`SecondJump+0x60`); detours at RVA `0x6144e13` (press gate) and `0x6144e71` (`Type` call); `DoubleJump.VelocityY` (`DoubleJump+0x50`) for Jump Height | `SecondJump` root at PE RVA `0x0f2a8908`, constructed by `0x1d48430`; `Type` lists `kNone`, `kHover`, `kDoubleJump`, `kFlipJump`. The mid-air dispatcher at `0x6144d70` (r15 hero, rbx controller) checks the press flag `hero+0x73d`, `OnlyOnce`, then reads `Type` (getter `0x61451f0`); the hover keeps running while `hero+0x73e` is set (`0x61aaa4f`). `DoubleJump` root at PE RVA `0x0f2a8928`, `VelocityY` getter `0x436c7a0` called by the double-jump action |
-| No Clip | detour at RVA `0x60f8cb1` (`vsubps xmm0, xmm0, [rbp-0x140]` after the collision step's third resolver call) | The hero update `0x60f6fd0` reads the velocity at `hero+0xc90` (`0x60f71ed`), calls the collision step `0x60f8490` (`0x60f7a75`) with a pointer to it and writes the result back (`0x60f80eb`). The step keeps the requested velocity at `[rbp-0x140]` and passes it through the resolver `0x3044d30` three times. Y is up; the step's parameters are `Hero.Move.Collision` (global `0xf2a85f8`) |
+| No Clip | detours at RVA `0x60f8c43` (`vmovups xmm0, [r14]` before the collision step's first resolver call) and `0x60f8cb1` (`vsubps xmm0, xmm0, [rbp-0x140]` after its third) | The hero update `0x60f6fd0` reads the target position at `hero+0xc90` (`0x60f71ed`), calls the collision step `0x60f8490` (`0x60f7a75`) with a pointer to it and writes the result back (`0x60f80eb`); the commit `0x60fcb20` copies it to the position `hero+0xc70`. The step keeps the requested target at `[rbp-0x140]` and passes it through the resolver `0x3044d30` three times (`0x60f8c77`, `0x60f8c8f`, `0x60f8ca7`). The resolver takes the hero controller in `rdi` (`hero+0xc50`), keeps a pointer to its velocity `+0x60` (`0x304534e`) and writes `v - n(n.v)` there for each hit (`0x3046512`, `0x30466ba`). Y is up; the step's parameters are `Hero.Move.Collision` (global `0xf2a85f8`) |
 | Coin Magnet | detour at RVA `0x5d0e207` (`vsubps` of the reach test) | `PriCoin::CheckPlayerGot` (`0x5d0e080`, vtable slot `0x298` of the four PriCoin vtables) keeps the coin position at `[rbp-0x60]` (from `GetPosition`, slot `0x108`) and the squared reach at `[rbp-0x40]`, and collects when `distance^2 < reach^2`. The coin is moved with its own `SetPosition` (`0x33ccf0`, slot `0x110`), which writes `+0x170`, marks it dirty and propagates it |
+| Infinite Time & Extra Time | detours at RVA `0x022662b2` (race start), `0x02266e85` (clock tick), `0x02266cb7` (finish tick), `0x02257b72` (race bird timer), `0x022623e7` (native taint check before `RecordScore`) | `PriTimeAttackManager2` resets `[rbx+0x764]`/`[rbx+0x760]` at State `0x09` Enter (`0x022662b2`) and stores the elapsed race clock at `[rbx+0x760]` during active racing only. Each Race Bird FSM tracks its state ID at `[r14+0x78]` (`1` = racing, `2` = post-race landing) and elapsed timer at `[r14+0x88]`, so bird scaling is restricted strictly to active racing while State `2` landing runs natively. Blocking assisted runs clears ZF at `0x022623e7` (`cmp byte ptr [rdi+0x765], 0`) so the manager takes its native offline tainted branch (`0x26523f0`: `SetActivityEnd`, no `RecordScore` call, `[rbx+0x793]` kept `1`, no `"DEBUG"` watermark) |
+| One Hit Kill | detours at RVA `0x064145d7` (`SendDamage` post-gate payload) and `0x03862b71` (`PriEnemyGorillaBoss` eye damage) | `SendDamage` (`0x06414490`) runs `CanReceiveDamage` (`0x06414090`) and copies `DamageInfo+0x4c` to `[rbp-0x7c]`; target and attacker handles are filtered via the actor reflection hash table (`[obj+0xe0]`: count at `+0xd8`, hashes at `+0xc0`). Mighty Chewy's eye subtracts parameter HP loss directly from `[rbx+0x2738]` before its `hp <= 0` phase-transition branch |
 
 The table gives the PPSA21567 01.019.000 addresses. PPSA21564 01.007.000 has the same code
 at other addresses (for example the air-jump sites at RVA `0x6171c43` and `0x6171ca1`, No
-Clip at `0x6128521`, Coin Magnet at `0x5d35fb7`, `CheckPlayerGot` at `0x5d35e30` in vtable
-slot `0x288`, the controller's MaxSpeed at `+0xd18` instead of `+0xd28`); its profile and
+Clip at `0x61284b3` and `0x6128521` with the controller at `hero+0xc40`, Coin Magnet at
+`0x5d35fb7`, `CheckPlayerGot` at `0x5d35e30` in vtable slot `0x288`, the controller's
+MaxSpeed at `+0xd18` instead of `+0xd28`); its profile and
 `Tests/cheats_tests.cpp` list them all.
 
 The separate `Player.Move` block (RVA `0x0f35fce0`) is a lazily built static that only its own
@@ -281,11 +350,14 @@ directory outside the repository searched for `AstroBot` (ELF) and `AstroBot*.ex
   before and after a level loads, application, restore, an override node, coin pickups,
   unloading, shutdown, and each detour installed and its handler run on executed stand-in
   code (the coin pulled and collected, Off restoring it, a press, a hold and a hover, and No
-  Clip restoring the asked walk while keeping the resolver's floor, slope and ceiling
-  response). It also covers the rejections: the other build's executable when the launcher
-  names a build, an unsupported version, an invalid memory layout, an unreadable signature
-  page, a changed No Clip window, a foreign PriCoin vtable, and a site holding foreign bytes,
-  which withdraws Infinite Air Jumps in the same tick with its other site taken back out.
+  Clip restoring the asked walk and the velocity into a wall, a diagonal slide and a corner
+  while keeping the resolver's floor, landing, ramp and ceiling response, a bounce, Movement
+  Speed, interleaved and uncaptured frames, non-finite padding, spatial non-finite and
+  temporarily unreadable memory fail-closed, respawned controllers, and Off and On again). It
+  also covers the rejections: the other build's executable when the launcher names a build, an unsupported
+  version, an invalid memory layout, an unreadable signature page, a changed No Clip or
+  resolver window, a foreign PriCoin vtable, and a site holding foreign bytes, which withdraws
+  that cheat in the same tick with its other site taken back out.
   With a second argument `idle` it runs with every cheat Off: thousands of submits, level
   changes and `GameManager` rewrites with no tick, memory query, read or write (on Windows
   counted through `Tests/vq_probe.h`), F10 after a long idle, activation with no
@@ -303,7 +375,7 @@ directory outside the repository searched for `AstroBot` (ELF) and `AstroBot*.ex
   atomic access, the jump and coin arithmetic, the detour engine's refusals and protection
   restore, the menu, the section layout of both setups, the availability reasons and
   launcher/native parity. Given executables (PE or ELF), it finds the build each one is,
-  checks all 43 image and 19 detour signatures, the globals, the constructors' member
+  checks all 43 image and 20 detour signatures, the globals, the constructors' member
   offsets and node kinds, the getters' callers, the detour sites and the PriCoin vtables
   (after applying the ELF's relative relocations), and prints one `MATRIX|` line per file.
 - `Tests/Cheats.Tests` checks the launcher catalogue and the build support table.
@@ -330,7 +402,7 @@ The AMD executables were produced by the relinker's AMD mode and only read, neve
 ## Build
 
 The menu and runtime ship in `Source/kyty-hybrid`
-(`0101-feat-hybrid-gameplay-cheats-and-f10-menu.patch`, with the additional Runtime/7
+(`0101-feat-hybrid-gameplay-cheats-and-f10-menu.patch`, with the additional Runtime/8
 changes in `0134-additional-gameplay-cheats.patch`), so every build that applies the
 series (see `Source/README.md` and `Tools/linux/prepare-kyty.sh`) includes them. The patch
 adds `src/hybrid/cheats/` to the renderer and binds the `sceAgcDriverSubmitDcb`/`SubmitAcb`
@@ -360,9 +432,12 @@ merged later keeps the higher id and bumps it again if it changes the runtime to
 - **No Clip** separates wall from floor by the axis of the velocity the resolver took away,
   not by the contact normal of each hit, so a wall that also pushes Astro up or down is
   resolved vertically by the game. The hero's contact list and hit flag are untouched: the
-  game's wall-touch states and animations can still react, and force-pushback, area limits and
-  dash wall checks are separate systems that stay as they are. It acts on every hero-class
-  object that runs the collision step, so a second player is affected too.
+  game's wall-touch states and animations can still react, and force-pushback, area limits,
+  bounce pads and dash wall checks are separate systems that stay as they are. Hero modes that
+  move without the collision step are unaffected. It acts on every hero-class object that runs
+  the collision step, so a second player is affected too. A frame whose spatial X, Y or Z is
+  non-finite or whose memory cannot be read is left to the game's collision until a valid
+  frame returns.
 - **Coin Magnet** pulls only coins the game checks with `PriCoin::CheckPlayerGot` while
   Astro is outside their reach. Coins collected through the other coin class
   (`0x4bca940`) and coins picked up by their trigger contacts keep their normal behaviour.

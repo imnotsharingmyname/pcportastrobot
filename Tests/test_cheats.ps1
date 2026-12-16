@@ -50,7 +50,10 @@ if (-not $gpp) {
     throw 'g++ was not found; the native cheat tests need a C++20 compiler.'
 }
 
-$cxxFlags = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-I', (Join-Path $RepoRoot 'Source'), '-I', $PSScriptRoot)
+# MinGW GCC 15.2 stops with an internal error (choose_baseaddr) after the runtime's sysv_abi handlers unless
+# the x64 ABI's 16-byte entry alignment is stated.
+$cxxFlags = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-mincoming-stack-boundary=4',
+              '-I', (Join-Path $RepoRoot 'Source'), '-I', $PSScriptRoot)
 $runtimeCpp = Join-Path $RepoRoot 'Source\hybrid\cheats\astroCheatRuntime.cpp'
 $builds = @('PPSA21567', 'PPSA21564')
 
@@ -113,6 +116,7 @@ if ($LASTEXITCODE -ne 0) { throw 'native cheat tests failed' }
 Write-Host '==> No temporary diagnostics'
 $diagnosticFiles = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'Source\hybrid\cheats') -File) +
     @(Get-Item -LiteralPath (Join-Path $RepoRoot 'Source\kyty-hybrid\0101-feat-hybrid-gameplay-cheats-and-f10-menu.patch'),
+        (Join-Path $RepoRoot 'Source\kyty-hybrid\0141-timer-and-one-hit-kill-cheats.patch'),
         (Join-Path $RepoRoot 'AstroHybrid.App\Services\LauncherService.cs'),
         (Join-Path $RepoRoot 'Docs\CHEATS.md'))
 foreach ($file in $diagnosticFiles) {
@@ -140,9 +144,9 @@ if ($LASTEXITCODE -ne 0) { throw 'launcher cheat tests failed' }
 Write-Host '==> Launcher/native registry parity'
 $nativeParity = @($nativeOutput | Where-Object { $_ -match '^PARITY\|' })
 $launcherParity = @($launcherOutput | Where-Object { $_ -match '^PARITY\|' })
-if ($nativeParity.Count -ne 8) { throw "expected 8 native PARITY rows, got $($nativeParity.Count)" }
-if ($launcherParity.Count -ne 8) { throw "expected 8 launcher PARITY rows, got $($launcherParity.Count)" }
-for ($i = 0; $i -lt 8; $i++) {
+if ($nativeParity.Count -ne 12) { throw "expected 12 native PARITY rows, got $($nativeParity.Count)" }
+if ($launcherParity.Count -ne 12) { throw "expected 12 launcher PARITY rows, got $($launcherParity.Count)" }
+for ($i = 0; $i -lt 12; $i++) {
     if ($nativeParity[$i] -ne $launcherParity[$i]) {
         throw "registry mismatch at row $i`n  native:   $($nativeParity[$i])`n  launcher: $($launcherParity[$i])"
     }
@@ -197,7 +201,8 @@ else {
     if (Test-Path -LiteralPath $localBuild) {
         $buildText = Get-Content -LiteralPath $localBuild -Raw
         if ($buildText -match 'not \$LauncherOnly -and \(\$Run') { throw 'build.ps1 still gates the Kyty runtime update on -Run' }
-        if ($buildText -notmatch '\$kytyPatches\.Count -gt 0 -and -not \$LauncherOnly\)') {
+        if ($buildText -notmatch 'if\s*\(-not \$LauncherOnly\)\s*\{\s*Update-KytyRuntime\b' -or
+            $buildText -notmatch 'function Update-KytyRuntime[\s\S]*?\$KytyPatchDir') {
             throw 'build.ps1 must update the Kyty runtime unless -LauncherOnly is given'
         }
     }
@@ -275,7 +280,7 @@ else {
             $previous = [byte[]](0x4d, 0x5a) + [byte[]](1..200)
             [IO.File]::WriteAllBytes($installed, $previous)
             $record = [ordered]@{
-                runtimeId = $RuntimeId; patchFingerprint = Get-PatchFingerprint; patchCount = (Get-PatchList).Count
+                runtimeId = $plan.Requirements.RuntimeId; patchFingerprint = Get-PatchFingerprint; patchCount = (Get-PatchList).Count
                 sourceCommit = $KytyCommit; sourceTag = $KytyTag; sourceTree = (Read-State).appliedTree
                 dllSha256 = $linkedImage.Sha256; dllSize = $linkedImage.Size
             }

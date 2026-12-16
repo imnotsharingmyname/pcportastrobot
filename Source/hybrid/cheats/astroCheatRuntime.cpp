@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -515,8 +516,10 @@ constexpr uint32_t kParamCheats =
     cheats::Bit(Cheat::JumpHeight) | cheats::Bit(Cheat::InfiniteGlide) | cheats::Bit(Cheat::InfiniteHealth) |
     cheats::Bit(Cheat::MovementSpeed);
 // The cheats that need the parameter tree or a gameplay block; the coin counter is followed on its own.
-constexpr uint32_t kTreeCheats =
-    kParamCheats | cheats::Bit(Cheat::InfiniteAirJumps) | cheats::Bit(Cheat::NoClip) | cheats::Bit(Cheat::CoinMagnet);
+constexpr uint32_t kTreeCheats = kParamCheats | cheats::Bit(Cheat::InfiniteAirJumps) | cheats::Bit(Cheat::NoClip) |
+                                 cheats::Bit(Cheat::CoinMagnet) | cheats::Bit(Cheat::UnlockAllLevels) |
+                                 cheats::Bit(Cheat::InfiniteTime) | cheats::Bit(Cheat::TimerMultiplier) |
+                                 cheats::Bit(Cheat::OneHitKill);
 
 // What the next game tick must do. Producers set event bits with fetch_or and the tick takes them with
 // fetch_and, so a request made while a tick runs is kept for the next one. kWorkUpkeep is a level only
@@ -748,7 +751,13 @@ struct RuntimeData {
     // Detours: the verified features, their stubs, the jump each site gets and the sites now written.
     bool hooks_verified = false;
     uint32_t hook_features = 0;
-    uint32_t hooks_in = 0;
+    uint64_t hooks_in = 0;
+    bool unlock_logged = false;
+    bool practice_logged = false;
+    bool timer_hooks_logged = false;
+    bool timer_infinite_logged = false;
+    int timer_mult_logged = 1;
+    bool timer_guard_logged = false;
     uint8_t* stubs = nullptr;
     std::array<detour::Detour, cheats::kHookCount> detours{};
     std::array<bool, cheats::kHookCount> hook_ready{};
@@ -788,7 +797,11 @@ CheatSlots SlotsOf(RuntimeData& data, Cheat cheat) {
     case Cheat::InfiniteAirJumps: return {{&data.second_jump_once, &data.double_jump_velocity}, 2};
     case Cheat::CoinMultiplier:
     case Cheat::NoClip:
-    case Cheat::CoinMagnet: break;
+    case Cheat::CoinMagnet:
+    case Cheat::UnlockAllLevels:
+    case Cheat::InfiniteTime:
+    case Cheat::TimerMultiplier:
+    case Cheat::OneHitKill: break;
     }
     return {};
 }
@@ -872,6 +885,18 @@ struct HookShared {
     std::atomic<uint32_t> magnet_pending{0};
     std::atomic<uint64_t> tick{0};
 
+    std::atomic<const cheats::UnlockLayout*> unlock{nullptr};
+    std::atomic<bool> unlock_on{false};
+    std::atomic<bool> guard_on{false};
+    std::atomic<bool> practice{false};
+
+    std::atomic<bool> timer_on{false};
+    std::atomic<bool> infinite_time{false};
+    std::atomic<int> timer_multiplier{1};
+    cheats::LeaderboardGuard leaderboard_guard;
+
+    std::atomic<bool> one_hit_kill_on{false};
+
     cheats::SpinLock air_lock;
     cheats::AirJumpTracker air;
     uintptr_t pending_ctrl = 0;
@@ -879,6 +904,9 @@ struct HookShared {
 
     cheats::SpinLock magnet_lock;
     cheats::MagnetTable magnet;
+
+    cheats::SpinLock no_clip_lock;
+    cheats::NoClipFrames no_clip_frames;
 };
 
 HookShared g_hooks;
@@ -900,6 +928,22 @@ cheats::Vec4 LoadVec4(uintptr_t address) {
     cheats::Vec4 value;
     std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
     return value;
+}
+
+bool NoClipPointerAt(uintptr_t base, uintptr_t offset, size_t size) noexcept {
+    if (base < 0x10000 || size == 0) return false;
+    constexpr uintptr_t kMax = ~uintptr_t{0};
+    if (offset > kMax - (size - 1)) return false;
+    return base <= kMax - offset - (size - 1);
+}
+
+bool NoClipReadableAt(uintptr_t base, uintptr_t offset, size_t size) noexcept {
+    return NoClipPointerAt(base, offset, size) && g_memory.readable != nullptr &&
+           g_memory.readable(g_memory.user, base + offset, size);
+}
+
+bool NoClipFramePointer(uintptr_t frame) noexcept {
+    return frame >= 0x10000 + cheats::kHeroCollisionRequested && frame <= ~uintptr_t{0} - 16;
 }
 
 // cmp byte [r15+0x73d], 0 in the second-jump dispatcher (r15 hero, rbx controller, r14b "needs a press").
@@ -940,23 +984,97 @@ ASTRO_SYSV int AirJumpTypeHandler(detour::Context* context, detour::Vector*) {
     return 1;
 }
 
-// vsubps xmm0, xmm0, [rbp-0x140] in the hero's collision step: xmm0 and [r15] hold the velocity after the
-// resolver, [rbp-0x140] the one it was given. While No Clip is on the horizontal part stays what the player
-// asked for and the vertical part stays the resolver's, so floors, slopes and gravity are the game's.
+// The No Clip steps stay out of line: MinGW cannot emit the unwind data their guards need inside a sysv_abi handler.
+
+// vmovups xmm0, [r14] before the resolver calls: keep the velocity and target for the restore below.
+__attribute__((noinline)) int NoClipVelocityStep(detour::Context* context, detour::Vector*) {
+    QueryCacheScope cache;
+    const uintptr_t controller = context->r13;
+    const uintptr_t target_at = context->r14;
+    const uintptr_t frame_at = context->rbp;
+    const bool controller_ptr = NoClipPointerAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4));
+    cheats::Vec4 velocity{};
+    cheats::Vec4 target{};
+    bool valid = NoClipFramePointer(frame_at) &&
+                 NoClipReadableAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4)) &&
+                 NoClipReadableAt(target_at, 0, sizeof(cheats::Vec4));
+    if (valid) {
+        velocity = LoadVec4(controller + cheats::kControllerVelocity);
+        target = LoadVec4(target_at);
+        valid = cheats::Finite(velocity) && cheats::Finite(target);
+    }
+    std::lock_guard lock(g_hooks.no_clip_lock);
+    if (valid) {
+        g_hooks.no_clip_frames.Save(frame_at, controller, velocity, target);
+    } else if (controller_ptr) {
+        g_hooks.no_clip_frames.Drop(frame_at, controller);
+    } else {
+        g_hooks.no_clip_frames.DropFrame(frame_at);
+    }
+    return 0;
+}
+
+// vsubps xmm0, xmm0, [rbp-0x140] after the resolver calls: restore only the horizontal lanes of the
+// target and of the velocity the resolver slid; vertical and padding lanes stay the game's.
+__attribute__((noinline)) int NoClipCollisionStep(detour::Context* context, detour::Vector* vectors) {
+    QueryCacheScope cache;
+    const uintptr_t target_at = context->r15;
+    const uintptr_t controller = context->r13;
+    const uintptr_t frame_at = context->rbp;
+    const bool controller_ptr = NoClipPointerAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4));
+    const bool frame_ptr = NoClipFramePointer(frame_at);
+    const bool loaded = controller_ptr && frame_ptr &&
+                        NoClipReadableAt(frame_at - cheats::kHeroCollisionRequested, 0, sizeof(cheats::Vec4)) &&
+                        NoClipReadableAt(target_at, 0, sizeof(cheats::Vec4)) &&
+                        NoClipReadableAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4));
+    cheats::Vec4 before{};
+    cheats::Vec4 after{};
+    cheats::Vec4 velocity_after{};
+    bool valid = false;
+    if (loaded) {
+        before = LoadVec4(frame_at - cheats::kHeroCollisionRequested);
+        after = LoadVec4(target_at);
+        velocity_after = LoadVec4(controller + cheats::kControllerVelocity);
+        const cheats::Vec4 held{vectors[0].f[0], vectors[0].f[1], vectors[0].f[2], vectors[0].f[3]};
+        valid = cheats::Finite(before) && cheats::Finite(after) && std::memcmp(&held, &after, sizeof(held)) == 0;
+    }
+    cheats::Vec4 velocity_in{};
+    cheats::NoClipFrame frame = cheats::NoClipFrame::Missing;
+    std::lock_guard lock(g_hooks.no_clip_lock);
+    if (loaded) {
+        frame = g_hooks.no_clip_frames.Take(frame_at, controller, before, &velocity_in);
+    } else if (controller_ptr && frame_ptr) {
+        g_hooks.no_clip_frames.Drop(frame_at, controller);
+    } else {
+        g_hooks.no_clip_frames.DropFrame(frame_at);
+    }
+    if (!valid) return 0;
+    const cheats::NoClipStep step = cheats::NoClipResolve(before, after);
+    if (step.lateral_ignored) {
+        auto* target = reinterpret_cast<cheats::Vec4*>(target_at);
+        target->x = step.value.x;
+        target->z = step.value.z;
+        vectors[0].f[0] = step.value.x;
+        vectors[0].f[2] = step.value.z;
+    }
+    if (frame != cheats::NoClipFrame::Found || !cheats::Finite(velocity_in) || !cheats::Finite(velocity_after)) return 0;
+    const cheats::NoClipStep slide = cheats::NoClipVelocity(velocity_in, velocity_after);
+    if (slide.lateral_ignored) {
+        auto* velocity = reinterpret_cast<cheats::Vec4*>(controller + cheats::kControllerVelocity);
+        velocity->x = slide.value.x;
+        velocity->z = slide.value.z;
+    }
+    return 0;
+}
+
+ASTRO_SYSV int NoClipVelocityHandler(detour::Context* context, detour::Vector* vectors) {
+    if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) return 0;
+    return NoClipVelocityStep(context, vectors);
+}
+
 ASTRO_SYSV int NoClipCollisionHandler(detour::Context* context, detour::Vector* vectors) {
     if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) return 0;
-    const uintptr_t velocity_at = context->r15;
-    if (velocity_at < 0x10000) return 0;
-    const cheats::Vec4 before = LoadVec4(context->rbp - cheats::kHeroCollisionRequested);
-    const cheats::Vec4 after = LoadVec4(velocity_at);
-    const cheats::Vec4 held{vectors[0].f[0], vectors[0].f[1], vectors[0].f[2], vectors[0].f[3]};
-    if (!cheats::Finite(before) || !cheats::Finite(after) || std::memcmp(&held, &after, sizeof(held)) != 0) return 0;
-    const cheats::NoClipStep step = cheats::NoClipResolve(before, after);
-    if (!step.lateral_ignored) return 0;
-    *reinterpret_cast<cheats::Vec4*>(velocity_at) = step.velocity;
-    vectors[0].f[0] = step.velocity.x;
-    vectors[0].f[2] = step.velocity.z;
-    return 0;
+    return NoClipCollisionStep(context, vectors);
 }
 
 // vsubps xmm0, xmm0, [rbp-0x60] in PriCoin::CheckPlayerGot (rbx coin, xmm0 hero position). The coin is
@@ -996,8 +1114,306 @@ ASTRO_SYSV int CoinMagnetHandler(detour::Context* context, detour::Vector* vecto
     return 0;
 }
 
-constexpr std::array<detour::Handler, cheats::kHookCount> kHookHandlers = {
-    AirJumpGateHandler, AirJumpTypeHandler, NoClipCollisionHandler, CoinMagnetHandler};
+struct UnlockGame {
+    uintptr_t image = 0;
+    const cheats::UnlockLayout* layout = nullptr;
+
+    bool Ready() {
+        image = g_hooks.image.load(std::memory_order_relaxed);
+        layout = g_hooks.unlock.load(std::memory_order_relaxed);
+        return image != 0 && layout != nullptr;
+    }
+    template <typename Result, typename Argument>
+    Result Call(uint32_t rva, Argument argument) const {
+        using Function = Result(ASTRO_SYSV*)(Argument);
+        return reinterpret_cast<Function>(image + rva)(argument);
+    }
+    bool LevelHasRecord(uintptr_t key) const { return Call<uintptr_t>(layout->level_record, key) != 0; }
+    bool LevelUnlocked(uintptr_t key) const { return Call<uint8_t>(layout->level_unlocked, key) != 0; }
+    bool WorldHasRecord(uint32_t id) const { return Call<uintptr_t>(layout->world_record, id) != 0; }
+    bool WorldUnlocked(uint32_t id) const { return Call<uint8_t>(layout->world_unlocked, id) != 0; }
+};
+
+alignas(16) constexpr uint8_t kNoLevelKey[64] = {};
+
+ASTRO_SYSV int LevelQueryHandler(detour::Context* context, detour::Vector*) {
+    const bool on = g_hooks.unlock_on.load(std::memory_order_relaxed);
+    UnlockGame game;
+    if (!on || !game.Ready() || !cheats::GrantQuery(on, game.LevelHasRecord(context->rdi))) return 0;
+    context->rax = 1;
+    return 1;
+}
+
+ASTRO_SYSV int WorldQueryHandler(detour::Context* context, detour::Vector*) {
+    const bool on = g_hooks.unlock_on.load(std::memory_order_relaxed);
+    UnlockGame game;
+    if (!on || !game.Ready() || !cheats::GrantQuery(on, game.WorldHasRecord(static_cast<uint32_t>(context->rdi)))) return 0;
+    context->rax = 1;
+    return 1;
+}
+
+// Skips the je after a top-layer world_map_trigger's Cleared(RequiredClearedLevel) check when
+// NotTriggerUnlockLevelId is empty (Winter Wonder's select triggers), leaving comet triggers untouched.
+int PassClearedRequirement(const detour::Context* context) {
+    if ((context->rax & 0xffu) != 0 || !g_hooks.unlock_on.load(std::memory_order_relaxed)) return 0;
+    const uintptr_t trigger = context->r15;
+    UnlockGame game;
+    if (!game.Ready() || Load<uint64_t>(trigger + cheats::kTriggerLockedLevelLength) != 0) return 0;
+    return cheats::GrantQuery(true, game.LevelHasRecord(trigger + cheats::kTriggerRequiredLevel)) ? 1 : 0;
+}
+
+ASTRO_SYSV int ClearedRequirementHandler(detour::Context* context, detour::Vector*) {
+    return PassClearedRequirement(context);
+}
+
+template <cheats::HookId Id>
+ASTRO_SYSV int GuardHandler(detour::Context* context, detour::Vector*) {
+    constexpr cheats::UnlockSite site = cheats::UnlockSiteOf(Id);
+    constexpr cheats::GuardWrite write = cheats::GuardWriteOf(Id);
+    if (!g_hooks.guard_on.load(std::memory_order_acquire)) return 0;
+    const bool on = g_hooks.unlock_on.load(std::memory_order_relaxed);
+    const bool practice = g_hooks.practice.load(std::memory_order_relaxed);
+    UnlockGame game;
+    if ((!on && !practice) || !game.Ready()) return 0;
+    bool unlocked = true;
+    bool from_map = false;
+    if constexpr (site == cheats::UnlockSite::LevelSetter) {
+        unlocked = game.LevelUnlocked(context->rdx);
+    } else if constexpr (site == cheats::UnlockSite::ActivityEntry) {
+        unlocked = game.LevelUnlocked(context->rbx - cheats::kActivityKeyBelowRbx);
+    } else if constexpr (cheats::GuardsWorld(Id)) {
+        unlocked = game.WorldUnlocked(static_cast<uint32_t>(context->r14));
+    }
+    if constexpr (write == cheats::GuardWrite::Entry) {
+        from_map = Load<uintptr_t>(context->rbp + 8) == game.image + game.layout->map_entry_return;
+    }
+    const cheats::GuardVerdict verdict = cheats::DecideGuard(on, practice, write, unlocked, from_map);
+    if (verdict.practice != practice) {
+        g_hooks.practice.store(verdict.practice, std::memory_order_relaxed);
+        g_work.fetch_or(kWorkApply, std::memory_order_release);
+    }
+    if (!verdict.block) return 0;
+    if constexpr (site == cheats::UnlockSite::LevelSetter) {
+        context->rdx = reinterpret_cast<uintptr_t>(kNoLevelKey);
+    } else if constexpr (site == cheats::UnlockSite::IdSetter) {
+        context->r14 = cheats::kNoSaveId;
+    } else if constexpr (site == cheats::UnlockSite::FinalFlag) {
+        const uintptr_t save = Load<uintptr_t>(context->rax + game.layout->user_save);
+        const uintptr_t node = save != 0 ? Load<uintptr_t>(save + game.layout->final_flags[cheats::FinalFlagIndex(Id)]) : 0;
+        if (node != 0) context->r14 = (context->r14 & ~uint64_t{0xff}) | Load<uint8_t>(node + cheats::kSaveNodeValue);
+    } else if constexpr (site == cheats::UnlockSite::ActivityEntry) {
+        context->rflags &= ~cheats::kZeroFlag;
+        return 1;
+    }
+    return 0;
+}
+
+ASTRO_SYSV int LevelLoadHandler(detour::Context* context, detour::Vector*) {
+    if (g_hooks.leaderboard_guard.Dirty() || g_hooks.leaderboard_guard.RaceActive()) {
+        const bool was_dirty = g_hooks.leaderboard_guard.Dirty();
+        g_hooks.leaderboard_guard.OnLevelExit();
+        if (was_dirty) g_work.fetch_or(kWorkApply, std::memory_order_release);
+    }
+    if (!g_hooks.guard_on.load(std::memory_order_acquire)) return 0;
+    const bool on = g_hooks.unlock_on.load(std::memory_order_relaxed);
+    const bool practice = g_hooks.practice.load(std::memory_order_relaxed);
+    UnlockGame game;
+    if (!on || practice || !game.Ready()) return 0;
+    const bool cheat_level = game.LevelHasRecord(context->rsi) && !game.LevelUnlocked(context->rsi);
+    if (cheats::PracticeOnLoad(on, practice, cheat_level)) {
+        g_hooks.practice.store(true, std::memory_order_relaxed);
+        g_work.fetch_or(kWorkApply, std::memory_order_release);
+    }
+    return 0;
+}
+
+bool ReadHandleHashes(uintptr_t handle, uint32_t* out, int32_t* out_count) noexcept {
+    if (!NoClipReadableAt(handle, 0, 16)) return false;
+    if (Load<uint16_t>(handle + cheats::kHandleAliveFlagOffset) != 0) return false;
+    const uintptr_t obj = Load<uintptr_t>(handle + cheats::kHandleObjectOffset);
+    if (!NoClipReadableAt(obj, cheats::kObjectTypeInfoOffset, sizeof(uintptr_t))) return false;
+    const uintptr_t type_info = Load<uintptr_t>(obj + cheats::kObjectTypeInfoOffset);
+    if (!NoClipReadableAt(type_info, cheats::kTypeInfoCountOffset, sizeof(int32_t))) return false;
+    const int32_t count = Load<int32_t>(type_info + cheats::kTypeInfoCountOffset);
+    if (count <= 0 || count > cheats::kMaxTypeHashes) return false;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(uint32_t);
+    if (!NoClipReadableAt(type_info, cheats::kTypeInfoHashesOffset, bytes)) return false;
+    std::memcpy(out, reinterpret_cast<const void*>(type_info + cheats::kTypeInfoHashesOffset), bytes);
+    *out_count = count;
+    return true;
+}
+
+__attribute__((noinline)) int TimeAttackStartStep(detour::Context* context) {
+    const bool infinite = g_hooks.infinite_time.load(std::memory_order_relaxed);
+    const int mult = g_hooks.timer_multiplier.load(std::memory_order_relaxed);
+    const bool active = cheats::TimerCheatActive(infinite, mult);
+    const uintptr_t manager = context->rbx;
+    const bool was_dirty = g_hooks.leaderboard_guard.Dirty();
+    g_hooks.leaderboard_guard.OnRaceStart(manager, active);
+    if (was_dirty && !g_hooks.leaderboard_guard.Dirty()) {
+        g_work.fetch_or(kWorkApply, std::memory_order_release);
+    }
+    return 0;
+}
+
+ASTRO_SYSV int TimeAttackStartHandler(detour::Context* context, detour::Vector*) {
+    if (!g_hooks.timer_on.load(std::memory_order_acquire)) return 0;
+    return TimeAttackStartStep(context);
+}
+
+__attribute__((noinline)) int TimeAttackTickStep(detour::Context* context, detour::Vector* vectors) {
+    QueryCacheScope cache;
+    const bool infinite = g_hooks.infinite_time.load(std::memory_order_relaxed);
+    const int mult = g_hooks.timer_multiplier.load(std::memory_order_relaxed);
+    const bool active = cheats::TimerCheatActive(infinite, mult);
+    const uintptr_t manager = context->rbx;
+    if (!NoClipReadableAt(manager, cheats::kTimeAttackElapsedOffset, sizeof(float) + 1)) return 0;
+    if (Load<uint8_t>(manager + cheats::kTimeAttackFinishedFlagOffset) != 0) return 0;
+    const float old_time = Load<float>(manager + cheats::kTimeAttackElapsedOffset);
+    g_hooks.leaderboard_guard.OnTimerTick(manager, old_time, active);
+    if (!active) return 0;
+    vectors[1].f[0] = cheats::AdvanceChallengeTimer(old_time, vectors[0].f[0], infinite, mult);
+    return 0;
+}
+
+ASTRO_SYSV int TimeAttackTickHandler(detour::Context* context, detour::Vector* vectors) {
+    if (!g_hooks.timer_on.load(std::memory_order_acquire)) return 0;
+    return TimeAttackTickStep(context, vectors);
+}
+
+__attribute__((noinline)) int TimeAttackFinishTickStep(detour::Context* context, detour::Vector* vectors) {
+    QueryCacheScope cache;
+    const bool infinite = g_hooks.infinite_time.load(std::memory_order_relaxed);
+    const int mult = g_hooks.timer_multiplier.load(std::memory_order_relaxed);
+    const bool active = cheats::TimerCheatActive(infinite, mult);
+    const uintptr_t manager = context->rbx;
+    if (NoClipReadableAt(manager, cheats::kTimeAttackElapsedOffset, sizeof(float) + 1)) {
+        const float old_time = Load<float>(manager + cheats::kTimeAttackElapsedOffset);
+        if (active && Load<uint8_t>(manager + cheats::kTimeAttackFinishedFlagOffset) == 0) {
+            vectors[1].f[0] = cheats::AdvanceFinishTimer(old_time, vectors[0].f[0], infinite, mult);
+        }
+    }
+    g_hooks.leaderboard_guard.OnRaceFinish(manager, active);
+    return 0;
+}
+
+ASTRO_SYSV int TimeAttackFinishTickHandler(detour::Context* context, detour::Vector* vectors) {
+    if (!g_hooks.timer_on.load(std::memory_order_acquire)) return 0;
+    return TimeAttackFinishTickStep(context, vectors);
+}
+
+__attribute__((noinline)) int TimeAttackBirdTickStep(detour::Context* context, detour::Vector* vectors) {
+    QueryCacheScope cache;
+    const uintptr_t bird_fsm = context->r14;
+    if (!NoClipReadableAt(bird_fsm, cheats::kTimeAttackBirdStateOffset, sizeof(uint32_t))) return 0;
+    const uint32_t bird_state = Load<uint32_t>(bird_fsm + cheats::kTimeAttackBirdStateOffset);
+    const bool infinite = g_hooks.infinite_time.load(std::memory_order_relaxed);
+    const int mult = g_hooks.timer_multiplier.load(std::memory_order_relaxed);
+    const bool race_active = g_hooks.leaderboard_guard.RaceActive();
+    if (cheats::ShouldScaleBirdTimer(bird_state, race_active, infinite, mult)) {
+        vectors[0].f[0] = cheats::ScaleTimerDelta(vectors[0].f[0], infinite, mult);
+    }
+    return 0;
+}
+
+ASTRO_SYSV int TimeAttackBirdTickHandler(detour::Context* context, detour::Vector* vectors) {
+    if (!g_hooks.timer_on.load(std::memory_order_acquire)) return 0;
+    return TimeAttackBirdTickStep(context, vectors);
+}
+
+// Redirects assisted runs onto the game's native tainted offline branch (clearing ZF before je) so
+// SetActivityEnd closes the activity while keeping [mgr+0x793]=1 and leaving no pending upload.
+__attribute__((noinline)) int TimeAttackRecordScoreStep(detour::Context* context) {
+    const bool active = cheats::TimerCheatActive(g_hooks.infinite_time.load(std::memory_order_relaxed),
+                                                 g_hooks.timer_multiplier.load(std::memory_order_relaxed));
+    const uintptr_t manager = context->rdi;
+    const bool was_dirty = g_hooks.leaderboard_guard.Dirty();
+    const bool block = g_hooks.leaderboard_guard.OnRecordScore(manager, active);
+    if (was_dirty && !g_hooks.leaderboard_guard.Dirty() && !active) {
+        g_work.fetch_or(kWorkApply, std::memory_order_release);
+    }
+    if (!block) return 0;
+    context->rflags &= ~cheats::kZeroFlag;
+    return 1;
+}
+
+ASTRO_SYSV int TimeAttackRecordScoreHandler(detour::Context* context, detour::Vector*) {
+    if (!g_hooks.timer_on.load(std::memory_order_acquire)) return 0;
+    return TimeAttackRecordScoreStep(context);
+}
+
+__attribute__((noinline)) int OneHitKillSendDamageStep(detour::Context* context) {
+    QueryCacheScope cache;
+    if (context->rbp < 0x10000 + cheats::kSendDamageAmountFrame) return 0;
+    const uintptr_t amount_at = context->rbp - cheats::kSendDamageAmountFrame;
+    if (!NoClipReadableAt(amount_at, 0, sizeof(int32_t))) return 0;
+    uint32_t target_hashes[cheats::kMaxTypeHashes];
+    int32_t target_count = 0;
+    if (!ReadHandleHashes(context->rbx, target_hashes, &target_count)) return 0;
+    if (!cheats::IsOneHitKillTarget(target_hashes, target_count)) return 0;
+    uint32_t src_hashes[cheats::kMaxTypeHashes];
+    int32_t src_count = 0;
+    bool player_attacker = ReadHandleHashes(context->r15, src_hashes, &src_count) &&
+                           cheats::IsPlayerAttacker(src_hashes, src_count);
+    if (!player_attacker) {
+        player_attacker = ReadHandleHashes(context->r12, src_hashes, &src_count) &&
+                          cheats::IsPlayerAttacker(src_hashes, src_count);
+    }
+    if (!player_attacker) return 0;
+    auto* amount = reinterpret_cast<int32_t*>(amount_at);
+    *amount = cheats::OneHitKillDamageAmount(*amount, true, true, true);
+    return 0;
+}
+
+ASTRO_SYSV int OneHitKillSendDamageHandler(detour::Context* context, detour::Vector*) {
+    if (!g_hooks.one_hit_kill_on.load(std::memory_order_acquire)) return 0;
+    return OneHitKillSendDamageStep(context);
+}
+
+__attribute__((noinline)) int OneHitKillGorillaEyeStep(detour::Context* context) {
+    QueryCacheScope cache;
+    const uintptr_t boss = context->rbx;
+    if (!NoClipReadableAt(boss, cheats::kGorillaEyeHpOffset, sizeof(int32_t))) return 0;
+    auto* hp = reinterpret_cast<int32_t*>(boss + cheats::kGorillaEyeHpOffset);
+    *hp = cheats::OneHitKillBossPartHp(*hp, true);
+    return 0;
+}
+
+ASTRO_SYSV int OneHitKillGorillaEyeHandler(detour::Context* context, detour::Vector*) {
+    if (!g_hooks.one_hit_kill_on.load(std::memory_order_acquire)) return 0;
+    return OneHitKillGorillaEyeStep(context);
+}
+
+template <size_t I>
+constexpr detour::Handler HandlerFor() {
+    constexpr auto id = static_cast<cheats::HookId>(I);
+    if constexpr (id == cheats::HookId::AirJumpGate) return AirJumpGateHandler;
+    else if constexpr (id == cheats::HookId::AirJumpType) return AirJumpTypeHandler;
+    else if constexpr (id == cheats::HookId::NoClipCollision) return NoClipCollisionHandler;
+    else if constexpr (id == cheats::HookId::CoinMagnet) return CoinMagnetHandler;
+    else if constexpr (id == cheats::HookId::NoClipVelocity) return NoClipVelocityHandler;
+    else if constexpr (id == cheats::HookId::TimeAttackStart) return TimeAttackStartHandler;
+    else if constexpr (id == cheats::HookId::TimeAttackTick) return TimeAttackTickHandler;
+    else if constexpr (id == cheats::HookId::TimeAttackFinishTick) return TimeAttackFinishTickHandler;
+    else if constexpr (id == cheats::HookId::TimeAttackBirdTick) return TimeAttackBirdTickHandler;
+    else if constexpr (id == cheats::HookId::TimeAttackRecordScore) return TimeAttackRecordScoreHandler;
+    else if constexpr (id == cheats::HookId::OneHitKillSendDamage) {
+        return OneHitKillSendDamageHandler;
+    } else if constexpr (id == cheats::HookId::OneHitKillGorillaEye) {
+        return OneHitKillGorillaEyeHandler;
+    } else if constexpr (cheats::UnlockSiteOf(id) == cheats::UnlockSite::LevelQuery) return LevelQueryHandler;
+    else if constexpr (cheats::UnlockSiteOf(id) == cheats::UnlockSite::WorldQuery) return WorldQueryHandler;
+    else if constexpr (cheats::UnlockSiteOf(id) == cheats::UnlockSite::ClearedRequirement) return ClearedRequirementHandler;
+    else if constexpr (cheats::UnlockSiteOf(id) == cheats::UnlockSite::LevelLoad) return LevelLoadHandler;
+    else return GuardHandler<id>;
+}
+
+template <size_t... I>
+constexpr std::array<detour::Handler, sizeof...(I)> MakeHandlers(std::index_sequence<I...>) {
+    return {HandlerFor<I>()...};
+}
+
+constexpr std::array<detour::Handler, cheats::kHookCount> kHookHandlers = MakeHandlers(std::make_index_sequence<cheats::kHookCount>{});
 
 struct ImageVerdict {
     ImageState state;  // Unknown: memory could not be read yet, try again later
@@ -1069,7 +1485,7 @@ void SetAvailability(cheats::Availability availability, const char* detail) {
     data.availability.store(static_cast<uint8_t>(availability), std::memory_order_relaxed);
     std::snprintf(data.detail, sizeof(data.detail), "%s", detail);
     data.logged_mask = mask;
-    std::fprintf(stderr, "Cheats: %s%s%s, mask 0x%02x\n", cheats::AvailabilityName(availability),
+    std::fprintf(stderr, "Cheats: %s%s%s, mask 0x%03x\n", cheats::AvailabilityName(availability),
                  detail[0] != '\0' ? ": " : "", detail, mask);
 }
 
@@ -1095,6 +1511,7 @@ bool HookCheckMatches(uintptr_t base, const ImageLayout& layout, const cheats::I
 }
 
 constexpr size_t kStubBlockBytes = cheats::kHookCount * detour::kStubSize;
+static_assert(kStubBlockBytes <= detour::kGranularity);
 // A failed stub allocation is tried again a few times, seconds apart, never per frame.
 constexpr uint32_t kStubAttempts = 5;
 constexpr uint64_t kStubRetryTicks = 300;
@@ -1132,6 +1549,7 @@ detour::NearWindow StubWindow(const cheats::BuildProfile& profile, uintptr_t bas
     uintptr_t first = UINTPTR_MAX;
     uintptr_t last = 0;
     for (const cheats::HookSite& hook : profile.sites) {
+        if (!cheats::Present(hook.site)) continue;
         first = std::min<uintptr_t>(first, base + hook.site.rva);
         last = std::max<uintptr_t>(last, base + hook.site.rva + hook.site.length);
     }
@@ -1185,7 +1603,7 @@ void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
     const cheats::BuildProfile& profile = Profile(data);
     uint32_t features = (uint32_t{1} << cheats::kHookFeatureCount) - 1u;
     for (const cheats::HookCheck& check : profile.hook_checks) {
-        if (HookCheckMatches(base, layout, check.bytes)) continue;
+        if (!cheats::Present(check) || HookCheckMatches(base, layout, check.bytes)) continue;
         if ((features & cheats::FeatureBit(check.feature)) != 0) {
             std::fprintf(stderr, "Cheats: %s withdrawn: signature mismatch (%s)\n", cheats::FeatureName(check.feature),
                          check.bytes.name);
@@ -1199,7 +1617,7 @@ void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
     uint8_t* image = reinterpret_cast<uint8_t*>(base);
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
         const cheats::HookSite& hook = profile.sites[i];
-        if ((features & cheats::FeatureBit(hook.feature)) == 0) continue;
+        if ((features & cheats::FeatureBit(hook.feature)) == 0 || !cheats::Present(hook.site)) continue;
         uint8_t* stub = data.stubs + i * detour::kStubSize;
         const size_t size = detour::BuildStub(stub, detour::kStubSize, image, hook.site, kHookHandlers[i]);
         const bool prepared = size != 0 && detour::Prepare(&data.detours[i], image, hook.site, stub);
@@ -1222,12 +1640,13 @@ void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
         WithdrawSites(data, &features, cheats::HookProblem::Protection, why);
     }
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
-        data.hook_ready[i] = (features & cheats::FeatureBit(profile.sites[i].feature)) != 0;
+        data.hook_ready[i] = (features & cheats::FeatureBit(profile.sites[i].feature)) != 0 && cheats::Present(profile.sites[i].site);
     }
     data.hook_features = features;
     g_hooks.image.store(base, std::memory_order_relaxed);
     g_hooks.image_end.store(base + layout.size_of_image, std::memory_order_relaxed);
     g_hooks.coin.store(&profile.coin, std::memory_order_relaxed);
+    g_hooks.unlock.store(&profile.unlock, std::memory_order_relaxed);
     char names[128] = {};
     size_t used = 0;
     for (uint32_t f = 0; f < cheats::kHookFeatureCount; ++f) {
@@ -1241,27 +1660,39 @@ void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
 
 bool HookReady(const RuntimeData& data, cheats::HookFeature feature) {
     if ((data.hook_features & cheats::FeatureBit(feature)) == 0) return false;
+    bool any_present = false;
+    bool has_sites = false;
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
-        if (Profile(data).sites[i].feature == feature && (!data.hook_ready[i] || data.hook_failed[i])) return false;
+        const cheats::HookSite& hook = Profile(data).sites[i];
+        if (hook.feature != feature) continue;
+        has_sites = true;
+        if (!cheats::Present(hook.site)) continue;
+        any_present = true;
+        if (!data.hook_ready[i] || data.hook_failed[i]) return false;
     }
-    return true;
+    return !has_sites || any_present;
 }
 
-Cheat CheatOfFeature(cheats::HookFeature feature) {
+uint32_t CheatsOfFeature(cheats::HookFeature feature) {
     switch (feature) {
-    case cheats::HookFeature::NoClip: return Cheat::NoClip;
-    case cheats::HookFeature::CoinMagnet: return Cheat::CoinMagnet;
     case cheats::HookFeature::AirJumps:
-    case cheats::HookFeature::AirJumpHeight: break;
+    case cheats::HookFeature::AirJumpHeight: return Bit(Cheat::InfiniteAirJumps);
+    case cheats::HookFeature::NoClip: return Bit(Cheat::NoClip);
+    case cheats::HookFeature::CoinMagnet: return Bit(Cheat::CoinMagnet);
+    case cheats::HookFeature::UnlockQueries:
+    case cheats::HookFeature::UnlockGuard: return Bit(Cheat::UnlockAllLevels);
+    case cheats::HookFeature::Timer: return Bit(Cheat::InfiniteTime) | Bit(Cheat::TimerMultiplier);
+    case cheats::HookFeature::OneHitKill: return Bit(Cheat::OneHitKill);
     }
-    return Cheat::InfiniteAirJumps;
+    return 0;
 }
 
 // Installs or removes one detour; a site holding bytes nobody here wrote is left alone for good.
 // True when the site ends in the asked state.
 bool SetHook(RuntimeData& data, cheats::HookId id, bool on) {
     const size_t i = static_cast<size_t>(id);
-    const uint32_t bit = uint32_t{1} << i;
+    if (!cheats::Present(Profile(data).sites[i].site)) return true;
+    const uint64_t bit = uint64_t{1} << i;
     if (!data.hook_ready[i] || data.hook_failed[i]) return !on;
     const int state = detour::State(data.detours[i]);
     unsigned long error = 0;
@@ -1285,7 +1716,7 @@ bool SetHook(RuntimeData& data, cheats::HookId id, bool on) {
 // Every site of a feature goes in, or none stays in: a site that fails takes the ones already written
 // back out and withdraws the cheat in the same tick, so no site ever runs without its partners. The
 // caller turns the handlers on only after this succeeds.
-bool FeatureHooksOn(RuntimeData& data, cheats::HookFeature feature, Cheat cheat) {
+bool FeatureHooksOn(RuntimeData& data, cheats::HookFeature feature) {
     const cheats::BuildProfile& profile = Profile(data);
     bool installed = true;
     for (size_t i = 0; i < cheats::kHookCount && installed; ++i) {
@@ -1295,7 +1726,7 @@ bool FeatureHooksOn(RuntimeData& data, cheats::HookFeature feature, Cheat cheat)
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
         if (profile.sites[i].feature == feature) SetHook(data, static_cast<cheats::HookId>(i), false);
     }
-    data.supported.fetch_and(~cheats::Bit(cheat), std::memory_order_relaxed);
+    data.supported.fetch_and(~CheatsOfFeature(feature), std::memory_order_relaxed);
     data.hook_problem[static_cast<size_t>(feature)] = cheats::HookProblem::Installation;
     return false;
 }
@@ -1313,14 +1744,40 @@ void ClearMagnet() {
     g_hooks.magnet_pending.store(0, std::memory_order_relaxed);
 }
 
+void ClearNoClip() {
+    std::lock_guard lock(g_hooks.no_clip_lock);
+    g_hooks.no_clip_frames.Clear();
+}
+
+void FeatureHooksOff(RuntimeData& data, cheats::HookFeature feature) {
+    const cheats::BuildProfile& profile = Profile(data);
+    for (size_t i = 0; i < cheats::kHookCount; ++i) {
+        if (profile.sites[i].feature == feature) SetHook(data, static_cast<cheats::HookId>(i), false);
+    }
+}
+
 // Every flag off first, so a thread already inside a stub passes straight through, then every site back.
 void HooksOffLocked(RuntimeData& data) {
     g_hooks.air_on.store(false, std::memory_order_relaxed);
     g_hooks.no_clip_on.store(false, std::memory_order_relaxed);
     g_hooks.magnet_on.store(false, std::memory_order_relaxed);
+    g_hooks.unlock_on.store(false, std::memory_order_relaxed);
+    g_hooks.guard_on.store(false, std::memory_order_release);
+    g_hooks.timer_on.store(false, std::memory_order_release);
+    g_hooks.infinite_time.store(false, std::memory_order_relaxed);
+    g_hooks.timer_multiplier.store(1, std::memory_order_relaxed);
+    g_hooks.leaderboard_guard.Reset();
+    g_hooks.one_hit_kill_on.store(false, std::memory_order_release);
+    data.unlock_logged = false;
+    data.practice_logged = false;
+    data.timer_hooks_logged = false;
+    data.timer_infinite_logged = false;
+    data.timer_mult_logged = 1;
+    data.timer_guard_logged = false;
     for (size_t i = 0; i < cheats::kHookCount; ++i) SetHook(data, static_cast<cheats::HookId>(i), false);
     ClearMagnet();
     ClearAirJumps();
+    ClearNoClip();
 }
 
 // Stub allocation that failed is tried again on a later discovery; nothing is installed meanwhile.
@@ -1368,6 +1825,8 @@ void ForgetImageLocked(RuntimeData& data, uintptr_t base, const cheats::BuildPro
     data.image = ImageState::Unknown;
     data.image_retry_at = {};
     g_hooks.coin.store(nullptr, std::memory_order_relaxed);
+    g_hooks.unlock.store(nullptr, std::memory_order_relaxed);
+    g_hooks.practice.store(false, std::memory_order_relaxed);
 }
 
 bool ImageVerified(uintptr_t base, const cheats::BuildProfile* request, Clock::time_point now) {
@@ -1467,6 +1926,11 @@ void ClearRoots(RuntimeData& data) {
     data.tree_checked = false;
 }
 
+uint32_t BuildMask(const RuntimeData& data) {
+    return data.profile != nullptr ? cheats::SupportedForBuild(data.profile->title, data.profile->version_prefix)
+                                   : cheats::kAllCheats;
+}
+
 uint32_t ResolvedMask(const RuntimeData& data) {
     uint32_t mask = 0;
     if (data.speed_base.captured && data.speed_max.captured) mask |= cheats::Bit(Cheat::MovementSpeed);
@@ -1479,7 +1943,16 @@ uint32_t ResolvedMask(const RuntimeData& data) {
     }
     if (data.hero.Ok() && HookReady(data, cheats::HookFeature::NoClip)) mask |= cheats::Bit(Cheat::NoClip);
     if (data.hero.Ok() && HookReady(data, cheats::HookFeature::CoinMagnet)) mask |= cheats::Bit(Cheat::CoinMagnet);
-    return mask & cheats::kAllCheats;
+    if (HookReady(data, cheats::HookFeature::UnlockQueries) && HookReady(data, cheats::HookFeature::UnlockGuard)) {
+        mask |= cheats::Bit(Cheat::UnlockAllLevels);
+    }
+    if (HookReady(data, cheats::HookFeature::Timer)) {
+        mask |= cheats::Bit(Cheat::InfiniteTime) | cheats::Bit(Cheat::TimerMultiplier);
+    }
+    if (HookReady(data, cheats::HookFeature::OneHitKill)) {
+        mask |= cheats::Bit(Cheat::OneHitKill);
+    }
+    return mask & BuildMask(data) & cheats::kAllCheats;
 }
 
 // Names what is not usable yet, e.g. "Hero not built, coin counter missing, no clip signature verification failed".
@@ -1514,9 +1987,10 @@ void PublishLocked(RuntimeData& data, bool force) {
     const uint32_t mask = ResolvedMask(data);
     if (!force && mask == data.supported.load(std::memory_order_relaxed)) return;
     data.supported.store(mask, std::memory_order_relaxed);
+    const uint32_t full = BuildMask(data);
     char tree[sizeof(data.detail)] = {};
-    if (mask != cheats::kAllCheats) DescribeTree(data, tree, sizeof(tree));
-    SetAvailability(cheats::AvailabilityFor(mask), tree);
+    if (mask != full) DescribeTree(data, tree, sizeof(tree));
+    SetAvailability(mask == full && full != 0 ? cheats::Availability::Ready : cheats::AvailabilityFor(mask), tree);
 }
 
 Gate EvaluateGateLocked(Clock::time_point now, bool discovering) {
@@ -1646,9 +2120,11 @@ uint32_t AppliedMask(RuntimeData& data) {
         }
     }
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
-        if ((data.hooks_in & (uint32_t{1} << i)) != 0) mask |= Bit(CheatOfFeature(Profile(data).sites[i].feature));
+        if ((data.hooks_in & (uint64_t{1} << i)) != 0) mask |= CheatsOfFeature(Profile(data).sites[i].feature);
     }
     if (g_hooks.magnet_pending.load(std::memory_order_relaxed) != 0) mask |= Bit(Cheat::CoinMagnet);
+    if (g_hooks.practice.load(std::memory_order_relaxed)) mask |= Bit(Cheat::UnlockAllLevels);
+    if (g_hooks.leaderboard_guard.Dirty()) mask |= Bit(Cheat::InfiniteTime) | Bit(Cheat::TimerMultiplier);
     return mask;
 }
 
@@ -1665,7 +2141,7 @@ void ApplyScaled(ParamSlot& slot, bool on, float scale) {
 void ApplyAirJumpsLocked(RuntimeData& data) {
     const int jump = EffectiveValue(Cheat::JumpHeight);
     const bool air = EffectiveValue(Cheat::InfiniteAirJumps) != 0 && data.second_jump_once.captured &&
-                     FeatureHooksOn(data, cheats::HookFeature::AirJumps, Cheat::InfiniteAirJumps);
+                     FeatureHooksOn(data, cheats::HookFeature::AirJumps);
     if (air) {
         data.second_jump_once.ApplyInt(0);
         g_hooks.air_on.store(true, std::memory_order_relaxed);
@@ -1679,14 +2155,16 @@ void ApplyAirJumpsLocked(RuntimeData& data) {
     ApplyScaled(data.double_jump_velocity, air && jump != 0, jump == 0 ? 1.0f : cheats::JumpVelocityScale(jump));
 }
 
-// The detour is in the game's code only while No Clip is on. The flag goes on after the site is in
-// and off before it comes out, so a thread already inside the stub passes straight through.
+// Both detours are in the game's code only while No Clip is on. The flag goes on after the sites are in
+// and off before they come out, so a thread already inside a stub passes straight through.
 void ApplyNoClipLocked(RuntimeData& data) {
-    if (EffectiveValue(Cheat::NoClip) != 0 && FeatureHooksOn(data, cheats::HookFeature::NoClip, Cheat::NoClip)) {
+    if (EffectiveValue(Cheat::NoClip) != 0 && FeatureHooksOn(data, cheats::HookFeature::NoClip)) {
+        if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) ClearNoClip();
         g_hooks.no_clip_on.store(true, std::memory_order_relaxed);
     } else {
-        g_hooks.no_clip_on.store(false, std::memory_order_relaxed);
-        SetHook(data, cheats::HookId::NoClipCollision, false);
+        const bool was_on = g_hooks.no_clip_on.exchange(false, std::memory_order_relaxed);
+        FeatureHooksOff(data, cheats::HookFeature::NoClip);
+        if (was_on) ClearNoClip();
     }
 }
 
@@ -1701,12 +2179,124 @@ void ApplyMagnetLocked(RuntimeData& data) {
         pending = static_cast<uint32_t>(g_hooks.magnet.Count());
         g_hooks.magnet_pending.store(pending, std::memory_order_relaxed);
     }
-    if ((magnet || pending != 0) && FeatureHooksOn(data, cheats::HookFeature::CoinMagnet, Cheat::CoinMagnet)) {
+    if ((magnet || pending != 0) && FeatureHooksOn(data, cheats::HookFeature::CoinMagnet)) {
         g_hooks.magnet_on.store(magnet, std::memory_order_relaxed);
     } else {
         g_hooks.magnet_on.store(false, std::memory_order_relaxed);
         SetHook(data, cheats::HookId::CoinMagnet, false);
         if (pending != 0) ClearMagnet();
+    }
+}
+
+// Save guard goes in before any query is answered and stays active while playing a cheat-reached
+// level (practice mode), even after Unlock All is turned Off.
+void ApplyUnlockLocked(RuntimeData& data) {
+    const bool unlock = EffectiveValue(Cheat::UnlockAllLevels) != 0;
+    const auto queries_off = [&data] {
+        g_hooks.unlock_on.store(false, std::memory_order_relaxed);
+        FeatureHooksOff(data, cheats::HookFeature::UnlockQueries);
+    };
+    if (!unlock) queries_off();
+    const bool practice = g_hooks.practice.load(std::memory_order_relaxed);
+    const bool guard = (unlock || practice) && FeatureHooksOn(data, cheats::HookFeature::UnlockGuard);
+    if (guard) {
+        g_hooks.guard_on.store(true, std::memory_order_release);
+    } else {
+        queries_off();
+        g_hooks.guard_on.store(false, std::memory_order_release);
+        FeatureHooksOff(data, cheats::HookFeature::UnlockGuard);
+    }
+    bool queries_active = false;
+    if (unlock && guard && FeatureHooksOn(data, cheats::HookFeature::UnlockQueries)) {
+        g_hooks.unlock_on.store(true, std::memory_order_relaxed);
+        queries_active = true;
+    } else if (unlock) {
+        queries_off();
+        if (!g_hooks.practice.load(std::memory_order_relaxed)) {
+            g_hooks.guard_on.store(false, std::memory_order_release);
+            FeatureHooksOff(data, cheats::HookFeature::UnlockGuard);
+        }
+    }
+    if (queries_active != data.unlock_logged) {
+        data.unlock_logged = queries_active;
+        std::fprintf(stderr, "Cheats: unlock all %s%s\n", queries_active ? "On" : "Off",
+                     !queries_active && practice ? " (save guard kept for practice)" : "");
+    }
+    if (practice != data.practice_logged) {
+        data.practice_logged = practice;
+        std::fprintf(stderr, "Cheats: unlock practice %s\n", practice ? "active" : "ended");
+    }
+}
+
+// Separates active timer detours from leaderboard-guard detours so disabling Infinite Time / Extra
+// Time immediately restores native timers while keeping Start + RecordScore armed for assisted runs.
+void ApplyTimerLocked(RuntimeData& data) {
+    static constexpr cheats::HookId kActiveTimerHooks[] = {
+        cheats::HookId::TimeAttackTick,
+        cheats::HookId::TimeAttackFinishTick,
+        cheats::HookId::TimeAttackBirdTick,
+    };
+    static constexpr cheats::HookId kGuardTimerHooks[] = {
+        cheats::HookId::TimeAttackStart,
+        cheats::HookId::TimeAttackRecordScore,
+    };
+
+    const bool infinite = EffectiveValue(Cheat::InfiniteTime) != 0;
+    const int mult = EffectiveValue(Cheat::TimerMultiplier);
+    const bool active = cheats::TimerCheatActive(infinite, mult);
+    const bool keep_guard = g_hooks.leaderboard_guard.Dirty();
+    const bool need_guard = active || keep_guard;
+
+    bool installed = false;
+    if (!need_guard) {
+        g_hooks.timer_on.store(false, std::memory_order_release);
+        g_hooks.infinite_time.store(false, std::memory_order_relaxed);
+        g_hooks.timer_multiplier.store(1, std::memory_order_relaxed);
+        FeatureHooksOff(data, cheats::HookFeature::Timer);
+    } else {
+        if (!active) {
+            g_hooks.infinite_time.store(false, std::memory_order_relaxed);
+            g_hooks.timer_multiplier.store(1, std::memory_order_relaxed);
+            for (const cheats::HookId id : kActiveTimerHooks) SetHook(data, id, false);
+        }
+        bool ok = true;
+        if (active) {
+            for (const cheats::HookId id : kActiveTimerHooks) ok = ok && SetHook(data, id, true);
+        }
+        for (const cheats::HookId id : kGuardTimerHooks) ok = ok && SetHook(data, id, true);
+        if (ok) {
+            g_hooks.infinite_time.store(active && infinite, std::memory_order_relaxed);
+            g_hooks.timer_multiplier.store(active ? mult : 1, std::memory_order_relaxed);
+            g_hooks.timer_on.store(true, std::memory_order_release);
+            installed = true;
+        } else {
+            g_hooks.timer_on.store(false, std::memory_order_release);
+            g_hooks.infinite_time.store(false, std::memory_order_relaxed);
+            g_hooks.timer_multiplier.store(1, std::memory_order_relaxed);
+            g_hooks.leaderboard_guard.Reset();
+            FeatureHooksOff(data, cheats::HookFeature::Timer);
+            data.supported.fetch_and(~CheatsOfFeature(cheats::HookFeature::Timer), std::memory_order_relaxed);
+        }
+    }
+    const bool guard_now = g_hooks.leaderboard_guard.Dirty();
+    if (installed != data.timer_hooks_logged || infinite != data.timer_infinite_logged ||
+        mult != data.timer_mult_logged || guard_now != data.timer_guard_logged) {
+        data.timer_hooks_logged = installed;
+        data.timer_infinite_logged = infinite;
+        data.timer_mult_logged = mult;
+        data.timer_guard_logged = guard_now;
+        std::fprintf(stderr, "Cheats: timer hooks %s (infinite=%d, mult=%dx, guard=%d)\n",
+                     installed ? "installed" : "removed", infinite ? 1 : 0, mult, guard_now ? 1 : 0);
+    }
+}
+
+void ApplyOneHitKillLocked(RuntimeData& data) {
+    if (EffectiveValue(Cheat::OneHitKill) != 0 &&
+        FeatureHooksOn(data, cheats::HookFeature::OneHitKill)) {
+        g_hooks.one_hit_kill_on.store(true, std::memory_order_release);
+    } else {
+        g_hooks.one_hit_kill_on.store(false, std::memory_order_release);
+        FeatureHooksOff(data, cheats::HookFeature::OneHitKill);
     }
 }
 
@@ -1757,6 +2347,9 @@ void ApplyLocked(uint32_t wanted) {
     if ((wanted & Bit(Cheat::InfiniteAirJumps)) != 0) ApplyAirJumpsLocked(data);
     if ((wanted & Bit(Cheat::NoClip)) != 0) ApplyNoClipLocked(data);
     if ((wanted & Bit(Cheat::CoinMagnet)) != 0) ApplyMagnetLocked(data);
+    if ((wanted & Bit(Cheat::UnlockAllLevels)) != 0) ApplyUnlockLocked(data);
+    if ((wanted & (Bit(Cheat::InfiniteTime) | Bit(Cheat::TimerMultiplier))) != 0) ApplyTimerLocked(data);
+    if ((wanted & Bit(Cheat::OneHitKill)) != 0) ApplyOneHitKillLocked(data);
 }
 
 // Re-reads the identity of every resolved slot for the menu, without walking the tree.
@@ -1848,9 +2441,12 @@ const char* CheatReasonLocked(const RuntimeData& data, Cheat cheat) {
         availability != cheats::Availability::Ready) {
         return cheats::AvailabilityName(availability);
     }
-    cheats::HookFeature feature{};
-    if (cheats::HookFeatureOf(cheat, &feature) && data.hook_problem[static_cast<size_t>(feature)] != cheats::HookProblem::None) {
-        return cheats::HookProblemText(data.hook_problem[static_cast<size_t>(feature)]);
+    if ((BuildMask(data) & Bit(cheat)) == 0) return cheats::AvailabilityName(cheats::Availability::UnsupportedBuild);
+    const uint32_t features = cheats::HookFeaturesOf(cheat);
+    for (size_t f = 0; f < cheats::kHookFeatureCount; ++f) {
+        if ((features & (uint32_t{1} << f)) != 0 && data.hook_problem[f] != cheats::HookProblem::None) {
+            return cheats::HookProblemText(data.hook_problem[f]);
+        }
     }
     if (cheat == Cheat::CoinMultiplier) return "unavailable in the current game state";
     return "parameter tree not ready";
@@ -1858,15 +2454,15 @@ const char* CheatReasonLocked(const RuntimeData& data, Cheat cheat) {
 
 // "Unavailable: Infinite Air Jumps, No Clip (stub allocation failed); Jump Height (parameter tree not ready)."
 void GroupedReasonsLocked(const RuntimeData& data, char* out, size_t size) {
-    std::array<const char*, kCheatCount> reasons{};
-    for (size_t row = 0; row < kCheatCount; ++row) reasons[row] = CheatReasonLocked(data, CheatAtRow(row));
+    std::array<const char*, kMenuCheatCount> reasons{};
+    for (size_t row = 0; row < kMenuCheatCount; ++row) reasons[row] = CheatReasonLocked(data, CheatAtRow(row));
     size_t used = static_cast<size_t>(std::snprintf(out, size, "Unavailable:"));
-    std::array<bool, kCheatCount> done{};
+    std::array<bool, kMenuCheatCount> done{};
     bool first_group = true;
-    for (size_t row = 0; row < kCheatCount && used < size; ++row) {
+    for (size_t row = 0; row < kMenuCheatCount && used < size; ++row) {
         if (reasons[row] == nullptr || done[row]) continue;
         bool first = true;
-        for (size_t other = row; other < kCheatCount && used < size; ++other) {
+        for (size_t other = row; other < kMenuCheatCount && used < size; ++other) {
             if (reasons[other] == nullptr || done[other] || std::strcmp(reasons[other], reasons[row]) != 0) continue;
             done[other] = true;
             used += static_cast<size_t>(std::snprintf(out + used, size - used, "%s%s", first ? (first_group ? " " : "; ") : ", ",
@@ -1932,8 +2528,9 @@ void TickLocked(uint32_t events, Clock::time_point now) {
     ExpireMemoryCache(now);
 
     const uintptr_t base = data.tree_base;
-    const uint32_t work = (requested & kTreeCheats) | applied;
-    const uint32_t missing = (requested & kTreeCheats) & ~ResolvedMask(data);
+    const uint32_t build_tree = kTreeCheats & BuildMask(data);
+    const uint32_t work = (requested & build_tree) | applied;
+    const uint32_t missing = (requested & build_tree) & ~ResolvedMask(data);
     const bool apply_due = work != 0 && ((events & kWorkApply) != 0 || evaluate || now >= data.apply_at);
     const char* reason = nullptr;
     if (!data.tree_checked) {
@@ -1941,7 +2538,7 @@ void TickLocked(uint32_t events, Clock::time_point now) {
     } else if ((menu_refresh || apply_due) && !RootsCurrent(base, menu_refresh ? cheats::kAllCheats : work)) {
         reason = "root changed";
         data.discover_backoff = kRetryFirst;
-    } else if (menu_refresh && (data.tree_stale || (ResolvedMask(data) & kTreeCheats) != kTreeCheats)) {
+    } else if (menu_refresh && (data.tree_stale || (ResolvedMask(data) & build_tree) != build_tree)) {
         reason = "menu";
     } else if ((data.tree_stale || missing != 0) && apply_due && now >= data.discover_at) {
         reason = "retry";
@@ -1950,7 +2547,7 @@ void TickLocked(uint32_t events, Clock::time_point now) {
     }
     if (reason != nullptr) {
         DiscoverLocked(base);
-        if (((requested & kTreeCheats) & ~ResolvedMask(data)) == 0) data.discover_backoff = kRetryFirst;
+        if (((requested & build_tree) & ~ResolvedMask(data)) == 0) data.discover_backoff = kRetryFirst;
     } else if (menu_refresh) {
         ValidateLocked();
     }
@@ -2001,6 +2598,14 @@ void UseImageForTesting(uintptr_t base) {
     g_work.fetch_or(kWorkEvaluate, std::memory_order_release);
 }
 
+void UseLauncherValueForTesting(Cheat cheat, int value) {
+    RuntimeData& data = Data();
+    std::lock_guard lock(data.mutex);
+    InitializeLocked();
+    data.saved[Index(cheat)] = Listed(cheat, value);
+    g_work.fetch_or(kWorkApply, std::memory_order_release);
+}
+
 void UseHostArena(HostDonate donate, void* user) {
     g_host_user.store(user, std::memory_order_release);
     g_host_donate.store(donate, std::memory_order_release);
@@ -2044,7 +2649,7 @@ int Change(Cheat cheat, int direction) {
     RuntimeData& data = Data();
     std::lock_guard lock(data.mutex);
     InitializeLocked();
-    if (!Usable(cheat)) return EffectiveValue(cheat);
+    if (IsStartupOnly(cheat) || !Usable(cheat)) return EffectiveValue(cheat);
     const int saved = data.saved[Index(cheat)];
     data.session.Change(cheat, saved, direction);
     g_work.fetch_or(kWorkApply, std::memory_order_release);
@@ -2057,6 +2662,7 @@ void ResetAll() {
     InitializeLocked();
     for (size_t i = 0; i < kCheatCount; ++i) {
         const Cheat cheat = static_cast<Cheat>(i);
+        if (IsStartupOnly(cheat)) continue;
         data.session.Set(cheat, data.saved[i], OffValue(cheat));
     }
     g_work.fetch_or(kWorkApply, std::memory_order_release);
@@ -2116,7 +2722,11 @@ void StatusLine(char* out, size_t size) {
         break;
     case cheats::Availability::TreeNotReady:
     case cheats::Availability::Partial:
-        GroupedReasonsLocked(data, out, size);
+        if ((data.supported.load(std::memory_order_relaxed) & kMenuCheats) == kMenuCheats) {
+            std::snprintf(out, size, "Every cheat is available.");
+        } else {
+            GroupedReasonsLocked(data, out, size);
+        }
         break;
     case cheats::Availability::UnsupportedBuild:
         std::snprintf(out, size, "Unsupported game build (%s). Cheats stay Off.", detail);

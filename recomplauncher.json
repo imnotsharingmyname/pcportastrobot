@@ -259,6 +259,17 @@
       "defaults": { "language": "-1" }
     },
     {
+      "id": "cheat-unlock-all-levels",
+      "label": "Unlock All Planets & Levels",
+      "help": "Temporarily unlock all available planets and levels without modifying your save game. Only applies during gameplay while enabled. Requires restarting the game to apply changes.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatUnlockAllLevels": "0" } },
+        { "label": "On", "set": { "cheatUnlockAllLevels": "1" } }
+      ],
+      "defaults": { "cheatUnlockAllLevels": "0" }
+    },
+    {
       "id": "cheat-invincibility",
       "label": "Invincibility",
       "help": "Become invulnerable to normal enemy damage. Also configurable in game with F10.",
@@ -324,6 +335,74 @@
         { "label": "100x", "set": { "cheatCoinMultiplier": "100" } }
       ],
       "defaults": { "cheatCoinMultiplier": "0" }
+    },
+    {
+      "id": "cheat-infinite-air-jumps",
+      "label": "Infinite Air Jumps",
+      "help": "Jump again in mid-air with every new press. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatInfiniteAirJumps": "0" } },
+        { "label": "On", "set": { "cheatInfiniteAirJumps": "1" } }
+      ],
+      "defaults": { "cheatInfiniteAirJumps": "0" }
+    },
+    {
+      "id": "cheat-no-clip",
+      "label": "No Clip",
+      "help": "Walk through walls, closed doors and side obstacles. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatNoClip": "0" } },
+        { "label": "On", "set": { "cheatNoClip": "1" } }
+      ],
+      "defaults": { "cheatNoClip": "0" }
+    },
+    {
+      "id": "cheat-coin-magnet",
+      "label": "Coin Magnet",
+      "help": "Nearby coins fly to Astro and are collected by the game's own pickup. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatCoinMagnet": "0" } },
+        { "label": "On", "set": { "cheatCoinMagnet": "1" } }
+      ],
+      "defaults": { "cheatCoinMagnet": "0" }
+    },
+    {
+      "id": "cheat-infinite-time",
+      "label": "Infinite Time",
+      "help": "Take as long as you want to finish speedrun challenges. The timer and racing birds will stop, allowing you to finish with zero time on the clock. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatInfiniteTime": "0" } },
+        { "label": "On", "set": { "cheatInfiniteTime": "1" } }
+      ],
+      "defaults": { "cheatInfiniteTime": "0" }
+    },
+    {
+      "id": "cheat-timer-multiplier",
+      "label": "Extra Time",
+      "help": "Get more time to complete speedrun challenges and rescue the Bots without rushing. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "1x - Normal Time", "set": { "cheatTimerMultiplier": "1" } },
+        { "label": "2x - Double Time", "set": { "cheatTimerMultiplier": "2" } },
+        { "label": "5x - 5x More Time", "set": { "cheatTimerMultiplier": "5" } },
+        { "label": "10x - 10x More Time", "set": { "cheatTimerMultiplier": "10" } }
+      ],
+      "defaults": { "cheatTimerMultiplier": "1" }
+    },
+    {
+      "id": "cheat-one-hit-kill",
+      "label": "One Hit Kill",
+      "help": "Defeat enemies with a single hit. Bosses still require their normal weak points and battle stages. Also configurable in game with F10.",
+      "group": "Cheats",
+      "choices": [
+        { "label": "Off", "set": { "cheatOneHitKill": "0" } },
+        { "label": "On", "set": { "cheatOneHitKill": "1" } }
+      ],
+      "defaults": { "cheatOneHitKill": "0" }
     }
   ],
   "groups": [

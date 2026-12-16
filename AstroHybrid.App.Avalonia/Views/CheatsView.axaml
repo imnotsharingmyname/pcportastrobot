@@ -23,6 +23,10 @@
       </Border>
 
       <Border Classes="card">
+        <StackPanel x:Name="UnlockAllPanel" />
+      </Border>
+
+      <Border Classes="card">
         <StackPanel Spacing="14">
           <StackPanel x:Name="RowsPanel" Spacing="16" />
           <Separator Background="{DynamicResource BorderBrush}" />

@@ -270,6 +270,7 @@ uint32_t FreeRegionsIn(detour::NearWindow window) {
 detour::NearWindow SiteWindow(uintptr_t base) {
     uintptr_t first = UINTPTR_MAX, last = 0;
     for (const cheats::HookSite& hook : g_profile->sites) {
+        if (!cheats::Present(hook.site)) continue;
         first = std::min<uintptr_t>(first, base + hook.site.rva);
         last = std::max<uintptr_t>(last, base + hook.site.rva + hook.site.length);
     }
@@ -567,17 +568,28 @@ void TestEngine(fake_image::FakeImage& image, detour::NearWindow window) {
 void TestGameSites(fake_image::FakeImage& image, uint8_t* stubs) {
     std::array<detour::Detour, cheats::kHookCount> detours{};
     bool prepared = true;
+    int present = 0;
     for (size_t i = 0; i < cheats::kHookCount; ++i) {
+        if (!cheats::Present(g_profile->sites[i].site)) continue;
+        ++present;
         prepared &= detour::Prepare(&detours[i], image.base, g_profile->sites[i].site, stubs + i * detour::kStubSize);
     }
     Check(prepared, "all game sites reach the runtime's block");
     unsigned long error = 0;
     int done = 0;
-    for (const detour::Detour& d : detours) done += detour::Write(d, true, &error) == detour::WriteResult::Done;
-    for (size_t i = 0; i < cheats::kHookCount; ++i) done += image.Hook(static_cast<cheats::HookId>(i)) == 1;
-    for (const detour::Detour& d : detours) done += detour::Write(d, false, &error) == detour::WriteResult::Done;
-    Check(done == static_cast<int>(3 * cheats::kHookCount) && image.NoHook(), "Air Jumps, No Clip and Coin Magnet sites install together and come back");
+    const auto write_all = [&](bool on) {
+        for (size_t i = 0; i < cheats::kHookCount; ++i) {
+            if (cheats::Present(g_profile->sites[i].site)) done += detour::Write(detours[i], on, &error) == detour::WriteResult::Done;
+        }
+    };
+    write_all(true);
+    for (size_t i = 0; i < cheats::kHookCount; ++i) {
+        if (cheats::Present(g_profile->sites[i].site)) done += image.Hook(static_cast<cheats::HookId>(i)) == 1;
+    }
+    write_all(false);
+    Check(done == 3 * present && image.NoHook(), "all game detour sites install together and come back");
     for (const cheats::HookSite& hook : g_profile->sites) {
+        if (!cheats::Present(hook.site)) continue;
         Check(Protection(image.Base() + hook.site.rva) == Access::ReadExecute, "each game code page keeps read-execute");
     }
 }
@@ -607,6 +619,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     for (const cheats::HookSite& hook : g_profile->sites) {
+        if (!cheats::Present(hook.site)) continue;
         fake_image::Protect(image.Base() + hook.site.rva, 1, Access::ReadExecute);
     }
     const uintptr_t image_end = image.Base() + fake_image::kIntelImageSize;
@@ -629,8 +642,19 @@ int main(int argc, char** argv) {
     const uint32_t height_only = cheats::FeatureBit(cheats::HookFeature::AirJumpHeight);
     Check(PumpUntil([&] { return runtime::HookFeatures() == height_only; }), "as in build 052, only air jump height is left");
     Check(CheatText(Cheat::InfiniteAirJumps) == "Infinite Air Jumps: stub allocation failed.", "F10 names the allocation failure");
-    Check(StatusText().find("Infinite Air Jumps, No Clip, Coin Magnet (stub allocation failed)") != std::string::npos,
-          "the F10 summary groups the three detour cheats under their real reason");
+    const std::string expected_alloc =
+        g_profile->title == "PPSA21564"
+            ? "Infinite Air Jumps, No Clip, Coin Magnet (stub allocation failed)"
+            : "Infinite Air Jumps, No Clip, Coin Magnet, Infinite Time, Extra Time, One Hit Kill (stub allocation failed)";
+    Check(StatusText().find(expected_alloc) != std::string::npos &&
+              StatusText().find("Unlock All Planets & Levels") == std::string::npos,
+          "the F10 summary groups the F10 detour cheats and omits launcher-only Unlock All");
+    if (g_profile->title == "PPSA21564") {
+        Check(StatusText().find("Infinite Time, Extra Time, One Hit Kill (unsupported game build)") != std::string::npos,
+              "PPSA21564 groups timer and combat cheats as unsupported build");
+    }
+    Check(CheatText(Cheat::UnlockAllLevels) == "Unlock All Planets & Levels: stub allocation failed.",
+          "the runtime reports why Unlock All is unavailable");
     Check(CheatText(Cheat::JumpHeight) == "Jump Height: parameter tree not ready.", "a tree cheat keeps its own reason");
 
     runtime::UseArenaQueryForTesting(NextUsed);
@@ -640,7 +664,8 @@ int main(int argc, char** argv) {
     Check(runtime::HookFeatures() == height_only && g_arena.donation_requests > 0,
           "a refused donation is a transient failure: still withdrawn, retried later");
     g_arena.refuse = false;
-    Check(PumpUntil([] { return runtime::HookFeatures() == 0xfu; }, 400), "the retry gets a block: every detour feature verified");
+    Check(PumpUntil([] { return runtime::HookFeatures() == (uint32_t{1} << cheats::kHookFeatureCount) - 1u; }, 400),
+          "the retry gets a block: every detour feature verified");
     Check(CheatText(Cheat::InfiniteAirJumps) == "Infinite Air Jumps: parameter tree not ready.",
           "with stubs ready the cheat only waits for the level");
     Check(g_arena.donated.size() == 1, "one donation for every stub");

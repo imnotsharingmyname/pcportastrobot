@@ -1,11 +1,12 @@
 From: AstroHybrid contributors <noreply@localhost>
-Subject: [PATCH] Add fail-closed Runtime/7 gameplay cheats (PR #500)
+Subject: [PATCH] Add fail-closed Runtime/8 gameplay cheats (PR #500)
 
 Preserves the already integrated #524 idle path and build provenance checks.
 Retains original 0101 patch; this is an additive integration.
 
+---
 diff --git a/src/hybrid/cheats/astroCheatRuntime.cpp b/src/hybrid/cheats/astroCheatRuntime.cpp
-index 3622f82..2a3ad0a 100644
+index 3622f825..7e192054 100644
 --- a/src/hybrid/cheats/astroCheatRuntime.cpp
 +++ b/src/hybrid/cheats/astroCheatRuntime.cpp
 @@ -1,4 +1,6 @@
@@ -157,7 +158,8 @@ index 3622f82..2a3ad0a 100644
 +// Protection changes are rare; dropping the map cache this often, and only while a tick has work,
 +// bounds how stale a write permission can get.
 +constexpr auto kMapsLifetime = std::chrono::milliseconds(600);
-+
+ 
+-#if !defined(_WIN32)
 +void ExpireMemoryCache(Clock::time_point now) {
 +    static Clock::time_point expires{};
 +    if (now < expires) return;
@@ -166,13 +168,12 @@ index 3622f82..2a3ad0a 100644
 +    g_maps.clear();
 +}
  
--#if !defined(_WIN32)
+-struct ImageLayout {
+-    uint32_t size_of_image = 0;
 +// The relinked executable is ET_EXEC without relocations: its guest code segment, the first executable
 +// PT_LOAD, is mapped 0x10000 above the image base the RVAs count from, exactly as in the PE.
 +constexpr uintptr_t kGuestCodeRva = 0x10000;
- 
--struct ImageLayout {
--    uint32_t size_of_image = 0;
++
 +struct ProgramHeaders {
 +    const ElfW(Phdr)* table = nullptr;
      size_t count = 0;
@@ -491,7 +492,7 @@ index 3622f82..2a3ad0a 100644
      }
      return {};
  }
-@@ -694,29 +860,204 @@ const char* Env(Cheat cheat) {
+@@ -694,29 +860,297 @@ const char* Env(Cheat cheat) {
      return std::getenv(Info(cheat).environment);
  }
  
@@ -514,6 +515,9 @@ index 3622f82..2a3ad0a 100644
 +
 +    cheats::SpinLock magnet_lock;
 +    cheats::MagnetTable magnet;
++
++    cheats::SpinLock no_clip_lock;
++    cheats::NoClipFrames no_clip_frames;
 +};
 +
 +HookShared g_hooks;
@@ -535,6 +539,22 @@ index 3622f82..2a3ad0a 100644
 +    cheats::Vec4 value;
 +    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
 +    return value;
++}
++
++bool NoClipPointerAt(uintptr_t base, uintptr_t offset, size_t size) noexcept {
++    if (base < 0x10000 || size == 0) return false;
++    constexpr uintptr_t kMax = ~uintptr_t{0};
++    if (offset > kMax - (size - 1)) return false;
++    return base <= kMax - offset - (size - 1);
++}
++
++bool NoClipReadableAt(uintptr_t base, uintptr_t offset, size_t size) noexcept {
++    return NoClipPointerAt(base, offset, size) && g_memory.readable != nullptr &&
++           g_memory.readable(g_memory.user, base + offset, size);
++}
++
++bool NoClipFramePointer(uintptr_t frame) noexcept {
++    return frame >= 0x10000 + cheats::kHeroCollisionRequested && frame <= ~uintptr_t{0} - 16;
 +}
 +
 +// cmp byte [r15+0x73d], 0 in the second-jump dispatcher (r15 hero, rbx controller, r14b "needs a press").
@@ -575,23 +595,97 @@ index 3622f82..2a3ad0a 100644
 +    return 1;
 +}
 +
-+// vsubps xmm0, xmm0, [rbp-0x140] in the hero's collision step: xmm0 and [r15] hold the velocity after the
-+// resolver, [rbp-0x140] the one it was given. While No Clip is on the horizontal part stays what the player
-+// asked for and the vertical part stays the resolver's, so floors, slopes and gravity are the game's.
++// The No Clip steps stay out of line: MinGW cannot emit the unwind data their guards need inside a sysv_abi handler.
++
++// vmovups xmm0, [r14] before the resolver calls: keep the velocity and target for the restore below.
++__attribute__((noinline)) int NoClipVelocityStep(detour::Context* context, detour::Vector*) {
++    QueryCacheScope cache;
++    const uintptr_t controller = context->r13;
++    const uintptr_t target_at = context->r14;
++    const uintptr_t frame_at = context->rbp;
++    const bool controller_ptr = NoClipPointerAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4));
++    cheats::Vec4 velocity{};
++    cheats::Vec4 target{};
++    bool valid = NoClipFramePointer(frame_at) &&
++                 NoClipReadableAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4)) &&
++                 NoClipReadableAt(target_at, 0, sizeof(cheats::Vec4));
++    if (valid) {
++        velocity = LoadVec4(controller + cheats::kControllerVelocity);
++        target = LoadVec4(target_at);
++        valid = cheats::Finite(velocity) && cheats::Finite(target);
++    }
++    std::lock_guard lock(g_hooks.no_clip_lock);
++    if (valid) {
++        g_hooks.no_clip_frames.Save(frame_at, controller, velocity, target);
++    } else if (controller_ptr) {
++        g_hooks.no_clip_frames.Drop(frame_at, controller);
++    } else {
++        g_hooks.no_clip_frames.DropFrame(frame_at);
++    }
++    return 0;
++}
++
++// vsubps xmm0, xmm0, [rbp-0x140] after the resolver calls: restore only the horizontal lanes of the
++// target and of the velocity the resolver slid; vertical and padding lanes stay the game's.
++__attribute__((noinline)) int NoClipCollisionStep(detour::Context* context, detour::Vector* vectors) {
++    QueryCacheScope cache;
++    const uintptr_t target_at = context->r15;
++    const uintptr_t controller = context->r13;
++    const uintptr_t frame_at = context->rbp;
++    const bool controller_ptr = NoClipPointerAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4));
++    const bool frame_ptr = NoClipFramePointer(frame_at);
++    const bool loaded = controller_ptr && frame_ptr &&
++                        NoClipReadableAt(frame_at - cheats::kHeroCollisionRequested, 0, sizeof(cheats::Vec4)) &&
++                        NoClipReadableAt(target_at, 0, sizeof(cheats::Vec4)) &&
++                        NoClipReadableAt(controller, cheats::kControllerVelocity, sizeof(cheats::Vec4));
++    cheats::Vec4 before{};
++    cheats::Vec4 after{};
++    cheats::Vec4 velocity_after{};
++    bool valid = false;
++    if (loaded) {
++        before = LoadVec4(frame_at - cheats::kHeroCollisionRequested);
++        after = LoadVec4(target_at);
++        velocity_after = LoadVec4(controller + cheats::kControllerVelocity);
++        const cheats::Vec4 held{vectors[0].f[0], vectors[0].f[1], vectors[0].f[2], vectors[0].f[3]};
++        valid = cheats::Finite(before) && cheats::Finite(after) && std::memcmp(&held, &after, sizeof(held)) == 0;
++    }
++    cheats::Vec4 velocity_in{};
++    cheats::NoClipFrame frame = cheats::NoClipFrame::Missing;
++    std::lock_guard lock(g_hooks.no_clip_lock);
++    if (loaded) {
++        frame = g_hooks.no_clip_frames.Take(frame_at, controller, before, &velocity_in);
++    } else if (controller_ptr && frame_ptr) {
++        g_hooks.no_clip_frames.Drop(frame_at, controller);
++    } else {
++        g_hooks.no_clip_frames.DropFrame(frame_at);
++    }
++    if (!valid) return 0;
++    const cheats::NoClipStep step = cheats::NoClipResolve(before, after);
++    if (step.lateral_ignored) {
++        auto* target = reinterpret_cast<cheats::Vec4*>(target_at);
++        target->x = step.value.x;
++        target->z = step.value.z;
++        vectors[0].f[0] = step.value.x;
++        vectors[0].f[2] = step.value.z;
++    }
++    if (frame != cheats::NoClipFrame::Found || !cheats::Finite(velocity_in) || !cheats::Finite(velocity_after)) return 0;
++    const cheats::NoClipStep slide = cheats::NoClipVelocity(velocity_in, velocity_after);
++    if (slide.lateral_ignored) {
++        auto* velocity = reinterpret_cast<cheats::Vec4*>(controller + cheats::kControllerVelocity);
++        velocity->x = slide.value.x;
++        velocity->z = slide.value.z;
++    }
++    return 0;
++}
++
++ASTRO_SYSV int NoClipVelocityHandler(detour::Context* context, detour::Vector* vectors) {
++    if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) return 0;
++    return NoClipVelocityStep(context, vectors);
++}
++
 +ASTRO_SYSV int NoClipCollisionHandler(detour::Context* context, detour::Vector* vectors) {
 +    if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) return 0;
-+    const uintptr_t velocity_at = context->r15;
-+    if (velocity_at < 0x10000) return 0;
-+    const cheats::Vec4 before = LoadVec4(context->rbp - cheats::kHeroCollisionRequested);
-+    const cheats::Vec4 after = LoadVec4(velocity_at);
-+    const cheats::Vec4 held{vectors[0].f[0], vectors[0].f[1], vectors[0].f[2], vectors[0].f[3]};
-+    if (!cheats::Finite(before) || !cheats::Finite(after) || std::memcmp(&held, &after, sizeof(held)) != 0) return 0;
-+    const cheats::NoClipStep step = cheats::NoClipResolve(before, after);
-+    if (!step.lateral_ignored) return 0;
-+    *reinterpret_cast<cheats::Vec4*>(velocity_at) = step.velocity;
-+    vectors[0].f[0] = step.velocity.x;
-+    vectors[0].f[2] = step.velocity.z;
-+    return 0;
++    return NoClipCollisionStep(context, vectors);
 +}
 +
 +// vsubps xmm0, xmm0, [rbp-0x60] in PriCoin::CheckPlayerGot (rbx coin, xmm0 hero position). The coin is
@@ -632,7 +726,7 @@ index 3622f82..2a3ad0a 100644
 +}
 +
 +constexpr std::array<detour::Handler, cheats::kHookCount> kHookHandlers = {
-+    AirJumpGateHandler, AirJumpTypeHandler, NoClipCollisionHandler, CoinMagnetHandler};
++    AirJumpGateHandler, AirJumpTypeHandler, NoClipCollisionHandler, CoinMagnetHandler, NoClipVelocityHandler};
 +
  struct ImageVerdict {
      ImageState state;  // Unknown: memory could not be read yet, try again later
@@ -708,7 +802,7 @@ index 3622f82..2a3ad0a 100644
  }
  
  void SetAvailability(cheats::Availability availability, const char* detail) {
-@@ -732,33 +1073,328 @@ void SetAvailability(cheats::Availability availability, const char* detail) {
+@@ -732,33 +1166,341 @@ void SetAvailability(cheats::Availability availability, const char* detail) {
                   detail[0] != '\0' ? ": " : "", detail, mask);
  }
  
@@ -733,8 +827,9 @@ index 3622f82..2a3ad0a 100644
 +    std::array<uint8_t, 96> bytes{};
 +    return length <= bytes.size() && MemoryRead(nullptr, base + check.rva, bytes.data(), length) &&
 +           cheats::ImageBytesMatch(check, bytes.data(), length);
-+}
-+
+ }
+ 
+-bool ImageVerified(uintptr_t base, Clock::time_point now) {
 +constexpr size_t kStubBlockBytes = cheats::kHookCount * detour::kStubSize;
 +// A failed stub allocation is tried again a few times, seconds apart, never per frame.
 +constexpr uint32_t kStubAttempts = 5;
@@ -812,9 +907,8 @@ index 3622f82..2a3ad0a 100644
 +                  kStubAttempts);
 +    WithdrawSites(data, features, cheats::HookProblem::Allocation, why);
 +    return false;
- }
- 
--bool ImageVerified(uintptr_t base, Clock::time_point now) {
++}
++
 +// Each detour cheat is offered only if every window of game code it relies on is the analysed one and
 +// its stubs are built within reach; a failure withdraws that cheat alone.
 +void VerifyHooksLocked(uintptr_t base, const ImageLayout& layout) {
@@ -957,6 +1051,19 @@ index 3622f82..2a3ad0a 100644
 +    g_hooks.magnet_pending.store(0, std::memory_order_relaxed);
 +}
 +
++void ClearNoClip() {
++    std::lock_guard lock(g_hooks.no_clip_lock);
++    g_hooks.no_clip_frames.Clear();
++}
++
++void FeatureHooksOff(RuntimeData& data, cheats::HookFeature feature) {
++    const cheats::BuildProfile& profile = Profile(data);
++    for (size_t i = 0; i < cheats::kHookCount; ++i) {
++        if (profile.sites[i].feature == feature) SetHook(data, static_cast<cheats::HookId>(i), false);
+     }
+-    if (base == data.image_base && now < data.image_retry_at) return false;
++}
++
 +// Every flag off first, so a thread already inside a stub passes straight through, then every site back.
 +void HooksOffLocked(RuntimeData& data) {
 +    g_hooks.air_on.store(false, std::memory_order_relaxed);
@@ -965,6 +1072,7 @@ index 3622f82..2a3ad0a 100644
 +    for (size_t i = 0; i < cheats::kHookCount; ++i) SetHook(data, static_cast<cheats::HookId>(i), false);
 +    ClearMagnet();
 +    ClearAirJumps();
++    ClearNoClip();
 +}
 +
 +// Stub allocation that failed is tried again on a later discovery; nothing is installed meanwhile.
@@ -987,8 +1095,7 @@ index 3622f82..2a3ad0a 100644
 +    if (data.hooks_verified) {
 +        RetryStubsLocked(data, base);
 +        return;
-     }
--    if (base == data.image_base && now < data.image_retry_at) return false;
++    }
 +    ImageLayout layout;
 +    if (ReadImageLayout(base, &layout) != nullptr) return;
 +    VerifyHooksLocked(base, layout);
@@ -1048,7 +1155,7 @@ index 3622f82..2a3ad0a 100644
                       verdict.state == ImageState::Unknown ? "not readable yet" : "rejected", detail,
                       layout.size_of_image, layout.count, ConversionText(layout));
          data.image_problem = verdict.item;
-@@ -785,7 +1421,7 @@ void LoseCoinCounter(RuntimeData& data) {
+@@ -785,7 +1527,7 @@ void LoseCoinCounter(RuntimeData& data) {
  // on each use instead of being treated as a root of the parameter tree.
  void ProbeCoinCounter(uintptr_t base) {
      RuntimeData& data = Data();
@@ -1057,7 +1164,7 @@ index 3622f82..2a3ad0a 100644
      uintptr_t counter = 0;
      if (manager == 0 || !ReadU64(manager + kCoinCounterOffset, &counter) || counter == 0) {
          LoseCoinCounter(data);
-@@ -806,16 +1442,21 @@ void ProbeCoinCounter(uintptr_t base) {
+@@ -806,16 +1548,21 @@ void ProbeCoinCounter(uintptr_t base) {
      data.coin_found.store(true, std::memory_order_relaxed);
  }
  
@@ -1082,7 +1189,7 @@ index 3622f82..2a3ad0a 100644
      for (ParamSlot* slot : AllSlots(data)) {
          slot->Restore();
          slot->Forget();
-@@ -826,10 +1467,23 @@ void ClearRoots(RuntimeData& data) {
+@@ -826,10 +1573,23 @@ void ClearRoots(RuntimeData& data) {
      data.tree_checked = false;
  }
  
@@ -1109,7 +1216,7 @@ index 3622f82..2a3ad0a 100644
      size_t used = 0;
      out[0] = '\0';
      const auto add = [&](const char* first, const char* second) {
-@@ -837,28 +1491,23 @@ void DescribeTree(RuntimeData& data, char* out, size_t size) {
+@@ -837,28 +1597,23 @@ void DescribeTree(RuntimeData& data, char* out, size_t size) {
          used += static_cast<size_t>(std::snprintf(out + used, size - used, "%s%s %s", used != 0 ? ", " : "", first, second));
      };
      bool roots_ok = true;
@@ -1149,7 +1256,7 @@ index 3622f82..2a3ad0a 100644
  }
  
  void PublishLocked(RuntimeData& data, bool force) {
-@@ -866,20 +1515,29 @@ void PublishLocked(RuntimeData& data, bool force) {
+@@ -866,20 +1621,29 @@ void PublishLocked(RuntimeData& data, bool force) {
      if (!force && mask == data.supported.load(std::memory_order_relaxed)) return;
      data.supported.store(mask, std::memory_order_relaxed);
      char tree[sizeof(data.detail)] = {};
@@ -1183,7 +1290,7 @@ index 3622f82..2a3ad0a 100644
          ClearRoots(data);
          char build[64] = {};
          std::snprintf(build, sizeof(build), "%s %s", std::getenv("ASTROHYBRID_GAME_TITLE_ID"),
-@@ -887,7 +1545,7 @@ Gate EvaluateGateLocked(Clock::time_point now, bool discovering) {
+@@ -887,7 +1651,7 @@ Gate EvaluateGateLocked(Clock::time_point now, bool discovering) {
          SetAvailability(cheats::Availability::UnsupportedBuild, build);
          return Gate::Closed;
      }
@@ -1192,7 +1299,7 @@ index 3622f82..2a3ad0a 100644
          ClearRoots(data);
          return data.image == ImageState::Unknown ? Gate::Retry : Gate::Closed;
      }
-@@ -900,17 +1558,20 @@ Gate EvaluateGateLocked(Clock::time_point now, bool discovering) {
+@@ -900,17 +1664,20 @@ Gate EvaluateGateLocked(Clock::time_point now, bool discovering) {
          SetAvailability(cheats::Availability::NotChecked, "idle until a cheat is on or F10 opens");
      }
      return Gate::Open;
@@ -1218,7 +1325,7 @@ index 3622f82..2a3ad0a 100644
      const uintptr_t hero = data.hero.Ok() ? data.hero.address : 0;
      const uintptr_t move = data.move.Ok() ? data.move.address : FindDirectChild(hero, cheats::kMoveHash);
      const uintptr_t speed = data.speed.Ok() ? data.speed.address : FindDirectChild(move, cheats::kSpeedHash);
-@@ -929,6 +1590,14 @@ void DiscoverLocked(uintptr_t base) {
+@@ -929,6 +1696,14 @@ void DiscoverLocked(uintptr_t base) {
      const uintptr_t invincible = hero != 0 ? FindNested(hero, cheats::kDebugHash, cheats::kInvincibleHash) : 0;
      data.invincible.Refresh(invincible);
  
@@ -1233,7 +1340,7 @@ index 3622f82..2a3ad0a 100644
      ProbeCoinCounter(base);
      data.tree_checked = true;
      data.tree_stale = false;
-@@ -937,13 +1606,18 @@ void DiscoverLocked(uintptr_t base) {
+@@ -937,13 +1712,18 @@ void DiscoverLocked(uintptr_t base) {
  
  // True while every root the slots were resolved from is the one the game still holds. These globals are
  // function-local statics of the game, so they change only when a block is built or torn down.
@@ -1258,7 +1365,7 @@ index 3622f82..2a3ad0a 100644
  }
  
  int EffectiveValue(Cheat cheat) {
-@@ -962,7 +1636,7 @@ uint32_t RequestedMask(RuntimeData& data) {
+@@ -962,7 +1742,7 @@ uint32_t RequestedMask(RuntimeData& data) {
      return mask;
  }
  
@@ -1267,7 +1374,7 @@ index 3622f82..2a3ad0a 100644
  uint32_t AppliedMask(RuntimeData& data) {
      uint32_t mask = 0;
      for (size_t i = 0; i < kCheatCount; ++i) {
-@@ -971,6 +1645,10 @@ uint32_t AppliedMask(RuntimeData& data) {
+@@ -971,6 +1751,10 @@ uint32_t AppliedMask(RuntimeData& data) {
              if (group.slots[s]->applied) mask |= Bit(static_cast<Cheat>(i));
          }
      }
@@ -1278,7 +1385,7 @@ index 3622f82..2a3ad0a 100644
      return mask;
  }
  
-@@ -982,6 +1660,56 @@ void ApplyScaled(ParamSlot& slot, bool on, float scale) {
+@@ -982,6 +1766,58 @@ void ApplyScaled(ParamSlot& slot, bool on, float scale) {
      }
  }
  
@@ -1301,14 +1408,16 @@ index 3622f82..2a3ad0a 100644
 +    ApplyScaled(data.double_jump_velocity, air && jump != 0, jump == 0 ? 1.0f : cheats::JumpVelocityScale(jump));
 +}
 +
-+// The detour is in the game's code only while No Clip is on. The flag goes on after the site is in
-+// and off before it comes out, so a thread already inside the stub passes straight through.
++// Both detours are in the game's code only while No Clip is on. The flag goes on after the sites are in
++// and off before they come out, so a thread already inside a stub passes straight through.
 +void ApplyNoClipLocked(RuntimeData& data) {
 +    if (EffectiveValue(Cheat::NoClip) != 0 && FeatureHooksOn(data, cheats::HookFeature::NoClip, Cheat::NoClip)) {
++        if (!g_hooks.no_clip_on.load(std::memory_order_relaxed)) ClearNoClip();
 +        g_hooks.no_clip_on.store(true, std::memory_order_relaxed);
 +    } else {
-+        g_hooks.no_clip_on.store(false, std::memory_order_relaxed);
-+        SetHook(data, cheats::HookId::NoClipCollision, false);
++        const bool was_on = g_hooks.no_clip_on.exchange(false, std::memory_order_relaxed);
++        FeatureHooksOff(data, cheats::HookFeature::NoClip);
++        if (was_on) ClearNoClip();
 +    }
 +}
 +
@@ -1335,7 +1444,7 @@ index 3622f82..2a3ad0a 100644
  // Every slot is resolved again right before it is written: a node is only touched while the game still
  // reads it through the same effective address. Only the cheats in `wanted` are read at all.
  void ApplyLocked(uint32_t wanted) {
-@@ -1013,7 +1741,7 @@ void ApplyLocked(uint32_t wanted) {
+@@ -1013,7 +1849,7 @@ void ApplyLocked(uint32_t wanted) {
      if ((wanted & Bit(Cheat::InfiniteGlide)) != 0) {
          if (EffectiveValue(Cheat::InfiniteGlide) != 0) {
              data.hover_duration.ApplyFloat(kInfiniteHoverSeconds);
@@ -1344,7 +1453,7 @@ index 3622f82..2a3ad0a 100644
          } else {
              data.hover_duration.Restore();
              data.hover_continuous.Restore();
-@@ -1021,11 +1749,14 @@ void ApplyLocked(uint32_t wanted) {
+@@ -1021,11 +1857,14 @@ void ApplyLocked(uint32_t wanted) {
      }
      if ((wanted & Bit(Cheat::InfiniteHealth)) != 0) {
          if (EffectiveValue(Cheat::InfiniteHealth) != 0) {
@@ -1360,7 +1469,7 @@ index 3622f82..2a3ad0a 100644
  }
  
  // Re-reads the identity of every resolved slot for the menu, without walking the tree.
-@@ -1070,6 +1801,7 @@ void CoinTickLocked() {
+@@ -1070,6 +1909,7 @@ void CoinTickLocked() {
  
  void RestoreLocked() {
      RuntimeData& data = Data();
@@ -1368,7 +1477,7 @@ index 3622f82..2a3ad0a 100644
      for (ParamSlot* slot : AllSlots(data)) slot->Restore();
      data.previous_valid = false;
      data.supported.store(0, std::memory_order_relaxed);
-@@ -1108,6 +1840,45 @@ bool OwnsThread(RuntimeData& data, uint32_t current, Clock::time_point now) {
+@@ -1108,6 +1948,45 @@ bool OwnsThread(RuntimeData& data, uint32_t current, Clock::time_point now) {
      return true;
  }
  
@@ -1414,7 +1523,7 @@ index 3622f82..2a3ad0a 100644
  void SetUpkeep(bool on) {
      if (on) {
          g_work.fetch_or(kWorkUpkeep, std::memory_order_release);
-@@ -1125,6 +1896,7 @@ void TickLocked(uint32_t events, Clock::time_point now) {
+@@ -1125,6 +2004,7 @@ void TickLocked(uint32_t events, Clock::time_point now) {
      InitializeLocked();
      Count(g_counters.ticks);
      if (++data.tick == 1) std::fprintf(stderr, "Cheats: first game tick on thread %u\n", data.game_thread.load(std::memory_order_relaxed));
@@ -1422,7 +1531,7 @@ index 3622f82..2a3ad0a 100644
      if ((events & kWorkStop) != 0) {
          data.stopped = true;
          RestoreLocked();
-@@ -1157,18 +1929,19 @@ void TickLocked(uint32_t events, Clock::time_point now) {
+@@ -1157,18 +2037,19 @@ void TickLocked(uint32_t events, Clock::time_point now) {
          SetUpkeep(false);
          return;
      }
@@ -1447,7 +1556,7 @@ index 3622f82..2a3ad0a 100644
          reason = "menu";
      } else if ((data.tree_stale || missing != 0) && apply_due && now >= data.discover_at) {
          reason = "retry";
-@@ -1177,14 +1950,14 @@ void TickLocked(uint32_t events, Clock::time_point now) {
+@@ -1177,14 +2058,14 @@ void TickLocked(uint32_t events, Clock::time_point now) {
      }
      if (reason != nullptr) {
          DiscoverLocked(base);
@@ -1465,7 +1574,7 @@ index 3622f82..2a3ad0a 100644
      }
      if (menu_refresh || (requested & Bit(Cheat::CoinMultiplier)) != 0) {
          if (reason == nullptr) ProbeCoinCounter(base);
-@@ -1222,16 +1995,21 @@ void Initialize() {
+@@ -1222,16 +2103,21 @@ void Initialize() {
  }
  
  void UseImageForTesting(uintptr_t base) {
@@ -1491,7 +1600,7 @@ index 3622f82..2a3ad0a 100644
  // Runs on the guest threads that submit GPU work, several times per frame. With no work pending it is
  // one atomic load; otherwise one submitting thread serializes every access. Every write is a validated,
  // aligned scalar store (or a CAS for coins) to a node resolved moments before, so other game threads
-@@ -1297,11 +2075,32 @@ cheats::Availability Status() {
+@@ -1297,11 +2183,32 @@ cheats::Availability Status() {
      return static_cast<cheats::Availability>(Data().availability.load(std::memory_order_relaxed));
  }
  
@@ -1526,7 +1635,7 @@ index 3622f82..2a3ad0a 100644
      std::unique_lock lock(data.mutex, std::try_to_lock);
      if (!lock.owns_lock()) {
          std::snprintf(out, size, "%s", previous.data());
-@@ -1310,14 +2109,14 @@ void StatusLine(char* out, size_t size) {
+@@ -1310,14 +2217,14 @@ void StatusLine(char* out, size_t size) {
      const char* detail = data.detail;
      switch (Status()) {
      case cheats::Availability::Ready:
@@ -1543,7 +1652,7 @@ index 3622f82..2a3ad0a 100644
          break;
      case cheats::Availability::UnsupportedBuild:
          std::snprintf(out, size, "Unsupported game build (%s). Cheats stay Off.", detail);
-@@ -1326,7 +2125,7 @@ void StatusLine(char* out, size_t size) {
+@@ -1326,7 +2233,7 @@ void StatusLine(char* out, size_t size) {
          std::snprintf(out, size, "Executable verification failed: %s. Cheats stay Off.", detail);
          break;
      case cheats::Availability::UnsupportedPlatform:
@@ -1552,7 +1661,7 @@ index 3622f82..2a3ad0a 100644
          break;
      case cheats::Availability::NotStarted:
          std::snprintf(out, size, "Runtime initialization failed: the game has not ticked the cheat runtime yet.");
-@@ -1342,6 +2141,12 @@ bool CoinCounterFound() {
+@@ -1342,6 +2249,12 @@ bool CoinCounterFound() {
      return Data().coin_found.load(std::memory_order_relaxed);
  }
  
@@ -1566,7 +1675,7 @@ index 3622f82..2a3ad0a 100644
      return Data().game_thread.load(std::memory_order_relaxed);
  }
 diff --git a/src/hybrid/cheats/astroCheatRuntime.h b/src/hybrid/cheats/astroCheatRuntime.h
-index d3b2168..9cfdc19 100644
+index d3b2168c..9cfdc195 100644
 --- a/src/hybrid/cheats/astroCheatRuntime.h
 +++ b/src/hybrid/cheats/astroCheatRuntime.h
 @@ -11,6 +11,12 @@ namespace astro::cheats::runtime {
@@ -1599,7 +1708,7 @@ index d3b2168..9cfdc19 100644
  bool Stopped();
  
 diff --git a/src/hybrid/cheats/astro_cheats.h b/src/hybrid/cheats/astro_cheats.h
-index 17c110a..3b9d3c5 100644
+index 17c110a4..ee12a851 100644
 --- a/src/hybrid/cheats/astro_cheats.h
 +++ b/src/hybrid/cheats/astro_cheats.h
 @@ -20,8 +20,11 @@ enum class Cheat : uint8_t {
@@ -1826,13 +1935,13 @@ index 17c110a..3b9d3c5 100644
  }
  
 -inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/6";
-+inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/7";
++inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/8";
  inline constexpr char kMenuTitle[] = "CHEATS";
  inline constexpr char kMenuNote[] = "Not saved to the launcher";
  inline constexpr char kMenuHelp[] = "Changes apply only to this session. F10 closes.";
 diff --git a/src/hybrid/cheats/astro_detour.h b/src/hybrid/cheats/astro_detour.h
 new file mode 100644
-index 0000000..54650df
+index 00000000..54650dfb
 --- /dev/null
 +++ b/src/hybrid/cheats/astro_detour.h
 @@ -0,0 +1,677 @@
@@ -2515,10 +2624,10 @@ index 0000000..54650df
 +} // namespace astro::cheats::detour
 diff --git a/src/hybrid/cheats/astro_hooks.h b/src/hybrid/cheats/astro_hooks.h
 new file mode 100644
-index 0000000..98093bf
+index 00000000..2163f5c3
 --- /dev/null
 +++ b/src/hybrid/cheats/astro_hooks.h
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,599 @@
 +// The game code the detour cheats rely on, the profile of each supported build and the decisions the
 +// handlers make. RVAs are from the image base 0x3f0000; a check that fails withdraws only its own cheat.
 +#pragma once
@@ -2607,8 +2716,10 @@ index 0000000..98093bf
 +inline constexpr CoinLayout kCoin21567{0x0033ccd0u, 0x0033ccf0u, 0x05d0e080u, 0x108, 0x110, 0x298};
 +inline constexpr CoinLayout kCoin21564{0x0033c770u, 0x0033c790u, 0x05d35e30u, 0x100, 0x108, 0x288};
 +
-+// The velocity the hero's collision step was given sits at [rbp-0x140] until its resolver calls return.
++// The target position the hero's collision step was given sits at [rbp-0x140] until its resolver calls
++// return; the resolver slides the velocity at controller+0x60 along the same hits.
 +inline constexpr uintptr_t kHeroCollisionRequested = 0x140;
++inline constexpr uintptr_t kControllerVelocity = 0x60;
 +
 +inline constexpr uint32_t kDoubleJumpRva = 0x0f2a8928u;
 +inline constexpr uint32_t kDoubleJumpHash = ParamHash("DoubleJump");
@@ -2620,8 +2731,8 @@ index 0000000..98093bf
 +inline constexpr uint8_t kHoverHeldCheck[] = {0x41, 0x80, 0xbd, 0x3e, 0x07, 0x00, 0x00, 0x00, 0x75, 0x13};
 +inline constexpr uint8_t kStoreMemberR15At50[] = {0x4d, 0x89, 0x7e, 0x50};
 +inline constexpr uint8_t kVelocityYGetter[] = {0x48, 0x8b, 0x05, 0x7e, 0xbf, 0xf3, 0x0a, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
-+// The hero's collision step (the function at 0x060f8490) takes the velocity of this frame by pointer and
-+// returns it clipped by what it hit; Y is up. Each window below is code of that path.
++// The hero's collision step (the function at 0x060f8490) takes the target position of this frame by pointer
++// and returns it clipped by what it hit; Y is up. Each window below is code of that path.
 +inline constexpr uint8_t kHeroVelocityRead[] = {
 +    0xc5, 0xf8, 0x10, 0x8b, 0x90, 0x0c, 0x00, 0x00, 0xc5, 0xfa, 0x10, 0x93, 0x94, 0x0c, 0x00, 0x00, 0x48, 0x89, 0xdf, 0xc5,
 +    0xfa, 0x11, 0x85, 0x2c, 0xff, 0xff, 0xff, 0xc5, 0xf8, 0x11, 0x8d, 0x30, 0xff, 0xff, 0xff, 0xc5, 0xfa, 0x11, 0x95, 0x00,
@@ -2649,6 +2760,8 @@ index 0000000..98093bf
 +    0x84, 0xc0, 0xf4, 0xfc, 0xc4, 0xc1, 0x78, 0x10, 0x07, 0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff, 0xc4, 0xc1, 0x78,
 +    0x11, 0x84, 0x24, 0x70, 0x17, 0x00, 0x00, 0xc5, 0xf8, 0x57, 0xc0, 0xc4, 0xc1, 0x78, 0x11, 0x84, 0x24, 0x50, 0x17, 0x00,
 +    0x00, 0x45, 0x0f, 0xb6, 0xb4, 0x24, 0xc4, 0x16, 0x00, 0x00};
++// lea rax, [r12+0x60] / mov [rbp-0x328], rax in the resolver (r12 = rdi, the controller): its velocity.
++inline constexpr uint8_t kResolverVelocity[] = {0x49, 0x8d, 0x44, 0x24, 0x60, 0x48, 0x89, 0x85, 0xd8, 0xfc, 0xff, 0xff};
 +inline constexpr uint8_t kCoinPositionStore[] = {
 +    0x48, 0x8b, 0x03, 0x48, 0x89, 0xdf, 0xff, 0x90, 0x08, 0x01, 0x00, 0x00, 0x48, 0x89, 0xd9, 0xc5, 0xf8, 0x29, 0x45, 0xa0};
 +// reach^2 into [rbp-0x40], hero position from vfunc 0x2a8, then hero - coin and the strict reach test.
@@ -2682,6 +2795,7 @@ index 0000000..98093bf
 +    {HookFeature::NoClip, {"Hero collision arguments", 0x060f84bbu, kHeroCollisionArguments, 0}},
 +    {HookFeature::NoClip, {"Hero collision setup", 0x060f8c43u, kHeroCollisionSetup, 0}},
 +    {HookFeature::NoClip, {"Hero collision resolve", 0x060f8c94u, kHeroCollisionResolve, 0}},
++    {HookFeature::NoClip, {"Collision resolver velocity", 0x0304534eu, kResolverVelocity, 0}},
 +    {HookFeature::CoinMagnet, {"Coin position store", 0x05d0e0d5u, kCoinPositionStore, 0}},
 +    {HookFeature::CoinMagnet, {"Coin reach test", 0x05d0e1ecu, kCoinReachTest, 0}},
 +    {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21567.set_position_rva, kCoinSetPosition, 0}},
@@ -2738,6 +2852,7 @@ index 0000000..98093bf
 +    {HookFeature::NoClip, {"Hero collision arguments", 0x06127d2bu, kHeroCollisionArguments, 0}},
 +    {HookFeature::NoClip, {"Hero collision setup", 0x061284b3u, kHeroCollisionSetup21564, 0}},
 +    {HookFeature::NoClip, {"Hero collision resolve", 0x06128504u, kHeroCollisionResolve21564, 0}},
++    {HookFeature::NoClip, {"Collision resolver velocity", 0x02feca7eu, kResolverVelocity, 0}},
 +    {HookFeature::CoinMagnet, {"Coin position store", 0x05d35e85u, kCoinPositionStore21564, 0}},
 +    {HookFeature::CoinMagnet, {"Coin reach test", 0x05d35f9cu, kCoinReachTest21564, 0}},
 +    {HookFeature::CoinMagnet, {"Coin SetPosition", kCoin21564.set_position_rva, kCoinSetPosition21564, 0}},
@@ -2745,8 +2860,8 @@ index 0000000..98093bf
 +};
 +static_assert(std::size(kHookChecks21564) == std::size(kHookChecks));
 +
-+enum class HookId : uint8_t { AirJumpGate, AirJumpType, NoClipCollision, CoinMagnet };
-+inline constexpr size_t kHookCount = 4;
++enum class HookId : uint8_t { AirJumpGate, AirJumpType, NoClipCollision, CoinMagnet, NoClipVelocity };
++inline constexpr size_t kHookCount = 5;
 +
 +struct HookSite {
 +    const char* name;
@@ -2760,6 +2875,7 @@ index 0000000..98093bf
 +    {"air-jump type", HookFeature::AirJumps, {0x06144e71u, 5, -1, 1, {0xe8, 0x7a, 0x03, 0x00, 0x00}}},
 +    {"no-clip collision", HookFeature::NoClip, {0x060f8cb1u, 8, -1, 0, {0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff}}},
 +    {"coin magnet", HookFeature::CoinMagnet, {0x05d0e207u, 5, -1, 0, {0xc5, 0xf8, 0x5c, 0x45, 0xa0}}},
++    {"no-clip velocity", HookFeature::NoClip, {0x060f8c43u, 5, -1, 0, {0xc4, 0xc1, 0x78, 0x10, 0x06}}},
 +};
 +static_assert(std::size(kHookSites) == kHookCount);
 +
@@ -2768,6 +2884,7 @@ index 0000000..98093bf
 +    {"air-jump type", HookFeature::AirJumps, {0x06171ca1u, 5, -1, 1, {0xe8, 0x7a, 0x03, 0x00, 0x00}}},
 +    {"no-clip collision", HookFeature::NoClip, {0x06128521u, 8, -1, 0, {0xc5, 0xf8, 0x5c, 0x85, 0xc0, 0xfe, 0xff, 0xff}}},
 +    {"coin magnet", HookFeature::CoinMagnet, {0x05d35fb7u, 5, -1, 0, {0xc5, 0xf8, 0x5c, 0x45, 0xa0}}},
++    {"no-clip velocity", HookFeature::NoClip, {0x061284b3u, 5, -1, 0, {0xc4, 0xc1, 0x78, 0x10, 0x06}}},
 +};
 +static_assert(std::size(kHookSites21564) == kHookCount);
 +
@@ -2886,15 +3003,16 @@ index 0000000..98093bf
 +    float x, y, z, w;
 +};
 +
++// Game position and velocity vectors carry an unused fourth lane; non-finite bits there are padding,
++// so only the three spatial lanes are validated.
 +inline bool Finite(const Vec4& v) {
-+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
++    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 +}
 +
-+// No Clip: `before` is the velocity the hero's collision step was given, `after` what it returned clipped by
-+// the hits. The horizontal part the player asked for is kept and the vertical part is the game's, so
-+// floors, slopes, ceilings and gravity keep their own response.
++// No Clip: `before` is what the hero's collision step was given, `after` what it returned clipped by the
++// hits. Horizontal lanes stay what the player asked for; vertical and padding lanes stay the game's.
 +struct NoClipStep {
-+    Vec4 velocity;
++    Vec4 value;
 +    bool lateral_ignored;
 +};
 +
@@ -2904,6 +3022,87 @@ index 0000000..98093bf
 +    const auto differs = [](float a, float b) { return a - b > kNoClipEpsilon || b - a > kNoClipEpsilon; };
 +    return {{before.x, after.y, before.z, after.w}, differs(after.x, before.x) || differs(after.z, before.z)};
 +}
++
++// A slide along each plane hit (v - n(n.v)) never lengthens the velocity; a longer one stays the game's.
++constexpr NoClipStep NoClipVelocity(const Vec4& before, const Vec4& after) {
++    const float was = before.x * before.x + before.y * before.y + before.z * before.z;
++    const float now = after.x * after.x + after.y * after.y + after.z * after.z;
++    if (now > was * 1.0001f + kNoClipEpsilon) return {after, false};
++    return NoClipResolve(before, after);
++}
++
++enum class NoClipFrame : uint8_t { Missing, Changed, Found };
++
++// The velocity each running collision step started with, keyed by its frame, controller and target.
++class NoClipFrames {
++public:
++    static constexpr size_t kCapacity = 8;
++
++    void Save(uintptr_t frame, uintptr_t controller, const Vec4& velocity, const Vec4& target) {
++        if (frame == 0 || controller == 0) return;
++        Entry* entry = Find(frame, controller);
++        if (entry == nullptr) {
++            entry = &entries_[next_];
++            next_ = (next_ + 1) % kCapacity;
++        }
++        *entry = Entry{frame, controller, velocity, target};
++    }
++
++    // Changed: the step's target is not the one captured, so the saved velocity belongs to another step.
++    NoClipFrame Take(uintptr_t frame, uintptr_t controller, const Vec4& target, Vec4* velocity) {
++        Entry* entry = Find(frame, controller);
++        if (entry == nullptr) return NoClipFrame::Missing;
++        const bool same = SameSpatial(entry->target, target);
++        if (same) *velocity = entry->velocity;
++        *entry = Entry{};
++        return same ? NoClipFrame::Found : NoClipFrame::Changed;
++    }
++
++    void Drop(uintptr_t frame, uintptr_t controller) {
++        if (Entry* entry = Find(frame, controller)) *entry = Entry{};
++    }
++
++    void DropFrame(uintptr_t frame) {
++        if (frame == 0) return;
++        for (Entry& entry : entries_) {
++            if (entry.frame == frame) entry = Entry{};
++        }
++    }
++
++    void Clear() {
++        for (Entry& entry : entries_) entry.frame = 0;
++        next_ = 0;
++    }
++
++    size_t Count() const {
++        size_t count = 0;
++        for (const Entry& entry : entries_) count += entry.frame != 0 ? 1 : 0;
++        return count;
++    }
++
++private:
++    struct Entry {
++        uintptr_t frame;
++        uintptr_t controller;
++        Vec4 velocity;
++        Vec4 target;
++    };
++
++    static bool SameSpatial(const Vec4& a, const Vec4& b) {
++        return a.x == b.x && a.y == b.y && a.z == b.z;
++    }
++
++    Entry* Find(uintptr_t frame, uintptr_t controller) {
++        if (frame == 0) return nullptr;
++        for (Entry& entry : entries_) {
++            if (entry.frame == frame && entry.controller == controller) return &entry;
++        }
++        return nullptr;
++    }
++
++    std::array<Entry, kCapacity> entries_{};
++    size_t next_ = 0;
++};
 +
 +struct MagnetTuning {
 +    float range = 10.0f;   // x the coin's own reach
@@ -3029,7 +3228,7 @@ index 0000000..98093bf
 +
 +} // namespace astro::cheats
 diff --git a/src/hybrid/cheats/astro_param_tree.h b/src/hybrid/cheats/astro_param_tree.h
-index 475f4b3..6f5c6ef 100644
+index 475f4b3b..6f5c6efc 100644
 --- a/src/hybrid/cheats/astro_param_tree.h
 +++ b/src/hybrid/cheats/astro_param_tree.h
 @@ -17,7 +17,7 @@ struct ParamMemory {
@@ -3042,9 +3241,10 @@ index 475f4b3..6f5c6ef 100644
  // Node layout of PPSA21567 01.019.000. Only a group owns the child list at +0x30/+0x38; a float
  // node keeps its value, limits and step there instead, and a bool node is only 0x28 bytes long.
 diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index e5ccc6da..7f1706f6 100644
 --- a/src/hybrid/kytyGpuBridge.cpp
 +++ b/src/hybrid/kytyGpuBridge.cpp
-@@ -507,6 +507,7 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
+@@ -506,6 +506,7 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
  	// A smaller (older) table leaves the fields it does not have null.
  	g_host = {};
  	std::memcpy(&g_host, host, std::min<size_t>(host->struct_size, sizeof(KytyGpuHostCallbacks)));
