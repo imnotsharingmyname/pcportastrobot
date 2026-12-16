@@ -401,6 +401,7 @@ namespace AstroHybrid.App.ViewModels
             {
                 if (!await EnsureGameLinkAsync())
                     return;
+                var launchStartedUtc = DateTime.UtcNow;
                 // Determine which launcher to use based on settings
                 int exitCode;
                 if (Settings.FrameGenMode != 0)
@@ -419,7 +420,7 @@ namespace AstroHybrid.App.ViewModels
                 StatusMessage = exitCode == 0 ? "Game exited normally" : $"Game exited with code {exitCode}";
                 if (exitCode != 0)
                 {
-                    var detail = DescribeExitFailure(exitCode);
+                    var detail = DescribeExitFailure(exitCode, launchStartedUtc);
                     if (!string.IsNullOrEmpty(detail))
                     {
                         MessageBox.Show(detail, "AstroHybrid - Game Exited With Error", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -944,16 +945,26 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        private string DescribeExitFailure(int exitCode)
+        private string DescribeExitFailure(int exitCode, DateTime launchStartedUtc) =>
+            DescribeExitFailure(_rootDirectory, exitCode, Settings.GameVersion, launchStartedUtc);
+
+        internal static string DescribeExitFailure(string rootDirectory, int exitCode, string? gameVersion, DateTime launchStartedUtc)
         {
+            var attemptStartUtc = launchStartedUtc.Kind == DateTimeKind.Local
+                ? launchStartedUtc.ToUniversalTime()
+                : DateTime.SpecifyKind(launchStartedUtc, DateTimeKind.Utc);
+
             string logSnippet = "";
             foreach (var logName in new[] { "hybrid-run.err.log", "hybrid-run.out.log" })
             {
                 try
                 {
-                    var path = Path.Combine(_rootDirectory, "Logs", logName);
+                    var path = Path.Combine(rootDirectory, "Logs", logName);
                     if (!File.Exists(path)) continue;
-                    var hint = HintFromLog(ReadCrashLogSample(path), Settings.GameVersion, out bool wholeMessage);
+                    // Only inspect logs written during the current launch attempt; keep older logs
+                    // untouched on disk for support bundles when a launch aborts before rewriting them.
+                    if (File.GetLastWriteTimeUtc(path) < attemptStartUtc) continue;
+                    var hint = HintFromLog(ReadCrashLogSample(path), gameVersion, out bool wholeMessage);
                     if (hint == null) continue;
                     if (wholeMessage) return hint;
                     logSnippet = hint;
@@ -964,7 +975,7 @@ namespace AstroHybrid.App.ViewModels
             }
 
             if (string.IsNullOrEmpty(logSnippet))
-                logSnippet = DescribeKnownExitCode(exitCode, Path.Combine(_rootDirectory, "Build", "RunHybrid"));
+                logSnippet = DescribeKnownExitCode(exitCode, Path.Combine(rootDirectory, "Build", "RunHybrid"));
 
             if (string.IsNullOrEmpty(logSnippet)) return "";
             return $"Astro Bot exited with code {exitCode}.\n\n{logSnippet}\n\nLogs are in Logs\\hybrid-run.out.log and Logs\\hybrid-run.err.log (or use 'Export Support Logs' on the Installation page).";
