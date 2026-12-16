@@ -569,7 +569,8 @@ function Invoke-Scene($case) {
 
 }
 
-$cases = @(Get-Content -Raw -LiteralPath $planFile | ConvertFrom-Json)
+$cases = Get-Content -Raw -LiteralPath $planFile | ConvertFrom-Json
+$cases = @($cases)
 if (!$cases.Count) { throw 'The camera plan is empty' }
 if ($cases | Where-Object { $_.name -notmatch '^[A-Za-z0-9_-]+$' }) { throw 'Invalid case name in the plan' }
 if (Test-Path -LiteralPath $rawRoot) { throw "Results directory already exists: $rawRoot" }
