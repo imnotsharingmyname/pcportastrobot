@@ -101,6 +101,9 @@ namespace AstroHybrid.App.ViewModels
         public UpdateState UpdateState => _mainViewModel.UpdateState;
         public ICommand DownloadUpdateCommand => _mainViewModel.DownloadUpdateCommand;
         public ICommand IgnoreUpdateCommand => _mainViewModel.IgnoreUpdateCommand;
+        public bool HasExternalStutterAdvisory => _mainViewModel.HasExternalStutterAdvisory;
+        public string ExternalStutterAdvisorySummary => _mainViewModel.ExternalStutterAdvisorySummary;
+        public ICommand DismissExternalStutterAdvisoryCommand => _mainViewModel.DismissExternalStutterAdvisoryCommand;
 
         public ICommand ToggleRayTracingCommand => new RelayCommand(() =>
         {

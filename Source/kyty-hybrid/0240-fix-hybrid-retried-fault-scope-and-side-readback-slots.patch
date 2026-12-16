@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(hybrid): enable RetriedFaultScope in bridge and expand
+ side-readback slots
+
+BridgeGuestAccessFault omitted FaultCost::RetriedFaultScope (present in runtimeLinker.cpp), leaving KYTY_READBACK_SIDE_WRITES inactive in AstroBot.exe and forcing guest write faults on GPU-owned memory to stall the CP thread with ReadMemoryDrain. Also expand SideReadbackState slot count up to 64 (capped at 8 MiB staging) to avoid slot exhaustion drains under concurrent guest readback bursts.
+---
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 35 +++++++++++++------
+ src/hybrid/kytyGpuBridge.cpp                  |  3 ++
+ tests/MemoryTrackerTests.cpp                  | 16 +++++++++
+ 3 files changed, 43 insertions(+), 11 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 3bbb0a2..910194f 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -882,7 +882,8 @@ struct BufferCache::SideReadback {
+ };
+ 
+ struct BufferCache::SideReadbackState {
+-	static constexpr uint32_t SlotCount = 16;
++	static constexpr uint32_t MaxSlotCount    = 64;
++	static constexpr uint64_t MaxStagingBytes = 8ull << 20u;
+ 	// One tracker page each; a slot is busy from its eager copy's issue to its publication.
+ 	static constexpr uint32_t EagerSlotCount = 64;
+ 	struct Slot {
+@@ -891,23 +892,34 @@ struct BufferCache::SideReadbackState {
+ 		std::atomic<bool> busy {false};
+ 	};
+ 
++	static constexpr uint32_t ComputeSlotCount(uint64_t window_size) noexcept {
++		if (window_size == 0) {
++			return 16u;
++		}
++		const uint64_t budget_slots = MaxStagingBytes / window_size;
++		if (budget_slots <= 16u) {
++			return 16u;
++		}
++		return budget_slots >= MaxSlotCount ? MaxSlotCount : static_cast<uint32_t>(budget_slots);
++	}
++
+ 	SideReadbackState(GraphicContext& context, CommandScheduler& scheduler, uint64_t window_size,
+ 	                  bool eager)
+-	    : graphics(context), window(window_size) {
++	    : graphics(context), window(window_size), slot_count(ComputeSlotCount(window_size)) {
+ 		vk::CommandPoolCreateInfo pool_info {};
+ 		pool_info.queueFamilyIndex = graphics.queue_family;
+ 		pool_info.flags            = vk::CommandPoolCreateFlagBits::eTransient |
+ 		                  vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
+ 		RequireVulkanSuccess(graphics.device.createCommandPool(&pool_info, nullptr, &pool),
+ 		                     "create side-readback command pool");
+-		std::array<vk::CommandBuffer, SlotCount> buffers {};
+-		vk::CommandBufferAllocateInfo            allocate {};
++		std::array<vk::CommandBuffer, MaxSlotCount> buffers {};
++		vk::CommandBufferAllocateInfo               allocate {};
+ 		allocate.commandPool        = pool;
+ 		allocate.level              = vk::CommandBufferLevel::ePrimary;
+-		allocate.commandBufferCount = SlotCount;
++		allocate.commandBufferCount = slot_count;
+ 		RequireVulkanSuccess(graphics.device.allocateCommandBuffers(&allocate, buffers.data()),
+ 		                     "allocate side-readback command buffers");
+-		for (uint32_t index = 0; index < SlotCount; ++index) {
++		for (uint32_t index = 0; index < slot_count; ++index) {
+ 			slots[index].command = buffers[index];
+ 		}
+ 		vk::SemaphoreTypeCreateInfo type_info {};
+@@ -919,7 +931,7 @@ struct BufferCache::SideReadbackState {
+ 		                     "create side-readback timeline semaphore");
+ 		staging = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::Download, 0,
+ 		                                   vk::BufferUsageFlagBits::eTransferDst,
+-		                                   window * SlotCount);
++		                                   window * slot_count);
+ 		EXIT_IF(staging->Mapped().empty());
+ 		SetVulkanObjectNameF(graphics.device, staging->Handle(), "Kyty.SideReadbackStaging");
+ 		if (eager) {
+@@ -965,11 +977,12 @@ struct BufferCache::SideReadbackState {
+ 
+ 	GraphicContext&                            graphics;
+ 	const uint64_t                             window;
++	const uint32_t                             slot_count;
+ 	vk::CommandPool                            pool      = nullptr;
+ 	vk::Semaphore                              semaphore = nullptr;
+ 	// GPU thread only: the last signal value handed out.
+ 	uint64_t                                   next_value = 0;
+-	std::array<Slot, SlotCount>                slots;
++	std::array<Slot, MaxSlotCount>             slots;
+ 	std::unique_ptr<Buffer>                    staging;
+ 	// Eager copies (null unless KYTY_READBACK_EAGER): EagerSlotCount tracker pages.
+ 	std::unique_ptr<Buffer>                    eager_staging;
+@@ -2440,14 +2453,14 @@ BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
+ 		return reason;
+ 	}
+ 
+-	uint32_t slot_index = SideReadbackState::SlotCount;
+-	for (uint32_t index = 0; index < SideReadbackState::SlotCount; ++index) {
++	uint32_t slot_index = side.slot_count;
++	for (uint32_t index = 0; index < side.slot_count; ++index) {
+ 		if (!side.slots[index].busy.load(std::memory_order_acquire)) {
+ 			slot_index = index;
+ 			break;
+ 		}
+ 	}
+-	if (slot_index == SideReadbackState::SlotCount) {
++	if (slot_index == side.slot_count) {
+ 		return other(Profiler::FrameEvent::ReadbackSideOtherSlot);
+ 	}
+ 	auto&      slot         = side.slots[slot_index];
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 7f1706f..2175880 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -575,6 +575,9 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+ 	if (Libs::Graphics::FaultCost::MapEnabled()) {
+ 		Libs::Graphics::FaultCost::SetFaultInstruction(info.exception_address);
+ 	}
++	// The faulting instruction runs again when this handler returns (KYTY_READBACK_SIDE_WRITES),
++	// unless the handler completes a load itself (KYTY_READ_FAULT_PUBLISHED, common/guestLoad.h).
++	const Libs::Graphics::FaultCost::RetriedFaultScope retried;
+ 	// ASTROHYBRID_GUEST_LOAD_FAULTS=1 (default off): a read fault taken by the game's own code (an
+ 	// instruction inside the AstroBot executable image) publishes its native context, as
+ 	// kyty_emulator's handler does for guest code (runtimeLinker.cpp), so KYTY_READ_FAULT_PUBLISHED
+diff --git a/tests/MemoryTrackerTests.cpp b/tests/MemoryTrackerTests.cpp
+index 25f8b9a..0e09307 100644
+--- a/tests/MemoryTrackerTests.cpp
++++ b/tests/MemoryTrackerTests.cpp
+@@ -3078,6 +3078,21 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
+ 
+ } // namespace Libs::LibKernel::Memory
+ 
++void TestRetriedFaultScope() {
++  using namespace Libs::Graphics::FaultCost;
++  Check(!InRetriedFault(), "InRetriedFault must start false");
++  {
++    const RetriedFaultScope outer;
++    Check(InRetriedFault(), "RetriedFaultScope must mark thread in retried fault");
++    {
++      const RetriedFaultScope inner;
++      Check(InRetriedFault(), "nested RetriedFaultScope must stay true");
++    }
++    Check(InRetriedFault(), "leaving inner RetriedFaultScope must keep outer true");
++  }
++  Check(!InRetriedFault(), "leaving outer RetriedFaultScope must restore false");
++}
++
+ int main(int argc, char **argv) {
+   // Record coherence-log entries (read by TestCoherenceLogTrackerTransitions). Set before the
+   // first transition: the choice is made once per process.
+@@ -3101,6 +3116,7 @@ int main(int argc, char **argv) {
+     BenchmarkCleanUploads();
+     return 0;
+   }
++  TestRetriedFaultScope();
+   TestGuestRange();
+   TestRangeSet();
+   TestQueriesDoNotRequireMappedOwnership();
+-- 
+2.56.1.windows.2
+

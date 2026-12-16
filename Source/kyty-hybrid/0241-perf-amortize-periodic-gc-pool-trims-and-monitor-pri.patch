@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(gc): amortize periodic cache/pool trims and lower
+ placement monitor priority
+
+Prevent periodic CP-thread eviction spikes and background monitor hitches:
+- BufferCache::RetireUnusedBuffers: skip buffers overlapping pending side readbacks instead of stalling the CP thread on CompleteAllSideReadbacks(); amortize idle retirement to 16 buffers every 8 frames instead of 64 every 32 frames.
+- TextureCache::RetireUnusedImages: amortize idle retirement to 16 images every 8 frames (from 512 every 32 frames) and bound non-critical budget/pressure passes to 32 images per frame (128 when critical; OOM emergency relief unchanged).
+- GraphicContext::TrimRetiredImages and TileManager::TrimScratchPool: cap destructions to 8 per pass, release m_retired_image_mutex before vmaDestroyImage, and drain remaining expired entries at 16 ms intervals.
+- CpuPlacement StartMonitor: run monitor thread at THREAD_PRIORITY_BELOW_NORMAL and skip the 5 s system-wide TH32CS_SNAPTHREAD scan unless repinning or explicit sampling is requested.
+---
+ src/common/cpuPlacement.cpp                   |  9 ++++-
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 15 ++++---
+ .../host_gpu/renderer/cache/textureCache.cpp  | 14 ++++---
+ .../host_gpu/renderer/image/tiler.cpp         | 14 +++++--
+ src/graphics/host_gpu/vma.cpp                 | 39 ++++++++++++-------
+ 5 files changed, 61 insertions(+), 30 deletions(-)
+
+diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
+index 0498237..80175f9 100644
+--- a/src/common/cpuPlacement.cpp
++++ b/src/common/cpuPlacement.cpp
+@@ -1179,12 +1179,19 @@ void StartMonitor() {
+ 		                      return VCacheWatchedLocked(state);
+ 	                      }();
+ 	const bool repin    = maintain && RepinEnabled();
+-	const bool scan     = repin || PlacementSamplingEnabled();
++	const bool explicit_samples = [] {
++		const auto* value = EnvValue("KYTY_CPU_PLACEMENT_SAMPLES");
++		return value != nullptr ? std::strcmp(value, "0") != 0 : Profiler::AggregateEnabled();
++	}();
++	// Avoid periodic system-wide TH32CS_SNAPTHREAD snapshots unless repinning or explicit
++	// placement sampling is active (HangTrace alone no longer wakes CreateToolhelp32Snapshot every 5 s).
++	const bool scan     = repin || explicit_samples;
+ 	if (!maintain && !scan) {
+ 		return;
+ 	}
+ 	std::thread([maintain, repin, scan] {
+ 		Profiler::SetThreadName("CPU placement monitor");
++		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+ 		PlaceCurrentThreadCold();
+ 		for (uint32_t second = 1;; second++) {
+ 			std::this_thread::sleep_for(std::chrono::seconds(1));
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 910194f..1b99a74 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -5353,12 +5353,15 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+ 		return;
+ 	}
+ 	const auto            limit_tick = std::prev(newer)->second;
+-	std::array<BufferId, 64> candidates {};
++	std::array<BufferId, 16> candidates {};
+ 	size_t candidate_count = 0;
+ 	size_t scanned = 0;
+ 	m_lru_cache.ForEachItemBelow(limit_tick, [&](BufferId id) {
+ 		const auto& buffer = m_slot_buffers[id];
+-		if (!buffer.is_deleted && !m_gpu_modified_ranges.Intersects(buffer.CpuAddress(), buffer.Size())) {
++		if (!buffer.is_deleted &&
++		    !m_gpu_modified_ranges.Intersects(buffer.CpuAddress(), buffer.Size()) &&
++		    !OverlapsPendingSideReadback(buffer.CpuAddress(),
++		                                  buffer.CpuAddress() + buffer.Size())) {
+ 			candidates[candidate_count++] = id;
+ 		}
+ 		return ++scanned >= 4096 || candidate_count >= candidates.size();
+@@ -5366,13 +5369,15 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+ 	if (candidate_count == 0) {
+ 		return;
+ 	}
+-	// As the collector below: settle pending side readbacks before the ownership checks.
+-	CompleteAllSideReadbacks();
+ 	for (const auto id: std::span(candidates).first(candidate_count)) {
+ 		if (IsBufferInvalid(id)) {
+ 			continue;
+ 		}
+ 		auto& buffer = m_slot_buffers[id];
++		if (OverlapsPendingSideReadback(buffer.CpuAddress(),
++		                                buffer.CpuAddress() + buffer.Size())) {
++			continue;
++		}
+ 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
+ 		                                           buffer.Size(), "idle retirement");
+ 		if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size())) {
+@@ -5402,7 +5407,7 @@ void BufferCache::RunGarbageCollector() {
+ 		}
+ 	}
+ 	if (m_idle_frames != 0 && frame >= m_idle_next_frame) {
+-		m_idle_next_frame = frame + 32;
++		m_idle_next_frame = frame + 8;
+ 		RetireUnusedBuffers(frame, m_idle_frames);
+ 	}
+ 	// KYTY_VRAM_GC_BUDGET (vramBudget.h): the marks follow the budget as it is now; the collector
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 217c448..0673521 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -6606,8 +6606,9 @@ bool TextureCache::RunBudgetGarbageCollector(uint64_t frame) {
+ 	if (!plan.retire) {
+ 		return true;
+ 	}
+-	const auto before  = m_idle_freed;
+-	m_budget_freed_bytes += RetireUnusedImages(frame, plan.age_frames, 256, plan.bytes);
++	const auto   before = m_idle_freed;
++	const size_t budget_cap = plan.age_frames <= 60 ? 128 : 32;
++	m_budget_freed_bytes += RetireUnusedImages(frame, plan.age_frames, budget_cap, plan.bytes);
+ 	m_budget_freed += m_idle_freed - before;
+ 	return true;
+ }
+@@ -6749,8 +6750,8 @@ void TextureCache::RunGarbageCollector() {
+ 	// Always (one entry per frame): KYTY_VRAM_GC_BUDGET is a live switch and needs recent frames.
+ 	NoteFrameTick(frame, tick);
+ 	if (m_idle_frames != 0 && frame >= m_idle_next_frame) {
+-		m_idle_next_frame = frame + 32;
+-		(void)RetireUnusedImages(frame, m_idle_frames, 512, UINT64_MAX, true);
++		m_idle_next_frame = frame + 8;
++		(void)RetireUnusedImages(frame, m_idle_frames, 16, UINT64_MAX, true);
+ 	}
+ 	m_tiler.TrimScratchPool();
+ 	if (plot_memory) {
+@@ -6780,8 +6781,9 @@ void TextureCache::RunGarbageCollector() {
+ 			const auto critical    = m_total_used_memory >= m_critical_gc_memory;
+ 			const auto age         = critical ? std::max<uint64_t>(m_pressure_frames / 4, 2)
+ 			                                  : m_pressure_frames;
+-			const auto excess      = m_total_used_memory - m_trigger_gc_memory;
+-			m_pressure_freed_bytes += RetireUnusedImages(frame, age, 256, excess);
++			const auto   excess       = m_total_used_memory - m_trigger_gc_memory;
++			const size_t pressure_cap = critical ? 128 : 32;
++			m_pressure_freed_bytes += RetireUnusedImages(frame, age, pressure_cap, excess);
+ 		}
+ 		return;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/image/tiler.cpp b/src/graphics/host_gpu/renderer/image/tiler.cpp
+index 1733905..6542ce4 100644
+--- a/src/graphics/host_gpu/renderer/image/tiler.cpp
++++ b/src/graphics/host_gpu/renderer/image/tiler.cpp
+@@ -238,20 +238,26 @@ void TileManager::TrimScratchPool() {
+ 	if (now < m_scratch_trim_next) {
+ 		return;
+ 	}
+-	m_scratch_trim_next = now + std::chrono::milliseconds(100);
++	constexpr size_t MaxDestroyPerPass = 8;
+ 	std::vector<Scratch> expired;
++	bool                 more_expired = false;
+ 	{
+ 		std::scoped_lock lock(m_scratch_mutex);
+ 		// Released in order: the oldest entries are at the front.
+ 		size_t count = 0;
+-		while (count < m_scratch_pool.size() && now - m_scratch_pool[count].released >= m_scratch_idle) {
++		while (count < m_scratch_pool.size() && count < MaxDestroyPerPass &&
++		       now - m_scratch_pool[count].released >= m_scratch_idle) {
+ 			m_scratch_pool_bytes -= m_scratch_pool[count].capacity;
+ 			expired.push_back(m_scratch_pool[count]);
+ 			++count;
+ 		}
+-		m_scratch_pool.erase(m_scratch_pool.begin(),
+-		                     m_scratch_pool.begin() + static_cast<std::ptrdiff_t>(count));
++		if (count != 0) {
++			m_scratch_pool.erase(m_scratch_pool.begin(),
++			                     m_scratch_pool.begin() + static_cast<std::ptrdiff_t>(count));
++		}
++		more_expired = !m_scratch_pool.empty() && now - m_scratch_pool.front().released >= m_scratch_idle;
+ 	}
++	m_scratch_trim_next = now + std::chrono::milliseconds(more_expired ? 16 : 100);
+ 	for (const auto& old: expired) {
+ 		VramStats::Note(VramStats::Kind::TilerScratch, true, -static_cast<int64_t>(old.capacity));
+ 		vmaDestroyBuffer(m_graphics.allocator, old.buffer, old.allocation);
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index 9d80933..8d9243f 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -732,26 +732,37 @@ void GraphicContext::TrimRetiredImages() {
+ 	if (idle.count() == 0 || allocator == nullptr) {
+ 		return;
+ 	}
+-	// Called per garbage collection (every completed submission): look at most every 100 ms.
++	// Called per garbage collection (every completed submission): look at most every 100 ms,
++	// or every 16 ms while draining a backlog bounded to MaxDestroyPerPass images per pass.
+ 	const auto now = std::chrono::steady_clock::now();
+ 	if (now < m_retired_trim_next) {
+ 		return;
+ 	}
+-	m_retired_trim_next = now + std::chrono::milliseconds(100);
+-	std::scoped_lock lock(m_retired_image_mutex);
+-	// Retired in order: the oldest entries are at the front.
+-	size_t expired = 0;
+-	while (expired < m_retired_images.size() && now - m_retired_images[expired].retired >= idle) {
+-		const auto& retired = m_retired_images[expired];
++	constexpr size_t MaxDestroyPerPass = 8;
++	std::vector<RetiredNativeImage> expired;
++	bool                            more_expired = false;
++	{
++		std::scoped_lock lock(m_retired_image_mutex);
++		// Retired in order: the oldest entries are at the front.
++		size_t count = 0;
++		while (count < m_retired_images.size() && count < MaxDestroyPerPass &&
++		       now - m_retired_images[count].retired >= idle) {
++			const auto& retired = m_retired_images[count];
++			EXIT_IF(retired.bytes > m_retired_image_bytes);
++			m_retired_image_bytes -= retired.bytes;
++			expired.push_back(retired);
++			++count;
++		}
++		if (count != 0) {
++			m_retired_images.erase(m_retired_images.begin(),
++			                       m_retired_images.begin() + static_cast<std::ptrdiff_t>(count));
++		}
++		more_expired = !m_retired_images.empty() && now - m_retired_images.front().retired >= idle;
++	}
++	m_retired_trim_next = now + std::chrono::milliseconds(more_expired ? 16 : 100);
++	for (const auto& retired: expired) {
+ 		DestroyNativeImage(allocator, retired.image, retired.allocation);
+-		EXIT_IF(retired.bytes > m_retired_image_bytes);
+-		m_retired_image_bytes -= retired.bytes;
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::NativeImagePoolRemovedBytes, retired.bytes);
+-		++expired;
+-	}
+-	if (expired != 0) {
+-		m_retired_images.erase(m_retired_images.begin(),
+-		                       m_retired_images.begin() + static_cast<std::ptrdiff_t>(expired));
+ 	}
+ }
+ 
+-- 
+2.56.1.windows.2
+

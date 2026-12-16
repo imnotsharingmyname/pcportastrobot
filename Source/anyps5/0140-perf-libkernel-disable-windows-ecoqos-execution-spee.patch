@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(libkernel): disable Windows EcoQoS execution-speed
+ throttling alongside timer resolution
+
+Extend the ProcessPowerThrottling call in Time.cpp to clear PROCESS_POWER_THROTTLING_EXECUTION_SPEED alongside PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION (opt-out via APS5_ALLOW_POWER_THROTTLING=1), preventing Windows 11 EcoQoS from throttling guest worker, audio, or background runtime threads.
+---
+ core/libs/prx/libkernel/Time/Time.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libkernel/Time/Time.cpp b/core/libs/prx/libkernel/Time/Time.cpp
+index d97b8b752a..bad8506ff4 100644
+--- a/core/libs/prx/libkernel/Time/Time.cpp
++++ b/core/libs/prx/libkernel/Time/Time.cpp
+@@ -137,7 +137,10 @@ static const bool g_timerResolutionRaised = [] {
+     const bool raised = setResolution != nullptr && setResolution(5000, TRUE, &previous) >= 0;
+     PROCESS_POWER_THROTTLING_STATE throttling{};
+     throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+-    throttling.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
++    const char* allowThrottleEnv = std::getenv("APS5_ALLOW_POWER_THROTTLING");
++    const bool allowThrottle = allowThrottleEnv != nullptr && std::strcmp(allowThrottleEnv, "1") == 0;
++    throttling.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION |
++                             (allowThrottle ? 0u : PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+     throttling.StateMask = 0;
+     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof(throttling));
+     using NtQueryTimerResolutionFn = LONG(WINAPI*)(PULONG, PULONG, PULONG);
+-- 
+2.56.1.windows.2
+
