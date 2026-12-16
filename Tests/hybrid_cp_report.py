@@ -13,6 +13,52 @@ def read_text(path):
                        else "utf-8-sig", errors="replace")
 
 
+def _is_truncated_frame_row(row):
+    if len(row) == 1:
+        token = row[0].strip()
+        if token in ("", "+", "-"):
+            return True
+        try:
+            int(token)
+            return True
+        except ValueError:
+            return False
+    if len(row) == 2:
+        try:
+            int(row[0])
+        except ValueError:
+            return False
+        return row[1].strip() in ("", "+", "-")
+    return False
+
+
+def read_frame_csv(path):
+    path = pathlib.Path(path)
+    lines = read_text(path).splitlines(keepends=True)
+    rows = []
+    last_lineno = len(lines)
+    for lineno, raw_line in enumerate(lines, start=1):
+        line = raw_line.rstrip("\r\n")
+        try:
+            row = next(csv.reader([line]), [])
+        except csv.Error as exc:
+            raise ValueError(
+                f"Invalid frame CSV row at {path}:{lineno}: {line!r}"
+            ) from exc
+        if len(row) == 2:
+            try:
+                rows.append((int(row[0]), int(row[1])))
+                continue
+            except ValueError:
+                pass
+        if (lineno == last_lineno
+                and not raw_line.endswith(("\n", "\r"))
+                and _is_truncated_frame_row(row)):
+            continue
+        raise ValueError(f"Invalid frame CSV row at {path}:{lineno}: {line!r}")
+    return rows
+
+
 def summarize(folder):
     folder = pathlib.Path(folder)
     text = read_text(folder / "stdout.log")
@@ -43,8 +89,7 @@ def summarize(folder):
         r"APS5_NO_POWER_THROTTLING)=", x)]
     ft = re.search(r"^KYTY_FRAME_TIMES_LOG=(.+)$", env, re.M)
     if ft and pathlib.Path(ft[1].strip()).exists():
-        with open(ft[1].strip(), newline="") as f:
-            rows = [(int(t), int(dt)) for t, dt in csv.reader(f)]
+        rows = read_frame_csv(ft[1].strip())
         result["frame_csv_rows"] = len(rows)
         if rows:
             samples = sorted(dt / 1000 for t, dt in rows if t >= rows[-1][0] - 60_000_000)
