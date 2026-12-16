@@ -196,7 +196,11 @@ def process_io_between(rows, lo, hi):
 
 
 def presentmon_windows(rows, windows):
-    if not rows or "CPUStartQPC" not in rows[0] or "DisplayedTime" not in rows[0]:
+    if not rows or "DisplayedTime" not in rows[0]:
+        return None
+    # PresentMon 2.x uses either header for --qpc_time_ms. CPUStartQPC is raw ticks.
+    timestamp = next((key for key in ("CPUStartQPCTime", "CPUStartQPCTimeInMs") if key in rows[0]), None)
+    if timestamp is None:
         return None
     chains = Counter(row.get("SwapChainAddress") for row in rows if number(row, "DisplayedTime") > 0)
     if not chains:
@@ -204,7 +208,7 @@ def presentmon_windows(rows, windows):
     chain = chains.most_common(1)[0][0]
     rows = [row for row in rows if row.get("SwapChainAddress") == chain]
     # With --qpc_time_ms the CPU QPC and display latency columns are both in milliseconds.
-    cpu_ms = [number(row, "CPUStartQPC") for row in rows]
+    cpu_ms = [number(row, timestamp) for row in rows]
     displayed = [(cpu + number(row, "DisplayLatency"), number(row, "DisplayedTime"))
                  for cpu, row in zip(cpu_ms, rows) if number(row, "DisplayedTime") > 0]
     rendered = sorted({cpu for cpu, row in zip(cpu_ms, rows) if row.get("FrameType", "").lower() == "application"})
@@ -284,17 +288,23 @@ def case_report(folder):
             group = autopsy[stall["cause_candidate"]]
             group["frames"] += 1
             group["excess_ms"] += stall["excess_ms"]
-    quiet = result["windows"].get("quiet", {}).get("rendered")
+    quiet = result["windows"].get("quiet", {})
     for phase in ("cold", "warm"):
-        turn_windows = [(lo, hi) for name, lo, hi in windows if name.startswith(phase) and not name.endswith("-play")]
-        values = [elapsed / 1000 for end, elapsed in flips if any(lo < end + offset <= hi for lo, hi in turn_windows)]
+        turns = [(name, lo, hi) for name, lo, hi in windows
+                 if name.startswith(f"{phase}-") and not name.endswith("-play")]
+        values = [elapsed / 1000 for end, elapsed in flips if any(lo < end + offset <= hi for _, lo, hi in turns)]
         stats = metrics(values)
-        if stats and quiet:
-            stats["ratio_to_quiet"] = stats["fps"] / quiet["fps"]
+        if stats and quiet.get("rendered"):
+            directions = [result["windows"][name] for name, _, _ in turns]
+            stats["all_full_turns_observed"] = (len(directions) == 4 and
+                                                all((turn["camera"] or {}).get("full_turn_observed") for turn in directions))
+            stats["qualified_focus"] = quiet["qualified_focus"] and all(turn["qualified_focus"] for turn in directions)
+            qualified = stats["all_full_turns_observed"] and stats["qualified_focus"]
+            stats["ratio_to_quiet"] = stats["fps"] / quiet["rendered"]["fps"]
             stats["low_ratio"] = stats["low_1pct_fps"] / stats["fps"]
-            stats["meets_hot_thresholds"] = (stats["over_twice_median"] == 0 and stats["low_ratio"] >= 0.85
+            stats["meets_hot_thresholds"] = (qualified and stats["over_twice_median"] == 0 and stats["low_ratio"] >= 0.85
                                               and stats["ratio_to_quiet"] >= 0.95)
-            stats["meets_cold_thresholds"] = stats["over_50_ms"] <= 2 and stats["over_100_ms"] == 0
+            stats["meets_cold_thresholds"] = qualified and stats["over_50_ms"] <= 2 and stats["over_100_ms"] == 0
         result[f"{phase}_turns"] = stats
     result["autopsy_candidates"] = dict(sorted(autopsy.items(), key=lambda entry: -entry[1]["excess_ms"]))
     return result
