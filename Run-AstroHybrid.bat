@@ -93,6 +93,11 @@ if "%ASTROHYBRID_PRINT_ENV%"=="1" (
   set
   exit /b 0
 )
+if not exist "%ROOT%Build\RunHybrid\%ASTROHYBRID_EXE%" (
+  echo Selected executable Build\RunHybrid\%ASTROHYBRID_EXE% was not found next to this script.
+  echo Check ASTROHYBRID_EXE or run setup / rebuild Build\RunHybrid before starting the game.
+  exit /b 1
+)
 if not exist "%ROOT%Logs" mkdir "%ROOT%Logs"
 set "ASTROHYBRID_EXTRA_ARGS="
 if "%ASTROHYBRID_SKIP_INTRO%"=="1" set "ASTROHYBRID_EXTRA_ARGS=-skipIntro"
@@ -100,5 +105,5 @@ cd /d "%ROOT%Build\RunHybrid"
 echo Logging to Logs\hybrid-run.out.log / Logs\hybrid-run.err.log
 start "" /b /wait /%ASTROHYBRID_PRIORITY% "%ROOT%Build\RunHybrid\%ASTROHYBRID_EXE%" %ASTROHYBRID_EXTRA_ARGS% %* 1>"%ROOT%Logs\hybrid-run.out.log" 2>"%ROOT%Logs\hybrid-run.err.log"
 set CODE=%ERRORLEVEL%
-echo AstroBot.exe exited with %CODE%
+echo %ASTROHYBRID_EXE% exited with %CODE%
 exit /b %CODE%
