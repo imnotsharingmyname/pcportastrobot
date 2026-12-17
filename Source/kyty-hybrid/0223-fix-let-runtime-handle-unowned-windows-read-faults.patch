@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix: let the runtime handle unowned Windows read faults
+
+A GPU-mapped page can have an independent read protection. Claiming its fault without a read watcher or a readable host page causes Windows to repeat the same instruction and Kyty to keep issuing empty readbacks. Defer to the next handler on those pages and allow a retry once a concurrent readback has restored access.
+
+Exercise the first and fallback vectored handlers on real protected pages and test a read fault during a concurrent release.
+---
+ CMakeLists.txt                                |   2 +
+ src/graphics/host_gpu/pageManager.cpp         |  28 ++++
+ src/graphics/host_gpu/pageManager.h           |   6 +
+ .../host_gpu/renderer/renderContext.cpp       |  10 ++
+ tests/PageManagerTests.cpp                    | 144 ++++++++++++++++++
+ 5 files changed, 190 insertions(+)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431be..95ef238 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -662,6 +662,7 @@ add_executable(page_manager_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/PageManagerTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/faultCost.cpp"
++	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+ )
+ target_link_libraries(page_manager_tests common)
+ target_include_directories(page_manager_tests PRIVATE ${inc_headers})
+@@ -892,6 +893,7 @@ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/memoryTracker.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/faultCost.cpp"
++	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+ )
+ target_link_libraries(memory_tracker_tests fmt::fmt common)
+ target_include_directories(memory_tracker_tests PRIVATE ${inc_headers})
+diff --git a/src/graphics/host_gpu/pageManager.cpp b/src/graphics/host_gpu/pageManager.cpp
+index c457669..0fafc6e 100644
+--- a/src/graphics/host_gpu/pageManager.cpp
++++ b/src/graphics/host_gpu/pageManager.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/pageManager.h"
++
+ #include "common/staticOnce.h"
+ 
+ #include "common/alignment.h"
+@@ -7,6 +8,7 @@
+ #include "common/profiler.h"
+ #include "common/virtualMemory.h"
+ #include "graphics/host_gpu/faultCost.h"
++#include "graphics/host_gpu/hostMemory.h"
+ #include "graphics/host_gpu/memoryStats.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/parkingLock.h"
+@@ -1461,6 +1463,32 @@ PageManager::WatchedPages PageManager::CountWatchedPages(uint64_t vaddr, uint64_
+ 	return result;
+ }
+ 
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++PageManager::ReadFaultAction PageManager::ClassifyReadFault(uint64_t vaddr) noexcept {
++	auto* region = m_impl->FindRegion(vaddr);
++	if (region == nullptr) {
++		return ReadFaultAction::PassThrough;
++	}
++	const auto page = static_cast<size_t>((vaddr % REGION_SIZE) / PAGE_SIZE);
++	const auto watched = [&] {
++		SpinGuard counts(region->lock);
++		return region->pages[page].access_watchers != 0;
++	};
++	if (watched()) {
++		return ReadFaultAction::Readback;
++	}
++
++	// A concurrent readback can clear the count before the host call makes the page readable.
++	// Read-watch updates hold host_lock for both steps. Recheck after acquiring it in case a
++	// new GPU write claimed the page in the meantime.
++	SpinGuard host(region->host_lock, FaultCost::Split::HostLock);
++	if (watched()) {
++		return ReadFaultAction::Readback;
++	}
++	return HostMemoryIsReadable(vaddr) ? ReadFaultAction::Retry : ReadFaultAction::PassThrough;
++}
++#endif
++
+ template void PageManager::UpdatePageWatchersForRegion<true, true>(uint64_t, RegionBits&);
+ template void PageManager::UpdatePageWatchersForRegion<true, false>(uint64_t, RegionBits&);
+ template void PageManager::UpdatePageWatchersForRegion<false, true>(uint64_t, RegionBits&);
+diff --git a/src/graphics/host_gpu/pageManager.h b/src/graphics/host_gpu/pageManager.h
+index 137906f..a27358e 100644
+--- a/src/graphics/host_gpu/pageManager.h
++++ b/src/graphics/host_gpu/pageManager.h
+@@ -34,6 +34,12 @@ public:
+ 	};
+ 	[[nodiscard]] WatchedPages CountWatchedPages(uint64_t vaddr, uint64_t size);
+ 
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	enum class ReadFaultAction { Readback, Retry, PassThrough };
++	// The GPU mapping can include pages whose read protection belongs to the guest runtime.
++	[[nodiscard]] ReadFaultAction ClassifyReadFault(uint64_t vaddr) noexcept;
++#endif
++
+ 	// Deferred write-unprotect (KYTY_DEFER_UNPROTECT, default on). While a scope is alive on a
+ 	// thread, a released write watcher that makes pages writable only updates the watcher counts,
+ 	// under the region's count lock and so in order with every other change; the host protection
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 3dbe78d..72aae94 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -194,6 +194,16 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
+ 	if (!IsMapped(fault_vaddr, fault_size)) {
+ 		return false;
+ 	}
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	if (access == PageFaultAccess::Read) {
++		using Action = PageManager::ReadFaultAction;
++		switch (m_page_manager.ClassifyReadFault(fault_vaddr)) {
++			case Action::PassThrough: return false;
++			case Action::Retry: return true;
++			case Action::Readback: break;
++		}
++	}
++#endif
+ 	const MemoryStats::ScopedTimer fault_timer(MemoryStats::Counter::FaultNs);
+ 	const CpGaps::Scope            fault_gap(CpGaps::Cat::Fault);
+ 	// Live cost numbers (faultCost.h); the slow-PC simulation's wait comes first, outside every lock.
+diff --git a/tests/PageManagerTests.cpp b/tests/PageManagerTests.cpp
+index b2a025b..3de88b6 100644
+--- a/tests/PageManagerTests.cpp
++++ b/tests/PageManagerTests.cpp
+@@ -1,3 +1,4 @@
++#include "common/hostException.h"
+ #include "common/liveSwitch.h"
+ #include "common/virtualMemory.h"
+ #include "graphics/host_gpu/pageManager.h"
+@@ -446,6 +447,145 @@ void TestCountWatchedPages() {
+   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
+ }
+ 
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++struct ReadFaultTest {
++  PageManager &manager;
++  uint64_t region_base;
++  RegionBits watched;
++  uint64_t fault_address = 0;
++  uint32_t first_calls = 0;
++  uint32_t readbacks = 0;
++  uint32_t runtime_calls = 0;
++};
++
++thread_local ReadFaultTest *g_read_fault_test = nullptr;
++
++bool HandleTrackingReadFault(const Common::HostException::ExceptionInfo &info) {
++  auto *test = g_read_fault_test;
++  if (test == nullptr || info.access_violation_vaddr != test->fault_address ||
++      info.access_violation_type != Common::HostException::AccessViolationType::Read) {
++    return false;
++  }
++  Check(++test->first_calls == 1, "the first handler retried an unresolved read fault");
++  using Action = PageManager::ReadFaultAction;
++  switch (test->manager.ClassifyReadFault(info.access_violation_vaddr)) {
++  case Action::PassThrough:
++    return false;
++  case Action::Retry:
++    return true;
++  case Action::Readback:
++    ++test->readbacks;
++    test->manager.UpdatePageWatchersForRegion<false, true>(test->region_base, test->watched);
++    return true;
++  }
++  return false;
++}
++
++LONG WINAPI HandleRuntimeReadFault(EXCEPTION_POINTERS *exception) {
++  const auto *record = exception->ExceptionRecord;
++  auto *test = g_read_fault_test;
++  if (test == nullptr || record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
++      record->NumberParameters < 2 || record->ExceptionInformation[0] != 0 ||
++      record->ExceptionInformation[1] != test->fault_address) {
++    return EXCEPTION_CONTINUE_SEARCH;
++  }
++  ++test->runtime_calls;
++  DWORD old_protect = 0;
++  Check(VirtualProtect(reinterpret_cast<void *>(test->fault_address), TRACKER_PAGE_SIZE,
++                       PAGE_READONLY, &old_protect) != 0 && old_protect == PAGE_NOACCESS,
++        "runtime handler did not receive its original protection");
++  return EXCEPTION_CONTINUE_EXECUTION;
++}
++
++void TestReadFaultDelegation() {
++  PageManager manager;
++  auto *memory = Allocate(TRACKER_REGION_SIZE * 2);
++  const auto base = reinterpret_cast<uint64_t>(memory);
++  const auto region = (base + TRACKER_REGION_SIZE - 1) & ~(TRACKER_REGION_SIZE - 1);
++  auto *runtime_page = reinterpret_cast<volatile uint32_t *>(region);
++  auto *tracked_page = reinterpret_cast<volatile uint32_t *>(region + TRACKER_PAGE_SIZE);
++  *runtime_page = 31;
++  *tracked_page = 42;
++
++  ReadFaultTest test{manager, region, {}, region};
++  manager.UpdatePageWatchers<true>(region, TRACKER_PAGE_SIZE);
++  DWORD old_protect = 0;
++  Check(VirtualProtect(reinterpret_cast<void *>(region), TRACKER_PAGE_SIZE, PAGE_NOACCESS,
++                       &old_protect) != 0 && old_protect == PAGE_READONLY,
++        "could not set runtime read protection on a write-watched page");
++  const auto runtime_handler = AddVectoredExceptionHandler(0, HandleRuntimeReadFault);
++  Check(runtime_handler != nullptr, "could not install test runtime read handler");
++  Check(Common::HostException::InstallFirstAccessHandler(HandleTrackingReadFault),
++        "could not install first access handler");
++  g_read_fault_test = &test;
++  // The actual load can enter a vectored handler on this thread before it completes.
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++  const auto runtime_value = *runtime_page;
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++  Check(runtime_value == 31 && test.first_calls == 1 && test.runtime_calls == 1 &&
++            test.readbacks == 0,
++        "an unrelated read fault did not reach the runtime handler directly");
++
++  test.fault_address = region + TRACKER_PAGE_SIZE;
++  test.first_calls = 0;
++  test.watched.Set(1);
++  manager.UpdatePageWatchersForRegion<true, true>(region, test.watched);
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++  const auto tracked_value = *tracked_page;
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++  Check(tracked_value == 42 && test.first_calls == 1 && test.readbacks == 1 &&
++            test.runtime_calls == 1,
++        "a read-watched page bypassed the renderer's readback");
++
++  g_read_fault_test = nullptr;
++  Check(RemoveVectoredExceptionHandler(runtime_handler) != 0, "could not remove runtime handler");
++  manager.UpdatePageWatchers<false>(region, TRACKER_PAGE_SIZE);
++  Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
++}
++
++void TestReadFaultDuringUnprotect() {
++  PageManager manager;
++  const auto previous_mode = PageManager::GetDeferMode();
++  PageManager::SetDeferModeForTests(PageManager::DeferMode::On);
++  auto *memory = Allocate(TRACKER_PAGE_SIZE);
++  const auto address = reinterpret_cast<uint64_t>(memory);
++  const auto region = address & ~(TRACKER_REGION_SIZE - 1);
++  RegionBits watched;
++  watched.Set((address - region) / TRACKER_PAGE_SIZE);
++  manager.UpdatePageWatchersForRegion<true, true>(region, watched);
++
++  std::binary_semaphore in_host_update{0};
++  std::binary_semaphore finish_host_update{0};
++  g_before_protection = [&] {
++    in_host_update.release();
++    finish_host_update.acquire();
++  };
++  std::thread unprotect([&] { manager.UpdatePageWatchersForRegion<false, true>(region, watched); });
++  in_host_update.acquire();
++  Check(manager.CountWatchedPages(address, 1).access == 0 && Protection(memory) == PAGE_NOACCESS,
++        "the test did not reach the window between the watcher and host updates");
++
++  std::binary_semaphore reader_started{0};
++  std::binary_semaphore reader_finished{0};
++  using Action = PageManager::ReadFaultAction;
++  Action action = Action::PassThrough;
++  std::thread reader([&] {
++    reader_started.release();
++    action = manager.ClassifyReadFault(address);
++    reader_finished.release();
++  });
++  reader_started.acquire();
++  const bool finished_early = reader_finished.try_acquire_for(std::chrono::milliseconds(30));
++  finish_host_update.release();
++  unprotect.join();
++  reader.join();
++  Check(!finished_early && action == Action::Retry && IsWritable(memory),
++        "a concurrent read fault did not wait for the host unprotect");
++  Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
++  PageManager::SetDeferModeForTests(previous_mode);
++}
++#endif
++
+ void TestRegionEndpointBatching() {
+   PageManager manager;
+   constexpr auto page_size = TRACKER_PAGE_SIZE;
+@@ -1096,6 +1236,10 @@ int main(int argc, char **argv) {
+   TestRegionMaskWatcherRanges();
+   TestRegionEndpointBatching();
+   TestCountWatchedPages();
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++  TestReadFaultDelegation();
++  TestReadFaultDuringUnprotect();
++#endif
+   TestReadWriteWatcherInteractions();
+   TestResyncHostProtection();
+   TestConcurrentSharedWatchers();
