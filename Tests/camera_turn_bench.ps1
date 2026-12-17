@@ -49,6 +49,34 @@ if ($lock.agent -ne $Agent -or $lock.resources -notcontains 'game') { throw 'The
 if ($root.Length -gt 99) { throw "Game installation path too long: $root" }
 if (Get-Process AstroBot* -ErrorAction SilentlyContinue) { throw 'An Astro Bot process is already running' }
 
+$cases = Get-Content -Raw -LiteralPath $planFile | ConvertFrom-Json
+$cases = @($cases)
+if (!$cases.Count) { throw 'The camera plan is empty' }
+if ($cases | Where-Object { $_.name -notmatch '^[A-Za-z0-9_-]+$' }) { throw 'Invalid case name in the plan' }
+if (Test-Path -LiteralPath $rawRoot) { throw "Results directory already exists: $rawRoot" }
+$suiteLaunch = Join-Path $rawRoot 'circuit-launch.txt'
+$suiteComplete = 'circuit-completed.txt'
+$requiredPoints = @('W', 'M', 'H', 'bathhouse', 'penguin', 'gadget')
+$completeCircuit = $cases.Count -eq $requiredPoints.Count -and
+    -not (Compare-Object -ReferenceObject $requiredPoints -DifferenceObject @($cases | ForEach-Object point))
+$previousLaunches = 0
+if (Test-Path -LiteralPath $resultsRoot) {
+    foreach ($recorded in Get-ChildItem -LiteralPath $resultsRoot -Directory) {
+        if (Test-Path -LiteralPath (Join-Path $recorded.FullName $suiteComplete)) {
+            $previousLaunches++
+        } else {
+            $previousLaunches += @(Get-ChildItem -LiteralPath $recorded.FullName -Directory | Where-Object {
+                Test-Path -LiteralPath (Join-Path $_.FullName 'launch.txt')
+            }).Count
+        }
+    }
+}
+# A finished circuit counts once. Reserve a launch per point because an interruption at any
+# point turns the circuit into individual launches in the ledger.
+if ($previousLaunches + $cases.Count -gt $MaxLaunches) {
+    throw "The run ledger has $previousLaunches of $MaxLaunches launches. This plan can use up to $($cases.Count) more."
+}
+
 # Check after acquisition. A build may have run while this request was waiting in the queue.
 $lastBuild = Get-TestQueue | Where-Object { $_.resources -contains 'heavy-build' -and $_.finished_utc } |
     ForEach-Object { [DateTimeOffset]::Parse($_.finished_utc).UtcDateTime } | Sort-Object | Select-Object -Last 1
@@ -586,33 +614,6 @@ function Invoke-Scene($case) {
 
 }
 
-$cases = Get-Content -Raw -LiteralPath $planFile | ConvertFrom-Json
-$cases = @($cases)
-if (!$cases.Count) { throw 'The camera plan is empty' }
-if ($cases | Where-Object { $_.name -notmatch '^[A-Za-z0-9_-]+$' }) { throw 'Invalid case name in the plan' }
-if (Test-Path -LiteralPath $rawRoot) { throw "Results directory already exists: $rawRoot" }
-$suiteLaunch = Join-Path $rawRoot 'circuit-launch.txt'
-$suiteComplete = 'circuit-completed.txt'
-function Get-CaseLaunchCount([string]$resultDirectory) {
-    return @(Get-ChildItem -LiteralPath $resultDirectory -Directory | Where-Object {
-        Test-Path -LiteralPath (Join-Path $_.FullName 'launch.txt')
-    }).Count
-}
-
-# A complete circuit counts once even though each point starts a fresh process.
-$requiredPoints = @('W', 'M', 'H', 'bathhouse', 'penguin', 'gadget')
-$completeCircuit = $cases.Count -eq $requiredPoints.Count -and
-    -not (Compare-Object -ReferenceObject $requiredPoints -DifferenceObject @($cases | ForEach-Object point))
-$previousLaunches = 0
-foreach ($recorded in Get-ChildItem -LiteralPath $resultsRoot -Directory) {
-    if (Test-Path -LiteralPath (Join-Path $recorded.FullName $suiteComplete)) {
-        $previousLaunches++
-    } else {
-        $previousLaunches += Get-CaseLaunchCount $recorded.FullName
-    }
-}
-$plannedLaunches = if ($completeCircuit) { 1 } else { $cases.Count }
-if ($previousLaunches + $plannedLaunches -gt $MaxLaunches) { throw "This plan exceeds the $MaxLaunches-run budget" }
 $keepScript = Join-Path $perf 'r2-cpmt\keep_display.ps1'
 $keep = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru `
     -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Hours 2' -f $keepScript)
@@ -637,10 +638,6 @@ try {
     $failed = 0
     foreach ($case in $cases) {
         if (Test-Path -LiteralPath $GL_Pause) { exit 2 }
-        if ($failed -and ($previousLaunches + (Get-CaseLaunchCount $rawRoot)) -ge $MaxLaunches) {
-            Write-Warning 'The partial circuit has used the remaining run budget'
-            break
-        }
         $out = Join-Path $rawRoot $case.name
         if (Test-Path -LiteralPath $out) { throw "Case already attempted: $($case.name)" }
         try {
