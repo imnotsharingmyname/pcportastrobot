@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(threads): disable Windows process power throttling and
+ request 0.5 ms timer resolution
+
+In Common::InitializeThreads() (via Common::DisableProcessPowerThrottling()), request 0.5 ms Windows system timer resolution (NtSetTimerResolution, opt-out via KYTY_NO_TIMER_RESOLUTION=1) and clear PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION (opt-out via KYTY_ALLOW_POWER_THROTTLING=1) so Windows 11 EcoQoS and coarse 15.6 ms ticks cannot stall guest, audio, DrawPrep, or driver threads.
+---
+ src/common/threads.cpp       | 37 ++++++++++++++++++++++++++++++++++++
+ src/common/threads.h         |  4 ++++
+ tests/ThreadServiceTests.cpp |  9 +++++++++
+ 3 files changed, 50 insertions(+)
+
+diff --git a/src/common/threads.cpp b/src/common/threads.cpp
+index 1de8ba4..5b09098 100644
+--- a/src/common/threads.cpp
++++ b/src/common/threads.cpp
+@@ -245,9 +245,46 @@ static thread_id_t      g_main_thread;
+ static int              g_main_thread_int;
+ static std::atomic<int> g_thread_counter = 0;
+ 
++bool DisableProcessPowerThrottling() {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	const char* allow = std::getenv("KYTY_ALLOW_POWER_THROTTLING");
++	if (allow != nullptr && std::strcmp(allow, "1") == 0) {
++		return false;
++	}
++	// Request 0.5 ms system timer resolution (unless KYTY_NO_TIMER_RESOLUTION=1) so timed waits
++	// (std::condition_variable::wait_for, driver polls) do not round up to a 15.6 ms tick.
++	const char* no_timer = std::getenv("KYTY_NO_TIMER_RESOLUTION");
++	if (no_timer == nullptr || std::strcmp(no_timer, "1") != 0) {
++		using NtSetTimerResolutionFn = LONG(WINAPI*)(ULONG, BOOLEAN, PULONG);
++		if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"); ntdll != nullptr) {
++			const auto set_res = reinterpret_cast<NtSetTimerResolutionFn>(
++			    reinterpret_cast<void*>(GetProcAddress(ntdll, "NtSetTimerResolution")));
++			if (set_res != nullptr) {
++				ULONG previous = 0;
++				(void)set_res(5000, TRUE, &previous);
++			}
++		}
++	}
++#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
++	constexpr ULONG kIgnoreTimerResolution = 0x4u;
++#else
++	constexpr ULONG kIgnoreTimerResolution = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
++#endif
++	PROCESS_POWER_THROTTLING_STATE throttling {};
++	throttling.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
++	throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | kIgnoreTimerResolution;
++	throttling.StateMask   = 0;
++	return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling,
++	                             sizeof(throttling)) != 0;
++#else
++	return false;
++#endif
++}
++
+ void InitializeThreads() {
+ 	g_main_thread     = std::this_thread::get_id();
+ 	g_main_thread_int = Thread::GetThreadIdUnique();
++	(void)DisableProcessPowerThrottling();
+ 	// KYTY_CPU_RESERVE: the process default CPU sets, before most threads start.
+ 	InitCpuPlacement();
+ }
+diff --git a/src/common/threads.h b/src/common/threads.h
+index 4ca62c0..d8bdeb1 100644
+--- a/src/common/threads.h
++++ b/src/common/threads.h
+@@ -10,6 +10,10 @@ namespace Common {
+ 
+ void InitializeThreads();
+ 
++// Opts the process out of Windows 11 EcoQoS (EXECUTION_SPEED) and timer-resolution throttling
++// (IGNORE_TIMER_RESOLUTION) unless KYTY_ALLOW_POWER_THROTTLING=1. Returns true when applied.
++bool DisableProcessPowerThrottling();
++
+ // Raises the calling thread's scheduling priority for latency-critical emulator threads (the
+ // command processor). KYTY_CP_PRIORITY: 0 = leave unchanged, 1 = above normal (default),
+ // 2 = highest. Also opts the thread out of Windows power throttling (EcoQoS). No-op elsewhere.
+diff --git a/tests/ThreadServiceTests.cpp b/tests/ThreadServiceTests.cpp
+index 67b9176..168e674 100644
+--- a/tests/ThreadServiceTests.cpp
++++ b/tests/ThreadServiceTests.cpp
+@@ -283,9 +283,18 @@ void TestCondWaitUntil() {
+ 	Check(waited_ok, "a signal before the deadline ends a precise wait before the deadline");
+ }
+ 
++void TestProcessPowerThrottling() {
++#if defined(_WIN32)
++	Check(Common::DisableProcessPowerThrottling(),
++	      "DisableProcessPowerThrottling must succeed on Windows");
++	std::printf("  process power throttling disabled (EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION = 0)\n");
++#endif
++}
++
+ } // namespace
+ 
+ int main() {
++	TestProcessPowerThrottling();
+ 	TestServicePriority();
+ 	TestYield();
+ 	TestYieldAndPauseMicro();
+-- 
+2.56.1.windows.2
+

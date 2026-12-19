@@ -134,6 +134,7 @@
     <Compile Include="Services\ZArchiveReader.cs" />
     <Compile Include="Services\BuildManager.cs" />
     <Compile Include="Services\HardwareDetector.cs" />
+    <Compile Include="Services\ExternalStutterAdvisor.cs" />
     <Compile Include="Services\ControllerDetector.cs" />
     <Compile Include="Services\HeadlessProcessLifetime.cs" />
     <Compile Include="Services\InstallationManager.cs" />

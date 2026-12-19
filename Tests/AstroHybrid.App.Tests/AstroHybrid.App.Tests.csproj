@@ -60,6 +60,7 @@
     <Compile Include="FrameGenLaunchTests.cs" />
     <Compile Include="PresentationSettingsTests.cs" />
     <Compile Include="HardwareDetectorTests.cs" />
+    <Compile Include="ExternalStutterAdvisorTests.cs" />
     <Compile Include="XessRuntimeTests.cs" />
     <Compile Include="ControllerDetectorTests.cs" />
     <Compile Include="ControllerPromptsTests.cs" />
