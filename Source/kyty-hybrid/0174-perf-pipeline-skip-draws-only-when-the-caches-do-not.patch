@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(pipeline): skip draws only when the caches do not cover
+ the run
+
+The u59 preset turned KYTY_PIPELINE_SKIP on: a draw whose new pipeline was not built after
+2 ms was skipped until a background build finished, so objects and effects that appeared for the
+first time could be missing for a few frames, and a draw that never repeats was lost (a sky
+rendered once at level start stayed black). With prepared caches a missing pipeline is a
+driver-cache hit (~0.25 ms) or a fast-first unoptimized build: on an RTX 5070 Ti at most 12.7 ms,
+p99 2.5 ms, over seven measured runs. Built from nothing (caches prepared for another
+configuration) the same builds take 0.2 - 1.3 s each, and without skipping a level start
+stalled for 20 s.
+
+KYTY_PIPELINE_SKIP=auto, now the preset value, keeps every draw while the pipelines the command
+processor builds are quick, and turns skipping on for the rest of the session at the first build
+of KYTY_PIPELINE_SKIP_AUTO_MS (default 50) or more, logging it once. =1 and =0 are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../renderer/pipeline/pipelineCache.cpp       | 35 +++++++++++++++++--
+ .../renderer/pipeline/pipelineCache.h         |  8 ++++-
+ tools/u59-preset.json                         |  2 +-
+ 3 files changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 8518fb3..db384e4 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -4317,6 +4317,7 @@ struct PipelineCache::FastFirstState {
+ 		out.snapshot = std::move(snapshot);
+ 		out.fast_ns  = CompileClockNs() - begin;
+ 		out.key      = content.key;
++		cache.NoteCpPipelineBuild(out.fast_ns);
+ 		counters.graphics_fast.fetch_add(1, std::memory_order_relaxed);
+ 		counters.fast_ns.fetch_add(out.fast_ns, std::memory_order_relaxed);
+ 		return result;
+@@ -4375,6 +4376,7 @@ struct PipelineCache::FastFirstState {
+ 		out.snapshot = std::move(snapshot);
+ 		out.fast_ns  = CompileClockNs() - begin;
+ 		out.key      = key;
++		cache.NoteCpPipelineBuild(out.fast_ns);
+ 		counters.compute_fast.fetch_add(1, std::memory_order_relaxed);
+ 		counters.fast_ns.fetch_add(out.fast_ns, std::memory_order_relaxed);
+ 		return result;
+@@ -5909,7 +5911,14 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 	}
+ 	const bool prefetch = (g_pipeline_prefetch.On() || EnvU64("KYTY_PIPELINE_PREFETCH_POOL", 0) != 0) &&
+ 	                      m_library == nullptr && m_fast_first == nullptr;
+-	const bool skip = EnvU64("KYTY_PIPELINE_SKIP", 0) != 0 && m_library == nullptr;
++	// KYTY_PIPELINE_SKIP=auto (the u59 preset): draws are never skipped while every pipeline the CP has to build is
++	// quick, as with prepared caches (a driver-cache hit or a fast-first build: at most 12.7 ms in seven measured
++	// runs). The first build on the CP that takes KYTY_PIPELINE_SKIP_AUTO_MS (default 50) or more shows that the
++	// caches do not cover this run (built from nothing, 0.2 - 1.3 s each on an RTX 5070 Ti), and from then on draws
++	// that only change the picture are skipped while their pipeline builds, as with KYTY_PIPELINE_SKIP=1.
++	const char* skip_value = std::getenv("KYTY_PIPELINE_SKIP");
++	const bool  skip_auto  = skip_value != nullptr && std::strcmp(skip_value, "auto") == 0;
++	const bool  skip       = (skip_auto || EnvU64("KYTY_PIPELINE_SKIP", 0) != 0) && m_library == nullptr;
+ 	if (prefetch || skip) {
+ 		const auto threads = skip ? std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_THREADS", 3), 1, 8)
+ 		                          : std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREFETCH_THREADS", 2), 1, 4);
+@@ -5918,9 +5927,18 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 		if (skip) {
+ 			m_skip = m_graphics_builds.get();
+ 			m_skip_wait_ns = std::min<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_WAIT_US", 2000), 1000000) * 1000ull;
++			if (skip_auto) {
++				m_skip_arm_ns = std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_AUTO_MS", 50), 1, 60000) * 1'000'000ull;
++				m_skip_armed.store(false, std::memory_order_relaxed);
++			}
+ 		}
+ 		PipelineCacheLog("Graphics pipeline builds: {} workers, prefetch {}, optional draw skip {}, wait {} us",
+-		                 threads, prefetch, skip, m_skip_wait_ns / 1000);
++		                 threads, prefetch,
++		                 !skip ? std::string("off")
++		                 : skip_auto
++		                     ? fmt::format("auto (from the first pipeline build of {} ms or more on the CP)", m_skip_arm_ns / 1000000)
++		                     : std::string("on"),
++		                 m_skip_wait_ns / 1000);
+ 	}
+ 	if (EnvU64("KYTY_PIPELINE_STATS", 0) != 0) m_stats_reporter = std::make_unique<StatsReporter>(*this);
+ 	if (EnvU64("KYTY_PIPELINE_LIST_PREPARE", 0) != 0 && !PipelineCacheFileTitleId().empty()) RunListPrepare();
+@@ -7493,7 +7511,18 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
+     const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
+     bool primitive_restart_enable, const GraphicsPrograms& programs, bool skippable) {
+ 	return GetGraphicsPipelineImpl(colors, depth, vertex_info, command, ps_input_info, topology,
+-	                               primitive_restart_enable, programs, skippable && m_skip != nullptr);
++	                               primitive_restart_enable, programs,
++	                               skippable && m_skip != nullptr && m_skip_armed.load(std::memory_order_relaxed));
++}
++
++void PipelineCache::NoteCpPipelineBuild(uint64_t build_ns) {
++	if (m_skip_arm_ns == 0 || build_ns < m_skip_arm_ns || m_skip_armed.load(std::memory_order_relaxed)) return;
++	if (!m_skip_armed.exchange(true, std::memory_order_relaxed)) {
++		PipelineCacheLog("Pipeline skip (auto): a pipeline took {:.0f} ms to build on the CP, so the prepared caches do "
++		                 "not cover this run; from now on draws that only change the picture are skipped while their "
++		                 "pipeline builds",
++		                 static_cast<double>(build_ns) / 1.0e6);
++	}
+ }
+ 
+ PipelineCache::SkipTotals PipelineCache::GetSkipTotals() const {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 76ed8ed..2d401da 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -216,7 +216,8 @@ public:
+ 	// KYTY_PIPELINE_SKIP (default off): with `skippable` (the draw only changes the picture), a
+ 	// pipeline that does not exist yet is built on a background thread and the lookup returns null
+ 	// until it is there (the draw is skipped), after a short wait (KYTY_PIPELINE_SKIP_WAIT_US).
+-	// Otherwise as GetGraphicsPipeline.
++	// With KYTY_PIPELINE_SKIP=auto only after the first slow pipeline build on the CP
++	// (NoteCpPipelineBuild). Otherwise as GetGraphicsPipeline.
+ 	Pipeline* TryGetGraphicsPipeline(std::span<const RenderColorInfo>       colors,
+ 	                                 const RenderDepthInfo&                 depth,
+ 	                                 std::span<const ShaderVertexInputInfo> vertex_info,
+@@ -455,6 +456,11 @@ private:
+ 	PrefetchState*                 m_prefetch = nullptr;
+ 	PrefetchState*                 m_skip = nullptr;
+ 	uint64_t                       m_skip_wait_ns = 0;
++	// KYTY_PIPELINE_SKIP=auto: skipping starts (m_skip_armed) with the first pipeline build on the CP of
++	// m_skip_arm_ns or more; 0 when the mode is not auto.
++	uint64_t                       m_skip_arm_ns = 0;
++	std::atomic<bool>              m_skip_armed {true};
++	void                           NoteCpPipelineBuild(uint64_t build_ns);
+ 	std::atomic<uint64_t>          m_skip_draws {0}, m_skip_ready_in_wait {0}, m_skip_not_queued {0};
+ 	Pipeline* GetGraphicsPipelineImpl(std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
+ 	                                  std::span<const ShaderVertexInputInfo> vertex_info,
+diff --git a/tools/u59-preset.json b/tools/u59-preset.json
+index 6eb16b7..8cd52eb 100644
+--- a/tools/u59-preset.json
++++ b/tools/u59-preset.json
+@@ -92,7 +92,7 @@
+   "KYTY_DEFER_PROTECTS": "all",
+   "KYTY_EOP_TIMESTAMPS": "gpu",
+   "KYTY_CP_WAIT_JOURNAL": "1",
+-  "KYTY_PIPELINE_SKIP": "1",
++  "KYTY_PIPELINE_SKIP": "auto",
+   "KYTY_READBACK_FLUSH_SIDE": "1",
+   "KYTY_STREAM_COPY_DEFER": "1",
+   "KYTY_UNIFORM_BUFFERS": "1",
+-- 
+2.56.1.windows.2
+
