@@ -18,7 +18,7 @@ param(
     [string]$PresentMon,
     [string]$FlickerBinary,
     [string]$Dump = (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads\PPSA21567\PPSA21567-app'),
-    [ValidateRange(1, 20)][int]$MaxLaunches = 20
+    [ValidateRange(1, 2147483647)][int]$MaxLaunches = 20
 )
 
 class BenchmarkDisplayException : System.Exception {
