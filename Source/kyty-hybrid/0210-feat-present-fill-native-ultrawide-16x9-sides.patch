@@ -7,15 +7,25 @@ dark-framed 16:9 menus with stray outer side bands (such as 21:9 pause stripes a
 the asymmetric 32:9 pure white right edge), replacing them cleanly without touching
 wide scenes, HDR, or FSR Frame Generation swapchains.
 
+Keep the wings black during the centered 16:9 transition wipe. With the HUD
+centered (#577's 0211) the game's black iris is drawn inside the 16:9 box and
+the scene stayed visible on both sides. A third case fills both wings black when
+the 16:9 seams are black on several rows, the scene shows just outside both
+seams, and the corners of the box are black, so the wings stay black until the
+iris opens past the seams. Pause, logos and dark scenes keep their earlier
+handling. Based on LLMLevi's prototype and RX 7900 XTX test in #578.
 ---
- CMakeLists.txt                                     |   4 +
- .../host_gpu/shaders/gpu_video_out_side_fill.frag  |  38 ++++++
- .../host_gpu/shaders/gpu_video_out_side_fill.vert  | 119 ++++++++++++++++++
- src/graphics/presentation/window/menuSideFill.h    |  54 ++++++++
- src/graphics/presentation/window/swapchain.cpp     | 139 +++++++++++++++++++--
- src/graphics/presentation/window/windowInternal.h  |  15 +++
- tests/ShaderRecompilerComputeTests.cpp             | 134 ++++++++++++++++++++
- 7 files changed, 492 insertions(+), 11 deletions(-)
+ CMakeLists.txt                                |   4 +
+ .../shaders/gpu_video_out_side_fill.frag      |  38 ++++
+ .../shaders/gpu_video_out_side_fill.vert      | 176 ++++++++++++++++
+ .../presentation/window/menuSideFill.h        |  54 +++++
+ .../presentation/window/swapchain.cpp         | 139 ++++++++++++-
+ .../presentation/window/windowInternal.h      |  15 ++
+ tests/ShaderRecompilerComputeTests.cpp        | 191 ++++++++++++++++++
+ 7 files changed, 606 insertions(+), 11 deletions(-)
+ create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.frag
+ create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
+ create mode 100644 src/graphics/presentation/window/menuSideFill.h
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 76c7b49..562dcf5 100644
@@ -85,10 +95,10 @@ index 0000000..275a432
 +}
 diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
 new file mode 100644
-index 0000000..668833a
+index 0000000..bf1c769
 --- /dev/null
 +++ b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,176 @@
 +#version 450
 +
 +layout(binding = 0) uniform sampler2D source;
@@ -110,11 +120,61 @@ index 0000000..668833a
 +	return texelFetch(source, ivec2(x, y), 0).rgb;
 +}
 +
++// (3) A black transition wipe drawn in the offscreen 16:9 HUD target, which native ultrawide composites
++// 1:1 into the 16:9 center (the round iris between levels): both inner 16:9 seams are pure black from
++// top to bottom and so are the four corners of the 16:9 box, while the wide scene still shows right
++// outside both seams. This holds until the opening reaches the seams, so the wings stay black and the
++// iris stays round while it opens or closes; then the wide scene returns. A cinematic letterbox, a dark
++// scene or a dark-framed menu leaves the seams lit in the middle rows or the outside dark.
++// From LLMLevi's prototype in #578, which checked the whole top and bottom rows instead of the corners.
++bool CenteredWipe(int left, int right, int height) {
++	const float black_tolerance = 4.0 / 255.0;
++	const int band = max(1, min(8, source_center.z / 8));
++	const int corner = max(2, min(height / 8, source_center.z / 8));
++	int left_scene = 0;
++	int right_scene = 0;
++	for (int row = 0; row < 9; ++row) {
++		const int y = row * (height - 1) / 8;
++		if (difference(pixel(left + 1, y), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(left + band, y), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 2, y), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - band, y), vec3(0.0)) > black_tolerance) {
++			return false;
++		}
++		left_scene += int(difference(pixel(left - 2, y), vec3(0.0)) >= 12.0 / 255.0);
++		right_scene += int(difference(pixel(right + 1, y), vec3(0.0)) >= 12.0 / 255.0);
++	}
++	if (min(left_scene, right_scene) < 4) {
++		return false;
++	}
++	for (int step = 1; step <= 4; ++step) {
++		const int d = corner * step / 4;
++		const int top = 1;
++		const int bottom = height - 2;
++		if (difference(pixel(left + d, top), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(left + d, bottom), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - d, top), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - d, bottom), vec3(0.0)) > black_tolerance) {
++			return false;
++		}
++		// The diagonal stays inside the corner a round opening reaches after the seams.
++		const int e = d / 2;
++		if (difference(pixel(left + e, top + e), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(left + e, bottom - e), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - e, top + e), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - e, bottom - e), vec3(0.0)) > black_tolerance) {
++			return false;
++		}
++	}
++	return true;
++}
++
 +void main() {
 +	// Cull the triangle unless the frame has either:
-+	//  (1) two matching, flat non-black gutters and a visible seam at both 16:9 edges (e.g. logo screen), or
++	//  (1) two matching, flat non-black gutters and a visible seam at both 16:9 edges (e.g. logo screen),
 +	//  (2) a dark-framed 16:9 menu (e.g. pause/options) whose inner margins outside 16:9 are uniformly near-black
-+	//      while stray outer bands (such as blue stripes or the 32:9 white right edge) appear further out.
++	//      while stray outer bands (such as blue stripes or the 32:9 white right edge) appear further out, or
++	//  (3) a centered 16:9 black transition wipe with the wide scene still visible outside it (CenteredWipe).
 +	gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
 +	side = gl_InstanceIndex;
 +	solid = vec4(0.0, 0.0, 0.0, 1.0);
@@ -170,10 +230,17 @@ index 0000000..668833a
 +		return;
 +	}
 +
-+	// Dark-framed 16:9 menu with stray outer side bands (pause/options in 21:9 and 32:9).
 +	if (min_gutter < 8) {
 +		return;
 +	}
++	if (CenteredWipe(left, right, height)) {
++		solid = vec4(0.0, 0.0, 0.0, 1.0);
++		const vec2 corners = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
++		gl_Position = vec4(2.0 * corners - 1.0, 0.0, 1.0);
++		return;
++	}
++
++	// (2) Dark-framed 16:9 menu with stray outer side bands (pause/options in 21:9 and 32:9).
 +	const int m0 = max(2, min(6, min_gutter / 8));
 +	const int m1 = max(m0 + 1, min(12, min_gutter / 4));
 +	const int m2 = max(m1 + 1, min(24, min_gutter / 2));
@@ -525,10 +592,10 @@ index f5b0e78..04c6487 100644
  	SDL_Event        event {};
  	bool             need_exit = false;
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index b327bf7..4e4e98a 100644
+index b327bf7..5198a87 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
-@@ -22587,6 +22587,135 @@ public:
+@@ -22587,6 +22587,192 @@ public:
              "the picture area was not filtered like a full target");
    }
  
@@ -656,6 +723,63 @@ index b327bf7..4e4e98a 100644
 +      }
 +      Require(name, "dark-frame guard", run(frame, automatic) == frame,
 +              "dark-framed pause detector modified a wide scene");
++      // Black transition wipe in the centered 16:9 HUD (the iris between levels): the wings turn
++      // black at every opening size until it reaches the 16:9 seams (#578, from LLMLevi's prototype).
++      const int box_left = plan.source_center.x;
++      const int box_width = plan.source_center.width;
++      const auto scene_at = [](u32 x, u32 y) {
++        return 0xff000000u | ((0x40u + y % 64u) << 16u) | ((0x60u + x % 64u) << 8u) | 0x30u;
++      };
++      const auto iris = [&](int radius) {
++        for (u32 y = 0; y < height; ++y) {
++          for (u32 x = 0; x < width; ++x) {
++            const int dx = static_cast<int>(x) - (box_left + box_width / 2);
++            const int dy = static_cast<int>(y) - static_cast<int>(height / 2);
++            const bool open = dx * dx + dy * dy <= radius * radius;
++            frame[y * width + x] = (!in_center(x) || open) ? scene_at(x, y) : dark;
++          }
++        }
++      };
++      for (const int radius : {0, 10, 45, 60, 78}) {
++        iris(radius);
++        expect_fill(dark, automatic);
++        expect_fill(dark, black);
++      }
++      for (const int radius : {85, 120, 400}) {
++        iris(radius);
++        Require(name, "open wipe", run(frame, automatic) == frame,
++                "an opening that reached the 16:9 seams kept the wings black");
++      }
++      // A cinematic letterbox inside the 16:9 center leaves the seams lit in the middle rows.
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = 0; x < width; ++x) {
++          frame[y * width + x] = in_center(x) && (y < 16u || y >= height - 16u) ? dark : scene_at(x, y);
++        }
++      }
++      Require(name, "letterbox guard", run(frame, automatic) == frame,
++              "a letterboxed 16:9 scene was treated as a transition wipe");
++      // Black columns at both seams alone, with a lit scene in the corners.
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = 0; x < width; ++x) {
++          const bool seam_column = in_center(x) && (x < static_cast<u32>(plan.left_end) + 10u ||
++                                                    x + 10u >= static_cast<u32>(plan.right_begin));
++          frame[y * width + x] = seam_column ? dark : scene_at(x, y);
++        }
++      }
++      Require(name, "seam guard", run(frame, automatic) == frame,
++              "black columns at the 16:9 seams were treated as a transition wipe");
++      // A dark scene is not pure black, and a wipe over already dark wings needs no fill.
++      std::fill(frame.begin(), frame.end(), 0xff0a0a0au);
++      Require(name, "dark scene", run(frame, automatic) == frame, "a dark scene was filled");
++      iris(45);
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = 0; x < width; ++x) {
++          if (!in_center(x)) {
++            frame[y * width + x] = 0xff080404u;
++          }
++        }
++      }
++      Require(name, "dark wings", run(frame, automatic) == frame, "dark wings were replaced");
 +    }
 +    side_fill.Release(m_device);
 +    std::printf("[gpu]     %-32s ok\n", name);
@@ -664,7 +788,7 @@ index b327bf7..4e4e98a 100644
    void CheckSamplerBorderColors() {
      constexpr const char *name = "SamplerBorderColors";
      auto &context = RuntimeRenderer();
-@@ -59361,6 +59490,11 @@ int main(int argc, char **argv) {
+@@ -59361,6 +59547,11 @@ int main(int argc, char **argv) {
      vulkan.CheckPresentBoxDownscale();
      return 0;
    }
