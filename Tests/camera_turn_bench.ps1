@@ -378,6 +378,8 @@ function Invoke-Scene($case) {
         $traceDir = Join-Path $out 'trace'
         New-Item -ItemType Directory -Path $traceDir -Force | Out-Null
         $settings['KYTY_HANG_TRACE'] = '1'; $settings['KYTY_HANG_TRACE_DIR'] = $traceDir
+        # Guest access traps perturb timing and require the diagnostic fault handler.
+        $settings['KYTY_HANG_TRACE_LOD_WATCH'] = '0'
         $settings['KYTY_HANG_TRACE_IMPORTS'] = '0'; $settings['KYTY_HANG_TRACE_FRAME_TIMES'] = '1'
     }
     if ($case.prep) { Invoke-Prep $case $settings $out }
