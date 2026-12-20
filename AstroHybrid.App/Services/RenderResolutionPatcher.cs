@@ -8,11 +8,16 @@ namespace AstroHybrid.App.Services
 {
     internal static class RenderResolutionPatcher
     {
-        // PR #231 identified the tier-0 switches and tables. Cover the shared case
-        // for tiers 1 and 2 as well as tiers 3 and 4, while leaving the temporal
-        // output and its history arrays under the game's control.
-        private static readonly Site[] Fixed1080pSites = InternalSizeSites(1920, 1080);
+        // Fixed 1080p locks the game's own tier 0 (1920x1080) where it publishes the active
+        // render tier, and leaves every per-tier table as shipped (#620, from Hakirus' patch).
+        // Rewriting the five tier sizes instead left the tables the patch did not know about
+        // (light-tile counts, wetness normals, mip bias) at their 16:9 sizes whenever dynamic
+        // resolution moved to tiers 1-4: shadows jumped and grass was clipped in Crash Site.
+        private static readonly Site[] Fixed1080pSites = { TierSelectionSite(0) };
 
+        // Scaled 4K keeps tier 4 and rewrites the scene size of every tier. PR #231
+        // identified the tier-0 switches and tables; this covers tiers 1 to 4 as well,
+        // while leaving the temporal output and its history arrays under the game's control.
         private static Site[] InternalSizeSites(int width, int height) => new[]
         {
             new Site("return switch cases 0, 3 and 4",
@@ -33,15 +38,31 @@ namespace AstroHybrid.App.Services
 
         // Select tier 4 where the game publishes the active render tier. This keeps
         // the 4K allocations for both TAA history images and selects the 4K output.
-        private static readonly Site[] Fixed4KSites =
+        private static readonly Site[] Fixed4KSites = { TierSelectionSite(4) };
+
+        // The game's render tiers: 0 = 1920x1080, 1 and 2 = 2432x1368, 3 = 3328x1872, 4 = 3840x2160.
+        internal const int RenderTierCount = 5;
+
+        // Where the game publishes the active render tier:
+        //   cmp byte [rax+0x308AD5], 0 ; jz -> jmp: always take the path that loads the tier from [rbx+0x23F0]
+        //   mov eax, [rbx+0x23F0]         -> mov eax, <tier> ; nop
+        private static Site TierSelectionSite(int tier)
         {
-            new Site("render tier selection",
+            if (tier < 0 || tier >= RenderTierCount)
+                throw new ArgumentOutOfRangeException(nameof(tier), tier, "The game has render tiers 0 to 4.");
+            return new Site("render tier selection",
                 "80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8",
-                "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8")
-        };
+                "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8" +
+                tier.ToString("X2", CultureInfo.InvariantCulture) + "0000009039C8");
+        }
 
         internal static string CreateFixed1080pVariant(string sourcePath) =>
             CreateVariant(sourcePath, "Fixed1080p", "Fixed 1080p", Fixed1080pSites);
+
+        // One of the game's own tiers with its stock tables, for comparing tiers (Fixed 1080p is tier 0).
+        internal static string CreateNativeTierVariant(string sourcePath, int tier) =>
+            CreateVariant(sourcePath, "Tier" + tier.ToString(CultureInfo.InvariantCulture),
+                "Fixed render tier " + tier.ToString(CultureInfo.InvariantCulture), new[] { TierSelectionSite(tier) });
 
         internal static string CreateFixed4KVariant(string sourcePath) =>
             CreateVariant(sourcePath, "Fixed4K", "Fixed 4K", Fixed4KSites);

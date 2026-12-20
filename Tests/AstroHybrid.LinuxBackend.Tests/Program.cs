@@ -48,8 +48,20 @@ try
     if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
         throw new Exception("An unsupported game executable should report the fixed resolution mismatch");
 
-    var (original, patched) = RenderResolutionFixture.Create();
+    // An executable whose render tier selection is laid out differently keeps the earlier variant and the source.
     var originalFile = Path.Combine(backend.HybridDirectory, "AstroBot");
+    var earlierVariant = Path.Combine(backend.HybridDirectory, "AstroBot-Fixed1080p");
+    var (incompatible, _) = RenderResolutionFixture.CreateTierLocked(
+        selection: "80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F423000039C8");
+    File.WriteAllBytes(originalFile, incompatible);
+    File.WriteAllText(earlierVariant, "earlier variant");
+    backend.StartGame(settings);
+    if (backend.GameRunning || !backend.StatusMessage.Contains("render tier selection") ||
+        File.ReadAllText(earlierVariant) != "earlier variant" || !File.ReadAllBytes(originalFile).SequenceEqual(incompatible))
+        throw new Exception("An incompatible tier selection should keep the source and the earlier variant");
+
+    // Fixed 1080p locks the game's tier 0 and keeps every tier table (#620).
+    var (original, patched) = RenderResolutionFixture.CreateTierLocked(tier: 0);
     File.WriteAllBytes(originalFile, original);
     var originalMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     File.SetUnixFileMode(originalFile, originalMode);

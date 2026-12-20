@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using AstroHybrid.App.Models;
 using AstroHybrid.App.Services;
@@ -21,9 +22,9 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
-        public void FixedLaunchUsesEveryTierAndKeepsOriginalAndTemporalOutput()
+        public void Fixed1080pLocksTierZeroAndKeepsEveryTierTable()
         {
-            var (original, patched) = RenderResolutionFixture.Create();
+            var (original, patched) = RenderResolutionFixture.CreateTierLocked(tier: 0);
             string source = Path.Combine(_runtime, "AstroBot.exe");
             File.WriteAllBytes(source, original);
             DateTime sourceStamp = File.GetLastWriteTimeUtc(source);
@@ -34,6 +35,11 @@ namespace AstroHybrid.App.Tests
             Assert.Equal(patched, File.ReadAllBytes(destination));
             Assert.Equal(original, File.ReadAllBytes(source));
             Assert.Equal(sourceStamp, File.GetLastWriteTimeUtc(destination));
+            // Only the two selection instructions change, the jump and the tier load (#620): every
+            // size and table before them is byte-identical.
+            int selection = original.Length - RenderResolutionFixture.TierSelection.Length / 2 - 1;
+            Assert.Equal(new[] { 7, 25, 26, 27, 28, 30 }.Select(offset => selection + offset),
+                DifferingOffsets(original, File.ReadAllBytes(destination)));
 
             Assert.Equal("AstroBot-Fixed1080p.exe", LaunchEnvironment(fixed1080p: true)["ASTROHYBRID_EXE"]);
             Assert.Equal(patched, File.ReadAllBytes(destination));
@@ -45,22 +51,98 @@ namespace AstroHybrid.App.Tests
             Assert.Equal(dynamicLaunch["KYTY_GPU_HEIGHT"], fixedLaunch["KYTY_GPU_HEIGHT"]);
         }
 
-        [Theory]
-        [InlineData(0)]
-        [InlineData(4)]
-        public void UnsupportedInputLeavesOriginalAndExistingVariantIntact(int tableCount)
+        [Fact]
+        public void Fixed1080pReplacesAVariantFromTheEarlierTierSizePatch()
         {
-            var (original, _) = RenderResolutionFixture.Create(tableCount);
+            var (original, patched) = RenderResolutionFixture.CreateTierLocked(tier: 0);
+            var (_, everyTierAt1080p) = RenderResolutionFixture.Create();
+            string source = Path.Combine(_runtime, "AstroBot.exe");
+            string destination = Path.Combine(_runtime, "AstroBot-Fixed1080p.exe");
+            File.WriteAllBytes(source, original);
+            File.WriteAllBytes(destination, everyTierAt1080p);
+            File.SetLastWriteTimeUtc(destination, new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc));
+
+            Assert.Equal("AstroBot-Fixed1080p.exe", LaunchEnvironment(fixed1080p: true)["ASTROHYBRID_EXE"]);
+            Assert.Equal(patched, File.ReadAllBytes(destination));
+            Assert.Equal(File.GetLastWriteTimeUtc(source), File.GetLastWriteTimeUtc(destination));
+            Assert.Empty(Directory.GetFiles(_runtime, "*.tmp"));
+        }
+
+        [Theory]
+        [InlineData(0, "AstroBot-Tier0.exe")]
+        [InlineData(1, "AstroBot-Tier1.exe")]
+        [InlineData(4, "AstroBot-Tier4.exe")]
+        public void NativeTierVariantsChangeOnlyTheTierSelection(int tier, string expectedName)
+        {
+            var (original, patched) = RenderResolutionFixture.CreateTierLocked(tier);
+            string source = Path.Combine(_runtime, "AstroBot.exe");
+            File.WriteAllBytes(source, original);
+
+            Assert.Equal(expectedName, RenderResolutionPatcher.CreateNativeTierVariant(source, tier));
+            Assert.Equal(patched, File.ReadAllBytes(Path.Combine(_runtime, expectedName)));
+            Assert.Equal(original, File.ReadAllBytes(source));
+        }
+
+        [Theory]
+        [InlineData(-1)]
+        [InlineData(5)]
+        public void NativeTierOutsideTheGameTiersIsRejectedBeforeWriting(int tier)
+        {
+            var (original, _) = RenderResolutionFixture.CreateTierLocked();
+            string source = Path.Combine(_runtime, "AstroBot.exe");
+            File.WriteAllBytes(source, original);
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => RenderResolutionPatcher.CreateNativeTierVariant(source, tier));
+            Assert.Single(Directory.GetFiles(_runtime));
+        }
+
+        [Theory]
+        [InlineData(0, null)]
+        [InlineData(2, null)]
+        // A build whose selection is laid out differently (field offset 0x23F4 instead of 0x23F0).
+        [InlineData(1, "80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F423000039C8")]
+        public void IncompatibleTierSelectionLeavesOriginalAndExistingVariantIntact(int count, string? selection)
+        {
+            var (original, _) = RenderResolutionFixture.CreateTierLocked(selectorCount: count, selection: selection);
             string source = Path.Combine(_runtime, "AstroBot.exe");
             string destination = Path.Combine(_runtime, "AstroBot-Fixed1080p.exe");
             File.WriteAllBytes(source, original);
             File.WriteAllText(destination, "previous variant");
 
             var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateFixed1080pVariant(source));
+            Assert.Contains("render tier selection", error.Message);
+            Assert.Contains("Select Dynamic (game)", error.Message);
+            Assert.Equal(original, File.ReadAllBytes(source));
+            Assert.Equal("previous variant", File.ReadAllText(destination));
+            Assert.Equal(2, Directory.GetFiles(_runtime).Length);
+
+            Assert.Throws<TargetInvocationException>(() => LaunchEnvironment(fixed1080p: true));
+            Assert.Equal("previous variant", File.ReadAllText(destination));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(4)]
+        public void Scaled4KWithUnsupportedTablesLeavesOriginalAndExistingVariantIntact(int tableCount)
+        {
+            var (stock, _) = RenderResolutionFixture.Create(tableCount);
+            var original = Combine(stock, Parse(RenderResolutionFixture.TierSelection));
+            string source = Path.Combine(_runtime, "AstroBot.exe");
+            string destination = Path.Combine(_runtime, "AstroBot-Fixed4K.exe");
+            File.WriteAllBytes(source, original);
+            File.WriteAllText(destination, "previous variant");
+
+            var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateScaled4KVariant(source, 67));
             Assert.Contains("tier width tables", error.Message);
             Assert.Equal(original, File.ReadAllBytes(source));
             Assert.Equal("previous variant", File.ReadAllText(destination));
             Assert.Equal(2, Directory.GetFiles(_runtime).Length);
+        }
+
+        private static int[] DifferingOffsets(byte[] a, byte[] b)
+        {
+            Assert.Equal(a.Length, b.Length);
+            return Enumerable.Range(0, a.Length).Where(i => a[i] != b[i]).ToArray();
         }
 
         [Fact]
