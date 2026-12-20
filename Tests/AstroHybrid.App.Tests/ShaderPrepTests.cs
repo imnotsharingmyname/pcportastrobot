@@ -114,18 +114,15 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
-        public void OnlyAnUnpreparedRunDefaultsToAutomaticDrawSkipping()
+        public void LauncherWaitsForMissingPipelinesUnlessThePlayerChoseToSkip()
         {
             var variables = new Dictionary<string, string> { ["KYTY_UNIFORM_BUFFERS"] = "1" };
             var digest = ShaderPrep.SwitchDigest(variables);
-            Assert.True(ShaderPrep.SetPipelineSkipDefault(variables, normalPrepared: false));
-            Assert.Equal("auto", variables[ShaderPrep.SkipSwitch]);
-            Assert.Equal(digest, ShaderPrep.SwitchDigest(variables));   // runtime only: the marker stays valid
-            variables.Remove(ShaderPrep.SkipSwitch);
-            Assert.True(ShaderPrep.SetPipelineSkipDefault(variables, normalPrepared: true));
+            Assert.True(ShaderPrep.SetPipelineSkipDefault(variables));
             Assert.Equal("0", variables[ShaderPrep.SkipSwitch]);
+            Assert.Equal(digest, ShaderPrep.SwitchDigest(variables));   // runtime only: the marker stays valid
             var chosen = new Dictionary<string, string> { [ShaderPrep.SkipSwitch] = "auto" };
-            Assert.False(ShaderPrep.SetPipelineSkipDefault(chosen, normalPrepared: true));
+            Assert.False(ShaderPrep.SetPipelineSkipDefault(chosen));
             Assert.Equal("auto", chosen[ShaderPrep.SkipSwitch]);
         }
 
@@ -339,6 +336,27 @@ namespace AstroHybrid.App.Tests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { using var lease = await cancelled; });
             owner.Dispose();
             using var acquired = await next;
+        }
+
+        [Fact]
+        public async Task ResolvingTheLaunchExecutableWaitsForThePreparationHelper()
+        {
+            var run = Path.Combine(_root, "Build", "RunHybrid");
+            Directory.CreateDirectory(run);
+            File.WriteAllText(Path.Combine(run, "AstroBot.exe"), "fixture");
+            using var owner = await ShaderPrep.AcquirePreparationAsync(run, CancellationToken.None);
+            using var entered = new ManualResetEventSlim();
+            var next = Task.Run(() =>
+            {
+                entered.Set();
+                return new LauncherService(_root).BuildEnvironmentVariables(
+                    new AstroHybrid.App.Models.AppSettings { Lighting = 1, Size = 1, Ultrawide = false, ApplyBestOnStart = false },
+                    null, null);
+            });
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.NotSame(next, await Task.WhenAny(next, Task.Delay(250)));
+            owner.Dispose();
+            Assert.Equal("AstroBot.exe", (await next)["ASTROHYBRID_EXE"]);
         }
 
         [Fact]

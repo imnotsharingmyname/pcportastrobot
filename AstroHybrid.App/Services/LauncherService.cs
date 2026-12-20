@@ -79,14 +79,9 @@ namespace AstroHybrid.App.Services
                     if (app?.Dispatcher != null &&
                         !app.Dispatcher.Invoke(() => ShaderPrepWindow.PrepareBeforePlay(this, envVars, prepMode))) return 0;
                 }
-                // Normal certifies preparation even when the optional Advanced list is pending. Keep all draws if
-                // new content misses a prepared cache, and limit automatic skipping to a run that bypassed Normal.
-                var normalPrepared = !await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, launchEnvironment));
-                if (ShaderPrep.SetPipelineSkipDefault(envVars, normalPrepared))
-                {
-                    AppendDebugLog($"Shader preparation Normal {(normalPrepared ? "complete" : "pending")}: KYTY_PIPELINE_SKIP={envVars[ShaderPrep.SkipSwitch]}.");
-                }
             }
+            if (ShaderPrep.SetPipelineSkipDefault(envVars))
+                AppendDebugLog("Gameplay waits for missing pipelines (KYTY_PIPELINE_SKIP=0).");
 
             var psi = new ProcessStartInfo
             {
@@ -618,6 +613,12 @@ namespace AstroHybrid.App.Services
 
         internal Dictionary<string, string> BuildEnvironmentVariables(AppSettings settings, string? selectedGpuName, string? selectedGpuVendor)
         {
+            var runHybrid = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+            // Resolving the environment can replace a patched game executable. A preparation helper must
+            // finish opening and using that executable before another launcher can replace it.
+            using var executableLease = Directory.Exists(runHybrid)
+                ? ShaderPrep.AcquirePreparationAsync(runHybrid, CancellationToken.None).GetAwaiter().GetResult()
+                : null;
             ApplyControllerPrompts(settings);
 
             var env = new Dictionary<string, string>();
@@ -633,7 +634,6 @@ namespace AstroHybrid.App.Services
 
             // Lighting/renderer selection
             // What this game build supports (GameSetup); no file = the original 01.019.000 install.
-            var runHybrid = Path.Combine(_rootDirectory, "Build", "RunHybrid");
             var features = GameFeatures.Load(runHybrid);
             // Prefer the soft-assert variant so a command-buffer overflow follows the
             // engine's failure path instead of crashing in command_buffer_writer (issue #25).

@@ -66,7 +66,7 @@ namespace AstroHybrid.App.Views
             panel.Children.Add(_elapsed);
             panel.Children.Add(Text(prepareOnly
                 ? "You can stop at any time: what is already compiled is kept, and the next preparation (Prepare now or Play) continues from there."
-                : "You can compile shaders while playing. On the first visit to a level, the game may stutter or briefly show missing objects. The next preparation keeps the progress already saved.",
+                : "You can compile shaders while playing. On the first visit to a level, the game may stutter while it builds new pipelines. The next preparation keeps the progress already saved.",
                 "MutedTextStyle", new Thickness(0, 20, 0, 10)));
             var stop = new Button
             {

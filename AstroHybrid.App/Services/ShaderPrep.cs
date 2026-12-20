@@ -13,7 +13,7 @@ namespace AstroHybrid.App.Services
     // Shader preparation before the first Play: the runtime ships a pipeline list
     // (Build\RunHybrid\PipelineLists\PPSA21567.kyplst, offsets and hashes only, no game code); Kyty builds every
     // shader and pipeline of it (KYTY_PIPELINE_LIST_PREPARE=1), saves its caches and exits. Without it a new
-    // player meets hundreds of skipped draws and stutters while the game builds them on the fly.
+    // player can hit stalls while the game builds missing shaders and pipelines on the fly.
     // Runs again when kyty_gpu.dll, the list, the graphics driver or the game's KYTY_* switches change.
     public static class ShaderPrep
     {
@@ -627,14 +627,13 @@ namespace AstroHybrid.App.Services
 
         public const string SkipSwitch = "KYTY_PIPELINE_SKIP";
 
-        // Kyty 0174 arms auto skipping after the first slow build. That can drop geometry even after a successful
-        // preparation when a level uses an unrecorded pipeline. Use auto for an unfinished Normal preparation and
-        // wait for all draws after preparation. Preserve explicit player overrides in both cases.
-        internal static bool SetPipelineSkipDefault(IDictionary<string, string> variables, bool normalPrepared)
+        // Auto skipping can hide thousands of draws when Play now starts cold, or drop geometry after a successful
+        // preparation if a level needs an unrecorded pipeline. Wait for every draw unless the player opted out.
+        internal static bool SetPipelineSkipDefault(IDictionary<string, string> variables)
         {
             if (variables.ContainsKey(SkipSwitch) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(SkipSwitch)))
                 return false;
-            variables[SkipSwitch] = normalPrepared ? "0" : "auto";
+            variables[SkipSwitch] = "0";
             return true;
         }
 
