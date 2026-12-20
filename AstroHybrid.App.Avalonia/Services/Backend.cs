@@ -21,6 +21,7 @@ public sealed class AppSettings
     public int Width { get; set; } = 1920;
     public int Height { get; set; } = 1080;
     public bool Fixed1080p { get; set; }
+    public bool Fixed1368p { get; set; }
     public bool Fixed4K { get; set; }
     public int RenderScalePercent { get; set; } = 100;
     public int FpsLimit { get; set; } = 60;
@@ -327,14 +328,16 @@ public sealed class Backend
         }
 
         string executable = VariantName(settings);
-        if (settings.Fixed4K || settings.Fixed1080p)
+        if (settings.Fixed4K || settings.Fixed1368p || settings.Fixed1080p)
         {
             try
             {
                 string path = Path.Combine(HybridDirectory, executable);
                 executable = settings.Fixed4K
                     ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
-                    : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path);
+                    : settings.Fixed1368p
+                        ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1368pVariant(path)
+                        : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path);
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
             {

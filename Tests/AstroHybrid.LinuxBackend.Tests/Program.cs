@@ -23,6 +23,11 @@ foreach (bool fullscreen in new[] { false, true })
         }))
         throw new Exception("Incorrect display arguments");
 }
+// The Linux list shows the same render profiles, in the same order, as the Windows launcher.
+if (!AstroHybrid.App.Services.RenderProfiles.Labels.SequenceEqual(new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 2432 × 1368", "Fixed 4K temporal output" }) ||
+    AstroHybrid.App.Services.RenderProfiles.Index(fixed1080p: true, fixed1368p: true, fixed4K: false) != AstroHybrid.App.Services.RenderProfiles.Fixed1368p ||
+    AstroHybrid.App.Services.RenderProfiles.Index(fixed1080p: false, fixed1368p: true, fixed4K: true) != AstroHybrid.App.Services.RenderProfiles.Fixed4K)
+    throw new Exception("Render profile list or launch order changed");
 if (!OperatingSystem.IsLinux())
 {
     Console.WriteLine("Display argument checks passed. Process lifecycle checks require Linux.");
@@ -117,6 +122,25 @@ b.join()
     if (!File.ReadAllBytes(destination).SequenceEqual(patched) || File.GetUnixFileMode(destination) != originalMode ||
         !File.ReadAllBytes(originalFile).SequenceEqual(original))
         throw new Exception("The generated executable or its file permissions are incorrect");
+
+    // Fixed 2432 x 1368 locks tier 1 the same way and launches its own variant.
+    File.WriteAllText(backend.Script, """
+import sys
+if sys.argv[1] == "run":
+    assert sys.argv[sys.argv.index("--exe") + 1] == "AstroBot-Fixed1368p"
+    sys.exit(18)
+""");
+    var (_, patchedTier1) = RenderResolutionFixture.CreateTierLocked(tier: 1);
+    var tier1Exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    backend.GameRunningChanged += running => { if (!running) tier1Exited.TrySetResult(true); };
+    settings.Fixed1080p = false;
+    settings.Fixed1368p = true;
+    backend.StartGame(settings);
+    await tier1Exited.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    string tier1Destination = Path.Combine(backend.HybridDirectory, "AstroBot-Fixed1368p");
+    if (backend.StatusMessage != "Game exited (code 18)" || !File.ReadAllBytes(tier1Destination).SequenceEqual(patchedTier1) ||
+        File.GetUnixFileMode(tier1Destination) != originalMode || !File.ReadAllBytes(originalFile).SequenceEqual(original))
+        throw new Exception("Fixed 1368p did not launch the tier 1 variant: " + backend.StatusMessage);
 
     var result = await backend.CheckAsync(root).WaitAsync(TimeSpan.FromSeconds(10));
     var lines = result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries);

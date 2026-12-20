@@ -6,6 +6,23 @@ using System.Linq;
 
 namespace AstroHybrid.App.Services
 {
+    // The render profile list, shared by the Windows and Linux launchers. Settings keep one flag per
+    // fixed profile, so the order here only decides what the list shows.
+    internal static class RenderProfiles
+    {
+        internal const int Dynamic = 0;
+        internal const int Fixed1080p = 1;
+        internal const int Fixed1368p = 2;
+        internal const int Fixed4K = 3;
+
+        internal static readonly string[] Labels =
+            { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 2432 × 1368", "Fixed 4K temporal output" };
+
+        // A file with more than one flag set keeps the launch order: Fixed 4K, then 1368p, then 1080p.
+        internal static int Index(bool fixed1080p, bool fixed1368p, bool fixed4K) =>
+            fixed4K ? Fixed4K : fixed1368p ? Fixed1368p : fixed1080p ? Fixed1080p : Dynamic;
+    }
+
     internal static class RenderResolutionPatcher
     {
         // Fixed 1080p locks the game's own tier 0 (1920x1080) where it publishes the active
@@ -14,6 +31,11 @@ namespace AstroHybrid.App.Services
         // (light-tile counts, wetness normals, mip bias) at their 16:9 sizes whenever dynamic
         // resolution moved to tiers 1-4: shadows jumped and grass was clipped in Crash Site.
         private static readonly Site[] Fixed1080pSites = { TierSelectionSite(0) };
+
+        // Fixed 2432 x 1368 locks tier 1 the same way: a native 1368p scene and temporal output,
+        // again with the game's own tables. Hakirus measured it on a 10 GB RTX 3080 in Crash Site
+        // (#620): Dynamic climbed to the 4K tiers and evicted buffers, tier 1 did not.
+        private static readonly Site[] Fixed1368pSites = { TierSelectionSite(1) };
 
         // Scaled 4K keeps tier 4 and rewrites the scene size of every tier. PR #231
         // identified the tier-0 switches and tables; this covers tiers 1 to 4 as well,
@@ -58,6 +80,9 @@ namespace AstroHybrid.App.Services
 
         internal static string CreateFixed1080pVariant(string sourcePath) =>
             CreateVariant(sourcePath, "Fixed1080p", "Fixed 1080p", Fixed1080pSites);
+
+        internal static string CreateFixed1368pVariant(string sourcePath) =>
+            CreateVariant(sourcePath, "Fixed1368p", "Fixed 1368p", Fixed1368pSites);
 
         // One of the game's own tiers with its stock tables, for comparing tiers (Fixed 1080p is tier 0).
         internal static string CreateNativeTierVariant(string sourcePath, int tier) =>
