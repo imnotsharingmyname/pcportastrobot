@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using AstroHybrid.App.Services;
 using Xunit;
 
@@ -9,6 +11,7 @@ namespace AstroHybrid.App.Tests
     public sealed class ShaderPrepTests : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "astrohybrid-shader-test-" + Guid.NewGuid().ToString("N"));
+        private string CachePath => Path.Combine(_root, "_PipelineCache", ShaderPrep.DriverCacheFile);
 
         public ShaderPrepTests()
         {
@@ -16,6 +19,8 @@ namespace AstroHybrid.App.Tests
             File.WriteAllText(ShaderPrep.ListPath(_root), "list");
             File.WriteAllText(Path.Combine(_root, "AstroBot.exe"), "standard");
             File.WriteAllText(Path.Combine(_root, "AstroBot-NonRT-SoftAssert.exe"), "nonrt");
+            Directory.CreateDirectory(Path.GetDirectoryName(CachePath)!);
+            File.WriteAllBytes(CachePath, new byte[4000]);
         }
 
         private static Dictionary<string, string> Variables(string gpu = "GPU-A", string exe = "AstroBot.exe") =>
@@ -109,16 +114,19 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
-        public void UnpreparedRunsSkipDrawsUnlessThePlayerChose()
+        public void OnlyAnUnpreparedRunDefaultsToAutomaticDrawSkipping()
         {
             var variables = new Dictionary<string, string> { ["KYTY_UNIFORM_BUFFERS"] = "1" };
             var digest = ShaderPrep.SwitchDigest(variables);
-            Assert.True(ShaderPrep.SkipDrawsWhileUnprepared(variables));
-            Assert.Equal(ShaderPrep.SkipWhileUnpreparedValue, variables[ShaderPrep.SkipSwitch]);   // =auto: Kyty 0215 turns =1 off with fast-first
+            Assert.True(ShaderPrep.SetPipelineSkipDefault(variables, normalPrepared: false));
+            Assert.Equal("auto", variables[ShaderPrep.SkipSwitch]);
             Assert.Equal(digest, ShaderPrep.SwitchDigest(variables));   // runtime only: the marker stays valid
-            var chosen = new Dictionary<string, string> { [ShaderPrep.SkipSwitch] = "0" };
-            Assert.False(ShaderPrep.SkipDrawsWhileUnprepared(chosen));
-            Assert.Equal("0", chosen[ShaderPrep.SkipSwitch]);
+            variables.Remove(ShaderPrep.SkipSwitch);
+            Assert.True(ShaderPrep.SetPipelineSkipDefault(variables, normalPrepared: true));
+            Assert.Equal("0", variables[ShaderPrep.SkipSwitch]);
+            var chosen = new Dictionary<string, string> { [ShaderPrep.SkipSwitch] = "auto" };
+            Assert.False(ShaderPrep.SetPipelineSkipDefault(chosen, normalPrepared: true));
+            Assert.Equal("auto", chosen[ShaderPrep.SkipSwitch]);
         }
 
         [Fact]
@@ -265,7 +273,7 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
-        public void DamagedMarkerPreparesAgainAndOldMarkerStaysValid()
+        public void AShortOrLegacyMarkerCannotCertifyCacheCoverage()
         {
             var settings = Variables();
             ShaderPrep.MarkDone(_root, settings);
@@ -276,8 +284,61 @@ namespace AstroHybrid.App.Tests
             File.WriteAllText(marker, "");
             Assert.True(ShaderPrep.Needed(_root, settings));
             File.WriteAllText(marker, key);                          // a marker of 1.2.41 (no cache size line)
-            Assert.False(ShaderPrep.Needed(_root, settings));
+            Assert.True(ShaderPrep.Needed(_root, settings));
             Assert.False(File.Exists(marker + ".tmp"));
+        }
+
+        [Fact]
+        public void DriverAndPhysicalGpuChangesInvalidateTheSameCacheFixture()
+        {
+            var settings = Variables(gpu: "auto");
+            var key = ShaderPrep.Key(_root, settings, null, "GPU-A driver 1 PCI-A");
+            File.WriteAllText(Path.Combine(_root, "_PipelineCache", "astrohybrid-prepared.txt"), key + "\ndriver cache bytes 4000");
+            Assert.False(ShaderPrep.MarkerNeedsPreparation(_root, key, CachePath));
+            Assert.True(ShaderPrep.MarkerNeedsPreparation(_root, ShaderPrep.Key(_root, settings, null, "GPU-A driver 2 PCI-A"), CachePath));
+            Assert.True(ShaderPrep.MarkerNeedsPreparation(_root, ShaderPrep.Key(_root, settings, null, "GPU-A driver 1 PCI-B"), CachePath));
+        }
+
+        [Fact]
+        public void PreparationChecksTheCacheFileTheRendererWasConfiguredToUse()
+        {
+            var settings = Variables();
+            var environment = LaunchEnvironment();
+            environment["KYTY_PIPELINE_CACHE_PATH"] = "driver-test.bin";
+            var custom = Path.Combine(_root, "driver-test.bin");
+            Assert.False(ShaderPrep.MarkDone(_root, settings, environment));
+            File.Move(CachePath, custom);
+            Assert.True(ShaderPrep.MarkDone(_root, settings, environment));
+            Assert.False(ShaderPrep.Needed(_root, settings, environment));
+            File.Move(custom, CachePath);
+            Assert.True(ShaderPrep.Needed(_root, settings, environment));
+        }
+
+        [Fact]
+        public void TranslatingProgramsAgainIsPendingIfTheProgramCacheWasTruncated()
+        {
+            var settings = Variables();
+            var programs = ShaderPrep.ProgramCachePath(_root, settings);
+            File.WriteAllBytes(programs, new byte[5000]);
+            Assert.True(ShaderPrep.MarkDone(_root, settings));
+            Assert.False(ShaderPrep.Needed(_root, settings));
+            File.WriteAllBytes(programs, new byte[4999]);
+            Assert.True(ShaderPrep.Needed(_root, settings));
+        }
+
+        [Fact]
+        public async Task TwoLaunchersSerializePreparationAndCanCancelWhileWaiting()
+        {
+            using var owner = await ShaderPrep.AcquirePreparationAsync(_root, CancellationToken.None);
+            using var cancellation = new CancellationTokenSource();
+            var cancelled = ShaderPrep.AcquirePreparationAsync(_root, cancellation.Token);
+            var next = ShaderPrep.AcquirePreparationAsync(_root, CancellationToken.None);
+            Assert.False(cancelled.IsCompleted);
+            Assert.False(next.IsCompleted);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { using var lease = await cancelled; });
+            owner.Dispose();
+            using var acquired = await next;
         }
 
         [Fact]
@@ -332,6 +393,7 @@ namespace AstroHybrid.App.Tests
             Assert.True(ShaderPrep.IsLogged("Pipeline replay: 1/2 (50%): 1 built"));
             Assert.True(ShaderPrep.IsLogged("Prepare shaders: done in 1.0 s"));
             Assert.True(ShaderPrep.IsLogged("Vulkan pipeline cache: loaded 12.00 MB from _PipelineCache\\PPSA21567.bin"));
+            Assert.True(ShaderPrep.IsLogged("Known pipelines: 280 keys loaded from _PipelineCache\\PPSA21567.pipelines.known"));
             Assert.False(ShaderPrep.IsLogged("[Kyty] audio: 48000 Hz"));
         }
 
@@ -370,8 +432,8 @@ namespace AstroHybrid.App.Tests
             Assert.Equal(new[] { Advanced }, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced));
             var summary = new ShaderPrep.PassSummary();
             summary.Update("Shader precompile: done, 40/40: 12 compiled, 28 present, 0 skipped, 0 failed, 1.0 s");
-            summary.Update("Pipeline replay: 900/900 (100%): 350 built, 550 known, 0 not published, 0 failed, 30.0 s");
-            summary.Update("Prepare shaders: done in 41.5 s (shaders 1.0 s, pipelines and saving 40.5 s)");
+            ReplayDone(summary, built: 350, known: 550);
+            summary.Update("Prepare shaders: done in 41.5 s (shaders 1.0 s, pipelines and saving 40.5 s): 40 permutations replayed, 350 graphics pipelines built, 10 compute pipelines prewarmed; driver cache 3900 bytes");
             ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, summary);
             Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));
             Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Normal));   // back to Normal: nothing to do
@@ -383,7 +445,7 @@ namespace AstroHybrid.App.Tests
             Assert.Equal(350, record.Built);
             Assert.Equal(550, record.Known);
             Assert.Equal(41.5, record.Seconds, 1);
-            Assert.Contains("350 pipelines beyond Normal", ShaderPrep.Describe(_root, settings, null, ShaderPrep.Mode.Advanced));
+            Assert.Contains("Replay built 350 pipelines and reused 550 known pipelines", ShaderPrep.Describe(_root, settings, null, ShaderPrep.Mode.Advanced));
         }
 
         [Fact]
@@ -430,8 +492,26 @@ namespace AstroHybrid.App.Tests
             ShaderPrep.MarkDone(_root, settings);
             ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);
             Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));
-            File.WriteAllBytes(cache, new byte[300]);
+            File.WriteAllBytes(cache, new byte[3999]);
             Assert.Equal(3, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced).Count);
+        }
+
+        [Fact]
+        public void DroppedAdvancedCoverageCannotReappearAfterRebuildingNormal()
+        {
+            WithLists();
+            var settings = Variables();
+            ShaderPrep.MarkDone(_root, settings);
+            File.WriteAllBytes(CachePath, new byte[6000]);
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);
+            ShaderPrep.MarkDone(_root, settings);
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));
+            File.WriteAllBytes(CachePath, new byte[5000]);
+            Assert.Equal(3, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced).Count);
+            ShaderPrep.InvalidateCompletedPreparation(_root);
+            File.WriteAllBytes(CachePath, new byte[6100]);
+            ShaderPrep.MarkDone(_root, settings);
+            Assert.Equal(new[] { Advanced }, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced));
         }
 
         [Fact]
@@ -449,6 +529,18 @@ namespace AstroHybrid.App.Tests
             Assert.Contains("Normal preparation is complete and in use", state);
             File.AppendAllText(ShaderPrep.AdvancedListPath(_root), " fixed");
             Assert.True(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));             // a new list is tried at Play
+        }
+
+        [Fact]
+        public void ACorruptAdvancedStatusIsPendingInsteadOfSuppressingPlayPreparation()
+        {
+            WithLists();
+            var settings = Variables();
+            ShaderPrep.MarkDone(_root, settings);
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);
+            var coverage = Path.Combine(_root, "_PipelineCache", ShaderPrep.CoverageFile);
+            File.WriteAllText(coverage, File.ReadAllText(coverage).Replace("\tdone\t", "\tdo\t"));
+            Assert.Equal(new[] { Advanced }, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced));
         }
 
         [Fact]
@@ -529,15 +621,32 @@ namespace AstroHybrid.App.Tests
             summary.Update("Shader precompile: replaying 772 permutations of 727 sources on 14 threads");
             summary.Update("Shader precompile: done, 772/772: 772 compiled, 0 present, 0 skipped, 0 failed, 9.5 s");
             summary.Update("Pipeline replay: 379/1510 (25%): 379 built, 0 known, 0 not published, 0 failed, 5.0 s");
-            summary.Update("Pipeline replay: 1510/1510 (100%): 1200 built, 300 known, 0 not published, 10 failed, 20.0 s");
-            summary.Update("Prepare shaders: done in 33.2 s (shaders 9.5 s, pipelines and saving 23.7 s)");
+            ReplayDone(summary, built: 1200, known: 300, failed: 10);
+            summary.Update("Prepare shaders: done in 33.2 s (shaders 9.5 s, pipelines and saving 23.7 s): 772 permutations replayed, 1200 graphics pipelines built, 10 compute pipelines prewarmed; driver cache 3900 bytes");
             Assert.Equal(772, summary.Shaders);
             Assert.Equal(1510, summary.Pipelines);
             Assert.Equal(1200, summary.Built);
             Assert.Equal(300, summary.Known);
             Assert.Equal(10, summary.Failed);
             Assert.Equal(33.2, summary.Seconds, 1);
+            Assert.Contains("10 entries failed", summary.IncompleteReason(CachePath, Advanced));
         }
+
+        [Fact]
+        public void FastReplayUsesTheFinalCountsAndToleratesOnlyTheShippedListsMissingModules()
+        {
+            var summary = new ShaderPrep.PassSummary();
+            ReplayDone(summary, built: 25, known: 2, unpublished: 6);
+            summary.Update("Prepare shaders: done in 1.9 s (shaders 0.6 s, pipelines and saving 1.3 s): 35 permutations replayed, 25 graphics pipelines built, 0 compute pipelines prewarmed; driver cache 3900 bytes");
+            Assert.Equal(33, summary.Pipelines);
+            Assert.Null(summary.IncompleteReason(CachePath, "1"));
+            Assert.Contains("6 pipelines", summary.IncompleteReason(CachePath, Advanced));
+            File.Delete(CachePath);
+            Assert.Contains("no complete driver cache", summary.IncompleteReason(CachePath, "1"));
+        }
+
+        private static void ReplayDone(ShaderPrep.PassSummary summary, int built, int known, int unpublished = 0, int failed = 0) =>
+            summary.Update($"Pipeline journal: replay done after 1.8 s: {built} built (9654.1 ms; 0 with another translator's modules, {built} from the pipeline list), {known} skipped as known, {unpublished} with modules not published, {failed} failed, 0 beyond the driver cache limit (0 of the boot level '' first); driver cache 3900 bytes");
 
         [Fact]
         public void AdvancedPassWeighsMoreThanALaterNormalList()

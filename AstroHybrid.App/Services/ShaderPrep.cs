@@ -5,6 +5,8 @@ using System.Management;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace AstroHybrid.App.Services
 {
@@ -97,6 +99,24 @@ namespace AstroHybrid.App.Services
 
         private static string MarkerPath(string runHybrid) => Path.Combine(runHybrid, "_PipelineCache", MarkerFile);
 
+        // The helper and its launcher both write shared files. Keep ownership across all passes and recheck
+        // the pending lists after acquiring it, so a second launcher can use the first launcher's results.
+        internal static async Task<FileStream> AcquirePreparationAsync(string runHybrid, CancellationToken ct)
+        {
+            var directory = Path.Combine(runHybrid, "_PipelineCache");
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, "astrohybrid-preparing.lock");
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                catch (IOException ex) when ((ex.HResult & 0xffff) == 32)
+                {
+                    await Task.Delay(150, ct).ConfigureAwait(false);
+                }
+            }
+        }
+
         // Use the launcher's chosen executable, with the same fallback order as the batch file.
         public static string? ExecutablePath(string runHybrid, IReadOnlyDictionary<string, string> variables)
         {
@@ -153,6 +173,9 @@ namespace AstroHybrid.App.Services
             EffectiveValue(variables, "ASTROHYBRID_SHADER_LIST") == "0" ||
             EffectiveValue(variables, "ASTROHYBRID_SHADER_CACHE") == "0";
 
+        internal static bool CanPrepare(string runHybrid, IReadOnlyDictionary<string, string> variables) =>
+            !Disabled(variables) && ListSettings(runHybrid).Count != 0 && ExecutablePath(runHybrid, variables) != null;
+
         // launchEnvironment: what Run-AstroHybrid.bat starts the game with (LauncherService.ReadLaunchEnvironment),
         // or null when it could not be read; the launcher's variables and this process's environment stand in.
         public static bool Needed(string runHybrid, IReadOnlyDictionary<string, string> variables,
@@ -160,57 +183,91 @@ namespace AstroHybrid.App.Services
         {
             try
             {
-                if (EffectiveValue(variables, "ASTROHYBRID_SHADER_PREP") == "0" ||
-                    EffectiveValue(variables, "ASTROHYBRID_SHADER_LIST") == "0" ||
-                    EffectiveValue(variables, "ASTROHYBRID_SHADER_CACHE") == "0")
-                    return false;
-                if (ListSettings(runHybrid).Count == 0 || ExecutablePath(runHybrid, variables) == null) return false;
-                var marker = MarkerPath(runHybrid);
-                if (!File.Exists(marker)) return true;
-                var lines = File.ReadAllLines(marker);
-                if (lines.Length == 0 || lines[0].Trim() != Key(runHybrid, variables, launchEnvironment)) return true;
-                return CacheLost(runHybrid, lines);
+                if (!CanPrepare(runHybrid, variables)) return false;
+                var environment = launchEnvironment ?? variables;
+                return MarkerNeedsPreparation(runHybrid, Key(runHybrid, variables, launchEnvironment),
+                    DriverCachePath(runHybrid, environment), ProgramCachePath(runHybrid, environment));
             }
             catch
             {
-                return false;
+                return true;
             }
         }
 
         // The driver cache the preparation wrote (Kyty's _PipelineCache\<title>.bin) and the size it had then, on the
-        // marker's second line. Kyty only adds to that file, except when it rejects it (damaged, or written by another
-        // driver or GPU) or starts over beyond its 512 MB cap: then it holds far less than the preparation built, and the
-        // next Play prepares again instead of compiling everything during the session.
+        // marker's second line. A cache shorter than the prepared snapshot can no longer certify that coverage.
         public const string DriverCacheFile = "PPSA21567.bin";
         private const string CacheSizePrefix = "driver cache bytes ";
+        private const string ProgramCacheSizePrefix = "program cache bytes ";
+        private const long DriverCacheLimit = 512L * 1024 * 1024;
 
-        private static string DriverCachePath(string runHybrid) => Path.Combine(runHybrid, "_PipelineCache", DriverCacheFile);
+        internal static string DriverCachePath(string runHybrid, IReadOnlyDictionary<string, string> environment) =>
+            CachePath(runHybrid, environment, "KYTY_PIPELINE_CACHE_PATH", DriverCacheFile);
 
-        private static bool CacheLost(string runHybrid, string[] markerLines)
+        internal static string ProgramCachePath(string runHybrid, IReadOnlyDictionary<string, string> environment) =>
+            CachePath(runHybrid, environment, "KYTY_PROGRAM_CACHE_PATH", "PPSA21567.programs.bin");
+
+        private static string CachePath(string runHybrid, IReadOnlyDictionary<string, string> environment, string setting, string file)
         {
-            if (markerLines.Length < 2 || !markerLines[1].StartsWith(CacheSizePrefix, StringComparison.Ordinal)) return false;
-            if (!long.TryParse(markerLines[1].Substring(CacheSizePrefix.Length).Trim(), out var prepared) || prepared <= 0) return false;
-            var cache = new FileInfo(DriverCachePath(runHybrid));
-            return !cache.Exists || cache.Length < prepared / 2;
+            var custom = EffectiveValue(environment, setting);
+            return string.IsNullOrEmpty(custom) ? Path.Combine(runHybrid, "_PipelineCache", file) : Path.Combine(runHybrid, custom);
         }
 
-        public static void MarkDone(string runHybrid, IReadOnlyDictionary<string, string> variables,
+        private static long FileBytes(string path)
+        {
+            var cache = new FileInfo(path);
+            return cache.Exists ? cache.Length : 0;
+        }
+
+        private static bool CacheCovers(string path, long prepared)
+        {
+            var bytes = FileBytes(path);
+            return prepared > 0 && bytes >= prepared && bytes <= DriverCacheLimit;
+        }
+
+        internal static bool MarkerNeedsPreparation(string runHybrid, string key, string cachePath, string? programPath = null)
+        {
+            var marker = MarkerPath(runHybrid);
+            if (!File.Exists(marker)) return true;
+            var lines = File.ReadAllLines(marker);
+            if (lines.Length < 2 || lines[0].Trim() != key || !lines[1].StartsWith(CacheSizePrefix, StringComparison.Ordinal))
+                return true;
+            if (!long.TryParse(lines[1].Substring(CacheSizePrefix.Length), out var prepared) || !CacheCovers(cachePath, prepared))
+                return true;
+            if (lines.Length < 3) return false;
+            return programPath == null || !lines[2].StartsWith(ProgramCacheSizePrefix, StringComparison.Ordinal) ||
+                !long.TryParse(lines[2].Substring(ProgramCacheSizePrefix.Length), out var programs) || programs <= 0 || FileBytes(programPath) < programs;
+        }
+
+        internal static void InvalidateCompletedPreparation(string runHybrid)
+        {
+            File.Delete(MarkerPath(runHybrid));
+            File.Delete(CoveragePath(runHybrid));
+        }
+
+        public static bool MarkDone(string runHybrid, IReadOnlyDictionary<string, string> variables,
             IReadOnlyDictionary<string, string>? launchEnvironment = null)
         {
             try
             {
                 Directory.CreateDirectory(Path.Combine(runHybrid, "_PipelineCache"));
                 var text = Key(runHybrid, variables, launchEnvironment);
-                var cache = new FileInfo(DriverCachePath(runHybrid));
-                if (cache.Exists) text += "\n" + CacheSizePrefix + cache.Length;
+                var environment = launchEnvironment ?? variables;
+                var bytes = FileBytes(DriverCachePath(runHybrid, environment));
+                if (bytes <= 0 || bytes > DriverCacheLimit) return false;
+                text += "\n" + CacheSizePrefix + bytes;
+                var programs = FileBytes(ProgramCachePath(runHybrid, environment));
+                if (programs > 0 && EffectiveValue(environment, "KYTY_PROGRAM_CACHE") != "0")
+                    text += "\n" + ProgramCacheSizePrefix + programs;
                 // Write the marker whole or not at all: a half-written one would read as another key (one more preparation).
                 var marker = MarkerPath(runHybrid);
                 var temp = marker + ".tmp";
                 File.WriteAllText(temp, text);
                 if (File.Exists(marker)) File.Replace(temp, marker, null);
                 else File.Move(temp, marker);
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
 
         // Coverage record, _PipelineCache\astrohybrid-shader-coverage.txt: what each preparation pass completed and for
@@ -234,17 +291,18 @@ namespace AstroHybrid.App.Services
             public long Built { get; set; }
             public long Known { get; set; }
             public long FailedEntries { get; set; }
+            public long CacheBytes { get; set; }
             public string Detail { get; set; } = "";
 
             internal string Format() => string.Join("\t", "pass", List, Stamp, Status == CoverageStatus.Done ? "done" : "failed",
                 TimeUtc.ToString("o", System.Globalization.CultureInfo.InvariantCulture),
                 Seconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture), Shaders, Pipelines, Built, Known, FailedEntries,
-                Detail.Replace('\t', ' ').Replace('\n', ' ').Replace('\r', ' '));
+                Detail.Replace('\t', ' ').Replace('\n', ' ').Replace('\r', ' '), CacheBytes);
 
             internal static CoverageRecord? Parse(string line)
             {
                 var f = line.Split('\t');
-                if (f.Length < 11 || f[0] != "pass") return null;
+                if (f.Length < 11 || f[0] != "pass" || (f[3] != "done" && f[3] != "failed")) return null;
                 var inv = System.Globalization.CultureInfo.InvariantCulture;
                 long L(string s) => long.TryParse(s, System.Globalization.NumberStyles.Integer, inv, out var v) ? v : 0;
                 return new CoverageRecord
@@ -255,7 +313,8 @@ namespace AstroHybrid.App.Services
                     TimeUtc = DateTime.TryParse(f[4], inv, System.Globalization.DateTimeStyles.RoundtripKind, out var t) ? t : DateTime.MinValue,
                     Seconds = double.TryParse(f[5], System.Globalization.NumberStyles.Float, inv, out var s) ? s : 0,
                     Shaders = L(f[6]), Pipelines = L(f[7]), Built = L(f[8]), Known = L(f[9]), FailedEntries = L(f[10]),
-                    Detail = f.Length > 11 ? f[11] : ""
+                    Detail = f.Length > 11 ? f[11] : "",
+                    CacheBytes = f.Length > 12 ? L(f[12]) : 0
                 };
             }
         }
@@ -270,6 +329,8 @@ namespace AstroHybrid.App.Services
             var f = new FileInfo(path);
             return f.Exists ? $"{f.Length}:{f.LastWriteTimeUtc.Ticks}" : "none";
         }
+
+        internal static string ListStamp(string runHybrid, string listSetting) => FileStamp(ListFilePath(runHybrid, listSetting));
 
         // The records written under the current key (empty when the settings, lists or drivers changed since).
         public static IReadOnlyList<CoverageRecord> ReadCoverage(string runHybrid, IReadOnlyDictionary<string, string> variables,
@@ -296,12 +357,14 @@ namespace AstroHybrid.App.Services
             IReadOnlyDictionary<string, string>? launchEnvironment)
         {
             var stamp = FileStamp(AdvancedListPath(runHybrid));
+            var path = DriverCachePath(runHybrid, launchEnvironment ?? variables);
             return ReadCoverage(runHybrid, variables, launchEnvironment)
-                .LastOrDefault(r => string.Equals(r.List, AdvancedListSetting, StringComparison.OrdinalIgnoreCase) && r.Stamp == stamp);
+                .LastOrDefault(r => string.Equals(r.List, AdvancedListSetting, StringComparison.OrdinalIgnoreCase) && r.Stamp == stamp &&
+                    (r.Status != CoverageStatus.Done || CacheCovers(path, r.CacheBytes)));
         }
 
         // Records one pass (replacing an earlier record of the same list), written whole through a temporary file.
-        public static void RecordPass(string runHybrid, IReadOnlyDictionary<string, string> variables,
+        public static bool RecordPass(string runHybrid, IReadOnlyDictionary<string, string> variables,
             IReadOnlyDictionary<string, string>? launchEnvironment, string listSetting, CoverageStatus status, PassSummary? summary,
             string detail = "")
         {
@@ -320,7 +383,7 @@ namespace AstroHybrid.App.Services
                 var record = new CoverageRecord
                 {
                     List = listSetting,
-                    Stamp = FileStamp(ListFilePath(runHybrid, listSetting)),
+                    Stamp = ListStamp(runHybrid, listSetting),
                     Status = status,
                     TimeUtc = DateTime.UtcNow,
                     Seconds = summary?.Seconds ?? 0,
@@ -329,6 +392,7 @@ namespace AstroHybrid.App.Services
                     Built = summary?.Built ?? 0,
                     Known = summary?.Known ?? 0,
                     FailedEntries = summary?.Failed ?? 0,
+                    CacheBytes = FileBytes(DriverCachePath(runHybrid, launchEnvironment ?? variables)),
                     Detail = detail
                 };
                 kept.Add(record.Format());
@@ -336,46 +400,90 @@ namespace AstroHybrid.App.Services
                 File.WriteAllText(temp, string.Join("\n", kept) + "\n");
                 if (File.Exists(path)) File.Replace(temp, path, null);
                 else File.Move(temp, path);
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
 
         // What a preparation pass reported, from the helper's lines (for the coverage record and the log):
         //   "Shader precompile: done, 772/772: 772 compiled, 0 present, 0 skipped, 0 failed, 9.5 s"
-        //   "Pipeline replay: 1510/1510 (100%): 379 built, 1131 known, 0 not published, 0 failed, 20.0 s"
+        //   "Pipeline journal: replay done after 1.8 s: ..." (printed even when the pass is too fast for progress lines)
         //   "Prepare shaders: done in 19.1 s (...)"
         public sealed class PassSummary
         {
             private static readonly System.Text.RegularExpressions.Regex ShaderDone = new System.Text.RegularExpressions.Regex(
-                @"^Shader precompile: done, (\d+)/(\d+)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-            private static readonly System.Text.RegularExpressions.Regex Replay = new System.Text.RegularExpressions.Regex(
-                @"^Pipeline replay: (\d+)/(\d+) \([^)]*\): (\d+) built, (\d+) known(?:.*?, (\d+) failed)?", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+                @"^Shader precompile: done, \d+/(\d+): (\d+) compiled, (\d+) present, \d+ skipped, (\d+) failed",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            private static readonly System.Text.RegularExpressions.Regex ReplayDone = new System.Text.RegularExpressions.Regex(
+                @"^Pipeline journal: replay done after .*?: (\d+) built \(.*?\), (\d+) skipped as known, (\d+) with modules not published, (\d+) failed, (\d+) beyond the driver cache limit",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            private static readonly System.Text.RegularExpressions.Regex ComputeDone = new System.Text.RegularExpressions.Regex(
+                @"^Compute prewarm: \d+ requested, .*?, (\d+) failed", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
             private static readonly System.Text.RegularExpressions.Regex Done = new System.Text.RegularExpressions.Regex(
-                @"^Prepare shaders: done in ([0-9.]+) s", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+                @"^Prepare shaders: done in ([0-9.]+) s .*; driver cache (\d+) bytes", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
             public long Shaders { get; private set; }
-            public long Pipelines { get; private set; }
+            public long Pipelines => Built + Known + _unpublished + _replayFailed + _overLimit;
             public long Built { get; private set; }
             public long Known { get; private set; }
-            public long Failed { get; private set; }
+            public long Failed => _shaderFailed + _replayFailed + _computeFailed + _overLimit;
             public int? ExitCode { get; set; }
             public double Seconds { get; private set; }
+            private long _readyShaders, _shaderFailed, _replayFailed, _computeFailed, _unpublished, _overLimit, _driverBytes;
+            private bool _driverSaveFailed;
+            private bool _programCacheEnabled, _programSaveFailed;
+            internal string? CompletionIssue { get; set; }
+
+            internal string? IncompleteReason(string cachePath, string listSetting, string? programPath = null)
+            {
+                if (_driverSaveFailed || !CacheCovers(cachePath, _driverBytes)) return "no complete driver cache was saved";
+                if (_programCacheEnabled && (_programSaveFailed || programPath == null || FileBytes(programPath) == 0))
+                    return "no complete translated program cache was saved";
+                if (Failed != 0) return $"{Failed} entries failed or exceeded the driver cache limit";
+                if (Built + Known == 0 && (Pipelines != 0 || _readyShaders == 0))
+                    return "no usable shaders or graphics pipelines were prepared";
+                // The upstream list is shared across different builds and codegen layouts. A list recorded on this
+                // port should publish the modules for its graphics pipelines on the matching executable and device.
+                if (listSetting != "1" && _unpublished != 0) return $"{_unpublished} pipelines had no published shader modules";
+                return null;
+            }
 
             public void Update(string line)
             {
                 if (string.IsNullOrEmpty(line)) return;
                 var inv = System.Globalization.CultureInfo.InvariantCulture;
                 System.Text.RegularExpressions.Match m;
-                if ((m = ShaderDone.Match(line)).Success) Shaders = long.Parse(m.Groups[2].Value, inv);
-                else if ((m = Replay.Match(line)).Success)
+                long Count(int group) => long.Parse(m.Groups[group].Value, inv);
+                if ((m = ShaderDone.Match(line)).Success)
                 {
-                    Pipelines = long.Parse(m.Groups[2].Value, inv);
-                    Built = long.Parse(m.Groups[3].Value, inv);
-                    Known = long.Parse(m.Groups[4].Value, inv);
-                    if (m.Groups[5].Success) Failed = long.Parse(m.Groups[5].Value, inv);
+                    Shaders = Count(1);
+                    _readyShaders = Count(2) + Count(3);
+                    _shaderFailed = Count(4);
                 }
+                else if ((m = ReplayDone.Match(line)).Success)
+                {
+                    Built = Count(1);
+                    Known = Count(2);
+                    _unpublished = Count(3);
+                    _replayFailed = Count(4);
+                    _overLimit = Count(5);
+                }
+                else if ((m = ComputeDone.Match(line)).Success) _computeFailed = Count(1);
                 else if ((m = Done.Match(line)).Success && double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, inv, out var s))
+                {
                     Seconds = s;
+                    _driverBytes = Count(2);
+                }
+                else if (line.StartsWith("Vulkan pipeline cache: exit save failed", StringComparison.Ordinal) ||
+                    line.StartsWith("Vulkan pipeline cache: failed to write", StringComparison.Ordinal) ||
+                    line.StartsWith("Vulkan pipeline cache: failed to create cache directory", StringComparison.Ordinal))
+                    _driverSaveFailed = true;
+                else if (line.StartsWith("Vulkan pipeline cache: ", StringComparison.Ordinal) &&
+                    (line.Contains("(exit, serialize ") || line.Contains("no new pipelines since the last save")))
+                    _driverSaveFailed = false;
+                else if (line.StartsWith("Program cache: enabled (", StringComparison.Ordinal)) _programCacheEnabled = true;
+                else if (line.StartsWith("Program cache: failed to write", StringComparison.Ordinal)) _programSaveFailed = true;
+                else if (line.StartsWith("Program cache: saved", StringComparison.Ordinal)) _programSaveFailed = false;
             }
         }
 
@@ -409,8 +517,8 @@ namespace AstroHybrid.App.Services
                 if (record.Status == CoverageStatus.Failed)
                     return $"Advanced list failed ({record.Detail}, {record.TimeUtc.ToLocalTime():yyyy-MM-dd HH:mm}). The Normal preparation is " +
                            "complete and in use; Prepare now tries the advanced list again.";
-                return $"Advanced preparation complete ({record.TimeUtc.ToLocalTime():yyyy-MM-dd HH:mm}): {record.Built} pipelines " +
-                       $"beyond Normal, {record.Known} already prepared, in {record.Seconds:0} s.";
+                return $"Advanced preparation complete ({record.TimeUtc.ToLocalTime():yyyy-MM-dd HH:mm}). " +
+                       $"Replay built {record.Built} pipelines and reused {record.Known} known pipelines in {record.Seconds:0} s.";
             }
             catch (Exception ex)
             {
@@ -418,8 +526,8 @@ namespace AstroHybrid.App.Services
             }
         }
 
-        private static string Key(string runHybrid, IReadOnlyDictionary<string, string> variables,
-            IReadOnlyDictionary<string, string>? launchEnvironment)
+        internal static string Key(string runHybrid, IReadOnlyDictionary<string, string> variables,
+            IReadOnlyDictionary<string, string>? launchEnvironment, string? drivers = null)
         {
             var dll = new FileInfo(Path.Combine(runHybrid, "kyty_gpu.dll"));
             var list = new FileInfo(ListPath(runHybrid));
@@ -431,7 +539,7 @@ namespace AstroHybrid.App.Services
             var hybrid = new FileInfo(HybridListPath(runHybrid));
             var hybridPart = hybrid.Exists ? $" | hybrid list {Stamp(hybrid)}" : "";
             var switches = SwitchDigest(launchEnvironment ?? FallbackEnvironment(variables));
-            return $"renderer {Stamp(dll)} | list {Stamp(list)}{hybridPart} | preset {Stamp(preset)} | variant {variant} | gpu {gpu} | switches {switches} | drivers {Drivers()}";
+            return $"renderer {Stamp(dll)} | list {Stamp(list)}{hybridPart} | preset {Stamp(preset)} | variant {variant} | gpu {gpu} | switches {switches} | drivers {drivers ?? Drivers()}";
         }
 
         // This process's environment with the launcher's variables on top: what the game sees, minus the
@@ -488,7 +596,7 @@ namespace AstroHybrid.App.Services
                 {
                     var pnp = card["PNPDeviceID"]?.ToString() ?? "";
                     if (!pnp.StartsWith("PCI", StringComparison.OrdinalIgnoreCase)) continue;
-                    found.Add($"{card["Name"]} {card["DriverVersion"]}");
+                    found.Add($"{card["Name"]} {card["DriverVersion"]} {pnp}");
                 }
                 found.Sort(StringComparer.Ordinal);
                 return found.Count == 0 ? "unknown" : string.Join(", ", found);
@@ -519,28 +627,21 @@ namespace AstroHybrid.App.Services
 
         public const string SkipSwitch = "KYTY_PIPELINE_SKIP";
 
-        // Kyty's preset (KYTY_PIPELINE_SKIP=auto, Kyty patch 0174) keeps every draw while new pipelines build quickly,
-        // as they do once prepared (a driver-cache hit or a 1-2 ms unoptimized build), and starts skipping draws that
-        // only change the picture at the first build of 50 ms or more. A game started without a finished normal
-        // preparation ("Play now", a closed or failed preparation, no window to show it) builds most new pipelines from
-        // nothing, 0.2-1.3 s each on an RTX 5070 Ti. Kyty 0215 turns =1 off while fast-first (the preset) builds new
-        // pipelines at once, because =1 then only drops geometry; so that run asks for =auto explicitly: one stall at
-        // the first slow build, then the draws of slow builds are skipped. A value the player set is kept. True when
-        // the switch was set.
-        public const string SkipWhileUnpreparedValue = "auto";
-
-        public static bool SkipDrawsWhileUnprepared(IDictionary<string, string> variables)
+        // Kyty 0174 arms auto skipping after the first slow build. That can drop geometry even after a successful
+        // preparation when a level uses an unrecorded pipeline. Use auto for an unfinished Normal preparation and
+        // wait for all draws after preparation. Preserve explicit player overrides in both cases.
+        internal static bool SetPipelineSkipDefault(IDictionary<string, string> variables, bool normalPrepared)
         {
             if (variables.ContainsKey(SkipSwitch) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(SkipSwitch)))
                 return false;
-            variables[SkipSwitch] = SkipWhileUnpreparedValue;
+            variables[SkipSwitch] = normalPrepared ? "0" : "auto";
             return true;
         }
 
         private static readonly string[] LoggedPrefixes =
         {
             "Pipeline list:", "Prepare shaders:", "Shader precompile:", "Pipeline replay:", "Pipeline journal:",
-            "Compute prewarm:", "Software RT pipelines:", "Vulkan pipeline cache:", "Program cache:", "Pipelines 10s:"
+            "Compute prewarm:", "Software RT pipelines:", "Vulkan pipeline cache:", "Program cache:", "Known pipelines:", "Pipelines 10s:"
         };
 
         public static bool IsLogged(string line)
