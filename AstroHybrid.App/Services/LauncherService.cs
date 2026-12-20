@@ -68,19 +68,22 @@ namespace AstroHybrid.App.Services
             var selectedGpuName = hardware?.SelectedGpu?.Name;
             var envVars = await Task.Run(() => BuildEnvironmentVariables(launchSettings, selectedGpuName, hardware?.SelectedGpu?.Vendor));
 
-            if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))))
+            // Shader preparation (Advanced page, "Shader preparation"): Play runs what the chosen mode still lacks.
+            var prepMode = ShaderPrep.EffectiveMode(ShaderPrep.ModeFromSetting(launchSettings.ShaderPrepMode), envVars);
+            if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars), prepMode)))
             {
                 bool proceed = true;
                 var app = Application.Current;
                 if (app?.Dispatcher != null)
                 {
-                    proceed = app.Dispatcher.Invoke(() => ShaderPrepWindow.PrepareBeforePlay(this, envVars));
+                    proceed = app.Dispatcher.Invoke(() => ShaderPrepWindow.PrepareBeforePlay(this, envVars, prepMode));
                 }
                 if (!proceed) return 0;
+                // Only the normal lists decide whether this run is prepared: a pending or failed advanced list leaves it so.
                 if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))) &&
                     ShaderPrep.SkipDrawsWhileUnprepared(envVars))
                 {
-                    AppendDebugLog("Shader preparation not finished: this run skips draws while their pipeline builds (KYTY_PIPELINE_SKIP=1).");
+                    AppendDebugLog($"Shader preparation not finished: this run skips the draws of slow pipeline builds (KYTY_PIPELINE_SKIP={ShaderPrep.SkipWhileUnpreparedValue}).");
                 }
             }
 
@@ -134,60 +137,118 @@ namespace AstroHybrid.App.Services
 
         // AstroHybrid.exe --prepare-shaders: the preparation Play would start, without a window. Null when the caches are
         // already prepared for these settings (unless forced).
+        // mode: null for the saved choice (ASTROHYBRID_SHADER_PREP_MODE overrides it). force prepares every list of the
+        // mode again; retryFailed runs an advanced list that failed before.
         public async Task<ShaderPrep.Result?> PrepareShadersIfNeededAsync(AppSettings settings, HardwareInfo? hardware, bool force,
-            ShaderPrepProgress? tracker, Func<TimeSpan>? clock, IProgress<string>? status, CancellationToken ct)
+            ShaderPrepProgress? tracker, Func<TimeSpan>? clock, IProgress<string>? status, CancellationToken ct,
+            ShaderPrep.Mode? mode = null, bool retryFailed = false)
         {
             var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
             var envVars = await Task.Run(() => BuildEnvironmentVariables(settings, hardware?.SelectedGpu?.Name, hardware?.SelectedGpu?.Vendor));
-            if (!force && !await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))))
+            var prepMode = mode ?? ShaderPrep.EffectiveMode(ShaderPrep.ModeFromSetting(settings.ShaderPrepMode), envVars);
+            if (!force && !await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars), prepMode, retryFailed)))
                 return null;
-            return await PrepareShadersAsync(envVars, status, ct, tracker, clock);
+            return await PrepareShadersAsync(envVars, status, ct, tracker, clock, prepMode, force || retryFailed, force);
+        }
+
+        // The environment Play would use, for the Advanced page (state line) and its Prepare now button.
+        public Task<Dictionary<string, string>> PreparationVariablesAsync(AppSettings settings, HardwareInfo? hardware) =>
+            Task.Run(() => BuildEnvironmentVariables(settings, hardware?.SelectedGpu?.Name, hardware?.SelectedGpu?.Vendor));
+
+        // The Advanced page's line about the shader preparation in the chosen mode (reads files and the batch file's
+        // environment, about a second).
+        public async Task<string> DescribeShaderPreparationAsync(AppSettings settings, HardwareInfo? hardware)
+        {
+            var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+            var envVars = await PreparationVariablesAsync(settings, hardware);
+            var mode = ShaderPrep.EffectiveMode(ShaderPrep.ModeFromSetting(settings.ShaderPrepMode), envVars);
+            return await Task.Run(() => ShaderPrep.Describe(runHybridPath, envVars, ReadLaunchEnvironment(envVars), mode));
+        }
+
+        public async Task<IReadOnlyList<string>> PendingShaderPassesAsync(Dictionary<string, string> variables, ShaderPrep.Mode mode, bool retryFailed)
+        {
+            var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+            return await Task.Run(() => ShaderPrep.PendingPasses(runHybridPath, variables, ReadLaunchEnvironment(variables), mode, retryFailed));
         }
 
         public async Task<ShaderPrep.Result> PrepareShadersAsync(Dictionary<string, string> variables, IProgress<string>? status, CancellationToken ct,
-            ShaderPrepProgress? tracker = null, Func<TimeSpan>? clock = null)
+            ShaderPrepProgress? tracker = null, Func<TimeSpan>? clock = null, ShaderPrep.Mode mode = ShaderPrep.Mode.Normal,
+            bool retryFailed = false, bool everyList = false)
         {
             var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
             var exePath = ShaderPrep.ExecutablePath(runHybridPath, variables);
             var launchEnvironment = await Task.Run(() => ReadLaunchEnvironment(variables));
-            var lists = ShaderPrep.ListSettings(runHybridPath);
-            if (exePath == null || lists.Count == 0)
+            if (exePath == null || ShaderPrep.ListSettings(runHybridPath, ShaderPrep.Mode.Normal).Count == 0)
                 return ShaderPrep.Result.NoList;
+            // What this mode still lacks for these settings (ShaderPrep.PendingPasses): every list after a change of
+            // renderer, lists, executable, GPU, driver or codegen switches; only the advanced list when the normal ones
+            // are prepared (from Normal to Advanced). everyList (--prepare-shaders --force) runs them all.
+            var lists = everyList ? ShaderPrep.ListSettings(runHybridPath, mode)
+                                  : await Task.Run(() => ShaderPrep.PendingPasses(runHybridPath, variables, launchEnvironment, mode, retryFailed));
+            if (lists.Count == 0) return ShaderPrep.Result.Done;
 
             // The helper's output, for support: Logs\shader-prep.log (one preparation, all its passes).
             var logPath = Path.Combine(_rootDirectory, "Logs", ShaderPrep.LogFile);
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
-                File.WriteAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] shader preparation: {lists.Count} pass(es), {Path.GetFileName(exePath)}\n");
+                File.WriteAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] shader preparation ({ShaderPrep.ModeName(mode)}): " +
+                    $"{lists.Count} pass(es): {string.Join(", ", lists)}; {Path.GetFileName(exePath)}\n");
             }
             catch { }
             var started = Stopwatch.StartNew();
             clock ??= () => started.Elapsed;
 
-            // One helper run per list (the shipped list, then a hybrid-recorded one, ShaderPrep.ListSettings); the
-            // program and driver caches build up across the runs. The marker is written once every list is prepared.
-            // A failed run (the helper can end before it saves its caches) does not skip the next list: each
-            // run saves its own caches. Without the marker the next start prepares again, and resumes: the helper
-            // saves its caches every 30 s while it builds and skips what a saved cache already holds.
+            // One helper run per list (the shipped list, then a hybrid-recorded one, then the advanced list); the
+            // program and driver caches build up across the runs. The marker is written once every normal list is
+            // prepared, and each pass is recorded in the coverage file (ShaderPrep.RecordPass). A failed run (the
+            // helper can end before it saves its caches) does not skip the next normal list: each run saves its own
+            // caches. Without the marker the next start prepares again, and resumes: the helper saves its caches
+            // every 30 s while it builds and skips what a saved cache already holds. The advanced list runs only
+            // after the normal ones succeeded; its failure is recorded and leaves the normal preparation in use.
             var prepared = 0;
+            var normalPasses = 0;
             var failed = false;
+            var advancedFailed = false;
             for (var pass = 0; pass < lists.Count; pass++)
             {
+                var list = lists[pass];
+                var advanced = string.Equals(list, ShaderPrep.AdvancedListSetting, StringComparison.OrdinalIgnoreCase);
+                if (advanced && (failed || (normalPasses > 0 && prepared == 0))) break;
+                if (!advanced) normalPasses++;
                 if (tracker != null) lock (tracker) tracker.StartPass(pass, clock());
                 var passStatus = lists.Count == 1 || status == null || tracker != null ? status : new PassProgress(status, pass + 1, lists.Count);
-                var result = await RunShaderPrepPassAsync(runHybridPath, exePath, lists[pass], variables, launchEnvironment, passStatus, ct,
-                    tracker, clock, logPath);
-                if (result == ShaderPrep.Result.Cancelled) return result;
-                if (result == ShaderPrep.Result.Failed) failed = true;
-                else if (result == ShaderPrep.Result.Done) prepared++;
-                else AppendDebugLog($"Shader preparation: {lists[pass]} is not a usable pipeline list for this game; skipped.");
+                var summary = new ShaderPrep.PassSummary();
+                var result = await RunShaderPrepPassAsync(runHybridPath, exePath, list, variables, launchEnvironment, passStatus, ct,
+                    tracker, clock, logPath, summary);
+                if (result == ShaderPrep.Result.Cancelled)
+                {
+                    AppendDebugLog($"Shader preparation stopped during {list} after {started.Elapsed.TotalSeconds:0} s; what was saved is kept.");
+                    return result;
+                }
+                if (result == ShaderPrep.Result.Done)
+                {
+                    ShaderPrep.RecordPass(runHybridPath, variables, launchEnvironment, list, ShaderPrep.CoverageStatus.Done, summary,
+                        summary.ExitCode is int code && code != 0 ? $"helper exit {code} after its done line" : "");
+                    if (!advanced) prepared++;
+                    continue;
+                }
+                var detail = result == ShaderPrep.Result.NoList ? "not a usable pipeline list for this game"
+                           : $"helper exit {summary.ExitCode?.ToString() ?? "unknown"} before its done line";
+                ShaderPrep.RecordPass(runHybridPath, variables, launchEnvironment, list, ShaderPrep.CoverageStatus.Failed, summary, detail);
+                AppendDebugLog($"Shader preparation: {list}: {detail}.");
+                if (advanced) advancedFailed = true;
+                else if (result == ShaderPrep.Result.Failed) failed = true;
             }
-            AppendDebugLog($"Shader preparation: {prepared} of {lists.Count} pass(es) done in {started.Elapsed.TotalSeconds:0} s{(failed ? ", one failed" : "")}.");
+            AppendDebugLog($"Shader preparation ({ShaderPrep.ModeName(mode)}): {lists.Count} pass(es) in {started.Elapsed.TotalSeconds:0} s" +
+                $"{(failed ? ", a normal list failed" : "")}{(advancedFailed ? ", the advanced list failed" : "")}.");
             if (failed) return ShaderPrep.Result.Failed;
-            if (prepared == 0) return ShaderPrep.Result.NoList;
-            ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
-            return ShaderPrep.Result.Done;
+            if (normalPasses > 0)
+            {
+                if (prepared == 0) return ShaderPrep.Result.NoList;
+                ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
+            }
+            return advancedFailed ? ShaderPrep.Result.AdvancedFailed : ShaderPrep.Result.Done;
         }
 
         // "(2 of 2)" after each step of a preparation pass, reported synchronously.
@@ -203,7 +264,7 @@ namespace AstroHybrid.App.Services
         // One run of the preparation helper for the list KYTY_PIPELINE_LIST names.
         private async Task<ShaderPrep.Result> RunShaderPrepPassAsync(string runHybridPath, string exePath, string listSetting,
             Dictionary<string, string> variables, Dictionary<string, string>? launchEnvironment, IProgress<string>? status, CancellationToken ct,
-            ShaderPrepProgress? tracker = null, Func<TimeSpan>? clock = null, string? logPath = null)
+            ShaderPrepProgress? tracker = null, Func<TimeSpan>? clock = null, string? logPath = null, ShaderPrep.PassSummary? summary = null)
         {
             var psi = new ProcessStartInfo
             {
@@ -254,6 +315,7 @@ namespace AstroHybrid.App.Services
             process.OutputDataReceived += (s, e) =>
             {
                 if (string.IsNullOrEmpty(e.Data)) return;
+                if (summary != null) lock (summary) summary.Update(e.Data);
                 if (logPath != null && ShaderPrep.IsLogged(e.Data))
                 {
                     lock (logLock)
@@ -289,6 +351,7 @@ namespace AstroHybrid.App.Services
                 await Task.Run(() => process.WaitForExit());
             }
             if (ct.IsCancellationRequested) return ShaderPrep.Result.Cancelled;
+            if (summary != null) summary.ExitCode = process.ExitCode;
             if (sawNoList) return ShaderPrep.Result.NoList;
             if (sawDone)
             {

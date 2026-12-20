@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Text.RegularExpressions;
 
@@ -20,6 +21,9 @@ namespace AstroHybrid.App.Services
     {
         private const double ShaderShare = 1.0 / 6.0;
         private const double LaterPassShare = 0.2;
+        // The advanced list after the normal ones: most of its pipelines are new (stretches the normal lists do not
+        // reach), so it weighs more than a later normal pass. Its own rate replaces the estimate once it runs.
+        public const double AdvancedPassShare = 0.5;
 
         private static readonly Regex ShaderPlan = new Regex(@"^Shader precompile: replaying (\d+) permutations", RegexOptions.CultureInvariant);
         private static readonly Regex ShaderStep = new Regex(@"^Shader precompile: (?:done, )?(\d+)/(\d+)", RegexOptions.CultureInvariant);
@@ -27,6 +31,7 @@ namespace AstroHybrid.App.Services
         private static readonly Regex PipelineStep = new Regex(@"^Pipeline replay: (\d+)/(\d+)", RegexOptions.CultureInvariant);
 
         private readonly int _passes;
+        private readonly double[] _weights;
         private int _pass;
         private long _shadersDone, _shadersTotal, _pipelinesDone, _pipelinesTotal;
         private bool _shadersFinished, _pipelinesFinished, _passFinished;
@@ -34,7 +39,34 @@ namespace AstroHybrid.App.Services
         private TimeSpan _finishedPassesTime;
         private int _finishedPasses;
 
-        public ShaderPrepProgress(int passes) => _passes = Math.Max(1, passes);
+        public ShaderPrepProgress(int passes) : this(DefaultWeights(Math.Max(1, passes))) { }
+
+        // One weight per pass, relative to the first (1.0); WeightsFor gives them for a preparation's lists.
+        public ShaderPrepProgress(IReadOnlyList<double> weights)
+        {
+            _passes = Math.Max(1, weights.Count);
+            _weights = new double[_passes];
+            for (var i = 0; i < _passes; i++) _weights[i] = i < weights.Count && weights[i] > 0 ? weights[i] : (i == 0 ? 1.0 : LaterPassShare);
+        }
+
+        private static double[] DefaultWeights(int passes)
+        {
+            var weights = new double[passes];
+            for (var i = 0; i < passes; i++) weights[i] = i == 0 ? 1.0 : LaterPassShare;
+            return weights;
+        }
+
+        // The first pass is 1; a later normal list a fifth of it; the advanced list AdvancedPassShare.
+        public static double[] WeightsFor(IReadOnlyList<string> lists)
+        {
+            var weights = new double[Math.Max(1, lists.Count)];
+            for (var i = 0; i < weights.Length; i++)
+            {
+                var advanced = i < lists.Count && string.Equals(lists[i], ShaderPrep.AdvancedListSetting, StringComparison.OrdinalIgnoreCase);
+                weights[i] = i == 0 ? 1.0 : advanced ? AdvancedPassShare : LaterPassShare;
+            }
+            return weights;
+        }
 
         public int Passes => _passes;
 
@@ -149,9 +181,14 @@ namespace AstroHybrid.App.Services
             return $"about {(int)Math.Round(value.TotalMinutes)} min left";
         }
 
-        private static double Weight(int pass) => pass == 0 ? 1.0 : LaterPassShare;
+        private double Weight(int pass) => _weights[Math.Min(Math.Max(0, pass), _passes - 1)];
 
-        private static double WeightBefore(int pass) => pass <= 0 ? 0.0 : 1.0 + LaterPassShare * (pass - 1);
+        private double WeightBefore(int pass)
+        {
+            var sum = 0.0;
+            for (var i = 0; i < Math.Min(pass, _passes); i++) sum += _weights[i];
+            return sum;
+        }
 
         private double TotalWeight => WeightBefore(_passes - 1) + Weight(_passes - 1);
 

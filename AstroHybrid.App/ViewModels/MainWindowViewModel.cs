@@ -413,6 +413,23 @@ namespace AstroHybrid.App.ViewModels
             await CheckForUpdatesAsync();
         }
 
+        // Advanced page, "Shader preparation": the state line for the saved mode, and Prepare now.
+        public Task<string> DescribeShaderPreparationAsync() => _launcherService.DescribeShaderPreparationAsync(Settings, HardwareInfo);
+
+        // Null when nothing is left to prepare in the chosen mode (a failed advanced list is tried again).
+        public async Task<ShaderPrep.Result?> PrepareShadersNowAsync()
+        {
+            if (IsLaunching || IsBuildChangeActive || InstallationState?.IsInstalled != true || _launcherService.IsGameRunning())
+                return ShaderPrep.Result.Cancelled;
+            try { _settingsManager.Save(Settings); } catch { }
+            var variables = await _launcherService.PreparationVariablesAsync(Settings, HardwareInfo);
+            var mode = ShaderPrep.EffectiveMode(ShaderPrep.ModeFromSetting(Settings.ShaderPrepMode), variables);
+            if ((await _launcherService.PendingShaderPassesAsync(variables, mode, retryFailed: true)).Count == 0) return null;
+            IsLaunching = true;
+            try { return AstroHybrid.App.Views.ShaderPrepWindow.PrepareOnly(_launcherService, variables, mode); }
+            finally { IsLaunching = false; }
+        }
+
         private async Task LaunchGameAsync()
         {
             if (IsLaunching || IsBuildChangeActive)

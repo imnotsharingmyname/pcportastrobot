@@ -78,13 +78,17 @@ namespace AstroHybrid.App
                 RunGameWithoutWindow();
                 return;
             }
-            // AstroHybrid.exe --prepare-shaders [--force]: the shader preparation Play starts when the caches are not prepared
-            // for the saved settings, without a window (exit code 0 when prepared or already up to date, 3 without a usable
-            // pipeline list, 1 when it failed); progress on the console and in Logs\shader-prep.log. --force prepares again.
+            // AstroHybrid.exe --prepare-shaders [--force] [--normal|--advanced] [--retry]: the shader preparation Play starts
+            // when the caches lack something for the saved settings in the saved mode (or the one given), without a window.
+            // Exit code 0 when prepared or already up to date, 3 without a usable pipeline list, 4 when the normal lists
+            // are prepared and the advanced list failed, 1 when it failed; progress on the console and in
+            // Logs\shader-prep.log. --force prepares every list of the mode again; --retry tries a failed advanced list again.
             if (e.Args.Length >= 1 && e.Args[0] == "--prepare-shaders")
             {
                 ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                PrepareShadersWithoutWindow(Array.IndexOf(e.Args, "--force") > 0);
+                ShaderPrep.Mode? mode = Array.IndexOf(e.Args, "--advanced") > 0 ? ShaderPrep.Mode.Advanced
+                                      : Array.IndexOf(e.Args, "--normal") > 0 ? ShaderPrep.Mode.Normal : (ShaderPrep.Mode?)null;
+                PrepareShadersWithoutWindow(Array.IndexOf(e.Args, "--force") > 0, mode, Array.IndexOf(e.Args, "--retry") > 0);
                 return;
             }
             // AstroHybrid.exe --remove-game: removes what the setup built (Installation page, Uninstall).
@@ -225,7 +229,7 @@ namespace AstroHybrid.App
             }
         }
 
-        private async void PrepareShadersWithoutWindow(bool force)
+        private async void PrepareShadersWithoutWindow(bool force, ShaderPrep.Mode? mode, bool retryFailed)
         {
             try
             {
@@ -236,8 +240,12 @@ namespace AstroHybrid.App
                 _settings.Sanitize(hardware.SupportsDlss, hardware.SupportsFrameGeneration, hardware.SupportsReflex,
                                    hardware.MaxFrameGenMultiplier, supportsXess: hardware.SupportsXess);
                 var launcher = new LauncherService(GetRootDirectory());
-                var passes = ShaderPrep.ListSettings(Path.Combine(GetRootDirectory(), "Build", "RunHybrid")).Count;
-                var tracker = new ShaderPrepProgress(passes);
+                var variables = await launcher.PreparationVariablesAsync(_settings, hardware);
+                var effectiveMode = mode ?? ShaderPrep.EffectiveMode(ShaderPrep.ModeFromSetting(_settings.ShaderPrepMode), variables);
+                var lists = force ? ShaderPrep.ListSettings(Path.Combine(GetRootDirectory(), "Build", "RunHybrid"), effectiveMode)
+                                  : await launcher.PendingShaderPassesAsync(variables, effectiveMode, retryFailed);
+                Console.WriteLine($"Shader preparation ({ShaderPrep.ModeName(effectiveMode)}): {(lists.Count == 0 ? "nothing pending" : string.Join(", ", lists))}");
+                var tracker = new ShaderPrepProgress(ShaderPrepProgress.WeightsFor(lists));
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 string? last = null;
                 var status = new System.Progress<string>(text =>
@@ -254,9 +262,12 @@ namespace AstroHybrid.App
                     Console.WriteLine($"[{clock.Elapsed.TotalSeconds,6:0}s] {fraction * 100,3:0}% {text} ({ShaderPrepProgress.FormatRemaining(remaining)})");
                 });
                 var result = await launcher.PrepareShadersIfNeededAsync(_settings, hardware, force, tracker, () => clock.Elapsed, status,
-                    System.Threading.CancellationToken.None);
+                    System.Threading.CancellationToken.None, effectiveMode, retryFailed);
                 Console.WriteLine(result == null ? "Shader caches are already prepared." : $"Shader preparation: {result} in {clock.Elapsed.TotalSeconds:0} s");
-                Shutdown(result == null || result == ShaderPrep.Result.Done ? 0 : result == ShaderPrep.Result.NoList ? 3 : 1);
+                Console.WriteLine(ShaderPrep.Describe(Path.Combine(GetRootDirectory(), "Build", "RunHybrid"), variables,
+                    launcher.ReadLaunchEnvironment(variables), effectiveMode));
+                Shutdown(result == null || result == ShaderPrep.Result.Done ? 0 : result == ShaderPrep.Result.NoList ? 3
+                       : result == ShaderPrep.Result.AdvancedFailed ? 4 : 1);
             }
             catch (Exception ex)
             {

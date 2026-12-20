@@ -258,6 +258,11 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("shaderCache")]
         public bool ShaderCache { get; set; } = true;
 
+        // Shader preparation before Play (ShaderPrep.Mode): 0 Normal, the quick default (shipped and hybrid lists);
+        // 1 Advanced, optional and longer (also the advanced list: bosses, later zones, cutscenes, late effects).
+        [JsonPropertyName("shaderPrepMode")]
+        public int ShaderPrepMode { get; set; } = 0;
+
         [JsonPropertyName("drawPrepTuning")]
         public bool DrawPrepTuning { get; set; } = true;
 
