@@ -187,10 +187,28 @@ namespace AstroHybrid.App.ViewModels
                 {
                     _mainViewModel.Settings.SkipIntro = value;
                     OnPropertyChanged();
+                    OnPropertyChanged(nameof(SkipToTitleAvailable));
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
             }
         }
+
+        public bool SkipToTitle
+        {
+            get => _mainViewModel.Settings.SkipToTitle;
+            set
+            {
+                if (!Equals(_mainViewModel.Settings.SkipToTitle, value))
+                {
+                    _mainViewModel.Settings.SkipToTitle = value;
+                    OnPropertyChanged();
+                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+        }
+
+        // Skip to World Map already skips the title screen, so the title option waits while it is on.
+        public bool SkipToTitleAvailable => !SkipIntro;
 
         // Experimental Features
         public bool IsExperimentalExpanded { get; set; } = false;
@@ -227,7 +245,9 @@ namespace AstroHybrid.App.ViewModels
 
         public string TriggerNote2 => "Enables DualSense trigger effect state reporting. The game ignores L2/R2 without it.";
 
-        public string SkipIntroNote => "Skips the opening PlayStation Studios and Team Asobi intro videos (-skipIntro).";
+        public string SkipIntroNote => "Skips the intro videos, the title screen and the save selection, and starts on the world map.";
+
+        public string SkipToTitleNote => "Skips the Sony and PlayStation Studios intro and stops at the title screen, so you still pick your save. Not used while Skip to World Map is on.";
 
         public string ExperimentalWarning => "Experimental features may cause instability. Only enable if you understand the risks and are prepared to debug issues.";
     }

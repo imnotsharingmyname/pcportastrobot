@@ -66,6 +66,7 @@ public sealed class AppSettings
     public bool ShaderCache { get; set; } = true;
     public bool DrawPrep { get; set; } = true;
     public bool SkipIntro { get; set; }
+    public bool SkipToTitle { get; set; }
 
     // Gameplay cheats. Missing keys in an older settings file read as Off.
     public int CheatJumpHeight { get; set; }
@@ -296,6 +297,13 @@ public sealed class Backend
         "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
     ];
 
+    // astrohybrid.py turns these into -skipIntro or -title, as Run-AstroHybrid.bat does on Windows.
+    // Skip to World Map already skips the title screen, so it wins.
+    internal static string[] IntroArguments(AppSettings settings) =>
+        settings.SkipIntro ? ["--env", "ASTROHYBRID_SKIP_INTRO", "1"]
+        : settings.SkipToTitle ? ["--env", "ASTROHYBRID_SKIP_TO_TITLE", "1"]
+        : [];
+
     public void StartGame(AppSettings settings)
     {
         if (BuildChangeInProgress) { SetStatus("Wait for the build installation to finish"); return; }
@@ -454,12 +462,7 @@ public sealed class Backend
             arguments.Add("KYTY_GPU_INDEX");
             arguments.Add(settings.GpuIndex.ToString());
         }
-        if (settings.SkipIntro)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_SKIP_INTRO");
-            arguments.Add("1");
-        }
+        arguments.AddRange(IntroArguments(settings));
         // Disabling persistence must not erase a warm cache. Retain it
         // so re-enabling persistence can reuse the previous cache.
         arguments.Add("--env");

@@ -23,6 +23,13 @@ foreach (bool fullscreen in new[] { false, true })
         }))
         throw new Exception("Incorrect display arguments");
 }
+// The intro options reach astrohybrid.py as the variables Run-AstroHybrid.bat reads on Windows.
+if (Backend.IntroArguments(new AppSettings()).Length != 0 ||
+    !Backend.IntroArguments(new AppSettings { SkipIntro = true }).SequenceEqual(new[] { "--env", "ASTROHYBRID_SKIP_INTRO", "1" }) ||
+    !Backend.IntroArguments(new AppSettings { SkipToTitle = true }).SequenceEqual(new[] { "--env", "ASTROHYBRID_SKIP_TO_TITLE", "1" }) ||
+    !Backend.IntroArguments(new AppSettings { SkipIntro = true, SkipToTitle = true }).SequenceEqual(new[] { "--env", "ASTROHYBRID_SKIP_INTRO", "1" }))
+    throw new Exception("Incorrect intro arguments");
+
 if (!OperatingSystem.IsLinux())
 {
     Console.WriteLine("Display argument checks passed. Process lifecycle checks require Linux.");
@@ -43,7 +50,7 @@ try
     Directory.CreateDirectory(Path.Combine(backend.HybridDirectory, "libs"));
     foreach (var name in new[] { "AstroBot", "libs/kyty_gpu.so", "libs/libAstroHybridHost.prx" })
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");
-    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3, ControlCentreButton = "touchpad", PresentFilter = "area" };
+    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3, ControlCentreButton = "touchpad", PresentFilter = "area", SkipToTitle = true };
     backend.StartGame(settings);
     if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
         throw new Exception("An unsupported game executable should report the fixed resolution mismatch");
@@ -73,6 +80,8 @@ if sys.argv[1] == "run":
     assert sys.argv[sys.argv.index("APS5_PAD_TRIGGER_STATE")+1] == "1"
     assert sys.argv[sys.argv.index("ASTROHYBRID_PAD_MOTION")+1] == "1"
     assert sys.argv[sys.argv.index("ASTROHYBRID_CONTROL_CENTRE_BUTTON")+1] == "touchpad"
+    assert sys.argv[sys.argv.index("ASTROHYBRID_SKIP_TO_TITLE")+1] == "1"
+    assert "ASTROHYBRID_SKIP_INTRO" not in sys.argv
     print("final stdout", flush=True)
     print("final stderr", file=sys.stderr, flush=True)
     sys.exit(17)

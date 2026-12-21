@@ -237,6 +237,17 @@ def configure_hybrid_cache(env: dict[str, str]) -> None:
         env.setdefault("ASTROHYBRID_CACHE_TITLE_ID", TITLE_ID)
 
 
+def intro_args(env: dict[str, str]) -> list[str]:
+    """Game arguments for the launcher's intro options, as Run-AstroHybrid.bat passes them."""
+    # -skipIntro starts on the world map; -title skips the Sony and PlayStation Studios intro and
+    # stops at the title screen (Hakirus, #620). -skipIntro wins when both are set.
+    if env.get("ASTROHYBRID_SKIP_INTRO") == "1":
+        return ["-skipIntro"]
+    if env.get("ASTROHYBRID_SKIP_TO_TITLE") == "1":
+        return ["-title"]
+    return []
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     run = RUN_HYBRID if args.hybrid else RUN
     binary = run / (args.exe or "AstroBot")
@@ -289,7 +300,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         except OSError as error:
             log(f"== could not raise priority to {args.priority} ({error}); continuing at the current level")
     os.chdir(run)
-    os.execve(binary, [str(binary), *args.extra], env)
+    os.execve(binary, [str(binary), *intro_args(env), *args.extra], env)
 
 
 def add_common(parser: argparse.ArgumentParser) -> None:

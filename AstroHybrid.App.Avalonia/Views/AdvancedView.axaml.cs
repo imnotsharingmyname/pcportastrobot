@@ -80,6 +80,8 @@ public partial class AdvancedView : UserControl, IPageRefresh
         ShaderCacheBox.IsChecked = _settings.ShaderCache;
         DrawPrepBox.IsChecked = _settings.DrawPrep;
         SkipIntroBox.IsChecked = _settings.SkipIntro;
+        SkipToTitleBox.IsChecked = _settings.SkipToTitle;
+        SkipToTitleBox.IsEnabled = !_settings.SkipIntro;
 
         DirectAudioBox.IsChecked = _settings.DirectAudio;
         AudioSinkBox.Text = _settings.AudioSink;
@@ -125,6 +127,9 @@ public partial class AdvancedView : UserControl, IPageRefresh
         _settings.ShaderCache = ShaderCacheBox.IsChecked == true;
         _settings.DrawPrep = DrawPrepBox.IsChecked == true;
         _settings.SkipIntro = SkipIntroBox.IsChecked == true;
+        _settings.SkipToTitle = SkipToTitleBox.IsChecked == true;
+        // Skip to World Map already skips the title screen.
+        SkipToTitleBox.IsEnabled = !_settings.SkipIntro;
         _settings.DirectAudio = DirectAudioBox.IsChecked == true;
 
         Save();
