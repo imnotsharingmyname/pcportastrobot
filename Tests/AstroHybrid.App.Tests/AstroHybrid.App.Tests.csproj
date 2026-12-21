@@ -71,6 +71,7 @@
     <Compile Include="WindowSizeTests.cs" />
     <Compile Include="Batch2MaintenanceTests.cs" />
     <Compile Include="ControlCentreSettingsTests.cs" />
+    <Compile Include="IntroOptionsTests.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\AstroHybrid.App\AstroHybrid.App.csproj">

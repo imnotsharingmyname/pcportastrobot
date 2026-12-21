@@ -104,10 +104,16 @@
                                   Style="{StaticResource ModernCheckBoxStyle}"/>
                         <TextBlock Text="{Binding TriggerNote2}" Style="{StaticResource MutedTextStyle}" Margin="28,4,0,10" TextWrapping="Wrap"/>
 
-                        <CheckBox Content="Skip Intro Videos (-skipIntro)"
+                        <CheckBox Content="Skip to World Map (-skipIntro)"
                                   IsChecked="{Binding SkipIntro}"
                                   Style="{StaticResource ModernCheckBoxStyle}"/>
                         <TextBlock Text="{Binding SkipIntroNote}" Style="{StaticResource MutedTextStyle}" Margin="28,4,0,10" TextWrapping="Wrap"/>
+
+                        <CheckBox Content="Skip to Title Screen (-title)"
+                                  IsChecked="{Binding SkipToTitle}"
+                                  IsEnabled="{Binding SkipToTitleAvailable}"
+                                  Style="{StaticResource ModernCheckBoxStyle}"/>
+                        <TextBlock Text="{Binding SkipToTitleNote}" Style="{StaticResource MutedTextStyle}" Margin="28,4,0,10" TextWrapping="Wrap"/>
                     </StackPanel>
                 </StackPanel>
             </Border>

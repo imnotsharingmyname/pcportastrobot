@@ -86,10 +86,15 @@
           <TextBlock Classes="muted" Margin="30,4,0,10"
                      Text="Sends the game's haptic channel over Bluetooth." />
 
-          <CheckBox x:Name="SkipIntroBox" Content="Skip Intro Videos (-skipIntro)"
+          <CheckBox x:Name="SkipIntroBox" Content="Skip to World Map (-skipIntro)"
                     IsCheckedChanged="OnCheckCommitted" />
           <TextBlock Classes="muted" Margin="30,4,0,10"
-                     Text="Finishes the boot logo videos immediately. Only sessions started in the first 45 seconds are affected, so story cutscenes still play." />
+                     Text="Skips the intro videos, the title screen and the save selection, and starts on the world map." />
+
+          <CheckBox x:Name="SkipToTitleBox" Content="Skip to Title Screen (-title)"
+                    IsCheckedChanged="OnCheckCommitted" />
+          <TextBlock Classes="muted" Margin="30,4,0,10"
+                     Text="Skips the Sony and PlayStation Studios intro and stops at the title screen, so you still pick your save. Not used while Skip to World Map is on." />
         </StackPanel>
       </Border>
 
