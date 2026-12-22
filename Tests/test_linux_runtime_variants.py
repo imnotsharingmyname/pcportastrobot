@@ -51,6 +51,44 @@ class RuntimeVariantTests(unittest.TestCase):
                     self.assertFalse((root / name).exists())
                 self.assertEqual(unrelated.read_bytes(), b"custom")
 
+    def progress_guards(self):
+        return [(bytes.fromhex(old), bytes.fromhex(new)) for name, old, new in game.BASE_PATCHES
+                if name in game.PROGRESS_PATCHES]
+
+    def test_progress_guards_keep_the_code_size(self):
+        guards = self.progress_guards()
+        self.assertEqual([(len(old), len(new)) for old, new in guards], [(35, 35), (96, 96), (123, 123)])
+
+    def test_setup_adds_the_progress_guards_to_every_variant(self):
+        guards = self.progress_guards()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.multiple(game, LIGHTING=[("lighting", "4141", "4242")], ULTRAWIDE=("wide", "4343", "4444"),
+                                SOFT_ASSERT=("assert", "4545", "4646")):
+                (root / "AstroBot").write_bytes(b"AA-CC-EE-" + b"--".join(old for old, _ in guards) + b"-end")
+                game.main(["--run", str(root), "--game", str(root)])
+            for name in ("AstroBot", *game.GENERATED_VARIANTS):
+                data = (root / name).read_bytes()
+                for old, new in guards:
+                    self.assertEqual((data.count(old), data.count(new)), (0, 1), name)
+
+    def test_existing_install_gets_the_progress_guards_once(self):
+        guards = self.progress_guards()
+        before = b"head" + b"--".join(old for old, _ in guards) + b"tail"
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "AstroBot-NonRT-SoftAssert"
+            binary.write_bytes(before)
+            self.assertTrue(game.upgrade_progress(binary))
+            self.assertEqual(binary.read_bytes(), b"head" + b"--".join(new for _, new in guards) + b"tail")
+            binary.write_bytes(before)  # the marker keeps later launches from reading it again
+            self.assertFalse(game.upgrade_progress(binary))
+            self.assertEqual(binary.read_bytes(), before)
+
+            ambiguous = Path(tmp) / "AstroBot"
+            ambiguous.write_bytes(before + before)
+            self.assertFalse(game.upgrade_progress(ambiguous))
+            self.assertEqual(ambiguous.read_bytes(), before + before)
+
 
 if __name__ == "__main__":
     unittest.main()
