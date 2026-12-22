@@ -1,6 +1,5 @@
-From cb340b31a9d161d95460c49fa6791caf213fd0d9 Mon Sep 17 00:00:00 2001
-From: AstroHybrid-contributors <noreply@localhost>
-Date: Sun, 13 Dec 2026 17:08:51 +0100
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
 Subject: [PATCH] perf(draw): reuse binding layout information and respect
  read-only epochs
 
@@ -26,10 +25,10 @@ buffer binding regression cases.
  create mode 100644 tests/CommitEpochPolicyTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 6b431beb..af274e1c 100644
+index 56a41317b8028dead4f4f12d5a2871f741b1d10d..88b2751af9ff50675d04119f265cac483b752d7a 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1157,6 +1157,13 @@ add_executable(upscaler_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Upscaler
+@@ -1159,6 +1159,13 @@ add_executable(upscaler_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Upscaler
  target_include_directories(upscaler_stats_tests PRIVATE ${inc_headers})
  add_test(NAME upscaler_stats COMMAND $<TARGET_FILE:upscaler_stats_tests>)
  
@@ -43,7 +42,7 @@ index 6b431beb..af274e1c 100644
  # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
  add_executable(binding_path_tests EXCLUDE_FROM_ALL
  	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
-@@ -1651,6 +1658,14 @@ if(BUILD_TESTING)
+@@ -1658,6 +1665,14 @@ if(BUILD_TESTING)
  		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --binding-memo-lookup-only)
  	set_tests_properties(binding_memo_lookup_verify PROPERTIES
  		ENVIRONMENT "KYTY_BINDING_EPOCH_MEMO_VERIFY=exit")
@@ -60,7 +59,7 @@ index 6b431beb..af274e1c 100644
  		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --written-sync-skip-only)
 diff --git a/src/graphics/host_gpu/renderer/cache/bindingVictim.h b/src/graphics/host_gpu/renderer/cache/bindingVictim.h
 new file mode 100644
-index 00000000..64da38c6
+index 0000000000000000000000000000000000000000..64da38c6882d6067c5c98bf87ff229ef8154d0d3
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/cache/bindingVictim.h
 @@ -0,0 +1,26 @@
@@ -91,7 +90,7 @@ index 00000000..64da38c6
 +
 +} // namespace Libs::Graphics::BindingVictim
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index 3bbb0a24..fc620a00 100644
+index 1b99a7495eb2cd4262bd7287b5f65508787674bc..75a718aa34399230c17cbae9080f7bf174e41205 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 @@ -20,6 +20,7 @@
@@ -121,7 +120,7 @@ index 3bbb0a24..fc620a00 100644
  // KYTY_WRITTEN_SYNC_SKIP (default on; =0 off): a written synchronization of a range that is
  // entirely GPU-owned does nothing and is skipped (BufferCache::SynchronizeBuffer).
  // KYTY_WRITTEN_SYNC_SKIP_VERIFY=1|exit runs the normal path anyway and counts skips it would
-@@ -1561,8 +1550,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+@@ -1574,8 +1563,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
  	if (SyncEpoch::Enabled() && BindingEpochMemoEnabled()) {
  		const bool large      = CpCommit::Enabled(CpCommit::Part::BindSlots);
  		m_binding_memo_shift  = large ? 49u : 53u;
@@ -135,7 +134,7 @@ index 3bbb0a24..fc620a00 100644
  		m_binding_memo_verify = BindingEpochMemoVerifyMode();
  		m_binding_memo_cross  = BindingMemoCrossEpochEnabled();
  	}
-@@ -1571,8 +1563,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+@@ -1584,8 +1576,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
  	if (m_written_sync_skip) {
  		m_written_sync_skip_verify = EnvVerifyMode("KYTY_WRITTEN_SYNC_SKIP_VERIFY");
  	}
@@ -147,7 +146,7 @@ index 3bbb0a24..fc620a00 100644
  		m_written_epoch = std::make_unique<WrittenEpochMemo[]>(WrittenEpochSlots);
  	}
  	m_false_sharing = FalseSharingWritesEnabled();
-@@ -3812,14 +3805,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
+@@ -3825,14 +3818,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
  	const auto structure = m_bda_structure_epoch.load(std::memory_order_acquire);
  	const auto removals  = m_gpu_range_removals.load(std::memory_order_acquire);
  	const bool key_match = slot.valid && slot.vaddr == vaddr && slot.size == size &&
@@ -165,7 +164,7 @@ index 3bbb0a24..fc620a00 100644
  				return ApplyWrittenEpochHit(slot.id, vaddr, size, written, narrowed);
  			}
  			// verify / exit: the full path decides; the accepted binding must equal it.
-@@ -3871,7 +3865,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
+@@ -3884,7 +3878,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
  					            problem, vaddr, size, narrowed ? 1 : 0);
  					std::fflush(stdout);
  				}
@@ -174,7 +173,7 @@ index 3bbb0a24..fc620a00 100644
  					EXIT("CommitEpochFastVerify: %s: addr=0x%016" PRIx64 " size=0x%" PRIx64 "\n",
  					     problem, vaddr, size);
  				}
-@@ -3915,7 +3909,7 @@ void BufferCache::RecordWrittenEpoch(WrittenEpochMemo& slot, uint64_t vaddr, uin
+@@ -3928,7 +3922,7 @@ void BufferCache::RecordWrittenEpoch(WrittenEpochMemo& slot, uint64_t vaddr, uin
                                       BufferId obtained, uint64_t structure, uint64_t removals,
                                       std::span<const GuestRange> written) {
  	slot.valid = false;
@@ -183,7 +182,7 @@ index 3bbb0a24..fc620a00 100644
  	    !m_slot_buffers[obtained].IsInBounds(vaddr, size) || ImageWritebackOnGpuWriteEnabled()) {
  		return;
  	}
-@@ -4014,7 +4008,7 @@ void BufferCache::PrefetchReadBindingHint(uint64_t vaddr, uint64_t size) const n
+@@ -4027,7 +4021,7 @@ void BufferCache::PrefetchReadBindingHint(uint64_t vaddr, uint64_t size) const n
  // every 10 s (GPU thread only).
  namespace {
  struct BindingMemoStats {
@@ -192,7 +191,7 @@ index 3bbb0a24..fc620a00 100644
  	         epoch = 0, stream_hits = 0, cached_hits = 0, slow_stream = 0;
  	std::chrono::steady_clock::time_point last {};
  };
-@@ -4046,12 +4040,13 @@ void PrintBindingMemoStats() {
+@@ -4059,12 +4053,13 @@ void PrintBindingMemoStats() {
  	const double c = static_cast<double>(std::max<uint64_t>(1, st.calls)) / 100.0;
  	std::printf("BindingMemoStats 10s: calls %llu hits stream %.1f%% cached %.1f%% | misses: no-region "
  	            "%.1f%% empty %.1f%% other-key %.1f%% signature %.1f%% guard %.1f%% epoch %.1f%% | slow "
@@ -208,7 +207,7 @@ index 3bbb0a24..fc620a00 100644
  	std::fflush(stdout);
  	st      = {};
  	st.last = now;
-@@ -4090,16 +4085,16 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4103,16 +4098,16 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  			m_binding_hot_generation = generation;
  		}
  	}
@@ -229,7 +228,7 @@ index 3bbb0a24..fc620a00 100644
  #endif
  	}
  	const auto sig_start = CommitStats::StepsEnabled() ? CommitStats::Now() : 0;
-@@ -4108,7 +4103,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4121,7 +4116,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  	if (sig_start != 0) {
  		CommitStats::AddSub(CommitStats::Sub::ReadSig, CommitStats::Now() - sig_start);
  	}
@@ -242,7 +241,7 @@ index 3bbb0a24..fc620a00 100644
  	BindingMemoStats* stats = nullptr;
  	if (BindingMemoStatsEnabled()) [[unlikely]] {
  		stats = &GetBindingMemoStats();
-@@ -4155,10 +4154,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4168,10 +4167,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  			// ASTROHYBRID_COMMIT_EPOCH_FASTPATH (BindingMemo::clean): the signature equals
  			// memo.signature (checked above), under which the locked query below once passed.
  			const bool fast = !stream && m_binding_memo_cross && memo.clean &&
@@ -258,7 +257,7 @@ index 3bbb0a24..fc620a00 100644
  			} else {
  				cross = !stream && m_binding_memo_cross &&
  				        QueryUploadSnapshot(m_memory_tracker, vaddr, size, relaxed, cpu_only) &&
-@@ -4180,13 +4181,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4193,13 +4194,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  								            vaddr, size);
  								std::fflush(stdout);
  							}
@@ -274,7 +273,7 @@ index 3bbb0a24..fc620a00 100644
  					memo.clean = true;
  				}
  			}
-@@ -4219,6 +4220,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4232,6 +4233,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  			std::pair<Buffer*, uint64_t> hit {nullptr, memo.offset};
  			if (stats != nullptr) {
  				(stream ? stats->stream_hits : stats->cached_hits)++;
@@ -282,7 +281,7 @@ index 3bbb0a24..fc620a00 100644
  				PrintBindingMemoStats();
  			}
  			if (stream) {
-@@ -4274,6 +4276,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4287,6 +4289,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  	return result;
  }
  
@@ -301,7 +300,7 @@ index 3bbb0a24..fc620a00 100644
  bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch, uint64_t before,
                                    BufferId id, std::pair<Buffer*, uint64_t>& result) {
  	if (before == 0 || !m_relaxed_queries || IsBufferInvalid(id) ||
-@@ -4334,10 +4348,7 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
+@@ -4347,10 +4361,7 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
  	entry.buffer    = &buffer;
  	entry.touched   = m_gc_tick;
  	entry.kind      = BindingMemoKind::Cached;
@@ -313,7 +312,7 @@ index 3bbb0a24..fc620a00 100644
  	Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoRecords);
  	m_binding_memo_totals.records++;
  	return true;
-@@ -4385,10 +4396,7 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
+@@ -4398,10 +4409,7 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
  		entry.touched   = m_gc_tick;
  		entry.kind      = BindingMemoKind::Cached;
  	}
@@ -326,7 +325,7 @@ index 3bbb0a24..fc620a00 100644
  	m_binding_memo_totals.records++;
  }
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
-index 6cc728f2..0997e777 100644
+index 6cc728f251692748b1a2c02f8674dac6feec75d5..0997e777126c3e1d1bc54bfe1bb3890c1553aa9a 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
 @@ -8,6 +8,7 @@
@@ -386,7 +385,7 @@ index 6cc728f2..0997e777 100644
  	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainWrittenEpoch(uint64_t vaddr, uint64_t size,
 diff --git a/src/graphics/host_gpu/renderer/cache/commitEpochPolicy.h b/src/graphics/host_gpu/renderer/cache/commitEpochPolicy.h
 new file mode 100644
-index 00000000..0bbf8505
+index 0000000000000000000000000000000000000000..0bbf85059b4113622abc36d83dc3b602811a2a6c
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/cache/commitEpochPolicy.h
 @@ -0,0 +1,53 @@
@@ -444,7 +443,7 @@ index 00000000..0bbf8505
 +
 +} // namespace Libs::Graphics
 diff --git a/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h b/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h
-index 85c1a105..4f25aa50 100644
+index 85c1a105e295a3df89c9dd3bb15ee2581ea5e171..4f25aa50ef13f9199986fa4ae92909f7907a1c0a 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h
 +++ b/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h
 @@ -3,6 +3,7 @@
@@ -520,7 +519,7 @@ index 85c1a105..4f25aa50 100644
  // Returns true (skip redundant TextureCache::TryGetImage lookups) when the current draw's
  // frame, color target count, depth id, and color ids all match the previously noted draw.
 diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
-index 9e7d82ef..5cebc3cf 100644
+index 9e7d82ef09bb5db49ff70d915f92983d6b372b3a..5cebc3cf0aab5ba30ffb6647af8a1963b728c352 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 +++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 @@ -210,12 +210,20 @@ static uint64_t StorageRangeCap(const GraphicContext& graphics) {
@@ -704,7 +703,7 @@ index 9e7d82ef..5cebc3cf 100644
  		prepared.shader_data_buffer = UploadShaderData(prepared.shader_data, site + 1u, &fresh);
  		prepared.fresh_upload |= fresh;
 diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
-index 810269d2..80f06f93 100644
+index 810269d2887cba8ef8077d6eabd67057198c58f3..80f06f93e5faf8166273b5570ac831dcf33fe22f 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
 +++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
 @@ -5,6 +5,7 @@
@@ -725,7 +724,7 @@ index 810269d2..80f06f93 100644
  	std::vector<BufferSource>             buffer_sources;
 diff --git a/tests/BufferBindingTests.cpp b/tests/BufferBindingTests.cpp
 new file mode 100644
-index 00000000..f7ea2511
+index 0000000000000000000000000000000000000000..f7ea25113f9b2db6840b2aa88f0ebae757af1919
 --- /dev/null
 +++ b/tests/BufferBindingTests.cpp
 @@ -0,0 +1,76 @@
@@ -807,7 +806,7 @@ index 00000000..f7ea2511
 +}
 diff --git a/tests/CommitEpochPolicyTests.cpp b/tests/CommitEpochPolicyTests.cpp
 new file mode 100644
-index 00000000..6eab9874
+index 0000000000000000000000000000000000000000..6eab9874adb6e7093398a17b3e55311ecd8ba327
 --- /dev/null
 +++ b/tests/CommitEpochPolicyTests.cpp
 @@ -0,0 +1,50 @@
@@ -862,7 +861,7 @@ index 00000000..6eab9874
 +	std::puts("Commit epoch policy tests passed");
 +}
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index b327bf7c..a78fe0e3 100644
+index 4014cc1a04fad787d833fde5adede8b260ba5ce6..9a22187eb7244ba8a3e8436ce4f7b6947cd8ca63 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
 @@ -285,6 +285,9 @@ struct BufferCacheTestAccess {
@@ -896,3 +895,6 @@ index b327bf7c..a78fe0e3 100644
          // A CPU write: the range is CPU-dirty, so the normal path uploads it.
          cpu_write(lean_offset + 0x40, 0x7e57c0deu);
          const Totals write0 = totals();
+-- 
+2.56.1.windows.2
+

@@ -15,7 +15,7 @@ Retain canonical host views with an exact guest range, region serial and backing
  create mode 100644 src/graphics/host_gpu/renderer/cache/readBufferViewProof.h
 
 diff --git a/src/graphics/host_gpu/memoryTracker.h b/src/graphics/host_gpu/memoryTracker.h
-index 951df8d..bb3da7a 100644
+index 951df8db9e7e15f52af5ec7c563f5fde153804f6..bb3da7ae7908057e78507feb68b934eb819b9662 100644
 --- a/src/graphics/host_gpu/memoryTracker.h
 +++ b/src/graphics/host_gpu/memoryTracker.h
 @@ -129,6 +129,15 @@ public:
@@ -35,10 +35,10 @@ index 951df8d..bb3da7a 100644
  	// of the range's regions turned CPU-dirty in between (verify modes). 0 as above.
  	[[nodiscard]] uint64_t RangeDirtiedSignature(uint64_t vaddr, uint64_t size) const noexcept {
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index fc620a0..b3310d7 100644
+index 75a718aa34399230c17cbae9080f7bf174e41205..4bb0715bc8d19eec94db82d9bd224c202e6d308b 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-@@ -3758,16 +3758,40 @@ bool BufferCache::VerifyRelaxedSnapshot(uint64_t vaddr, uint64_t size,
+@@ -3771,16 +3771,40 @@ bool BufferCache::VerifyRelaxedSnapshot(uint64_t vaddr, uint64_t size,
  	return false;
  }
  
@@ -81,7 +81,7 @@ index fc620a0..b3310d7 100644
  	}
  	if (is_written && !is_texel_buffer && m_written_epoch != nullptr && GuestGpu::IsGpuThread()) {
  		return ObtainWrittenEpoch(vaddr, size, {}, false, id);
-@@ -4055,13 +4079,13 @@ void PrintBindingMemoStats() {
+@@ -4068,13 +4092,13 @@ void PrintBindingMemoStats() {
  
  // KYTY_CP_COMMIT_STATS=steps: the memo lookup's time by outcome (diagnostic only).
  std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint64_t size,
@@ -98,7 +98,7 @@ index fc620a0..b3310d7 100644
  	const bool hit    = m_last_read_hit;
  	CommitStats::AddSub(hit ? CommitStats::Sub::ReadHit : CommitStats::Sub::ReadMiss,
  	                    CommitStats::Now() - start);
-@@ -4070,7 +4094,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint
+@@ -4083,7 +4107,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint
  }
  
  std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, uint64_t size,
@@ -107,7 +107,7 @@ index fc620a0..b3310d7 100644
  	// KYTY_BINDING_EPOCH_MEMO (bufferCache.h).
  	// KYTY_CP_BINDING_MEMO_PREFETCH (default off, live): issue the read hint before the tracker
  	// query, so its region/serial loads can overlap the random memo-line fetch. This is a CPU cache
-@@ -4250,6 +4274,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4263,6 +4287,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  				const auto copy = memo;
  				return VerifyBindingHit(copy, hit, id, cross);
  			}
@@ -121,7 +121,7 @@ index fc620a0..b3310d7 100644
  		}
  	}
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
-index 0997e77..de394f1 100644
+index 0997e777126c3e1d1bc54bfe1bb3890c1553aa9a..de394f1fe5c8f0e161d03d78f5e99a129341892a 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
 @@ -11,6 +11,7 @@
@@ -167,7 +167,7 @@ index 0997e77..de394f1 100644
  	// The binding without the memo; *obtained receives the cache buffer's id (unchanged for a
 diff --git a/src/graphics/host_gpu/renderer/cache/readBufferViewProof.h b/src/graphics/host_gpu/renderer/cache/readBufferViewProof.h
 new file mode 100644
-index 0000000..ef864dc
+index 0000000000000000000000000000000000000000..ef864dcbe50e865f61189a4671472ec02143681b
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/cache/readBufferViewProof.h
 @@ -0,0 +1,25 @@
@@ -197,7 +197,7 @@ index 0000000..ef864dc
 +
 +} // namespace Libs::Graphics
 diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
-index 993c2db..786dd47 100644
+index 993c2dbea9ec056bf2b9c2b34479cf9da9ca9f9f..786dd474b1c94ba627d2dd6ad274511b18ee0d01 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 +++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 @@ -218,12 +218,15 @@ struct StorageBindingLimits {
@@ -275,7 +275,7 @@ index 993c2db..786dd47 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::RbBindings);
 diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
-index 2d5db5e..d4a281e 100644
+index 2d5db5ec265774b906fa1a66bfb6313534592bda..d4a281eaa80aabc15dff548cc769cd8a3c558e06 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
 +++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
 @@ -42,6 +42,12 @@ struct PreparedBindings {
@@ -300,7 +300,7 @@ index 2d5db5e..d4a281e 100644
  	std::vector<vk::Sampler>              samplers;
  	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
 diff --git a/tests/BufferBindingTests.cpp b/tests/BufferBindingTests.cpp
-index c0ba569..a6a6308 100644
+index c0ba56924d77c8d69233499e2d3e674a05cb0b2c..a6a6308045477e4eae0b8d0aa1cb044eb83911e0 100644
 --- a/tests/BufferBindingTests.cpp
 +++ b/tests/BufferBindingTests.cpp
 @@ -1,3 +1,4 @@

@@ -1,6 +1,5 @@
-From 1ddc848d2437ee38199dd5d4602fc1235ad79c28 Mon Sep 17 00:00:00 2001
-From: AstroHybrid-contributors <noreply@localhost>
-Date: Tue, 15 Dec 2026 14:24:17 +0100
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
 Subject: [PATCH] fix(draw): restrict prepared binding plans to the validated
  pass
 
@@ -15,10 +14,10 @@ render-state verification disables borrowing.
  3 files changed, 31 insertions(+), 5 deletions(-)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 3e6c2978..4fe1596d 100644
+index d3963940fff1e2cd3ec48a4a03dff9496b92b939..0d27088247e08d77cfd43647d70ad092b536eeaa 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1985,7 +1985,7 @@ if(BUILD_TESTING)
+@@ -1992,7 +1992,7 @@ if(BUILD_TESTING)
  		ENVIRONMENT "KYTY_DRAW_PREP=parallel;KYTY_DRAW_PREP_VERIFY=exit;KYTY_DRAW_PREP_BINDINGS=1")
  	# All five color outputs vs serial draws, including a texture invalidation and
  	# changing storage-buffer descriptors on consecutive draws.
@@ -27,7 +26,7 @@ index 3e6c2978..4fe1596d 100644
  		add_test(NAME draw_commit_mrt_${mode}
  			COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-commit-mrt-only)
  		set(mrt_run 1)
-@@ -1998,6 +1998,7 @@ if(BUILD_TESTING)
+@@ -2005,6 +2005,7 @@ if(BUILD_TESTING)
  		set_tests_properties(draw_commit_mrt_${mode} PROPERTIES
  			ENVIRONMENT "KYTY_DRAW_PREP=parallel;KYTY_DRAW_PREP_VERIFY=exit;KYTY_DRAW_PREP_BINDINGS=1;KYTY_DRAW_RUN=${mrt_run};KYTY_DRAW_RUN_PUSH=1;KYTY_DRAW_RUN_IMAGE_EPOCH=1;KYTY_DRAW_RUN_PIPESWAP=1;KYTY_DRAW_INPUT_VIEW=${mrt_fast};KYTY_PARTIAL_PUSH_RECIPE=${mrt_fast};KYTY_DRAW_RUN_REUSE_CHECKS=${mrt_fast}")
  	endforeach()
@@ -36,10 +35,10 @@ index 3e6c2978..4fe1596d 100644
  	add_test(NAME draw_run_inline_push
  		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-run-only)
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 9d6b808c..6464add1 100644
+index 42941587e015711a9be168af33cd1ff312dd8d7f..0d5c5028b8b01fc3da77a50be32e94dd534587b1 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
-@@ -4044,8 +4044,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4248,8 +4248,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	}
  	// CommitStats: image transitions recorded while this draw is committed.
  	const auto stats_transitions = CommitStats::Enabled() ? Image::RecordedTransitions() : uint64_t {0};
@@ -52,7 +51,7 @@ index 9d6b808c..6464add1 100644
  		const CommitStats::SubScope prefetch_scope(CommitStats::Sub::Prefetch);
  		m_context.GetPipelineCache().PrefetchGraphicsPipeline(
  		    {state.color_info, state.color_count}, state.depth_info, vertex_stages, buffer,
-@@ -4155,7 +4158,6 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4359,7 +4362,6 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// KYTY_DRAW_PREP_BINDINGS: the committed draw's binding plan (RefreshShaders activated it once
  	// DrawPrep::Validate accepted the preparation it was computed from). Its stage plans cover a
  	// single vertex stage and the pixel stage.
@@ -61,7 +60,7 @@ index 9d6b808c..6464add1 100644
  	const bool  plan_stages = plan != nullptr && vertex_stages.size() == 1;
  	CommitStats::StepMark(CommitStats::Step::ExecHead);
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index 33166467..8f378734 100644
+index ca158050eff6dafa22d5dd4a1abdfb8c70b5e935..44acfdd2bfabd4562856a05ac81d8dd900d9dc5d 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
 @@ -19100,9 +19100,12 @@ public:
@@ -106,3 +105,6 @@ index 33166467..8f378734 100644
        if (bench) {
          constexpr u32 count = 1024;
          std::string disabled, candidate;
+-- 
+2.56.1.windows.2
+

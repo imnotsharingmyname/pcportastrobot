@@ -12,7 +12,7 @@ Narrow proven EVENT_WRITE producer masks for sync2 while keeping broad consumer 
  create mode 100644 src/graphics/guest_gpu/command_processor/guestEventBarrier.h
 
 diff --git a/src/graphics/guest_gpu/command_processor/commandProcessor.h b/src/graphics/guest_gpu/command_processor/commandProcessor.h
-index 6dab6f5..5d874ac 100644
+index 6dab6f5080f54836267ff74767b6055b4e122694..5d874ac3656343262e73662d8d9c10f093d25b75 100644
 --- a/src/graphics/guest_gpu/command_processor/commandProcessor.h
 +++ b/src/graphics/guest_gpu/command_processor/commandProcessor.h
 @@ -371,7 +371,7 @@ private:
@@ -26,7 +26,7 @@ index 6dab6f5..5d874ac 100644
  	// only every KYTY_EOP_FLUSH_BATCH-th request flushes (default 8; 1 = flush every time); a
 diff --git a/src/graphics/guest_gpu/command_processor/guestEventBarrier.h b/src/graphics/guest_gpu/command_processor/guestEventBarrier.h
 new file mode 100644
-index 0000000..e483e4b
+index 0000000000000000000000000000000000000000..e483e4bf737250d8b1f6a463836ba3cbc05e085d
 --- /dev/null
 +++ b/src/graphics/guest_gpu/command_processor/guestEventBarrier.h
 @@ -0,0 +1,50 @@
@@ -81,7 +81,7 @@ index 0000000..e483e4b
 +
 +} // namespace Libs::Graphics
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 57c4f12..7cbd66f 100644
+index dbdcaed395a26267cc12bb9417f6efed849dd833..ec7c4016f8de208dab0d2f8fff38537e70bf77f6 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
 @@ -18,6 +18,7 @@
@@ -92,7 +92,7 @@ index 57c4f12..7cbd66f 100644
  #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
  #include "graphics/guest_gpu/gpuTimestampScale.h"
  #include "graphics/guest_gpu/hardwareContext.h"
-@@ -4046,19 +4047,23 @@ void CommandProcessor::ExecEndOfPipe(const CpSeq::EndOfPipeOp& op) {
+@@ -4054,19 +4055,23 @@ void CommandProcessor::ExecEndOfPipe(const CpSeq::EndOfPipeOp& op) {
  	                 op.interrupt_context_id);
  }
  
@@ -118,7 +118,7 @@ index 57c4f12..7cbd66f 100644
  		    vk::PipelineStageFlagBits2::eAllCommands,
  		    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
  		    BarrierOrigin::Guest);
-@@ -4066,8 +4071,8 @@ void CommandProcessor::EmitGlobalBarrier() {
+@@ -4074,8 +4079,8 @@ void CommandProcessor::EmitGlobalBarrier() {
  	}
  
  	vk::MemoryBarrier2 barrier {};
@@ -129,7 +129,7 @@ index 57c4f12..7cbd66f 100644
  	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
  	barrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
  
-@@ -4108,7 +4113,7 @@ void CommandProcessor::ExecEventWrite(const CpSeq::EventWriteOp& op) {
+@@ -4116,7 +4121,7 @@ void CommandProcessor::ExecEventWrite(const CpSeq::EventWriteOp& op) {
  		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
  		case 0x00000007:
  		case 0x0000000f:
@@ -138,7 +138,7 @@ index 57c4f12..7cbd66f 100644
  		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate.
  		case 0x00000016:
  		case 0x00000031:
-@@ -4116,7 +4121,7 @@ void CommandProcessor::ExecEventWrite(const CpSeq::EventWriteOp& op) {
+@@ -4124,7 +4129,7 @@ void CommandProcessor::ExecEventWrite(const CpSeq::EventWriteOp& op) {
  				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
  				     event_index);
  			}
@@ -147,7 +147,7 @@ index 57c4f12..7cbd66f 100644
  			break;
  		// DbDataWritebackInvalidate, DbMetadataWritebackInvalidate, CbMetadataWritebackInvalidate.
  		case 0x0000002a:
-@@ -4126,7 +4131,7 @@ void CommandProcessor::ExecEventWrite(const CpSeq::EventWriteOp& op) {
+@@ -4134,7 +4139,7 @@ void CommandProcessor::ExecEventWrite(const CpSeq::EventWriteOp& op) {
  				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
  				     event_index);
  			}
@@ -157,7 +157,7 @@ index 57c4f12..7cbd66f 100644
  		case 0x0000000d:
  		case 0x0000000e:
 diff --git a/tests/GpuHazardTests.cpp b/tests/GpuHazardTests.cpp
-index 7fb2f52..5df5638 100644
+index 7fb2f5250d67d6afbe72ff445c253ab70b856476..5df56389c7974a551ebcb5a176bb8bb7ecdcf789 100644
 --- a/tests/GpuHazardTests.cpp
 +++ b/tests/GpuHazardTests.cpp
 @@ -1,3 +1,4 @@
