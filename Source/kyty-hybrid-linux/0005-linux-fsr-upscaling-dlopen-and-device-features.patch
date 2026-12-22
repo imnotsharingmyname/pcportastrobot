@@ -1,0 +1,1814 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] linux: enable FSR 3.1/4.1.2 upscaling via dlopen and safe
+ device features
+
+---
+ CMakeLists.txt                                |  15 +
+ src/fsr_linux/include/api/include/ffx_api.h   | 213 ++++++++++++
+ .../include/api/include/ffx_api_loader.h      |   8 +
+ .../include/api/include/ffx_api_types.h       | 257 +++++++++++++++
+ .../include/api/include/vk/ffx_api_vk.h       | 308 ++++++++++++++++++
+ .../include/upscalers/include/ffx_upscale.h   | 230 +++++++++++++
+ src/graphics/host_gpu/renderer/dlss.h         |   3 +
+ src/graphics/host_gpu/renderer/fsr.cpp        |   9 +-
+ src/graphics/host_gpu/renderer/fsr.inc        | 173 ++++++++--
+ .../host_gpu/renderer/fsrLinuxPolicy.h        | 206 ++++++++++++
+ .../presentation/window/vulkanWindow.cpp      |  70 ++++
+ tests/LinuxFsrPolicyTests.cpp                 | 120 +++++++
+ 12 files changed, 1585 insertions(+), 27 deletions(-)
+ create mode 100644 src/fsr_linux/include/api/include/ffx_api.h
+ create mode 100644 src/fsr_linux/include/api/include/ffx_api_loader.h
+ create mode 100644 src/fsr_linux/include/api/include/ffx_api_types.h
+ create mode 100644 src/fsr_linux/include/api/include/vk/ffx_api_vk.h
+ create mode 100644 src/fsr_linux/include/upscalers/include/ffx_upscale.h
+ create mode 100644 src/graphics/host_gpu/renderer/fsrLinuxPolicy.h
+ create mode 100644 tests/LinuxFsrPolicyTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431be..5c18361 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2685,6 +2685,14 @@ if(KYTY_FFX_SDK_DIR)
+ 	target_compile_definitions(kyty_emulator PRIVATE KYTY_FFX=1)
+ 	target_include_directories(kyty_emulator PRIVATE "${KYTY_FFX_SDK_DIR}/api/include" "${KYTY_FFX_SDK_DIR}/upscalers/include"
+ 	                           "${KYTY_FFX_SDK_DIR}/framegeneration/include")
++elseif(NOT WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/fsr_linux/include/api/include/ffx_api.h")
++	# Linux FSR upscaling (renderer/fsr.inc) uses the MIT FidelityFX C API headers only;
++	# providers (libamd_fidelityfx_fsr3_vk.so / libamd_fidelityfx_loader_vk.so) load via dlopen.
++	target_compile_definitions(kyty_emulator PRIVATE KYTY_FFX=1 KYTY_FFX_LINUX=1)
++	set_source_files_properties(src/graphics/host_gpu/renderer/dlss.cpp PROPERTIES COMPILE_DEFINITIONS "__declspec(x)=")
++	target_include_directories(kyty_emulator PRIVATE
++		"${CMAKE_CURRENT_SOURCE_DIR}/src/fsr_linux/include/api/include"
++		"${CMAKE_CURRENT_SOURCE_DIR}/src/fsr_linux/include/upscalers/include")
+ endif()
+ # AstroHybrid: DLSS Frame Generation through Streamline (renderer/frameGen.cpp), headers only;
+ # sl.interposer.dll is loaded at run time. Empty: not built in.
+@@ -2771,6 +2779,13 @@ if(BUILD_TESTING)
+   add_dependencies(kyty_tests upscaler_paths_tests)
+ endif()
+ 
++add_executable(linux_fsr_policy_tests EXCLUDE_FROM_ALL tests/LinuxFsrPolicyTests.cpp)
++target_include_directories(linux_fsr_policy_tests PRIVATE src)
++if(BUILD_TESTING)
++  add_test(NAME linux_fsr_policy COMMAND linux_fsr_policy_tests)
++  add_dependencies(kyty_tests linux_fsr_policy_tests)
++endif()
++
+ add_executable(control_centre_tests EXCLUDE_FROM_ALL tests/ControlCentreTests.cpp)
+ target_include_directories(control_centre_tests PRIVATE src/hybrid/cheats)
+ if(BUILD_TESTING)
+diff --git a/src/fsr_linux/include/api/include/ffx_api.h b/src/fsr_linux/include/api/include/ffx_api.h
+new file mode 100644
+index 0000000..d351c16
+--- /dev/null
++++ b/src/fsr_linux/include/api/include/ffx_api.h
+@@ -0,0 +1,213 @@
++// This file is part of the FidelityFX SDK.
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// 
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#pragma once
++
++#if defined(__cplusplus)
++extern "C" {
++#endif  // #if defined(__cplusplus)
++
++#define FFX_API_ENTRY __declspec(dllexport)
++
++#include <stdint.h>
++
++enum FfxApiReturnCodes
++{
++    FFX_API_RETURN_OK                     = 0, ///< The oparation was successful.
++    FFX_API_RETURN_ERROR                  = 1, ///< An error occurred that is not further specified.
++    FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE = 2, ///< The structure type given was not recognized for the function or context with which it was used. This is likely a programming error.
++    FFX_API_RETURN_ERROR_RUNTIME_ERROR    = 3, ///< The underlying runtime (e.g. D3D12, Vulkan) or effect returned an error code.
++    FFX_API_RETURN_NO_PROVIDER            = 4, ///< No provider was found for the given structure type. This is likely a programming error.
++    FFX_API_RETURN_ERROR_MEMORY           = 5, ///< A memory allocation failed.
++    FFX_API_RETURN_ERROR_PARAMETER        = 6, ///< A parameter was invalid, e.g. a null pointer, empty resource or out-of-bounds enum value.
++    FFX_API_RETURN_PROVIDER_NO_SUPPORT_NEW_DESCTYPE = 7, ///< The structure type given is new and not supported in the old provider. This is likely fixed with driver upgrade or effect DLL upgrade.
++};
++
++typedef void* ffxContext;
++typedef uint32_t ffxReturnCode_t;
++
++#define FFX_API_EFFECT_MASK         0x00ff0000u
++#define FFX_API_BACKEND_MASK        0xff000000u
++#define FFX_API_EFFECT_ID_GENERAL   0x00000000u
++
++// Base Descriptor types
++typedef uint64_t ffxStructType_t;
++typedef struct ffxApiHeader
++{
++    ffxStructType_t      type;  ///< The structure type. Must always be set to the corresponding value for any structure (found nearby with a similar name).
++    struct ffxApiHeader* pNext; ///< Pointer to next structure, used for optional parameters and extensions. Can be null.
++} ffxApiHeader;
++
++typedef ffxApiHeader ffxCreateContextDescHeader;
++typedef ffxApiHeader ffxConfigureDescHeader;
++typedef ffxApiHeader ffxQueryDescHeader;
++typedef ffxApiHeader ffxDispatchDescHeader;
++
++// Extensions for global debug
++#define FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_SILENCE  0x0000000u
++#define FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_ERRORS   0x0000001u
++#define FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS 0x0000002u
++#define FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE  0xfffffffu
++
++enum FfxApiMsgType
++{
++    FFX_API_MESSAGE_TYPE_ERROR   = 0,
++    FFX_API_MESSAGE_TYPE_WARNING = 1,
++    FFX_API_MESSAGE_TYPE_COUNT
++};
++
++typedef void (*ffxApiMessage)(uint32_t type, const wchar_t* message);
++
++#define FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG 7u
++struct ffxConfigureDescGlobalDebug
++{
++    ffxConfigureDescHeader header;
++    uint64_t               effectId;
++    ffxApiMessage          fpMessage;  ///< A pointer to a function that can receive messages from the runtime. May be null.
++    uint32_t               debugLevel;
++};
++
++#define FFX_API_QUERY_DESC_TYPE_GET_VERSIONS 4u
++struct ffxQueryDescGetVersions
++{
++    ffxQueryDescHeader header;
++    uint64_t createDescType;    ///< Create description for the effect whose versions should be enumerated.
++    void* device;               ///< For DX12: pointer to ID3D12Device. For VK, pointer to VkDeviceContext.
++    uint64_t *outputCount;      ///< Input capacity of id and name arrays. Output number of returned versions. If initially zero, output is number of available versions.
++    uint64_t *versionIds;       ///< Output array of version ids to be used as version overrides. If null, only names and count are returned.
++    const char** versionNames;  ///< Output array of version names for display. If null, only ids and count are returned. If both this and versionIds are null, only count is returned.
++};
++
++#define FFX_API_DESC_TYPE_OVERRIDE_VERSION 5u
++struct ffxOverrideVersion
++{
++    ffxApiHeader header;
++    uint64_t versionId;  ///< Id of version to use. Must be a value returned from a query in ffxQueryDescGetVersions.versionIds array.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION 6u
++struct ffxQueryGetProviderVersion
++{
++    ffxQueryDescHeader header;
++    uint64_t versionId;      ///< Id of provider being used for queried context. 0 if invalid.
++    const char* versionName; ///< Version name for display. If nullptr, the query was invalid.
++};
++
++// Memory allocation function. Must return a valid pointer to at least size bytes of memory aligned to hold any type.
++// May return null to indicate failure. Standard library malloc fulfills this requirement.
++typedef void* (*ffxAlloc)(void* pUserData, uint64_t size);
++
++// Memory deallocation function. May be called with null pointer as second argument.
++typedef void (*ffxDealloc)(void* pUserData, void* pMem);
++
++typedef struct ffxAllocationCallbacks
++{
++    void* pUserData;
++    ffxAlloc alloc;
++    ffxDealloc dealloc;
++} ffxAllocationCallbacks;
++
++// Creates a FFX object context.
++// Depending on the desc structures provided to this function, the context will be created with the desired version and attributes.
++// Non-zero return indicates error code.
++// Pointers passed in desc must remain live until ffxDestroyContext is called on the context.
++// MemCb may be null; the system allocator (malloc/free) will be used in this case.
++FFX_API_ENTRY ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader* desc, const ffxAllocationCallbacks* memCb);
++typedef ffxReturnCode_t (*PfnFfxCreateContext)(ffxContext* context, ffxCreateContextDescHeader* desc, const ffxAllocationCallbacks* memCb);
++
++// Destroys an FFX object context.
++// Non-zero return indicates error code.
++// MemCb must be compatible with the callbacks passed into ffxCreateContext.
++FFX_API_ENTRY ffxReturnCode_t ffxDestroyContext(ffxContext* context, const ffxAllocationCallbacks* memCb);
++typedef ffxReturnCode_t (*PfnFfxDestroyContext)(ffxContext* context, const ffxAllocationCallbacks* memCb);
++
++// Configures the provided FFX object context.
++// If context is null, configure operates on any global state.
++// Non-zero return indicates error code.
++FFX_API_ENTRY ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc);
++typedef ffxReturnCode_t (*PfnFfxConfigure)(ffxContext* context, const ffxConfigureDescHeader* desc);
++
++// Queries the provided FFX object context.
++// If context is null, query operates on any global state.
++// Non-zero return indicates error code.
++FFX_API_ENTRY ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc);
++typedef ffxReturnCode_t (*PfnFfxQuery)(ffxContext* context, ffxQueryDescHeader* desc);
++
++// Dispatches work on the given FFX object context defined by the dispatch descriptor.
++// Non-zero return indicates error code.
++FFX_API_ENTRY ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* desc);
++typedef ffxReturnCode_t (*PfnFfxDispatch)(ffxContext* context, const ffxDispatchDescHeader* desc);
++
++// FFX_API_EFFECT_IDs
++#define FFX_API_EFFECT_ID_UPSCALE                       	0x00010000u
++#define FFX_API_EFFECT_ID_FRAMEGENERATION               	0x00020000u
++#define FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN      	0x00030000u
++// Need to keep this ID around for the deprecated VK frame gen swapchain 
++#define FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK       0x00040000u
++#define FFX_API_EFFECT_ID_DENOISER                      	0x00050000u
++#define FFX_API_EFFECT_ID_RADIANCECACHE                   	0x00060000u
++#define FFX_API_EFFECT_COUNT                                6u
++
++#define FFX_API_MAKE_EFFECT_SUB_ID(effectId, subversion) ((effectId & FFX_API_EFFECT_MASK) | (subversion & ~FFX_API_EFFECT_MASK))
++
++// FFX_APID_BACKEND_IDs
++#define FFX_API_BACKEND_ID_DX12               0x00000000u
++#define FFX_API_BACKEND_ID_VK                 0x01000000u  // For new effects going forward, please use this backend ID for vulkan specifics
++#define FFX_API_BACKEND_ID_XBOX               0x02000000u  
++
++#define FFX_API_MAKE_BACKEND_SUB_ID(backendId, subversion) ((backendId & FFX_API_BACKEND_MASK) | (subversion & ~FFX_API_BACKEND_MASK))
++
++// Combiner for BACKEND-specific EFFECT sub-Ids
++#define FFX_API_MAKE_BACKEND_EFFECT_SUB_ID(backendId, effectId, subversion) ((subversion & ~FFX_API_EFFECT_MASK) | (effectId & FFX_API_EFFECT_MASK) | (backendId & FFX_API_BACKEND_MASK) | (subversion & ~(FFX_API_BACKEND_MASK | FFX_API_EFFECT_MASK)))
++
++// Pragma macros for controlling warnings so that deprecations take affect externally but can be suppressed internally.
++// This is so we can maintain the API/ABI until we are ready to make the breaking change.
++// These are sadly compiler specific.
++#if defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__) && !defined(__INTEL_COMPILER)
++#define FFX_PRAGMA_WARNING_PUSH warning( push )
++#define FFX_PRAGMA_WARNING_POP warning( pop )
++#define FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS warning( disable: 4996 )
++#define FFX_PRAGMA_WARNING_WARN_DEPRECATIONS warning( default: 4996 )
++#elif defined(__clang__) || defined(__GNUC__)
++#define FFX_PRAGMA_WARNING_PUSH GCC diagnostic push
++#define FFX_PRAGMA_WARNING_POP GCC diagnostic pop
++#define FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS GCC diagnostic ignored "-Wdeprecated"
++#define FFX_PRAGMA_WARNING_WARN_DEPRECATIONS GCC diagnostic warning "-Wdeprecated"
++#else
++#define FFX_PRAGMA_WARNING_PUSH 
++#define FFX_PRAGMA_WARNING_POP 
++#define FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS 
++#endif
++
++#define FFX_DEPRECATION(message) [[deprecated(message)]]
++
++#define FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1 0x0000001u
++struct FFX_DEPRECATION("Use ffxConfigureDescGlobalDebug instead of ffxConfigureDescGlobalDebug1.") ffxConfigureDescGlobalDebug1
++{
++    ffxConfigureDescHeader header;
++    ffxApiMessage          fpMessage;
++    uint32_t               debugLevel;
++};
++
++#if defined(__cplusplus)
++}
++#endif  // #if defined(__cplusplus)
+diff --git a/src/fsr_linux/include/api/include/ffx_api_loader.h b/src/fsr_linux/include/api/include/ffx_api_loader.h
+new file mode 100644
+index 0000000..c5610d5
+--- /dev/null
++++ b/src/fsr_linux/include/api/include/ffx_api_loader.h
+@@ -0,0 +1,8 @@
++// Linux compatibility shim for dlss.cpp's #include <ffx_api_loader.h> when KYTY_FFX_LINUX=1.
++// Only used on Linux; Windows builds use the official FidelityFX SDK loader header.
++#pragma once
++
++#if !defined(_WIN32)
++#include <dlfcn.h>
++#include "graphics/host_gpu/renderer/fsrLinuxPolicy.h"
++#endif
+diff --git a/src/fsr_linux/include/api/include/ffx_api_types.h b/src/fsr_linux/include/api/include/ffx_api_types.h
+new file mode 100644
+index 0000000..380c4c0
+--- /dev/null
++++ b/src/fsr_linux/include/api/include/ffx_api_types.h
+@@ -0,0 +1,257 @@
++// This file is part of the FidelityFX SDK.
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// 
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#pragma once
++
++#include <stdint.h>
++#include <stdbool.h>
++
++/// An enumeration of surface formats. Needs to match enum FfxApiSurfaceFormat
++enum FfxApiSurfaceFormat
++{
++    FFX_API_SURFACE_FORMAT_UNKNOWN,                     ///< Unknown format
++    FFX_API_SURFACE_FORMAT_R32G32B32A32_TYPELESS,       ///< 32 bit per channel, 4 channel typeless format
++    FFX_API_SURFACE_FORMAT_R32G32B32A32_UINT,           ///< 32 bit per channel, 4 channel uint format
++    FFX_API_SURFACE_FORMAT_R32G32B32A32_FLOAT,          ///< 32 bit per channel, 4 channel float format
++    FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT,          ///< 16 bit per channel, 4 channel float format
++    FFX_API_SURFACE_FORMAT_R32G32B32_FLOAT,             ///< 32 bit per channel, 3 channel float format
++    FFX_API_SURFACE_FORMAT_R32G32_FLOAT,                ///< 32 bit per channel, 2 channel float format
++    FFX_API_SURFACE_FORMAT_R8_UINT,                     ///< 8 bit per channel, 1 channel float format
++    FFX_API_SURFACE_FORMAT_R32_UINT,                    ///< 32 bit per channel, 1 channel float format
++    FFX_API_SURFACE_FORMAT_R8G8B8A8_TYPELESS,           ///<  8 bit per channel, 4 channel typeless format
++    FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM,              ///<  8 bit per channel, 4 channel unsigned normalized format
++    FFX_API_SURFACE_FORMAT_R8G8B8A8_SNORM,              ///<  8 bit per channel, 4 channel signed normalized format
++    FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB,               ///<  8 bit per channel, 4 channel srgb normalized
++    FFX_API_SURFACE_FORMAT_B8G8R8A8_TYPELESS,           ///<  8 bit per channel, 4 channel typeless format
++    FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM,              ///<  8 bit per channel, 4 channel unsigned normalized format
++    FFX_API_SURFACE_FORMAT_B8G8R8A8_SRGB,               ///<  8 bit per channel, 4 channel srgb normalized
++    FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT,             ///< 32 bit 3 channel float format
++    FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM,           ///< 10 bit per 3 channel, 2 bit for 1 channel normalized format
++    FFX_API_SURFACE_FORMAT_R16G16_FLOAT,                ///< 16 bit per channel, 2 channel float format
++    FFX_API_SURFACE_FORMAT_R16G16_UINT,                 ///< 16 bit per channel, 2 channel unsigned int format
++    FFX_API_SURFACE_FORMAT_R16G16_SINT,                 ///< 16 bit per channel, 2 channel signed int format
++    FFX_API_SURFACE_FORMAT_R16_FLOAT,                   ///< 16 bit per channel, 1 channel float format
++    FFX_API_SURFACE_FORMAT_R16_UINT,                    ///< 16 bit per channel, 1 channel unsigned int format
++    FFX_API_SURFACE_FORMAT_R16_UNORM,                   ///< 16 bit per channel, 1 channel unsigned normalized format
++    FFX_API_SURFACE_FORMAT_R16_SNORM,                   ///< 16 bit per channel, 1 channel signed normalized format
++    FFX_API_SURFACE_FORMAT_R8_UNORM,                    ///<  8 bit per channel, 1 channel unsigned normalized format
++    FFX_API_SURFACE_FORMAT_R8G8_UNORM,                  ///<  8 bit per channel, 2 channel unsigned normalized format
++    FFX_API_SURFACE_FORMAT_R8G8_UINT,                   ///<  8 bit per channel, 2 channel unsigned integer format
++    FFX_API_SURFACE_FORMAT_R32_FLOAT,                   ///< 32 bit per channel, 1 channel float format
++    FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP,          ///<  9 bit per channel, 5 bit exponent format
++
++    FFX_API_SURFACE_FORMAT_R16G16B16A16_TYPELESS,       ///< 16 bit per channel, 4 channel typeless format
++    FFX_API_SURFACE_FORMAT_R32G32_TYPELESS,             ///< 32 bit per channel, 2 channel typeless format
++    FFX_API_SURFACE_FORMAT_R10G10B10A2_TYPELESS,        ///< 10 bit per 3 channel, 2 bit for 1 channel typeless format
++    FFX_API_SURFACE_FORMAT_R16G16_TYPELESS,             ///< 16 bit per channel, 2 channel typless format
++    FFX_API_SURFACE_FORMAT_R16_TYPELESS,                ///< 16 bit per channel, 1 channel typeless format
++    FFX_API_SURFACE_FORMAT_R8_TYPELESS,                 ///<  8 bit per channel, 1 channel typeless format
++    FFX_API_SURFACE_FORMAT_R8G8_TYPELESS,               ///<  8 bit per channel, 2 channel typeless format
++    FFX_API_SURFACE_FORMAT_R32_TYPELESS,                ///< 32 bit per channel, 1 channel typeless format
++    FFX_API_SURFACE_FORMAT_R32G32_UINT,                 ///< 32 bit per channel, 2 channel uint format
++    
++    FFX_API_SURFACE_FORMAT_R8_SNORM,                    ///<  8 bit per channel, 1 channel signed normalized format
++};
++
++/// An enumeration of resource usage.
++enum FfxApiResourceUsage
++{
++    FFX_API_RESOURCE_USAGE_READ_ONLY = 0,                   ///< No usage flags indicate a resource is read only.
++    FFX_API_RESOURCE_USAGE_RENDERTARGET = (1<<0),           ///< Indicates a resource will be used as render target.
++    FFX_API_RESOURCE_USAGE_UAV = (1<<1),                    ///< Indicates a resource will be used as UAV.
++    FFX_API_RESOURCE_USAGE_DEPTHTARGET = (1<<2),            ///< Indicates a resource will be used as depth target.
++    FFX_API_RESOURCE_USAGE_INDIRECT = (1<<3),               ///< Indicates a resource will be used as indirect argument buffer
++    FFX_API_RESOURCE_USAGE_ARRAYVIEW = (1<<4),              ///< Indicates a resource that will generate array views. Works on 2D and cubemap textures
++    FFX_API_RESOURCE_USAGE_STENCILTARGET = (1<<5),          ///< Indicates a resource will be used as stencil target.
++
++    FFX_API_RESOURCE_USAGE_DCC_RENDERTARGET = (1<<15),      ///< Indicates a resource that should specify optimal render target memory access flags (for console use)
++};
++
++
++/// An enumeration of resource states.
++enum FfxApiResourceState
++{
++    FFX_API_RESOURCE_STATE_COMMON               = (1 << 0),
++    FFX_API_RESOURCE_STATE_UNORDERED_ACCESS     = (1 << 1), ///< Indicates a resource is in the state to be used as UAV.
++    FFX_API_RESOURCE_STATE_COMPUTE_READ         = (1 << 2), ///< Indicates a resource is in the state to be read by compute shaders.
++    FFX_API_RESOURCE_STATE_PIXEL_READ           = (1 << 3), ///< Indicates a resource is in the state to be read by pixel shaders.
++    FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ   = (FFX_API_RESOURCE_STATE_PIXEL_READ | FFX_API_RESOURCE_STATE_COMPUTE_READ), ///< Indicates a resource is in the state to be read by pixel or compute shaders.
++    FFX_API_RESOURCE_STATE_COPY_SRC             = (1 << 4), ///< Indicates a resource is in the state to be used as source in a copy command.
++    FFX_API_RESOURCE_STATE_COPY_DEST            = (1 << 5), ///< Indicates a resource is in the state to be used as destination in a copy command.
++    FFX_API_RESOURCE_STATE_GENERIC_READ         = (FFX_API_RESOURCE_STATE_COPY_SRC | FFX_API_RESOURCE_STATE_COMPUTE_READ),  ///< Indicates a resource is in generic (slow) read state.
++    FFX_API_RESOURCE_STATE_INDIRECT_ARGUMENT    = (1 << 6), ///< Indicates a resource is in the state to be used as an indirect command argument
++    FFX_API_RESOURCE_STATE_PRESENT              = (1 << 7), ///< Indicates a resource is in the state to be used to present to the swap chain
++    FFX_API_RESOURCE_STATE_RENDER_TARGET        = (1 << 8), ///< Indicates a resource is in the state to be used as render target
++    FFX_API_RESOURCE_STATE_DEPTH_ATTACHMENT     = (1 << 9), ///< Indicates a resource is in the state to be used as depth attachment
++};
++
++/// An enumeration of surface dimensions.
++enum FfxApiResourceDimension
++{
++    FFX_API_RESOURCE_DIMENSION_TEXTURE_1D,              ///< A resource with a single dimension.
++    FFX_API_RESOURCE_DIMENSION_TEXTURE_2D,              ///< A resource with two dimensions.
++};
++
++/// An enumeration of resource flags.
++enum FfxApiResourceFlags
++{
++    FFX_API_RESOURCE_FLAGS_NONE             = 0,            ///< No flags.
++    FFX_API_RESOURCE_FLAGS_ALIASABLE        = (1 << 0),     ///< A bit indicating a resource does not need to persist across frames.
++    FFX_API_RESOURCE_FLAGS_UNDEFINED        = (1 << 1),     ///< Special case flag used internally when importing resources that require additional setup
++};
++
++// An enumeration for different resource types
++enum FfxApiResourceType
++{
++    FFX_API_RESOURCE_TYPE_BUFFER,                       ///< The resource is a buffer.
++    FFX_API_RESOURCE_TYPE_TEXTURE1D,                    ///< The resource is a 1-dimensional texture.
++    FFX_API_RESOURCE_TYPE_TEXTURE2D,                    ///< The resource is a 2-dimensional texture.
++    FFX_API_RESOURCE_TYPE_TEXTURE_CUBE,                 ///< The resource is a cube map.
++    FFX_API_RESOURCE_TYPE_TEXTURE3D,                    ///< The resource is a 3-dimensional texture.
++};
++
++enum FfxApiBackbufferTransferFunction
++{
++    FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB,
++    FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ,
++    FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB
++};
++
++/// A structure encapsulating a 2-dimensional point, using 32bit unsigned integers.
++struct FfxApiDimensions2D
++{
++    uint32_t width;  ///< The width of a 2-dimensional range.
++    uint32_t height; ///< The height of a 2-dimensional range.
++};
++
++/// A structure encapsulating a 2-dimensional set of floating point coordinates.
++struct FfxApiFloatCoords2D
++{
++    float x; ///< The x coordinate of a 2-dimensional point.
++    float y; ///< The y coordinate of a 2-dimensional point.
++};
++
++/// A structure encapsulating a 3-dimensional set of floating point coordinates.
++struct FfxApiFloatCoords3D
++{
++    float x;  ///< The x coordinate of a 3-dimensional point.
++    float y;  ///< The y coordinate of a 3-dimensional point.
++    float z;  ///< The z coordinate of a 3-dimensional point.
++};
++
++/// A structure encapsulating a 2-dimensional rect.
++struct FfxApiRect2D
++{
++    int32_t left;
++    int32_t top;
++    int32_t width;
++    int32_t height;
++};
++
++/// A structure describing a resource.
++///
++/// @ingroup SDKTypes
++struct FfxApiResourceDescription
++{
++    uint32_t     type;      ///< The type of the resource.
++    uint32_t     format;    ///< The surface format.
++    union {
++        uint32_t width;     ///< The width of the texture resource.
++        uint32_t size;      ///< The size of the buffer resource.
++    };
++
++    union {
++        uint32_t height;    ///< The height of the texture resource.
++        uint32_t stride;    ///< The stride of the buffer resource.
++    };
++
++    union {
++        uint32_t depth;     ///< The depth of the texture resource.
++        uint32_t alignment; ///< The alignment of the buffer resource.
++    };
++
++    uint32_t     mipCount;  ///< Number of mips (or 0 for full mipchain).
++    uint32_t     flags;     ///< A set of resource flags.
++    uint32_t     usage;     ///< Resource usage flags.
++};
++
++#define FFX_RESOURCE_NAME_SIZE 64
++
++struct FfxApiResource
++{
++    void* resource;
++    struct FfxApiResourceDescription description;
++    uint32_t state;
++};
++
++//struct definition matches FfxApiEffectMemoryUsage
++typedef struct FfxApiEffectMemoryUsage
++{
++    uint64_t totalUsageInBytes;
++    uint64_t aliasableUsageInBytes;
++} FfxApiEffectMemoryUsage;
++
++/// A structure describing a constant buffer allocation.
++///
++/// @ingroup SDKTypes
++typedef struct FfxApiConstantBufferAllocation
++{
++    struct FfxApiResource resource;  ///< The resource representing the constant buffer resource.
++    uint64_t       handle;    ///< The binding handle for the constant buffer
++
++} FfxApiConstantBufferAllocation;
++
++/// A function definition for a constant buffer allocation callback
++/// Used to provide a constant buffer allocator to the calling backend
++///
++/// @param [in] data                       The constant buffer data.
++/// @param [in] dataSize                   The size of the constant buffer data.
++///
++/// @ingroup SDKTypes
++typedef FfxApiConstantBufferAllocation(*FfxApiConstantBufferAllocator)(void* data, const uint64_t dataSize);
++
++/// A 4-component floating point vector
++typedef struct FfxApiFloat4
++{
++    float x;
++    float y;
++    float z;
++    float w;
++} FfxApiFloat4;
++
++/// A 4x4 matrix in row-major layout with row-vector convention.
++/// This is the canonical format expected by FFX APIs.
++/// 
++/// Memory layout: rows[row_index][column_index]
++/// Mathematical convention: v * M (row vector multiplied by matrix)
++typedef struct FfxApiMatrix4x4
++{
++    FfxApiFloat4 rows[4];  ///< Four rows of the matrix. Access as rows[row].x, rows[row].y etc.
++} FfxApiMatrix4x4;
++
++/// An inclusive floating-point interval [min, max].
++/// Valid instances must satisfy min <= max.
++typedef struct FfxApiFloatBounds
++{
++    float min; ///< Lower bound of the interval.
++    float max; ///< Upper bound of the interval.
++} FfxApiFloatBounds;
+diff --git a/src/fsr_linux/include/api/include/vk/ffx_api_vk.h b/src/fsr_linux/include/api/include/vk/ffx_api_vk.h
+new file mode 100644
+index 0000000..1bbe1d9
+--- /dev/null
++++ b/src/fsr_linux/include/api/include/vk/ffx_api_vk.h
+@@ -0,0 +1,308 @@
++// This file is part of the FidelityFX SDK.
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// 
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#pragma once
++#include "../ffx_api.h"
++#include "../ffx_api_types.h"
++#include <vulkan/vulkan.h>
++
++/// FFX specific callback type when submitting a command buffer to a queue.
++typedef VkResult(*PFN_vkQueueSubmitFFXAPI)(uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence);
++
++/// Helper stucture
++struct VkQueueInfoFFXAPI
++{
++    VkQueue                 queue;        ///< the vulkan queue
++    uint32_t                familyIndex;  ///< the queue family index, that will be used to perform queue family ownership transfer
++    PFN_vkQueueSubmitFFXAPI submitFunc;   ///< an optional submit function in case there might be some concurrent submissions
++};
++
++// We need to keep this one alive because of VK verison of FSR3.1.4
++// Deprecated version of the VK backend create context descriptor, please use the non-deprecated version below.
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED 0x0000003u
++struct ffxCreateBackendVKDesc_DEPRECATED
++{
++    ffxCreateContextDescHeader header;
++    VkDevice                   vkDevice;          ///< the logical device used by the program.
++    VkPhysicalDevice           vkPhysicalDevice;  ///< the physical device used by the program.
++    PFN_vkGetDeviceProcAddr    vkDeviceProcAddr;  ///< function pointer to get device procedure addresses
++};
++
++/// Convenience structure to hold all VK-related device information.
++typedef struct VkDeviceContext {
++    VkDevice                vkDevice;           ///< The Vulkan device
++    VkPhysicalDevice        vkPhysicalDevice;   ///< The Vulkan physical device
++    PFN_vkGetDeviceProcAddr vkDeviceProcAddr;   ///< The device's function address table
++} VkDeviceContext;
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK FFX_API_MAKE_BACKEND_SUB_ID(FFX_API_BACKEND_ID_VK, 0x03)
++struct ffxCreateBackendVKDesc
++{
++    ffxCreateContextDescHeader header;
++    VkDeviceContext            deviceContext;     ///< the VK device information used by the program.
++};
++
++/// Resource allocation callback function. (TODO)
++typedef ffxReturnCode_t(*PfnFfxResourceAllocatorFunc)(uint32_t effectId/*,
++    D3D12_RESOURCE_STATES            initialState,
++    const D3D12_HEAP_PROPERTIES* pHeapProps,
++    const D3D12_RESOURCE_DESC* pD3DDesc,
++    const FfxApiResourceDescription* pFfxDesc,
++    const D3D12_CLEAR_VALUE* pOptimizedClear,
++    ID3D12Resource** ppD3DResource*/);
++
++/// Resource destruction callback function. (TODO)
++typedef ffxReturnCode_t(*PfnFfxResourceDeallocatorFunc)(uint32_t effectId/*, ID3D12Resource* pResource*/);
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_ALLOCATION_CALLBACKS FFX_API_MAKE_BACKEND_SUB_ID(FFX_API_BACKEND_ID_VK, 0x04)
++struct ffxCreateBackendVKAllocationCallbacksDesc
++{
++	ffxCreateContextDescHeader    header;
++    PfnFfxResourceAllocatorFunc   pfnFfxResourceAllocator;        ///< Resource allocation function (can be null)      <------- NOT IMPL YET, SEE DX12/XBOX IMPL
++    PfnFfxResourceDeallocatorFunc pfnFfxResourceDeallocator;      ///< Resource deallocation function (can be null)     <------- NOT IMPL YET, SEE DX12/XBOX IMPL
++    FfxApiConstantBufferAllocator pfnFfxConstantBufferAllocator;  ///< Constant buffer allocation function (can be null)
++};
++
++#if defined(__cplusplus)
++
++static inline uint32_t ffxApiGetSurfaceFormatVK(VkFormat fmt)
++{
++    switch (fmt)
++    {
++    case VK_FORMAT_R32G32B32A32_SFLOAT:
++        return FFX_API_SURFACE_FORMAT_R32G32B32A32_FLOAT;
++    case VK_FORMAT_R32G32B32_SFLOAT:
++        return FFX_API_SURFACE_FORMAT_R32G32B32_FLOAT;
++    case VK_FORMAT_R32G32B32A32_UINT:
++        return FFX_API_SURFACE_FORMAT_R32G32B32A32_UINT;
++    case VK_FORMAT_R16G16B16A16_SFLOAT:
++        return FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
++    case VK_FORMAT_R32G32_SFLOAT:
++        return FFX_API_SURFACE_FORMAT_R32G32_FLOAT;
++    case VK_FORMAT_R32_UINT:
++    case VK_FORMAT_D24_UNORM_S8_UINT:
++    case VK_FORMAT_X8_D24_UNORM_PACK32:
++        return FFX_API_SURFACE_FORMAT_R32_UINT;
++    case VK_FORMAT_R8G8B8A8_UNORM:
++        return FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
++    case VK_FORMAT_R8G8B8A8_SNORM:
++        return FFX_API_SURFACE_FORMAT_R8G8B8A8_SNORM;
++    case VK_FORMAT_R8G8B8A8_SRGB:
++        return FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB;
++    case VK_FORMAT_B8G8R8A8_UNORM:
++        return FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM;
++    case VK_FORMAT_B8G8R8A8_SRGB:
++        return FFX_API_SURFACE_FORMAT_B8G8R8A8_SRGB;
++    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
++        return FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT;
++    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++        return FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM;
++    case VK_FORMAT_R16G16_SFLOAT:
++        return FFX_API_SURFACE_FORMAT_R16G16_FLOAT;
++    case VK_FORMAT_R16G16_UINT:
++        return FFX_API_SURFACE_FORMAT_R16G16_UINT;
++    case VK_FORMAT_R16G16_SINT:
++        return FFX_API_SURFACE_FORMAT_R16G16_SINT;
++    case VK_FORMAT_R16_SFLOAT:
++        return FFX_API_SURFACE_FORMAT_R16_FLOAT;
++    case VK_FORMAT_R16_UINT:
++        return FFX_API_SURFACE_FORMAT_R16_UINT;
++    case VK_FORMAT_R16_UNORM:
++    case VK_FORMAT_D16_UNORM:
++    case VK_FORMAT_D16_UNORM_S8_UINT:
++        return FFX_API_SURFACE_FORMAT_R16_UNORM;
++    case VK_FORMAT_R16_SNORM:
++        return FFX_API_SURFACE_FORMAT_R16_SNORM;
++    case VK_FORMAT_R8_UNORM:
++        return FFX_API_SURFACE_FORMAT_R8_UNORM;
++    case VK_FORMAT_R8_SNORM:
++        return FFX_API_SURFACE_FORMAT_R8_SNORM;
++    case VK_FORMAT_R8_UINT:
++    case VK_FORMAT_S8_UINT:
++        return FFX_API_SURFACE_FORMAT_R8_UINT;
++    case VK_FORMAT_R8G8_UNORM:
++        return FFX_API_SURFACE_FORMAT_R8G8_UNORM;
++    case VK_FORMAT_R8G8_UINT:
++        return FFX_API_SURFACE_FORMAT_R8G8_UINT;
++    case VK_FORMAT_R32_SFLOAT:
++    case VK_FORMAT_D32_SFLOAT:
++    case VK_FORMAT_D32_SFLOAT_S8_UINT:
++        return FFX_API_SURFACE_FORMAT_R32_FLOAT;
++    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
++        return FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP;
++    case VK_FORMAT_UNDEFINED:
++        return FFX_API_SURFACE_FORMAT_UNKNOWN;
++
++    default:
++        // NOTE: we do not support typeless formats here
++        //FFX_ASSERT_MESSAGE(false, "Format not yet supported");
++        return FFX_API_SURFACE_FORMAT_UNKNOWN;
++    }
++}
++
++static inline uint32_t ffxApiGetSurfaceFormatToGamma(uint32_t fmt)
++{
++    switch (fmt)
++    {
++    case (FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM):
++        return FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB;
++    case (FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM):
++        return FFX_API_SURFACE_FORMAT_B8G8R8A8_SRGB;
++    default:
++        return fmt;
++    }
++}
++
++static inline bool ffxApiIsDepthFormat(VkFormat fmt)
++{
++    switch (fmt)
++    {
++    case VK_FORMAT_D16_UNORM:
++    case VK_FORMAT_X8_D24_UNORM_PACK32:
++    case VK_FORMAT_D32_SFLOAT:
++    case VK_FORMAT_D16_UNORM_S8_UINT:
++    case VK_FORMAT_D24_UNORM_S8_UINT:
++    case VK_FORMAT_D32_SFLOAT_S8_UINT:
++        return true;
++
++    default:
++        return false;
++    }
++}
++
++static inline bool ffxApiIsStencilFormat(VkFormat fmt)
++{
++    switch (fmt)
++    {
++    case VK_FORMAT_S8_UINT:
++    case VK_FORMAT_D16_UNORM_S8_UINT:
++    case VK_FORMAT_D24_UNORM_S8_UINT:
++    case VK_FORMAT_D32_SFLOAT_S8_UINT:
++        return true;
++
++    default:
++        return false;
++    }
++}
++
++static inline FfxApiResourceDescription ffxApiGetBufferResourceDescriptionVK(const VkBuffer           buffer,
++    const VkBufferCreateInfo createInfo,
++    uint32_t                 additionalUsages)
++{
++    FfxApiResourceDescription resourceDescription = {};
++
++    // This is valid
++    if (buffer == VK_NULL_HANDLE)
++        return resourceDescription;
++
++    resourceDescription.flags = FFX_API_RESOURCE_FLAGS_NONE;
++    resourceDescription.usage = additionalUsages;
++    resourceDescription.size = (uint32_t)createInfo.size;
++    resourceDescription.stride = 0;
++    resourceDescription.format = FFX_API_SURFACE_FORMAT_UNKNOWN;
++
++    if ((createInfo.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0)
++        resourceDescription.usage |= FFX_API_RESOURCE_USAGE_UAV;
++    if ((createInfo.usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) != 0)
++        resourceDescription.usage |= FFX_API_RESOURCE_USAGE_INDIRECT;
++
++    // What should we initialize this to?? No case for this yet
++    resourceDescription.depth = 0;
++    resourceDescription.mipCount = 0;
++
++    // Set the type
++    resourceDescription.type = FFX_API_RESOURCE_TYPE_BUFFER;
++
++    return resourceDescription;
++}
++
++static inline FfxApiResourceDescription ffxApiGetImageResourceDescriptionVK(const VkImage image, const VkImageCreateInfo createInfo, uint32_t additionalUsages)
++{
++    FfxApiResourceDescription resourceDescription = {};
++
++    // This is valid
++    if (image == VK_NULL_HANDLE)
++        return resourceDescription;
++
++    // Set flags properly for resource registration
++    resourceDescription.flags = FFX_API_RESOURCE_FLAGS_NONE;
++    resourceDescription.usage = FFX_API_RESOURCE_USAGE_READ_ONLY;
++
++    // Check for depth stencil use
++    if (ffxApiIsDepthFormat(createInfo.format))
++        resourceDescription.usage |= FFX_API_RESOURCE_USAGE_DEPTHTARGET;
++    if (ffxApiIsStencilFormat(createInfo.format))
++        resourceDescription.usage |= FFX_API_RESOURCE_USAGE_STENCILTARGET;
++
++    // Unordered access use
++    if ((createInfo.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0)
++        resourceDescription.usage |= FFX_API_RESOURCE_USAGE_UAV;
++
++    // Resource-specific supplemental use flags
++    resourceDescription.usage |= additionalUsages;
++
++    resourceDescription.width = createInfo.extent.width;
++    resourceDescription.height = createInfo.extent.height;
++    resourceDescription.mipCount = createInfo.mipLevels;
++    resourceDescription.format = ffxApiGetSurfaceFormatVK(createInfo.format);
++
++    // if the mutable flag is present, assume that the real format is sRGB
++    if ((createInfo.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0)
++        resourceDescription.format = ffxApiGetSurfaceFormatToGamma(resourceDescription.format);
++
++    switch (createInfo.imageType)
++    {
++    case VK_IMAGE_TYPE_1D:
++        resourceDescription.type = FFX_API_RESOURCE_TYPE_TEXTURE1D;
++        break;
++    case VK_IMAGE_TYPE_2D:
++        resourceDescription.depth = createInfo.arrayLayers;
++        if ((additionalUsages & FFX_API_RESOURCE_USAGE_ARRAYVIEW) != 0)
++            resourceDescription.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
++        else if ((createInfo.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0)
++            resourceDescription.type = FFX_API_RESOURCE_TYPE_TEXTURE_CUBE;
++        else
++            resourceDescription.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
++        break;
++    case VK_IMAGE_TYPE_3D:
++        resourceDescription.depth = createInfo.extent.depth;
++        resourceDescription.type = FFX_API_RESOURCE_TYPE_TEXTURE3D;
++        break;
++    default:
++        //FFX_ASSERT_MESSAGE(false, "FFXInterface: VK: Unsupported texture dimension requested. Please implement.");
++        break;
++    }
++
++    return resourceDescription;
++}
++
++static inline FfxApiResource ffxApiGetResourceVK(void* vkResource, FfxApiResourceDescription ffxResDescription, uint32_t state)
++{
++    FfxApiResource resource = {};
++    resource.resource = vkResource;
++    resource.state = state;
++    resource.description = ffxResDescription;
++
++    return resource;
++}
++
++#endif
+diff --git a/src/fsr_linux/include/upscalers/include/ffx_upscale.h b/src/fsr_linux/include/upscalers/include/ffx_upscale.h
+new file mode 100644
+index 0000000..9d4a3e5
+--- /dev/null
++++ b/src/fsr_linux/include/upscalers/include/ffx_upscale.h
+@@ -0,0 +1,230 @@
++// This file is part of the FidelityFX SDK.
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#pragma once
++#include "../../api/include/ffx_api.h"
++#include "../../api/include/ffx_api_types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define FFX_UPSCALER_VERSION_MAJOR 4
++#define FFX_UPSCALER_VERSION_MINOR 1
++#define FFX_UPSCALER_VERSION_PATCH 2
++
++#define FFX_UPSCALER_MAKE_VERSION(major, minor, patch) (((major) << 22) | ((minor) << 12) | (patch))
++#define FFX_UPSCALER_VERSION                           FFX_UPSCALER_MAKE_VERSION(FFX_UPSCALER_VERSION_MAJOR, FFX_UPSCALER_VERSION_MINOR, FFX_UPSCALER_VERSION_PATCH)
++
++enum FfxApiUpscaleQualityMode
++{
++    FFX_UPSCALE_QUALITY_MODE_NATIVEAA          = 0,  ///< Perform upscaling with a per-dimension upscaling ratio of 1.0x.
++    FFX_UPSCALE_QUALITY_MODE_QUALITY           = 1,  ///< Perform upscaling with a per-dimension upscaling ratio of 1.5x.
++    FFX_UPSCALE_QUALITY_MODE_BALANCED          = 2,  ///< Perform upscaling with a per-dimension upscaling ratio of 1.7x.
++    FFX_UPSCALE_QUALITY_MODE_PERFORMANCE       = 3,  ///< Perform upscaling with a per-dimension upscaling ratio of 2.0x.
++    FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE = 4   ///< Perform upscaling with a per-dimension upscaling ratio of 3.0x.
++};
++
++enum FfxApiCreateContextUpscaleFlags
++{
++    FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE                 = (1 << 0),  ///< A bit indicating if the input color data provided is using a high-dynamic range.
++    FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS  = (1 << 1),  ///< A bit indicating if the motion vectors are rendered at display resolution.
++    FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION = (1 << 2),  ///< A bit indicating that the motion vectors have the jittering pattern applied to them.
++    FFX_UPSCALE_ENABLE_DEPTH_INVERTED                     = (1 << 3),  ///< A bit indicating that the input depth buffer data provided is inverted [1..0].
++    FFX_UPSCALE_ENABLE_DEPTH_INFINITE                     = (1 << 4),  ///< A bit indicating that the input depth buffer data provided is using an infinite far plane.
++    FFX_UPSCALE_ENABLE_AUTO_EXPOSURE                      = (1 << 5),  ///< A bit indicating if automatic exposure should be applied to input color data.
++    FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION                 = (1 << 6),  ///< A bit indicating that the application uses dynamic resolution scaling.
++    FFX_UPSCALE_ENABLE_DEBUG_CHECKING                     = (1 << 7),  ///< A bit indicating that the runtime should check some API values and report issues.
++    FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE              = (1 << 8),  ///< A bit indicating that the color resource contains perceptual (gamma corrected) colors
++    FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION                = (1 << 9),  ///< A bit indicating if debug visualization is allowed. (memory consumption could increase)
++};
++
++enum FfxApiDispatchFsrUpscaleFlags
++{
++    FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW       = (1 << 0),  ///< A bit indicating that the output resource will contain debug views with relevant information.
++    FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB = (1 << 1),  ///< A bit indicating that the input color resource contains perceptual sRGB colors
++    FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ   = (1 << 2),  ///< A bit indicating that the input color resource contains perceptual PQ colors
++};
++
++enum FfxApiDispatchUpscaleAutoreactiveFlags
++{
++    FFX_UPSCALE_AUTOREACTIVEFLAGS_APPLY_TONEMAP        = (1 << 0),  ///< Apply tonemapping function prior to calculating reactivity.
++    FFX_UPSCALE_AUTOREACTIVEFLAGS_APPLY_INVERSETONEMAP = (1 << 1),  ///< Apply inverse tonemapping function prior to calculating reactivity.
++    FFX_UPSCALE_AUTOREACTIVEFLAGS_APPLY_THRESHOLD      = (1 << 2),  ///< Compare to a threshold value and only record reactivity above the threshold.
++    FFX_UPSCALE_AUTOREACTIVEFLAGS_USE_COMPONENTS_MAX   = (1 << 3),  ///< When enabled use the max. component value, otherwise use the length to calculate reactivity.
++};
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x00)
++struct ffxCreateContextDescUpscale
++{
++    ffxCreateContextDescHeader header;          ///< Header descriptor, use type FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE.
++    uint32_t                   flags;           ///< Zero or a combination of values from FfxApiCreateContextUpscaleFlags.
++    struct FfxApiDimensions2D  maxRenderSize;   ///< The maximum size that rendering will be performed at.
++    struct FfxApiDimensions2D  maxUpscaleSize;  ///< The size of the presentation resolution targeted by the upscaling process.
++    ffxApiMessage              fpMessage;       ///< A pointer to a function that can receive messages from the runtime. May be null.
++};
++
++#define FFX_API_DISPATCH_DESC_TYPE_UPSCALE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x01)
++struct ffxDispatchDescUpscale
++{
++    ffxDispatchDescHeader      header;                      ///< Header descriptor, use type FFX_API_DISPATCH_DESC_TYPE_UPSCALE.
++    void*                      commandList;                 ///< Command list to record upscaling rendering commands into.
++    struct FfxApiResource      color;                       ///< Color buffer for the current frame (at render resolution).
++    struct FfxApiResource      depth;                       ///< 32bit depth values for the current frame (at render resolution).
++    struct FfxApiResource      motionVectors;               ///< 2-dimensional motion vectors (at render resolution if <c><i>FFX_FSR_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS</i></c> is not set).
++    struct FfxApiResource      exposure;                    ///< Optional resource containing a 1x1 exposure value.
++    struct FfxApiResource      reactive;                    ///< Optional resource containing alpha value of reactive objects in the scene.
++    struct FfxApiResource      transparencyAndComposition;  ///< Optional resource containing alpha value of special objects in the scene.
++    struct FfxApiResource      output;                      ///< Output color buffer for the current frame (at presentation resolution).
++    struct FfxApiFloatCoords2D jitterOffset;                ///< The subpixel jitter offset applied to the camera.
++    struct FfxApiFloatCoords2D motionVectorScale;           ///< The scale factor to convert motion vectors to pixel space. Internally: pixelSpaceMV = motionVector * motionVectorScale. Set to renderSize if motion vectors are in UV space [0,1], or to (1.0, 1.0) if motion vectors are already in pixel space. When using display-resolution motion vectors, set to displaySize.
++    struct FfxApiDimensions2D  renderSize;                  ///< The resolution that was used for rendering the input resources.
++    struct FfxApiDimensions2D  upscaleSize;                 ///< The resolution that the upscaler will upscale to (optional, assumed maxUpscaleSize otherwise).
++    bool                       enableSharpening;            ///< Enable an additional sharpening pass.
++    float                      sharpness;                   ///< The sharpness value between 0 and 1, where 0 is no additional sharpness and 1 is maximum additional sharpness.
++    float                      frameTimeDelta;              ///< The time elapsed since the last frame (expressed in milliseconds).
++    float                      preExposure;                 ///< The pre exposure value (must be > 0.0f)
++    bool                       reset;                       ///< A boolean value which when set to true, indicates the camera has moved discontinuously.
++    float                      cameraNear;                  ///< The distance to the near plane of the camera.
++    float                      cameraFar;                   ///< The distance to the far plane of the camera.
++    float                      cameraFovAngleVertical;      ///< The camera angle field of view in the vertical direction (expressed in radians).
++    float                      viewSpaceToMetersFactor;     ///< The scale factor to convert view space units to meters
++    uint32_t                   flags;                       ///< Zero or a combination of values from FfxApiDispatchFsrUpscaleFlags.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x02)
++struct ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode
++{
++    ffxQueryDescHeader header;            ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE.
++    uint32_t           qualityMode;       ///< The desired quality mode for FSR upscaling.
++    float*             pOutUpscaleRatio;  ///< A pointer to a <c>float</c> which will hold the upscaling the per-dimension upscaling ratio.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x03)
++struct ffxQueryDescUpscaleGetRenderResolutionFromQualityMode
++{
++    ffxQueryDescHeader header;            ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE.
++    uint32_t           displayWidth;      ///< The target display resolution width.
++    uint32_t           displayHeight;     ///< The target display resolution height.
++    uint32_t           qualityMode;       ///< The desired quality mode for FSR upscaling.
++    uint32_t*          pOutRenderWidth;   ///< A pointer to a <c>uint32_t</c> which will hold the calculated render resolution width.
++    uint32_t*          pOutRenderHeight;  ///< A pointer to a <c>uint32_t</c> which will hold the calculated render resolution height.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x04)
++struct ffxQueryDescUpscaleGetJitterPhaseCount
++{
++    ffxQueryDescHeader header;          ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT.
++    uint32_t           renderWidth;     ///< The render resolution width.
++    uint32_t           displayWidth;    ///< The output resolution width.
++    int32_t*           pOutPhaseCount;  ///< A pointer to a <c>int32_t</c> which will hold the jitter phase count for the scaling factor between <c><i>renderWidth</i></c> and <c><i>displayWidth</i></c>.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x05)
++struct ffxQueryDescUpscaleGetJitterOffset
++{
++    ffxQueryDescHeader header;      ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET.
++    int32_t            index;       ///< The index within the jitter sequence.
++    int32_t            phaseCount;  ///< The length of jitter phase. See <c><i>ffxQueryDescFsrGetJitterPhaseCount</i></c>.
++    float*             pOutX;       ///< A pointer to a <c>float</c> which will contain the subpixel jitter offset for the x dimension.
++    float*             pOutY;       ///< A pointer to a <c>float</c> which will contain the subpixel jitter offset for the y dimension.
++};
++
++#define FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x06)
++struct ffxDispatchDescUpscaleGenerateReactiveMask
++{
++    ffxDispatchDescHeader     header;           ///< Header descriptor, use type FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK.
++    void*                     commandList;      ///< The <c><i>FfxCommandList</i></c> to record FSRUPSCALE rendering commands into.
++    struct FfxApiResource     colorOpaqueOnly;  ///< A <c><i>FfxApiResource</i></c> containing the opaque only color buffer for the current frame (at render resolution).
++    struct FfxApiResource     colorPreUpscale;  ///< A <c><i>FfxApiResource</i></c> containing the opaque+translucent color buffer for the current frame (at render resolution).
++    struct FfxApiResource     outReactive;      ///< A <c><i>FfxApiResource</i></c> containing the surface to generate the reactive mask into.
++    struct FfxApiDimensions2D renderSize;       ///< The resolution that was used for rendering the input resources.
++    float                     scale;            ///< A value to scale the output
++    float                     cutoffThreshold;  ///< A threshold value to generate a binary reactive mask
++    float                     binaryValue;      ///< A value to set for the binary reactive mask
++    uint32_t                  flags;            ///< Flags to determine how to generate the reactive mask
++};
++
++#define FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x07)
++struct ffxConfigureDescUpscaleKeyValue
++{
++    ffxConfigureDescHeader header;  ///< Header descriptor, use type FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE.
++    uint64_t               key;     ///< Configuration key, member of the FfxApiConfigureUpscaleKey enumeration.
++    uint64_t               u64;     ///< Integer value or enum value to set.
++    void*                  ptr;     ///< Pointer to set or pointer to value to set.
++};
++
++enum FfxApiConfigureUpscaleKey
++{
++    FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR              = 0,  ///< Override constant buffer fVelocityFactor. The float value is casted from void * ptr. Value of 0.0f can improve temporal stability of bright pixels. Default value is 1.0f. Value is clamped to [0.0f, 1.0f].
++    FFX_API_CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE           = 1,  ///< Override constant buffer fReactivenessScale. The float value is casted from void * ptr. Meant for development purpose to test if writing a larger value to reactive mask, reduces ghosting. Default value is 1.0f. Value is clamped to [0.0f, +infinity].
++    FFX_API_CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE          = 2,  ///< Override fShadingChangeScale. Increasing this scales fsr3.1 computed shading change value at read to have higher reactiveness. Default value is 1.0f. Value is clamped to [0.0f, +infinity].
++    FFX_API_CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME   = 3,  ///< Override constant buffer fAccumulationAddedPerFrame. Corresponds to amount of accumulation added per frame at pixel coordinate where disocclusion occured or when reactive mask value is > 0.0f. Decreasing this and drawing the ghosting object (IE no mv) to reactive mask with value close to 1.0f can decrease temporal ghosting. Decreasing this value could result in more thin feature pixels flickering. Default value is 0.333. Value is clamped to [0.0f, 1.0f].
++    FFX_API_CONFIGURE_UPSCALE_KEY_FMINDISOCCLUSIONACCUMULATION = 4,  ///< Override constant buffer fMinDisocclusionAccumulation. Increasing this value may reduce white pixel temporal flickering around swaying thin objects that are disoccluding one another often. Too high value may increase ghosting. A sufficiently negative value means for pixel coordinate at frame N that is disoccluded, add fAccumulationAddedPerFrame starting at frame N+2. Default value is -0.333. Value is clamped to [-1.0f, 1.0f].
++};
++
++#define FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x08)
++struct ffxQueryDescUpscaleGetGPUMemoryUsage
++{
++    ffxQueryDescHeader              header;                 ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE.
++    struct FfxApiEffectMemoryUsage* gpuMemoryUsageUpscaler; ///< Output values by Query() call.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2 FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x09)
++struct ffxQueryDescUpscaleGetGPUMemoryUsageV2
++{
++    ffxQueryDescHeader              header;                  ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2.
++    void*                           device;                  ///< For DX12: pointer to ID3D12Device. For VK, pointer to VkDeviceContext. App needs to fill out before Query() call.
++    struct FfxApiDimensions2D       maxRenderSize;           ///< App needs to fill out before Query() call.
++    struct FfxApiDimensions2D       maxUpscaleSize;          ///< App needs to fill out before Query() call.
++    uint32_t                        flags;                   ///< Zero or a combination of values from FfxApiCreateContextUpscaleFlags. App needs to fill out before Query() call.
++    struct FfxApiEffectMemoryUsage* gpuMemoryUsageUpscaler;  ///< Output values by Query() call.
++};
++
++enum FfxApiQueryResourceIdentifiers
++{
++    FFX_API_QUERY_RESOURCE_INPUT_COLOR                   = (1 << 0),  ///< Color buffer for the current frame (at render resolution).
++    FFX_API_QUERY_RESOURCE_INPUT_DEPTH                   = (1 << 1),  ///< 32bit depth values for the current frame (at render resolution).
++    FFX_API_QUERY_RESOURCE_INPUT_MV                      = (1 << 2),  ///< 2-dimensional motion vectors (at render resolution if FFX_FSR_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS is not set).
++    FFX_API_QUERY_RESOURCE_INPUT_EXPOSURE                = (1 << 3),  ///< A 1x1 texture containing exposure value or the FFX_UPSCALE_ENABLE_AUTO_EXPOSURE set at context creation.
++    FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK            = (1 << 4),  ///< An R8 UNORM texture at render resolution that controls the influence of pixel history on upscaling result.
++    FFX_API_QUERY_RESOURCE_INPUT_TRANSPARENCYCOMPOSITION = (1 << 5),  ///< An R8 UNORM texture at render resolution that controls the blending of color in the upscaling result.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x0a)
++struct ffxQueryDescUpscaleGetResourceRequirements
++{
++    ffxQueryDescHeader header;              ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS.
++    uint64_t           required_resources;  ///< resources 64b bitfield, that given current context state, are required for effect correctness.
++    uint64_t           optional_resources;  ///< resources 64b bitfield, that given current context state, will be consumed if provided, but are optional.
++};
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_UPSCALE, 0x0b)
++struct ffxCreateContextDescUpscaleVersion
++{
++    ffxCreateContextDescHeader header;   ///< Header descriptor, use type FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION.
++    uint32_t                   version;  ///< The version of the API the application was built against. This must be set to FFX_UPSCALER_VERSION.
++};
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/graphics/host_gpu/renderer/dlss.h b/src/graphics/host_gpu/renderer/dlss.h
+index ec708e2..561a17f 100644
+--- a/src/graphics/host_gpu/renderer/dlss.h
++++ b/src/graphics/host_gpu/renderer/dlss.h
+@@ -59,6 +59,9 @@ void ReleaseCachedViews(VkDevice device);
+ namespace Libs::Graphics::Fsr {
+ 
+ [[nodiscard]] bool Requested();
++[[nodiscard]] bool WantsFsr4();
++void RequiredExtensions(std::vector<const char*>& instance, std::vector<const char*>& device);
++void SetLinuxDeviceCapabilities(bool compute_derivatives, bool fsr4_ml);
+ 
+ } // namespace Libs::Graphics::Fsr
+ 
+diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
+index acacbb9..94b9eaf 100644
+--- a/src/graphics/host_gpu/renderer/fsr.cpp
++++ b/src/graphics/host_gpu/renderer/fsr.cpp
+@@ -29,7 +29,7 @@
+ #include <windows.h>
+ #endif
+ 
+-#if KYTY_FFX
++#if KYTY_FFX && defined(_WIN32)
+ // AMD FSR SDK 2.4 (KYTY_FFX_SDK_DIR: api/include and framegeneration/include).
+ #include <ffx_api.h>
+ #include <ffx_api_types.h>
+@@ -55,14 +55,19 @@ bool FrameGenRequested() {
+ 	return requested;
+ }
+ 
+-#if !KYTY_FFX
++#if !KYTY_FFX || !defined(_WIN32)
+ 
+ uint32_t ExtraQueues(uint32_t, uint32_t) {
+ 	return 0;
+ }
+ void OnDeviceReady(const DeviceInfo&) {
+ 	if (FrameGenRequested()) {
++#if !defined(_WIN32)
++		std::printf("FSR FG: not supported on Linux (kept off; upscaling is independent)\n");
++#else
+ 		std::printf("FSR FG: not built in (KYTY_FFX_SDK_DIR)\n");
++#endif
++		std::fflush(stdout);
+ 	}
+ }
+ bool FrameGenActive() {
+diff --git a/src/graphics/host_gpu/renderer/fsr.inc b/src/graphics/host_gpu/renderer/fsr.inc
+index fbee33a..b28eac4 100644
+--- a/src/graphics/host_gpu/renderer/fsr.inc
++++ b/src/graphics/host_gpu/renderer/fsr.inc
+@@ -7,6 +7,48 @@
+ 
+ namespace Fsr {
+ 
++#if !defined(_WIN32)
++namespace {
++
++// Retained in kyty_gpu.so so the Linux launcher can verify Linux FSR support.
++[[gnu::used]] const char kLinuxCapabilityMarker[] = "ASTROHYBRID_LINUX_FSR_UPSCALER_V1";
++
++std::atomic<bool> g_linux_compute_derivatives_supported {false};
++std::atomic<bool> g_linux_fsr4_ml_supported {false};
++
++FsrLinuxPolicy::Mode SelectedLinuxMode() {
++	static const FsrLinuxPolicy::Mode mode = FsrLinuxPolicy::ParseMode(
++	    std::getenv("ASTROHYBRID_FSR"), std::getenv("ASTROHYBRID_FSR4"));
++	return mode;
++}
++
++} // namespace
++
++bool Requested() {
++	return SelectedLinuxMode() != FsrLinuxPolicy::Mode::None;
++}
++
++bool WantsFsr4() {
++	return FsrLinuxPolicy::ModeWantsFsr4(SelectedLinuxMode());
++}
++
++void RequiredExtensions(std::vector<const char*>& instance, std::vector<const char*>& device) {
++	(void)instance;
++	if (!Requested()) {
++		return;
++	}
++	device.push_back("VK_KHR_compute_shader_derivatives");
++	if (WantsFsr4()) {
++		device.push_back("VK_KHR_cooperative_matrix");
++		device.push_back("VK_EXT_shader_float8");
++	}
++}
++
++void SetLinuxDeviceCapabilities(bool compute_derivatives, bool fsr4_ml) {
++	g_linux_compute_derivatives_supported.store(compute_derivatives, std::memory_order_relaxed);
++	g_linux_fsr4_ml_supported.store(fsr4_ml, std::memory_order_relaxed);
++}
++#else
+ bool Requested() {
+ 	static const bool requested = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_FSR");
+@@ -15,6 +57,15 @@ bool Requested() {
+ 	return requested;
+ }
+ 
++bool WantsFsr4() {
++	return false;
++}
++
++void RequiredExtensions(std::vector<const char*>&, std::vector<const char*>&) {}
++
++void SetLinuxDeviceCapabilities(bool, bool) {}
++#endif
++
+ } // namespace Fsr
+ 
+ namespace {
+@@ -42,8 +93,20 @@ struct FsrState {
+ 	int                      quality    = 0;      // 0 quality .. 3 native (only for the report)
+ 	float                    sharpness  = 0.0f;
+ #if KYTY_FFX
++#if defined(_WIN32)
+ 	HMODULE                  module     = nullptr;
+ 	ffxFunctions             api {};
++#else
++	struct LinuxFfxFunctions {
++		PfnFfxCreateContext  CreateContext  = nullptr;
++		PfnFfxDestroyContext DestroyContext = nullptr;
++		PfnFfxConfigure      Configure      = nullptr;
++		PfnFfxQuery          Query          = nullptr;
++		PfnFfxDispatch       Dispatch       = nullptr;
++	};
++	void*                    module     = nullptr;
++	LinuxFfxFunctions        api {};
++#endif
+ 	std::array<FsrSlot, 4>   slots {};
+ 	uint64_t                 use_counter = 0;
+ 	uint64_t                 contexts_created = 0;
+@@ -129,6 +192,7 @@ void FfxMessage(uint32_t type, const wchar_t* message) {
+ 
+ // The versions the runtime offers for this device, newest first, filtered by ASTROHYBRID_FSR_VERSION.
+ bool FsrLoad(FsrState& s, GraphicContext& graphics) {
++#if defined(_WIN32)
+ 	// ASTROHYBRID_FSR_PATH: folder holding amd_fidelityfx_loader_vk.dll (default: this module's folder).
+ 	const std::wstring module_dir =
+ 	    UpscalerPaths::ModuleDirectoryW(reinterpret_cast<const void*>(&Fsr::Requested));
+@@ -148,6 +212,50 @@ bool FsrLoad(FsrState& s, GraphicContext& graphics) {
+ 		std::fflush(stdout);
+ 		return false;
+ 	}
++#else
++	std::string module_dir;
++	Dl_info     dl_info {};
++	if (dladdr(reinterpret_cast<const void*>(&Fsr::Requested), &dl_info) != 0 &&
++	    dl_info.dli_fname != nullptr) {
++		module_dir = std::filesystem::path(dl_info.dli_fname).parent_path().string();
++	}
++	const auto requested = Fsr::SelectedLinuxMode();
++	const bool fsr4_ok   = Fsr::g_linux_fsr4_ml_supported.load(std::memory_order_relaxed);
++	const auto resolved  = FsrLinuxPolicy::ResolveProvider(
++	    requested, fsr4_ok, std::getenv("ASTROHYBRID_FSR3_PATH"), std::getenv("ASTROHYBRID_FSR4_PATH"),
++	    std::getenv("ASTROHYBRID_FSR_PATH"), module_dir);
++	if (!resolved.found) {
++		std::printf("FSR (%s): %s; falling back to the game's own temporal upscaler\n",
++		            Fsr::kLinuxCapabilityMarker, resolved.diagnostic.c_str());
++		std::fflush(stdout);
++		return false;
++	}
++	if (resolved.resolved_mode == FsrLinuxPolicy::Mode::Fsr4 && !resolved.assets_dir.empty() &&
++	    std::getenv("FSR4_ASSET_DIR") == nullptr) {
++		setenv("FSR4_ASSET_DIR", resolved.assets_dir.c_str(), 1);
++	}
++	s.module = dlopen(resolved.library_path.c_str(), RTLD_NOW | RTLD_LOCAL);
++	if (s.module == nullptr) {
++		const char* err = dlerror();
++		std::printf("FSR: cannot load %s: %s; falling back to the game's own temporal upscaler\n",
++		            resolved.library_path.c_str(), err != nullptr ? err : "unknown dlopen error");
++		std::fflush(stdout);
++		return false;
++	}
++	s.api.CreateContext  = reinterpret_cast<PfnFfxCreateContext>(dlsym(s.module, "ffxCreateContext"));
++	s.api.DestroyContext = reinterpret_cast<PfnFfxDestroyContext>(dlsym(s.module, "ffxDestroyContext"));
++	s.api.Configure      = reinterpret_cast<PfnFfxConfigure>(dlsym(s.module, "ffxConfigure"));
++	s.api.Query          = reinterpret_cast<PfnFfxQuery>(dlsym(s.module, "ffxQuery"));
++	s.api.Dispatch       = reinterpret_cast<PfnFfxDispatch>(dlsym(s.module, "ffxDispatch"));
++	if (s.api.CreateContext == nullptr || s.api.DestroyContext == nullptr || s.api.Dispatch == nullptr) {
++		std::printf("FSR: %s is missing required FFX entry points; falling back to the game's own temporal upscaler\n",
++		            resolved.library_path.c_str());
++		std::fflush(stdout);
++		dlclose(s.module);
++		s.module = nullptr;
++		return false;
++	}
++#endif
+ 	s.device_context.vkDevice         = static_cast<VkDevice>(graphics.device);
+ 	s.device_context.vkPhysicalDevice = static_cast<VkPhysicalDevice>(graphics.physical_device);
+ 	s.device_context.vkDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+@@ -158,33 +266,46 @@ bool FsrLoad(FsrState& s, GraphicContext& graphics) {
+ 	query.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+ 	query.device         = &s.device_context;
+ 	query.outputCount    = &count;
+-	if (s.api.Query(nullptr, &query.header) != FFX_API_RETURN_OK || count == 0) {
+-		std::printf("FSR: the runtime reports no upscaler versions for this device\n");
+-		std::fflush(stdout);
+-		return false;
+-	}
+-	std::vector<uint64_t>    ids(count);
+-	std::vector<const char*> names(count);
+-	query.versionIds   = ids.data();
+-	query.versionNames = names.data();
+-	s.api.Query(nullptr, &query.header);
+-	std::string offered;
+-	for (uint64_t i = 0; i < count; i++) {
+-		const std::string name = names[i] != nullptr ? names[i] : "?";
+-		offered += (i == 0 ? "" : ", ") + name;
+-		// "auto": every version; "4" / "3" / "2": that major version and older ones as fallbacks.
+-		const int major = name.empty() ? 0 : name[0] - '0';
+-		if (s.wanted != "auto" && major > std::atoi(s.wanted.c_str())) {
+-			continue;
++	if (s.api.Query != nullptr && s.api.Query(nullptr, &query.header) == FFX_API_RETURN_OK && count > 0) {
++		std::vector<uint64_t>    ids(count);
++		std::vector<const char*> names(count);
++		query.versionIds   = ids.data();
++		query.versionNames = names.data();
++		s.api.Query(nullptr, &query.header);
++		std::string offered;
++		for (uint64_t i = 0; i < count; i++) {
++			const std::string name = names[i] != nullptr ? names[i] : "?";
++			offered += (i == 0 ? "" : ", ") + name;
++			// "auto": every version; "4" / "3" / "2": that major version and older ones as fallbacks.
++			const int major = name.empty() ? 0 : name[0] - '0';
++			if (s.wanted != "auto" && major > std::atoi(s.wanted.c_str())) {
++				continue;
++			}
++			s.version_ids.push_back(ids[i]);
++			s.version_names.push_back(name);
+ 		}
+-		s.version_ids.push_back(ids[i]);
+-		s.version_names.push_back(name);
++		std::printf("FSR: runtime loaded, upscaler versions %s; trying %s first (ASTROHYBRID_FSR_VERSION=%s)\n",
++		            offered.c_str(), s.version_names.empty() ? "none" : s.version_names[0].c_str(),
++		            s.wanted.c_str());
++		std::fflush(stdout);
++		return !s.version_ids.empty();
+ 	}
+-	std::printf("FSR: runtime loaded, upscaler versions %s; trying %s first (ASTROHYBRID_FSR_VERSION=%s)\n",
+-	            offered.c_str(), s.version_names.empty() ? "none" : s.version_names[0].c_str(),
+-	            s.wanted.c_str());
++#if !defined(_WIN32)
++	// External Linux providers (such as fsr4-vk) may not expose FFX_API_QUERY_DESC_TYPE_GET_VERSIONS.
++	// Allow a single direct context-creation attempt without an explicit version override.
++	s.version_ids.push_back(0);
++	s.version_names.push_back(resolved.resolved_mode == FsrLinuxPolicy::Mode::Fsr4
++	                              ? "FSR 4.1.2 (Linux)"
++	                              : "FSR 3.1 (Linux)");
++	std::printf("FSR: loaded %s (%s, direct context mode)\n", resolved.library_path.c_str(),
++	            s.version_names[0].c_str());
+ 	std::fflush(stdout);
+-	return !s.version_ids.empty();
++	return true;
++#else
++	std::printf("FSR: the runtime reports no upscaler versions for this device\n");
++	std::fflush(stdout);
++	return false;
++#endif
+ }
+ 
+ FfxApiResource FsrResource(const Image& image, bool depth, uint32_t state) {
+@@ -335,7 +456,9 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 			ffxOverrideVersion version {};
+ 			version.header.type  = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+ 			version.versionId    = s.version_ids[s.version_index];
+-			backend.header.pNext = &version.header;
++			if (version.versionId != 0) {
++				backend.header.pNext = &version.header;
++			}
+ 			ffxCreateContextDescUpscale create {};
+ 			create.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+ 			create.header.pNext = &backend.header;
+diff --git a/src/graphics/host_gpu/renderer/fsrLinuxPolicy.h b/src/graphics/host_gpu/renderer/fsrLinuxPolicy.h
+new file mode 100644
+index 0000000..b5f112b
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/fsrLinuxPolicy.h
+@@ -0,0 +1,206 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRLINUXPOLICY_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRLINUXPOLICY_H_
++
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace Libs::Graphics::FsrLinuxPolicy {
++
++// Embedded capability marker inspected by the Linux launcher so it can verify
++// that kyty_gpu.so actually has Linux FSR upscaling compiled in.
++inline constexpr const char* kRuntimeCapabilityMarker = "ASTROHYBRID_LINUX_FSR_UPSCALER_V1";
++
++enum class Mode {
++	None,
++	Fsr3,
++	Fsr4,
++	Auto,
++};
++
++[[nodiscard]] inline bool StrEq(const char* value, const char* expected) noexcept {
++	return value != nullptr && std::strcmp(value, expected) == 0;
++}
++
++[[nodiscard]] inline Mode ParseMode(const char* fsr_env, const char* legacy_fsr4_env) noexcept {
++	if (fsr_env != nullptr && fsr_env[0] != '\0') {
++		if (StrEq(fsr_env, "fsr3")) {
++			return Mode::Fsr3;
++		}
++		if (StrEq(fsr_env, "fsr4")) {
++			return Mode::Fsr4;
++		}
++		if (StrEq(fsr_env, "1") || StrEq(fsr_env, "auto")) {
++			return Mode::Auto;
++		}
++		// Explicit "0", "off", or unknown value disables FSR (including overriding legacy ASTROHYBRID_FSR4).
++		return Mode::None;
++	}
++	if (StrEq(legacy_fsr4_env, "1")) {
++		return Mode::Fsr4;
++	}
++	return Mode::None;
++}
++
++[[nodiscard]] inline const char* ModeName(Mode mode) noexcept {
++	switch (mode) {
++		case Mode::Fsr3: return "fsr3";
++		case Mode::Fsr4: return "fsr4";
++		case Mode::Auto: return "auto";
++		case Mode::None:
++		default: return "off";
++	}
++}
++
++[[nodiscard]] inline bool ModeWantsFsr4(Mode mode) noexcept {
++	return mode == Mode::Fsr4 || mode == Mode::Auto;
++}
++
++inline void PushUniqueDir(std::vector<std::string>& out, std::string_view dir) {
++	if (dir.empty()) {
++		return;
++	}
++	std::string normalized(dir);
++	while (normalized.size() > 1 && normalized.back() == '/') {
++		normalized.pop_back();
++	}
++	for (const auto& existing: out) {
++		if (existing == normalized) {
++			return;
++		}
++	}
++	out.push_back(std::move(normalized));
++}
++
++[[nodiscard]] inline std::vector<std::string> CandidateDirectories(Mode mode, const char* fsr3_env,
++                                                                   const char*      fsr4_env,
++                                                                   const char*      fsr_env,
++                                                                   std::string_view module_dir) {
++	std::vector<std::string> dirs;
++	const bool               is_fsr4 = (mode == Mode::Fsr4);
++	const char*              subdir  = is_fsr4 ? "fsr4" : "fsr3";
++	const char*              specific_env = is_fsr4 ? fsr4_env : fsr3_env;
++
++	if (specific_env != nullptr && specific_env[0] != '\0') {
++		PushUniqueDir(dirs, specific_env);
++	}
++	if (fsr_env != nullptr && fsr_env[0] != '\0') {
++		PushUniqueDir(dirs, fsr_env);
++	}
++	PushUniqueDir(dirs, subdir);
++	PushUniqueDir(dirs, std::string("../") + subdir);
++	if (!module_dir.empty() && module_dir != ".") {
++		std::filesystem::path mod(module_dir);
++		PushUniqueDir(dirs, (mod / subdir).lexically_normal().string());
++		PushUniqueDir(dirs, (mod.parent_path() / subdir).lexically_normal().string());
++		PushUniqueDir(dirs, (mod.parent_path().parent_path() / subdir).lexically_normal().string());
++	}
++	return dirs;
++}
++
++struct ProviderLookup {
++	bool        found = false;
++	Mode        resolved_mode = Mode::None;
++	std::string directory;
++	std::string library_path;
++	std::string assets_dir;
++	std::string diagnostic;
++};
++
++[[nodiscard]] inline bool FileExists(const std::filesystem::path& path) {
++	std::error_code ec;
++	return std::filesystem::is_regular_file(path, ec);
++}
++
++[[nodiscard]] inline bool NonEmptyDir(const std::filesystem::path& path) {
++	std::error_code ec;
++	if (!std::filesystem::is_directory(path, ec)) {
++		return false;
++	}
++	auto it = std::filesystem::directory_iterator(path, ec);
++	return !ec && it != std::filesystem::directory_iterator();
++}
++
++[[nodiscard]] inline ProviderLookup ResolveProvider(Mode requested, bool fsr4_device_supported,
++                                                    const char* fsr3_env, const char* fsr4_env,
++                                                    const char* fsr_env, std::string_view module_dir) {
++	ProviderLookup out;
++	if (requested == Mode::None) {
++		out.diagnostic = "FSR upscaling disabled";
++		return out;
++	}
++
++	auto try_fsr4 = [&]() -> bool {
++		if (!fsr4_device_supported) {
++			out.diagnostic =
++			    "GPU/driver lacks VK_KHR_cooperative_matrix and VK_EXT_shader_float8 required by FSR 4.1.2";
++			return false;
++		}
++		const auto dirs = CandidateDirectories(Mode::Fsr4, fsr3_env, fsr4_env, fsr_env, module_dir);
++		for (const auto& dir: dirs) {
++			const std::filesystem::path base(dir);
++			const auto loader   = base / "libamd_fidelityfx_loader_vk.so";
++			const auto upscaler = base / "libamd_fidelityfx_upscaler_vk.so";
++			const auto assets   = base / "assets";
++			if (FileExists(loader) && FileExists(upscaler) && NonEmptyDir(assets)) {
++				out.found         = true;
++				out.resolved_mode = Mode::Fsr4;
++				out.directory     = dir;
++				out.library_path  = loader.string();
++				out.assets_dir    = assets.string();
++				return true;
++			}
++		}
++		out.diagnostic =
++		    "FSR 4.1.2 provider not found (need libamd_fidelityfx_loader_vk.so, "
++		    "libamd_fidelityfx_upscaler_vk.so, and assets/ under Build/RunHybrid/fsr4 or Build/fsr4)";
++		return false;
++	};
++
++	auto try_fsr3 = [&]() -> bool {
++		const auto dirs = CandidateDirectories(Mode::Fsr3, fsr3_env, fsr4_env, fsr_env, module_dir);
++		for (const auto& dir: dirs) {
++			const std::filesystem::path base(dir);
++			const auto lib = base / "libamd_fidelityfx_fsr3_vk.so";
++			if (FileExists(lib)) {
++				out.found         = true;
++				out.resolved_mode = Mode::Fsr3;
++				out.directory     = dir;
++				out.library_path  = lib.string();
++				return true;
++			}
++		}
++		out.diagnostic =
++		    "FSR 3.1 provider not found (expected libamd_fidelityfx_fsr3_vk.so under "
++		    "Build/RunHybrid/fsr3 or Build/fsr3)";
++		return false;
++	};
++
++	if (requested == Mode::Fsr4) {
++		try_fsr4();
++		return out;
++	}
++	if (requested == Mode::Fsr3) {
++		try_fsr3();
++		return out;
++	}
++	// Auto: prefer FSR 4 when device and files support it, else fall back cleanly to FSR 3.1.
++	if (fsr4_device_supported && try_fsr4()) {
++		return out;
++	}
++	const std::string fsr4_note = out.diagnostic;
++	if (try_fsr3()) {
++		return out;
++	}
++	if (!fsr4_note.empty()) {
++		out.diagnostic = fsr4_note + "; " + out.diagnostic;
++	}
++	return out;
++}
++
++} // namespace Libs::Graphics::FsrLinuxPolicy
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRLINUXPOLICY_H_
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 9950c9f..e46b812 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1625,6 +1625,60 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		                    reinterpret_cast<VkDeviceCreateInfo&>(create_info),
+ 		                    reinterpret_cast<VkPhysicalDeviceFeatures&>(device_features));
+ 	}
++#if !defined(_WIN32)
++	// ASTROHYBRID_FSR (Linux): enable optional compute-shader derivatives and FSR 4 ML features
++	// strictly when the physical device actually supports them (never fail vkCreateDevice).
++	struct FsrComputeDerivativesFeatures {
++		VkStructureType sType;
++		void*           pNext;
++		VkBool32        computeDerivativeGroupQuads;
++		VkBool32        computeDerivativeGroupLinear;
++	} fsr_derivatives {static_cast<VkStructureType>(1000201000), nullptr, VK_FALSE, VK_FALSE};
++	struct FsrCoopMatrixFeatures {
++		VkStructureType sType;
++		void*           pNext;
++		VkBool32        cooperativeMatrix;
++		VkBool32        cooperativeMatrixRobustBufferAccess;
++	} fsr_coop_matrix {static_cast<VkStructureType>(1000506000), nullptr, VK_FALSE, VK_FALSE};
++	struct FsrFloat8Features {
++		VkStructureType sType;
++		void*           pNext;
++		VkBool32        shaderFloat8;
++		VkBool32        shaderFloat8AtomicAdd;
++	} fsr_float8 {static_cast<VkStructureType>(1000567000), nullptr, VK_FALSE, VK_FALSE};
++
++	if (Fsr::Requested()) {
++		bool deriv_supported = false;
++		bool fsr4_ml_supported = false;
++		if (HasExtension(device_extensions, "VK_KHR_compute_shader_derivatives")) {
++			vk::PhysicalDeviceFeatures2 query {};
++			query.pNext = &fsr_derivatives;
++			physical_device.getFeatures2(&query);
++			if (fsr_derivatives.computeDerivativeGroupQuads == VK_TRUE ||
++			    fsr_derivatives.computeDerivativeGroupLinear == VK_TRUE) {
++				deriv_supported      = true;
++				fsr_derivatives.pNext = const_cast<void*>(create_info.pNext);
++				create_info.pNext     = &fsr_derivatives;
++			}
++		}
++		if (Fsr::WantsFsr4() && HasExtension(device_extensions, "VK_KHR_cooperative_matrix") &&
++		    HasExtension(device_extensions, "VK_EXT_shader_float8")) {
++			vk::PhysicalDeviceFeatures2 query {};
++			query.pNext          = &fsr_float8;
++			fsr_float8.pNext     = &fsr_coop_matrix;
++			physical_device.getFeatures2(&query);
++			if (fsr_coop_matrix.cooperativeMatrix == VK_TRUE && fsr_float8.shaderFloat8 == VK_TRUE) {
++				fsr4_ml_supported    = true;
++				fsr_float8.shaderFloat8AtomicAdd = VK_FALSE;
++				fsr_coop_matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
++				fsr_float8.pNext      = const_cast<void*>(create_info.pNext);
++				fsr_coop_matrix.pNext = &fsr_float8;
++				create_info.pNext     = &fsr_coop_matrix;
++			}
++		}
++		Fsr::SetLinuxDeviceCapabilities(deriv_supported, fsr4_ml_supported);
++	}
++#endif
+ 
+ 	vk::Device device = nullptr;
+ 
+@@ -2398,6 +2452,22 @@ void WindowContext::CreateVulkan() {
+ 				std::printf("XeSS: device extension %s unavailable\n", name);
+ 			}
+ 		}
++#if !defined(_WIN32)
++		// ASTROHYBRID_FSR (Linux): request optional FSR device extensions only when advertised.
++		if (Fsr::Requested()) {
++			std::vector<const char*> fsr_instance;
++			std::vector<const char*> fsr_device;
++			Fsr::RequiredExtensions(fsr_instance, fsr_device);
++			for (const auto* name: fsr_device) {
++				if (HasExtension(available_extensions, name) && !HasExtension(device_extensions, name)) {
++					std::printf("FSR: device extension %s enabled\n", name);
++					device_extensions.push_back(name);
++				} else if (!HasExtension(available_extensions, name)) {
++					std::printf("FSR: device extension %s unavailable\n", name);
++				}
++			}
++		}
++#endif
+ 		// ASTROHYBRID_LOW_LATENCY (lowLatency.h): VK_NV_low_latency2 with present IDs.
+ 		if (LowLatency::WantExtensions(
+ 		        HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME),
+diff --git a/tests/LinuxFsrPolicyTests.cpp b/tests/LinuxFsrPolicyTests.cpp
+new file mode 100644
+index 0000000..5e1933d
+--- /dev/null
++++ b/tests/LinuxFsrPolicyTests.cpp
+@@ -0,0 +1,120 @@
++#include "graphics/host_gpu/renderer/fsrLinuxPolicy.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <string>
++
++namespace {
++
++int g_failures = 0;
++
++void Expect(bool condition, const char* message) {
++	if (!condition) {
++		std::fprintf(stderr, "FAIL: %s\n", message);
++		++g_failures;
++	}
++}
++
++void Touch(const std::filesystem::path& path, const char* content = "stub") {
++	std::filesystem::create_directories(path.parent_path());
++	std::ofstream out(path, std::ios::binary);
++	out << content;
++}
++
++void TestModeParsing() {
++	using namespace Libs::Graphics::FsrLinuxPolicy;
++	Expect(ParseMode(nullptr, nullptr) == Mode::None, "unset env should disable FSR");
++	Expect(ParseMode("", nullptr) == Mode::None, "empty env should disable FSR");
++	Expect(ParseMode("0", "1") == Mode::None, "explicit ASTROHYBRID_FSR=0 must override legacy ASTROHYBRID_FSR4=1");
++	Expect(ParseMode("off", "1") == Mode::None, "explicit ASTROHYBRID_FSR=off must override legacy ASTROHYBRID_FSR4=1");
++	Expect(ParseMode("fsr3", nullptr) == Mode::Fsr3, "fsr3 selects FSR 3.1");
++	Expect(ParseMode("fsr4", nullptr) == Mode::Fsr4, "fsr4 selects FSR 4.1.2");
++	Expect(ParseMode("1", nullptr) == Mode::Auto, "1 selects Auto");
++	Expect(ParseMode("auto", nullptr) == Mode::Auto, "auto selects Auto");
++	Expect(ParseMode(nullptr, "1") == Mode::Fsr4, "legacy ASTROHYBRID_FSR4=1 selects FSR 4.1.2");
++	Expect(ParseMode("unknown", nullptr) == Mode::None, "unknown value safely disables FSR");
++	Expect(!ModeWantsFsr4(Mode::Fsr3), "FSR 3.1 must not require FSR 4 ML extensions");
++	Expect(ModeWantsFsr4(Mode::Fsr4), "FSR 4.1.2 requires FSR 4 ML extensions");
++	Expect(ModeWantsFsr4(Mode::Auto), "Auto probes FSR 4 ML extensions before falling back");
++}
++
++void TestProviderResolutionAndFallback() {
++	using namespace Libs::Graphics::FsrLinuxPolicy;
++	const auto root = std::filesystem::temp_directory_path() / "kyty_linux_fsr_policy_test";
++	std::error_code ec;
++	std::filesystem::remove_all(root, ec);
++
++	const auto mod_dir = root / "Build" / "RunHybrid" / "libs";
++	std::filesystem::create_directories(mod_dir);
++
++	// 1. Missing providers: clean failure with clear diagnostic.
++	{
++		const auto res = ResolveProvider(Mode::Fsr3, false, nullptr, nullptr, nullptr, mod_dir.string());
++		Expect(!res.found, "missing fsr3 should not report found");
++		Expect(!res.diagnostic.empty(), "missing fsr3 should carry diagnostic");
++	}
++
++	// 2. Staged in Build/fsr3 (not yet linked into Build/RunHybrid/fsr3): still discovered via module_dir/../../fsr3.
++	const auto build_fsr3 = root / "Build" / "fsr3";
++	Touch(build_fsr3 / "libamd_fidelityfx_fsr3_vk.so");
++	{
++		const auto res = ResolveProvider(Mode::Fsr3, false, nullptr, nullptr, nullptr, mod_dir.string());
++		Expect(res.found && res.resolved_mode == Mode::Fsr3, "Build/fsr3 should be discovered automatically");
++		Expect(res.directory == build_fsr3.lexically_normal().string(), "resolved directory should be Build/fsr3");
++	}
++
++	// 3. Build/RunHybrid/fsr3 takes precedence over Build/fsr3 when present.
++	const auto hybrid_fsr3 = root / "Build" / "RunHybrid" / "fsr3";
++	Touch(hybrid_fsr3 / "libamd_fidelityfx_fsr3_vk.so");
++	{
++		const auto res = ResolveProvider(Mode::Fsr3, false, nullptr, nullptr, nullptr, mod_dir.string());
++		Expect(res.found && res.directory == hybrid_fsr3.lexically_normal().string(),
++		       "Build/RunHybrid/fsr3 must take precedence over Build/fsr3");
++	}
++
++	// 4. FSR 4 incomplete (missing loader or assets) must fail cleanly.
++	const auto build_fsr4 = root / "Build" / "fsr4";
++	Touch(build_fsr4 / "libamd_fidelityfx_upscaler_vk.so");
++	{
++		const auto res = ResolveProvider(Mode::Fsr4, true, nullptr, nullptr, nullptr, mod_dir.string());
++		Expect(!res.found, "incomplete fsr4 without loader/assets must not be accepted");
++	}
++
++	// 5. Complete FSR 4 on incompatible GPU must fail for explicit fsr4, and fall back to fsr3 for Auto.
++	Touch(build_fsr4 / "libamd_fidelityfx_loader_vk.so");
++	Touch(build_fsr4 / "assets" / "model.bin");
++	{
++		const auto explicit4 = ResolveProvider(Mode::Fsr4, false, nullptr, nullptr, nullptr, mod_dir.string());
++		Expect(!explicit4.found, "explicit fsr4 on incompatible GPU must be rejected");
++		Expect(explicit4.diagnostic.find("VK_KHR_cooperative_matrix") != std::string::npos,
++		       "incompatible fsr4 diagnostic must mention required extensions");
++
++		const auto auto_fallback = ResolveProvider(Mode::Auto, false, nullptr, nullptr, nullptr, mod_dir.string());
++		Expect(auto_fallback.found && auto_fallback.resolved_mode == Mode::Fsr3,
++		       "Auto mode on non-FSR4 GPU must fall back to FSR 3.1");
++
++		const auto auto_fsr4 = ResolveProvider(Mode::Auto, true, nullptr, nullptr, nullptr, mod_dir.string());
++		Expect(auto_fsr4.found && auto_fsr4.resolved_mode == Mode::Fsr4,
++		       "Auto mode on FSR4-capable GPU should prefer FSR 4.1.2 when installed");
++		Expect(auto_fsr4.assets_dir == (build_fsr4 / "assets").lexically_normal().string(),
++		       "FSR 4 resolution should expose assets directory");
++	}
++
++	std::filesystem::remove_all(root, ec);
++}
++
++} // namespace
++
++int main() {
++	TestModeParsing();
++	TestProviderResolutionAndFallback();
++	if (g_failures != 0) {
++		std::fprintf(stderr, "LinuxFsrPolicyTests: %d failure(s)\n", g_failures);
++		return 1;
++	}
++	std::printf("LinuxFsrPolicyTests: PASS (%s)\n",
++	            Libs::Graphics::FsrLinuxPolicy::kRuntimeCapabilityMarker);
++	return 0;
++}
+-- 
+2.56.1.windows.2
+

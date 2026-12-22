@@ -6,6 +6,11 @@ using System.Threading.Tasks;
 using AstroHybrid.App.Avalonia.Services;
 using AstroHybrid.Tests;
 
+if (args.Length >= 2 && args[0] == "--audit-install")
+{
+    return FsrProviderTests.AuditInstall(args[1]);
+}
+
 if (new AppSettings().PresentFilter != "bilinear" ||
     AstroHybrid.App.Models.PresentationOptions.Filter("area") != "area" ||
     AstroHybrid.App.Models.PresentationOptions.Filter("box") != "box" ||
@@ -23,10 +28,11 @@ foreach (bool fullscreen in new[] { false, true })
         }))
         throw new Exception("Incorrect display arguments");
 }
+FsrProviderTests.Run();
 if (!OperatingSystem.IsLinux())
 {
-    Console.WriteLine("Display argument checks passed. Process lifecycle checks require Linux.");
-    return;
+    Console.WriteLine("Display argument and FSR provider checks passed. Process lifecycle checks require Linux.");
+    return 0;
 }
 var root = Directory.CreateTempSubdirectory("astrohybrid-backend-test-").FullName;
 try
@@ -110,7 +116,8 @@ b.join()
     var lines = result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
     if (!result.Success || lines.Length != 4000 || lines.Distinct().Count() != 4000)
         throw new Exception("Concurrent setup output was lost or corrupted");
-    FsrProviderTests.Run();
+    await FsrProviderTests.RunLinuxLaunchSeparationChecksAsync();
     Console.WriteLine("Linux backend regression checks passed.");
+    return 0;
 }
 finally { Directory.Delete(root, true); }

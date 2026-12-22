@@ -238,3 +238,15 @@ target_link_libraries(amd_fidelityfx_framegeneration_vk PRIVATE ${CMAKE_DL_LIBS}
 set_target_properties(amd_fidelityfx_framegeneration_vk PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON)
+
+add_executable(fsr3_context_smoke tests/context_smoke.cpp)
+target_include_directories(fsr3_context_smoke PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${KIT}/api/include
+  ${KIT}/upscalers/include
+)
+target_compile_options(fsr3_context_smoke PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/include/ffx_compat.h>
+  -Wno-unused-parameter
+)
+target_link_libraries(fsr3_context_smoke PRIVATE ${CMAKE_DL_LIBS} vulkan)

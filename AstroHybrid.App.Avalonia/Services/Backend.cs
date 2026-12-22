@@ -250,21 +250,28 @@ public sealed class Backend
         }
     }
 
-    /// <summary>True when Tools/fsr4/build.sh staged the FidelityFX provider.</summary>
-    public bool Fsr4ProviderReady =>
-        File.Exists(Path.Combine(HybridDirectory, "fsr4", "libamd_fidelityfx_loader_vk.so")) &&
-        File.Exists(Path.Combine(HybridDirectory, "fsr4", "libamd_fidelityfx_upscaler_vk.so"));
+    internal VulkanDevices.DeviceCapabilities? FsrDeviceOverride { get; set; }
+    internal FsrSupport.LibraryLoaderProbe? FsrLoaderProbeOverride { get; set; }
 
-    /// <summary>True when the FSR 3.1 provider has been staged.</summary>
-    public bool Fsr3ProviderReady => File.Exists(
-        Path.Combine(HybridDirectory, "fsr3", "libamd_fidelityfx_fsr3_vk.so"));
+    public FsrInspection InspectFsr(int gpuIndex = -1) =>
+        FsrSupport.Inspect(Root, HybridDirectory, gpuIndex, FsrDeviceOverride, FsrLoaderProbeOverride);
 
-    internal string? InstalledFsr(string? requested) => requested switch
+    /// <summary>True when FSR 4.1.2 provider, assets, runtime support, and GPU capabilities are ready.</summary>
+    public bool Fsr4ProviderReady => InspectFsr().Fsr4.Ready;
+
+    /// <summary>True when FSR 3.1 provider, runtime support, and GPU capabilities are ready.</summary>
+    public bool Fsr3ProviderReady => InspectFsr().Fsr3.Ready;
+
+    internal string? InstalledFsr(string? requested, int gpuIndex = -1)
     {
-        "fsr3" when Fsr3ProviderReady => "fsr3",
-        "fsr4" when Fsr4ProviderReady => "fsr4",
-        _ => null,
-    };
+        var inspection = InspectFsr(gpuIndex);
+        return requested switch
+        {
+            "fsr3" when inspection.Fsr3.Ready => "fsr3",
+            "fsr4" when inspection.Fsr4.Ready => "fsr4",
+            _ => null,
+        };
+    }
 
     // Keep ownership until output has drained and exit cleanup has completed.
     public bool GameRunning => _game is not null;
@@ -396,13 +403,33 @@ public sealed class Backend
                 arguments.Add(settings.GameSpeedPercent.ToString());
             }
         }
-        if (InstalledFsr(settings.Fsr) is { } fsr)
+        var fsrInspection = InspectFsr(settings.GpuIndex);
+        var fsrStatus = fsrInspection.StatusFor(settings.Fsr);
+        if (fsrStatus is { Ready: true, DirectoryPath: not null })
         {
             arguments.Add("--env");
             arguments.Add("ASTROHYBRID_FSR");
-            arguments.Add(fsr);
+            arguments.Add(fsrStatus.Mode);
+            arguments.Add("--env");
+            arguments.Add(fsrStatus.Mode == "fsr3" ? "ASTROHYBRID_FSR3_PATH" : "ASTROHYBRID_FSR4_PATH");
+            arguments.Add(fsrStatus.DirectoryPath);
+            arguments.Add("--env");
+            arguments.Add("ASTROHYBRID_FSR_PATH");
+            arguments.Add(fsrStatus.DirectoryPath);
         }
-        else {arguments.Add("--env");arguments.Add("ASTROHYBRID_FSR");arguments.Add("0");}
+        else
+        {
+            if (fsrStatus is not null)
+            {
+                GameOutput?.Invoke($"FSR ({fsrStatus.Mode}) unavailable: {fsrStatus.Message} Falling back to the game's own temporal upscaler.");
+            }
+            arguments.Add("--env");
+            arguments.Add("ASTROHYBRID_FSR");
+            arguments.Add("0");
+        }
+        // Keep Frame Generation strictly separated from Upscaling and disabled on Linux.
+        arguments.Add("--env"); arguments.Add("ASTROHYBRID_FSRFG"); arguments.Add("0");
+        arguments.Add("--env"); arguments.Add("ASTROHYBRID_FSR_FG"); arguments.Add("0");
         arguments.Add("--env");arguments.Add("ASTROHYBRID_PAD_MOTION");arguments.Add(settings.PadMotion ? "1" : "0");
         if (!string.IsNullOrWhiteSpace(settings.OverlayMode))
         {
