@@ -134,6 +134,7 @@
     <Compile Include="Services\BuildManager.cs" />
     <Compile Include="Services\HardwareDetector.cs" />
     <Compile Include="Services\ControllerDetector.cs" />
+    <Compile Include="Services\GameInstance.cs" />
     <Compile Include="Services\HeadlessProcessLifetime.cs" />
     <Compile Include="Services\InstallationManager.cs" />
     <Compile Include="Services\ShaderPrep.cs" />

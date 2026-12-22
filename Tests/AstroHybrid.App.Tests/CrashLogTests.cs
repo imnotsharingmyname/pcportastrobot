@@ -52,6 +52,74 @@ namespace AstroHybrid.App.Tests
             Assert.True(sample.Length < 300000);
         }
 
+        [Fact]
+        public void StaleErrorDeviceLostLogIsIgnoredPreservedAndFallsBackToExitCode()
+        {
+            var launchStartedUtc = new DateTime(2026, 12, 16, 12, 0, 0, DateTimeKind.Utc);
+            var staleWriteUtc = new DateTime(2026, 12, 16, 11, 55, 0, DateTimeKind.Utc);
+            var logsDir = Path.Combine(_root, "Logs");
+            Directory.CreateDirectory(logsDir);
+
+            var errPath = Path.Combine(logsDir, "hybrid-run.err.log");
+            var outPath = Path.Combine(logsDir, "hybrid-run.out.log");
+            const string staleErr = "previous session\nvk::DeviceLostError: ErrorDeviceLost\n";
+            const string staleOut = "previous session\nVK_ERROR_DEVICE_LOST\n";
+            File.WriteAllText(errPath, staleErr);
+            File.WriteAllText(outPath, staleOut);
+            File.SetLastWriteTimeUtc(errPath, staleWriteUtc);
+            File.SetLastWriteTimeUtc(outPath, staleWriteUtc);
+
+            var knownCodeDetail = MainWindowViewModel.DescribeExitFailure(_root, -1073741819, null, launchStartedUtc);
+            Assert.Contains("-1073741819", knownCodeDetail);
+            Assert.Contains("0xC0000005", knownCodeDetail);
+            Assert.DoesNotContain("device loss", knownCodeDetail, StringComparison.OrdinalIgnoreCase);
+
+            var abortedLaunchDetail = MainWindowViewModel.DescribeExitFailure(_root, 1, null, launchStartedUtc);
+            Assert.Equal("", abortedLaunchDetail);
+
+            // Previous logs must remain intact for support bundles.
+            Assert.True(File.Exists(errPath));
+            Assert.True(File.Exists(outPath));
+            Assert.Equal(staleErr, File.ReadAllText(errPath));
+            Assert.Equal(staleOut, File.ReadAllText(outPath));
+            Assert.Equal(staleWriteUtc, File.GetLastWriteTimeUtc(errPath));
+            Assert.Equal(staleWriteUtc, File.GetLastWriteTimeUtc(outPath));
+        }
+
+        [Fact]
+        public void FreshLogFromCurrentAttemptReportsIdentifiableFailureAndIgnoresOlderErrorDeviceLost()
+        {
+            var launchStartedUtc = new DateTime(2026, 12, 16, 12, 0, 0, DateTimeKind.Utc);
+            var staleWriteUtc = new DateTime(2026, 12, 16, 11, 55, 0, DateTimeKind.Utc);
+            var freshWriteUtc = new DateTime(2026, 12, 16, 12, 0, 2, DateTimeKind.Utc);
+            var logsDir = Path.Combine(_root, "Logs");
+            Directory.CreateDirectory(logsDir);
+
+            var errPath = Path.Combine(logsDir, "hybrid-run.err.log");
+            var outPath = Path.Combine(logsDir, "hybrid-run.out.log");
+            const string staleErr = "older crash\nErrorDeviceLost\n";
+            File.WriteAllText(errPath, staleErr);
+            File.SetLastWriteTimeUtc(errPath, staleWriteUtc);
+
+            File.WriteAllText(outPath, "current attempt\nvk::OutOfDeviceMemoryError: ErrorOutOfDeviceMemory\n");
+            File.SetLastWriteTimeUtc(outPath, freshWriteUtc);
+
+            var detailFromFreshOut = MainWindowViewModel.DescribeExitFailure(_root, 321, null, launchStartedUtc);
+            Assert.Contains("code 321", detailFromFreshOut);
+            Assert.Contains("could not allocate GPU resources", detailFromFreshOut);
+            Assert.DoesNotContain("device loss", detailFromFreshOut, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(staleErr, File.ReadAllText(errPath));
+
+            // When the current attempt writes a fresh err.log with an identifiable failure, it is reported directly.
+            File.WriteAllText(errPath, "terminate called after throwing an instance of 'std::runtime_error'\n  what():  sceSampleNotImplemented not implemented\n");
+            File.SetLastWriteTimeUtc(errPath, freshWriteUtc);
+
+            var detailFromFreshErr = MainWindowViewModel.DescribeExitFailure(_root, 321, null, launchStartedUtc);
+            Assert.Contains("code 321", detailFromFreshErr);
+            Assert.Contains("sceSampleNotImplemented", detailFromFreshErr);
+            Assert.DoesNotContain("device loss", detailFromFreshErr, StringComparison.OrdinalIgnoreCase);
+        }
+
         public void Dispose() => Directory.Delete(_root, true);
     }
 }
