@@ -754,9 +754,11 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_PRIORITY"] = settings.Priority;
             if (settings.CpPriority == 1 || settings.CpPriority == 2) env["KYTY_CP_PRIORITY"] = settings.CpPriority.ToString();
             env["ASTROHYBRID_PAD_MOTION"] = settings.MotionControls ? "1" : "0";
-            // Right-stick tilt on Xbox/generic pads: toggle instead of hold, and its strength (#146).
-            if (settings.TiltToggle) env["ASTROHYBRID_TILT_TOGGLE"] = "1";
+            // Right-stick tilt on Xbox/generic pads: toggle instead of hold, strength, and axis inversion (#146, #590).
+            env["ASTROHYBRID_TILT_TOGGLE"] = settings.TiltToggle ? "1" : "0";
             env["ASTROHYBRID_TILT_STRENGTH"] = Math.Max(25, Math.Min(200, settings.TiltStrength)).ToString();
+            env["ASTROHYBRID_TILT_INVERT_X"] = settings.TiltInvertX ? "1" : "0";
+            env["ASTROHYBRID_TILT_INVERT_Y"] = settings.TiltInvertY ? "1" : "0";
             // DualSense adaptive triggers: resistance and vibration in percent, 0 = off (#160).
             env["ASTROHYBRID_TRIGGER_STRENGTH"] = Math.Max(0, Math.Min(100, settings.TriggerStrength)).ToString();
             // DualSense speaker off: the controller speaker's sounds are dropped, wired or Bluetooth (#143).

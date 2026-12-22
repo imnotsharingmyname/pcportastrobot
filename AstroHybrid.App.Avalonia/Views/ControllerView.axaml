@@ -65,12 +65,24 @@
       <Border Classes="card">
         <StackPanel>
           <TextBlock Text="Motion Controls" Classes="section" Margin="0,0,0,10" />
-          <CheckBox x:Name="MotionBox" Content="Enable the pad motion relay"
+          <CheckBox x:Name="MotionBox" Content="Enable physical motion sensors (accelerometer/gyroscope)"
                     IsCheckedChanged="OnCheckCommitted" />
-          <TextBlock Classes="body" Margin="0,10,0,0" TextWrapping="Wrap"
-                     Text="Publishes gyro and accelerometer samples from the detected pad to the game." />
-          <TextBlock Classes="muted" Margin="0,8,0,0"
-                     Text="DualSense and Switch Pro controllers have built-in motion sensors. Xbox and generic pads use the View/Back button for tilt." />
+          <TextBlock Classes="body" Margin="0,8,0,10" TextWrapping="Wrap"
+                     Text="Publishes physical gyro and accelerometer samples from DualSense and Switch Pro pads. Right-stick tilt still works when this is off." />
+          <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto" RowSpacing="8">
+            <TextBlock Grid.Row="0" Grid.Column="0" Text="Right-stick tilt" Classes="body" VerticalAlignment="Center" />
+            <ComboBox Grid.Row="0" Grid.Column="1" x:Name="TiltModeBox" Width="300"
+                      HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
+            <TextBlock Grid.Row="1" Grid.Column="0" Text="Tilt strength" Classes="body" VerticalAlignment="Center" />
+            <ComboBox Grid.Row="1" Grid.Column="1" x:Name="TiltStrengthBox" Width="300"
+                      HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
+          </Grid>
+          <StackPanel Orientation="Horizontal" Spacing="20" Margin="150,10,0,0">
+            <CheckBox x:Name="TiltInvertXBox" Content="Invert horizontal tilt" IsCheckedChanged="OnCheckCommitted" />
+            <CheckBox x:Name="TiltInvertYBox" Content="Invert vertical tilt" IsCheckedChanged="OnCheckCommitted" />
+          </StackPanel>
+          <TextBlock Classes="muted" Margin="0,8,0,0" TextWrapping="Wrap"
+                     Text="DualSense and Switch Pro controllers have built-in motion sensors. Xbox and generic pads use View/Back + the right stick to tilt." />
         </StackPanel>
       </Border>
 

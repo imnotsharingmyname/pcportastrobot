@@ -41,6 +41,31 @@ foreach (var (percent, boost, expectedScale, expectedFloor) in new[]
         }))
         throw new Exception($"Incorrect rumble arguments for {percent}% boost={boost}");
 }
+foreach (var (toggle, strength, invX, invY, expectedStrength) in new[]
+{
+    (false, 100, false, false, "100"),
+    (true, 50, true, false, "50"),
+    (false, 200, false, true, "200"),
+    (false, 10, true, true, "25"),
+    (true, 999, false, false, "200"),
+})
+{
+    var tilt = Backend.TiltArguments(new AppSettings
+    {
+        TiltToggle = toggle,
+        TiltStrength = strength,
+        TiltInvertX = invX,
+        TiltInvertY = invY,
+    });
+    if (!tilt.SequenceEqual(new[]
+        {
+            "--env", "ASTROHYBRID_TILT_TOGGLE", toggle ? "1" : "0",
+            "--env", "ASTROHYBRID_TILT_STRENGTH", expectedStrength,
+            "--env", "ASTROHYBRID_TILT_INVERT_X", invX ? "1" : "0",
+            "--env", "ASTROHYBRID_TILT_INVERT_Y", invY ? "1" : "0",
+        }))
+        throw new Exception($"Incorrect tilt arguments for strength={strength}");
+}
 if (!OperatingSystem.IsLinux())
 {
     Console.WriteLine("Display argument checks passed. Process lifecycle checks require Linux.");

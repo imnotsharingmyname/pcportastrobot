@@ -194,6 +194,11 @@
                                   Style="{StaticResource ModernComboBoxStyle}" HorizontalAlignment="Left" Width="300" Margin="0,10,0,0"/>
                     </Grid>
 
+                    <StackPanel Orientation="Horizontal" Margin="150,10,0,0">
+                        <CheckBox Content="Invert horizontal tilt" IsChecked="{Binding TiltInvertX}" Style="{StaticResource ModernCheckBoxStyle}" Margin="0,0,20,0"/>
+                        <CheckBox Content="Invert vertical tilt" IsChecked="{Binding TiltInvertY}" Style="{StaticResource ModernCheckBoxStyle}"/>
+                    </StackPanel>
+
                     <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,8,0,0" TextWrapping="Wrap">
                         DualSense and Switch Pro controllers have built-in motion sensors. The tilt settings apply to Xbox and generic pads, which tilt with the right stick; a gentler strength helps where the game wants small, steady movements.
                     </TextBlock>

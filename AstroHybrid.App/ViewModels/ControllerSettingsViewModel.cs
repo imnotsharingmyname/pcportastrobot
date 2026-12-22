@@ -292,6 +292,34 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
+        public bool TiltInvertX
+        {
+            get => _mainViewModel.Settings.TiltInvertX;
+            set
+            {
+                if (_mainViewModel.Settings.TiltInvertX != value)
+                {
+                    _mainViewModel.Settings.TiltInvertX = value;
+                    OnPropertyChanged();
+                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+        }
+
+        public bool TiltInvertY
+        {
+            get => _mainViewModel.Settings.TiltInvertY;
+            set
+            {
+                if (_mainViewModel.Settings.TiltInvertY != value)
+                {
+                    _mainViewModel.Settings.TiltInvertY = value;
+                    OnPropertyChanged();
+                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+        }
+
         // DualSense adaptive triggers: off, lighter, or as the game asks (#160).
         private static readonly string[] TriggerStrengthLabelList = { "Off", "Light (33%)", "Medium (66%)", "Full (as the game asks)" };
         public string[] TriggerStrengthLabels => TriggerStrengthLabelList;

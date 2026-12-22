@@ -228,7 +228,7 @@ namespace AstroHybrid.App.ViewModels
 
         public string PriorityNote => "Process priority (above normal recommended) and the command-processor thread priority (2 = highest) keep other programs off the reserved core.";
 
-        public string MotionNote => "Enables accelerometer/gyroscope input for shake and tilt moves. Disable if your controller doesn't have motion sensors.";
+        public string MotionNote => "Enables physical accelerometer/gyroscope input on DualSense and Switch Pro controllers. Emulated right-stick tilt (View/Back + right stick) still works when this is off.";
 
         public string TriggerNote2 => "Enables DualSense trigger effect state reporting. The game ignores L2/R2 without it.";
 
