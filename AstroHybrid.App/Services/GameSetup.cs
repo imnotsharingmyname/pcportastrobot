@@ -219,8 +219,8 @@ namespace AstroHybrid.App.Services
             bool havokPatched = ApplyHavokContactShapeNullGuard(baseBytes, Log);
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
-            bool finalLevelPatched = ApplyFinalLevelGuards(baseBytes, Log);
-            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || finalLevelPatched)
+            bool progressPatched = ApplyProgressGuards(baseBytes, Log);
+            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || progressPatched)
                 File.WriteAllBytes(basePath, baseBytes);
             ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
@@ -841,7 +841,16 @@ namespace AstroHybrid.App.Services
         // and the manager goes on with the boss. The code after the ret is the function's padding.
         private const string BossResumeWait = "488B7F08488B87100600004885C0740E4883780800740766837802007401C3488B87401C0000483B87381C000074EF488B87701B0000483B87681B000074DF4881C7D0060000BE02000000E91020FFFF31C0C3CCCCCCCCCCCCCCCCCCCCCCCCCC";
         private const string BossResumeWaitLoads = "488B7F08488B87100600004885C07442488B4808E33C66837802007535488D97D01B0000488B4270483B42687419488B42A0483B4298740F4881C7D00600006A025EE91920FFFF83B9A019000000750331C0C34881C7C0130000E9812F8403CC";
-        private const string FinalLevelMarker = "astrohybrid-upgrades-final-level.txt";
+        // The rolling ball of Going Loco is a soft body: particles tied by springs, moved with explicit steps. The game
+        // splits every frame into a fixed number of sub-steps ([rbx+0x24]) chosen for 60 FPS. With frames of 1/30 s the
+        // springs are past their stability limit: on the long jump to the goal the ball's speed swings, grows to
+        // millions of m/s and takes the camera with it ("!cam.m_View.IsNan()"), and the game closes (#646).
+        //   sub-steps = [rbx+0x24]; for (i = 0; i < sub-steps; i++) step(dt / sub-steps)
+        //   sub-steps = [rbx+0x24] * ((int)(dt * 58) + 1); the loop counts down
+        // The factor is 1 up to 1/58 s, so nothing changes at 60 FPS and above, and 2 at 30 FPS.
+        private const string SoftBodySteps = "8B432485C00F8E35090000C5F8288D80FDFFFFC4413057C9C5B22AC0C462791835B9BE2307C46279183D04BD23074531F6C5F25EC0C4E279180DC4C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFFEB0E9041FFC6443B73240F8DC5080000";
+        private const string SoftBodyStepsByTime = "C5F8288D80FDFFFFC5F25905A2B92307C5FA2CC8FFC10FAF4B244189CEC5FA2AC1C462791835B4BE2307C46279183DFFBC2307C5F25EC0C4E279180DC2C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFF9041FFCE0F88C90800000F1F4000";
+        private const string ProgressMarker = "astrohybrid-upgrades-progress.txt";
         // Upgrades of installs made by older versions, one marker file each: an executable listed there was
         // already checked for that upgrade.
         private const string UpgradeMarker = "astrohybrid-upgrades-1.2.7.txt";
@@ -1026,19 +1035,20 @@ namespace AstroHybrid.App.Services
         private static bool ApplyGarlicPoolPatch(byte[] data, Action<string> log) =>
             ApplyAll(data, new[] { ("garlic_pool_plus_256mib", GarlicPool, GarlicPoolRaised) }, log);
 
-        // The final level guards (see RespawnAnimation and BossResumeWait).
-        private static bool ApplyFinalLevelGuards(byte[] data, Action<string> log) =>
+        // The game bugs that block progress (see RespawnAnimation, BossResumeWait and SoftBodySteps).
+        private static bool ApplyProgressGuards(byte[] data, Action<string> log) =>
             ApplyAll(data, new[]
             {
                 ("respawn_animation_empty_list_guard", RespawnAnimation, RespawnAnimationGuarded),
                 ("final_boss_resume_while_loading", BossResumeWait, BossResumeWaitLoads),
+                ("soft_body_steps_follow_frame_time", SoftBodySteps, SoftBodyStepsByTime),
             }, log);
 
         // The same for an install set up by an older version, once per executable, as UpgradeCommandBufferTable.
-        public bool UpgradeFinalLevelGuards(string exeName, Action<string>? log = null)
+        public bool UpgradeProgressGuards(string exeName, Action<string>? log = null)
         {
             log ??= _ => { };
-            var marker = Path.Combine(_runHybrid, FinalLevelMarker);
+            var marker = Path.Combine(_runHybrid, ProgressMarker);
             var done = File.Exists(marker)
                 ? new HashSet<string>(File.ReadAllLines(marker), StringComparer.OrdinalIgnoreCase)
                 : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1046,7 +1056,7 @@ namespace AstroHybrid.App.Services
             var path = Path.Combine(_runHybrid, exeName);
             if (!File.Exists(path)) return false;
             var bytes = File.ReadAllBytes(path);
-            bool patched = ApplyFinalLevelGuards(bytes, log);
+            bool patched = ApplyProgressGuards(bytes, log);
             if (patched) File.WriteAllBytes(path, bytes);
             File.AppendAllLines(marker, new[] { exeName });
             return patched;
