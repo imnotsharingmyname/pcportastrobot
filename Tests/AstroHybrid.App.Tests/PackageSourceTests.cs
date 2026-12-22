@@ -1,6 +1,8 @@
+using System;
 using System.IO;
 using System.Linq;
 using AstroHybrid.App.Services;
+using AstroHybrid.App.Services.Trophies;
 using Xunit;
 
 namespace AstroHybrid.App.Tests
@@ -109,6 +111,122 @@ namespace AstroHybrid.App.Tests
                 Assert.Null(GameSetup.ReadApp0Image(root));
                 File.WriteAllText(Path.Combine(root, GameSetup.App0ImageFile), "  G:\\Games\\astro.pkg\r\n");
                 Assert.Equal("G:\\Games\\astro.pkg", GameSetup.ReadApp0Image(root));
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [Fact]
+        public void SetupPathsIncludePkgMetadataArtworkAndTrophiesAndSkipPkgInternals()
+        {
+            var listing = Listing(
+                ("pkg_metadata", true, 0),
+                ("pkg_metadata/.digests", false, 64),
+                ("pkg_metadata/.entry_keys", false, 64),
+                ("pkg_metadata/.metas", false, 64),
+                ("pkg_metadata/.entry_names", false, 64),
+                ("pkg_metadata/cnt_header.bin", false, 4096),
+                ("pkg_metadata/fih_header.bin", false, 4096),
+                ("pkg_metadata/pfs_image_encrypted.bin", false, 4096),
+                ("pkg_metadata/entry_0400.bin", false, 512),
+                ("pkg_metadata/param.json", false, 3058),
+                ("pkg_metadata/icon0.png", false, 12000),
+                ("pkg_metadata/pic0.png", false, 24000),
+                ("pkg_metadata/pic1.png", false, 24000),
+                ("pkg_metadata/trophy2", true, 0),
+                ("pkg_metadata/trophy2/trophy00.ucp", false, 50000),
+                ("pkg_metadata/trophy2/npbind.dat", false, 256),
+                ("pkg_metadata/uds", true, 0),
+                ("pkg_metadata/uds/uds00.ucp", false, 10000),
+                ("eboot.bin", false, 259312827),
+                ("sce_module", true, 0), ("sce_module/libc.prx", false, 10),
+                ("sce_sys", true, 0), ("sce_sys/keystone", false, 96), ("sce_sys/pic1.png", false, 9999),
+                ("data", true, 0), ("data/a.bin", false, 5));
+
+            var paths = GameSource.PackageSetupPaths(listing);
+
+            Assert.Contains("pkg_metadata/param.json", paths);
+            Assert.Contains("pkg_metadata/icon0.png", paths);
+            Assert.Contains("pkg_metadata/pic0.png", paths);
+            Assert.Contains("pkg_metadata/trophy2/trophy00.ucp", paths);
+            Assert.Contains("pkg_metadata/trophy2/npbind.dat", paths);
+            Assert.Contains("pkg_metadata/uds/uds00.ucp", paths);
+            // Inner sce_sys/pic1.png wins over pkg_metadata/pic1.png.
+            Assert.DoesNotContain("pkg_metadata/pic1.png", paths);
+            // Internal PKG container files must not be copied into sce_sys.
+            Assert.DoesNotContain("pkg_metadata/.digests", paths);
+            Assert.DoesNotContain("pkg_metadata/.entry_keys", paths);
+            Assert.DoesNotContain("pkg_metadata/.metas", paths);
+            Assert.DoesNotContain("pkg_metadata/.entry_names", paths);
+            Assert.DoesNotContain("pkg_metadata/cnt_header.bin", paths);
+            Assert.DoesNotContain("pkg_metadata/fih_header.bin", paths);
+            Assert.DoesNotContain("pkg_metadata/pfs_image_encrypted.bin", paths);
+            Assert.DoesNotContain("pkg_metadata/entry_0400.bin", paths);
+        }
+
+        [Fact]
+        public void MergePackageMetadataMovesNestedArtworkAndTrophiesWithoutClobberingInnerSceSys()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "astrohybrid-pkgmeta-test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var meta = Path.Combine(root, "pkg_metadata");
+                var sceSys = Path.Combine(root, "sce_sys");
+                Directory.CreateDirectory(Path.Combine(meta, "trophy2"));
+                Directory.CreateDirectory(Path.Combine(meta, "uds"));
+                Directory.CreateDirectory(sceSys);
+
+                File.WriteAllText(Path.Combine(sceSys, "param.json"), "inner");
+                File.WriteAllText(Path.Combine(meta, "param.json"), "outer");
+                File.WriteAllBytes(Path.Combine(meta, "pic0.png"), new byte[] { 1, 2, 3 });
+                File.WriteAllBytes(Path.Combine(meta, "icon0.png"), new byte[] { 4, 5, 6 });
+                File.WriteAllBytes(Path.Combine(meta, "trophy2", "trophy00.ucp"), new byte[] { 7, 8, 9 });
+                File.WriteAllBytes(Path.Combine(meta, "uds", "uds00.ucp"), new byte[] { 10, 11 });
+                File.WriteAllBytes(Path.Combine(meta, ".digests"), new byte[] { 99 });
+                File.WriteAllBytes(Path.Combine(meta, "cnt_header.bin"), new byte[] { 88 });
+
+                int moved = GameSource.MergePackageMetadata(meta, sceSys);
+
+                Assert.Equal(4, moved);
+                Assert.Equal("inner", File.ReadAllText(Path.Combine(sceSys, "param.json")));
+                Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(Path.Combine(sceSys, "pic0.png")));
+                Assert.Equal(new byte[] { 4, 5, 6 }, File.ReadAllBytes(Path.Combine(sceSys, "icon0.png")));
+                Assert.Equal(new byte[] { 7, 8, 9 }, File.ReadAllBytes(Path.Combine(sceSys, "trophy2", "trophy00.ucp")));
+                Assert.Equal(new byte[] { 10, 11 }, File.ReadAllBytes(Path.Combine(sceSys, "uds", "uds00.ucp")));
+                Assert.False(File.Exists(Path.Combine(sceSys, ".digests")));
+                Assert.False(File.Exists(Path.Combine(sceSys, "cnt_header.bin")));
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [Fact]
+        public void TrophyLoaderAcceptsPkgPathAndRecordedApp0Image()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "astrohybrid-pkgtrophy-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var runHybrid = Path.Combine(root, "Build", "RunHybrid");
+                Directory.CreateDirectory(runHybrid);
+                var pkg = Path.Combine(root, "astro.pkg");
+                File.WriteAllBytes(pkg, new byte[] { 1, 2, 3 });
+                File.WriteAllText(Path.Combine(runHybrid, GameSetup.App0ImageFile), pkg);
+
+                string? askedPath = null;
+                string? askedEntry = null;
+                TrophyLoader.Load(root, null, 1, (path, entry) =>
+                {
+                    askedPath = path;
+                    askedEntry = entry;
+                    return null;
+                });
+
+                Assert.Equal(pkg, askedPath);
+                Assert.Equal("sce_sys/trophy2/trophy00.ucp", askedEntry);
             }
             finally
             {

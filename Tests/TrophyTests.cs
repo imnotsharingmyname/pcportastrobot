@@ -222,6 +222,11 @@ static class TrophyTests
         string? asked = null;
         var zar = TrophyLoader.Load(Path.Combine(temp, "empty-root"), archive, 1, (path, entry) => { asked = entry; return ValidPackage(); });
         Check(zar.Catalog?.Rows.Count == 6 && asked == "sce_sys/trophy2/trophy00.ucp", "archive entry fallback reads one entry");
+        var pkg = Path.Combine(temp, "game.pkg");
+        File.WriteAllBytes(pkg, new byte[] { 1 });
+        string? askedPkg = null;
+        var pkgRes = TrophyLoader.Load(Path.Combine(temp, "empty-root"), pkg, 1, (path, entry) => { askedPkg = entry; return ValidPackage(); });
+        Check(pkgRes.Catalog?.Rows.Count == 6 && askedPkg == "sce_sys/trophy2/trophy00.ucp", "pkg entry fallback reads trophy package");
     }
 
     static void Settings()

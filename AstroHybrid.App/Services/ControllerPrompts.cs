@@ -109,6 +109,13 @@ namespace AstroHybrid.App.Services
         internal static IReadOnlyList<PromptAsset> Assets => BuiltInBundle.Value.Textures;
         internal static IReadOnlyList<TextAsset> TextAssets => BuiltInBundle.Value.Texts;
 
+        internal static IEnumerable<string> RequiredGuestPaths()
+        {
+            var bundle = Bundle;
+            foreach (var asset in bundle.Textures) yield return asset.Name;
+            foreach (var text in bundle.Texts) yield return text.Name;
+        }
+
         internal static SyncResult Sync(string rootDirectory, int style, Func<string, byte[]?>? archiveReader,
             IEnumerable<string?>? protectedPaths = null, Action<string>? log = null)
         {
