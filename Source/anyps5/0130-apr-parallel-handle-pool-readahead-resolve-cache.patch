@@ -1,0 +1,1008 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(apr): sync SEQ_SCAN handle pool, 4-thread read-ahead, intra-buffer parallelism and app0 resolve cache
+ intra-buffer parallelism and app0 resolve cache
+
+---
+ core/libs/prx/libkernel/Apr/src/Apr.cpp | 709 ++++++++++++++++++++++--
+ core/libs/tests/GuestAprRead.cpp        |  56 ++
+ 2 files changed, 724 insertions(+), 41 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Apr/src/Apr.cpp b/core/libs/prx/libkernel/Apr/src/Apr.cpp
+index 5f6d5375af..27fb388c22 100644
+--- a/core/libs/prx/libkernel/Apr/src/Apr.cpp
++++ b/core/libs/prx/libkernel/Apr/src/Apr.cpp
+@@ -27,13 +27,19 @@
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
++#include <functional>
++#include <list>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <set>
++#include <shared_mutex>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <thread>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -44,23 +50,282 @@ namespace {
+ constexpr int GUEST_ENOENT = 2;
+ constexpr int GUEST_EINVAL = 22;
+ 
++bool _aprFastEnabled() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("APS5_APR_FAST");
++        return !env || env[0] != '0';
++    }();
++    return enabled;
++}
++
++bool _isImmutableAppPath(const char* guestPath) {
++    if (!guestPath) return false;
++    const std::string_view sv(guestPath);
++    const bool underApp0 = sv.starts_with("/app0/") || sv.starts_with("app0/") ||
++                           sv.starts_with("/app0\\") || sv.starts_with("app0\\");
++    return underApp0 && sv.find("..") == std::string_view::npos;
++}
++
+ struct AprFile {
+     std::filesystem::path path;
+     std::uint64_t size;
+     bool archived = false;
+     std::uint32_t archiveHandle = 0;
++    bool immutable = false;
+ };
+ 
+-std::mutex& g_filesLock = *new std::mutex();
++std::shared_mutex& g_filesLock = *new std::shared_mutex();
+ std::vector<AprFile>& g_files = *new std::vector<AprFile>();
+ std::unordered_map<std::string, std::uint32_t>& g_idsByPath = *new std::unordered_map<std::string, std::uint32_t>();
+ 
++struct CachedGuestResolve {
++    bool found = false;
++    std::uint32_t id = 0;
++    std::uint64_t size = 0;
++};
++std::shared_mutex& g_guestResolveLock = *new std::shared_mutex();
++std::unordered_map<std::string, CachedGuestResolve>& g_guestResolveCache = *new std::unordered_map<std::string, CachedGuestResolve>();
++
+ // File sizes by directory, listed on first use. Titles resolve thousands of package paths at startup,
+ // and one size query per path took over 20 s; a listing costs one directory read. Names are compared
+ // case-insensitively, like the host file system.
+ std::mutex& g_directoriesLock = *new std::mutex();
+ std::unordered_map<std::string, std::unordered_map<std::string, std::uint64_t>>& g_directories = *new std::unordered_map<std::string, std::unordered_map<std::string, std::uint64_t>>();
+ 
++#ifdef _WIN32
++bool _aprReadAheadEnabled() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("APS5_APR_READAHEAD");
++        return !env || env[0] != '0';
++    }();
++    return enabled;
++}
++
++struct CachedWinHandle {
++    HANDLE handle = INVALID_HANDLE_VALUE;
++    std::uint64_t size = 0;
++    std::uint64_t position = 0;
++    bool immutable = false;
++    explicit CachedWinHandle(HANDLE h, std::uint64_t s, bool imm) : handle(h), size(s), position(0), immutable(imm) {}
++    ~CachedWinHandle() {
++        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
++    }
++    CachedWinHandle(const CachedWinHandle&) = delete;
++    CachedWinHandle& operator=(const CachedWinHandle&) = delete;
++};
++
++class WinHandleCache {
++public:
++    static constexpr std::size_t kShards = 16;
++    static constexpr std::size_t kEntriesPerShard = 16;
++
++    struct Lease {
++        WinHandleCache* cache = nullptr;
++        std::uint32_t fileId = 0;
++        std::unique_ptr<CachedWinHandle> handle;
++        ~Lease() {
++            if (cache && handle) cache->Return(fileId, std::move(handle));
++        }
++        Lease(WinHandleCache* c, std::uint32_t id, std::unique_ptr<CachedWinHandle> h)
++            : cache(c), fileId(id), handle(std::move(h)) {}
++        Lease(const Lease&) = delete;
++        Lease& operator=(const Lease&) = delete;
++        Lease(Lease&& other) noexcept : cache(other.cache), fileId(other.fileId), handle(std::move(other.handle)) {
++            other.cache = nullptr;
++        }
++    };
++
++    Lease Checkout(std::uint32_t fileId, const AprFile& file) {
++        auto& shard = m_shards[fileId & (kShards - 1u)];
++        {
++            std::lock_guard lock(shard.mutex);
++            for (auto it = shard.lru.begin(); it != shard.lru.end(); ++it) {
++                if (it->first != fileId) continue;
++                auto h = std::move(it->second);
++                shard.lru.erase(it);
++                if (file.immutable || !_isDeletePending(h->handle)) {
++                    return Lease{this, fileId, std::move(h)};
++                }
++                break;
++            }
++        }
++        // Synchronous handle with FILE_FLAG_SEQUENTIAL_SCAN keeps Windows Cache Manager
++        // CcScheduleReadAhead active (unlike FILE_FLAG_OVERLAPPED on single-IRP reads).
++        const HANDLE h = CreateFileW(
++            file.path.c_str(), GENERIC_READ,
++            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++            nullptr, OPEN_EXISTING,
++            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
++            nullptr);
++        if (h == INVALID_HANDLE_VALUE) {
++            throw std::runtime_error("APR: cannot open " + file.path.string());
++        }
++        std::uint64_t bytes = file.size;
++        if (!file.immutable) {
++            LARGE_INTEGER fsize{};
++            if (GetFileSizeEx(h, &fsize)) bytes = static_cast<std::uint64_t>(fsize.QuadPart);
++        }
++        return Lease{this, fileId, std::make_unique<CachedWinHandle>(h, bytes, file.immutable)};
++    }
++
++    void Return(std::uint32_t fileId, std::unique_ptr<CachedWinHandle> h) {
++        if (!h || h->handle == INVALID_HANDLE_VALUE) return;
++        std::unique_ptr<CachedWinHandle> evicted;
++        auto& shard = m_shards[fileId & (kShards - 1u)];
++        {
++            std::lock_guard lock(shard.mutex);
++            if (shard.lru.size() >= kEntriesPerShard) {
++                evicted = std::move(shard.lru.back().second);
++                shard.lru.pop_back();
++            }
++            shard.lru.emplace_front(fileId, std::move(h));
++        }
++        // Close evicted handle outside shard.mutex so CloseHandle never blocks concurrent checkouts.
++    }
++
++private:
++    static bool _isDeletePending(HANDLE h) {
++        FILE_STANDARD_INFO info{};
++        if (!GetFileInformationByHandleEx(h, FileStandardInfo, &info, sizeof(info))) return true;
++        return info.DeletePending != FALSE;
++    }
++
++    struct Shard {
++        std::mutex mutex;
++        std::list<std::pair<std::uint32_t, std::unique_ptr<CachedWinHandle>>> lru;
++    };
++    std::array<Shard, kShards> m_shards{};
++};
++
++WinHandleCache& _winHandleCache() {
++    static auto* cache = new WinHandleCache();
++    return *cache;
++}
++
++class AprReadAheadPool {
++public:
++    AprReadAheadPool() {
++        const unsigned hw = std::thread::hardware_concurrency();
++        const unsigned count = std::clamp(hw == 0u ? 4u : hw / 4u, 2u, 4u);
++        for (unsigned i = 0; i < count; ++i) {
++            std::thread([this] {
++                SetThreadDescription(GetCurrentThread(), L"APS5-AprPrefetch");
++                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++                std::vector<char> scratch(256u * 1024u);
++                for (;;) {
++                    Item item;
++                    {
++                        std::unique_lock lock(m_mutex);
++                        m_cv.wait(lock, [this] { return !m_queue.empty(); });
++                        item = std::move(m_queue.front());
++                        m_queue.pop_front();
++                    }
++                    const HANDLE h = CreateFileW(
++                        item.path.c_str(), GENERIC_READ,
++                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                        nullptr, OPEN_EXISTING,
++                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
++                        nullptr);
++                    if (h == INVALID_HANDLE_VALUE) continue;
++                    std::uint64_t remaining = item.bytes;
++                    while (remaining > 0) {
++                        const auto want = static_cast<DWORD>(std::min<std::uint64_t>(remaining, scratch.size()));
++                        DWORD got = 0;
++                        if (!ReadFile(h, scratch.data(), want, &got, nullptr) || got == 0) break;
++                        remaining -= got;
++                    }
++                    CloseHandle(h);
++                }
++            }).detach();
++        }
++    }
++
++    void Prefetch(const std::filesystem::path& path, std::uint64_t fileBytes) {
++        if (fileBytes < 4096u) return;
++        constexpr std::uint64_t kMaxPrefetchBytes = 4u * 1024u * 1024u;
++        constexpr std::size_t kMaxPending = 512u;
++        const std::uint64_t want = std::min<std::uint64_t>(fileBytes, kMaxPrefetchBytes);
++        {
++            std::lock_guard lock(m_mutex);
++            if (m_queue.size() >= kMaxPending) m_queue.pop_front();
++            m_queue.push_back({path, want});
++        }
++        m_cv.notify_one();
++    }
++
++private:
++    struct Item {
++        std::filesystem::path path;
++        std::uint64_t bytes = 0;
++    };
++    std::mutex m_mutex;
++    std::condition_variable m_cv;
++    std::deque<Item> m_queue;
++};
++
++AprReadAheadPool& _readAheadPool() {
++    static auto* pool = new AprReadAheadPool();
++    return *pool;
++}
++
++struct WinReadTls {
++    std::vector<char> staging;
++    char* StagingBuffer() {
++        constexpr std::size_t kStagingBytes = 1024u * 1024u;
++        if (staging.size() < kStagingBytes) staging.resize(kStagingBytes);
++        return staging.data();
++    }
++};
++
++WinReadTls& _winReadTls() {
++    thread_local WinReadTls tls;
++    return tls;
++}
++#endif
++
++class AprIoPool {
++public:
++    AprIoPool() {
++        const unsigned hw = std::thread::hardware_concurrency();
++        const unsigned count = std::clamp(hw == 0u ? 8u : hw, 4u, 12u);
++        for (unsigned i = 0; i < count; ++i) {
++            std::thread([this] {
++#ifdef _WIN32
++                SetThreadDescription(GetCurrentThread(), L"APS5-AprIoWorker");
++#endif
++                for (;;) {
++                    std::function<void()> task;
++                    {
++                        std::unique_lock lock(m_mutex);
++                        m_cv.wait(lock, [this] { return !m_tasks.empty(); });
++                        task = std::move(m_tasks.front());
++                        m_tasks.pop_front();
++                    }
++                    task();
++                }
++            }).detach();
++        }
++    }
++
++    void Enqueue(std::function<void()> task) {
++        {
++            std::lock_guard lock(m_mutex);
++            m_tasks.push_back(std::move(task));
++        }
++        m_cv.notify_one();
++    }
++
++private:
++    std::mutex m_mutex;
++    std::condition_variable m_cv;
++    std::deque<std::function<void()>> m_tasks;
++};
++
++AprIoPool& _ioPool() {
++    static auto* pool = new AprIoPool();
++    return *pool;
++}
++
+ std::string _foldCase(std::string text) {
+     for (auto& character : text) {
+         if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
+@@ -68,7 +333,8 @@ std::string _foldCase(std::string text) {
+     return text;
+ }
+ 
+-bool _fileSize(const std::filesystem::path& path, std::uint64_t& bytes) {
++bool _fileSize(const std::filesystem::path& path, std::uint64_t& bytes, bool immutable = false) {
++    bool dirListed = false;
+     {
+         std::lock_guard lock(g_directoriesLock);
+         const auto directory = _foldCase(path.parent_path().string());
+@@ -98,11 +364,13 @@ bool _fileSize(const std::filesystem::path& path, std::uint64_t& bytes) {
+ #endif
+             listed = g_directories.emplace(directory, std::move(sizes)).first;
+         }
++        dirListed = !listed->second.empty();
+         if (const auto file = listed->second.find(_foldCase(path.filename().string())); file != listed->second.end()) {
+             bytes = file->second;
+             return true;
+         }
+     }
++    if (immutable && dirListed && _aprFastEnabled()) return false;
+     // Not in the listing (created since, or an unusual name): ask the file system directly.
+     std::error_code error;
+     if (!std::filesystem::is_regular_file(path, error)) return false;
+@@ -119,32 +387,72 @@ int _fail(int guestErrno) {
+ 
+ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
+     if (!guestPath) return false;
++    const bool fast = _aprFastEnabled();
++    const bool immutable = fast && _isImmutableAppPath(guestPath);
++    if (immutable) {
++        std::shared_lock lock(g_guestResolveLock);
++        if (const auto it = g_guestResolveCache.find(guestPath); it != g_guestResolveCache.end()) {
++            if (!it->second.found) return false;
++            if (id) *id = it->second.id;
++            if (size) *size = it->second.size;
++            return true;
++        }
++    }
+     std::filesystem::path hostPath;
+-    if (ResolvePathError_nid_no_patch(guestPath, hostPath, false, true) != 0) return false;
++    if (ResolvePathError_nid_no_patch(guestPath, hostPath, false, true) != 0) {
++        if (immutable) {
++            std::unique_lock lock(g_guestResolveLock);
++            g_guestResolveCache.emplace(guestPath, CachedGuestResolve{false, 0, 0});
++        }
++        return false;
++    }
+     std::uint64_t bytes = 0;
+     bool archived = false;
+     std::uint32_t archiveHandle = 0;
+-    if (!_fileSize(hostPath, bytes)) {
++    if (!_fileSize(hostPath, bytes, immutable)) {
+         AppArchiveNode node{};
+-        if (!AppArchiveLookup_nid_no_patch(hostPath, &node) || node.Directory) return false;
++        if (!AppArchiveLookup_nid_no_patch(hostPath, &node) || node.Directory) {
++            if (immutable) {
++                std::unique_lock lock(g_guestResolveLock);
++                g_guestResolveCache.emplace(guestPath, CachedGuestResolve{false, 0, 0});
++            }
++            return false;
++        }
+         bytes = node.Size;
+         archived = true;
+         archiveHandle = node.Handle;
+     }
+-    std::lock_guard lock(g_filesLock);
+-    const auto key = hostPath.string();
+-    auto found = g_idsByPath.find(key);
+-    if (found == g_idsByPath.end()) {
+-        found = g_idsByPath.emplace(key, static_cast<std::uint32_t>(g_files.size())).first;
+-        g_files.push_back({std::move(hostPath), bytes, archived, archiveHandle});
++    std::uint32_t resolvedId = 0;
++    bool newlyAdded = false;
++    std::filesystem::path prefetchPath;
++    {
++        std::unique_lock lock(g_filesLock);
++        const auto key = hostPath.string();
++        auto found = g_idsByPath.find(key);
++        if (found == g_idsByPath.end()) {
++            found = g_idsByPath.emplace(key, static_cast<std::uint32_t>(g_files.size())).first;
++            if (immutable && !archived) prefetchPath = hostPath;
++            g_files.push_back({std::move(hostPath), bytes, archived, archiveHandle, immutable});
++            newlyAdded = true;
++        }
++        resolvedId = found->second;
++    }
++    if (immutable) {
++        std::unique_lock lock(g_guestResolveLock);
++        g_guestResolveCache.emplace(guestPath, CachedGuestResolve{true, resolvedId, bytes});
+     }
+-    if (id) *id = found->second;
++#ifdef _WIN32
++    if (newlyAdded && immutable && !archived && !prefetchPath.empty() && _aprReadAheadEnabled()) {
++        _readAheadPool().Prefetch(prefetchPath, bytes);
++    }
++#endif
++    if (id) *id = resolvedId;
+     if (size) *size = bytes;
+     return true;
+ }
+ 
+ AprFile _file(std::uint32_t id) {
+-    std::lock_guard lock(g_filesLock);
++    std::shared_lock lock(g_filesLock);
+     if (id >= g_files.size()) throw std::runtime_error("APR: unknown file id " + std::to_string(id));
+     return g_files[id];
+ }
+@@ -188,6 +496,68 @@ void _readFile(const Apr::ReadFileCommand& command) {
+         if (read != command.size) std::memset(reinterpret_cast<char*>(command.destination) + read, 0, static_cast<std::size_t>(command.size - read));
+         return;
+     }
++#ifdef _WIN32
++    if (_aprFastEnabled()) {
++        if (static_cast<std::int64_t>(command.offset) < 0) {
++            throw std::runtime_error("APR: invalid read offset for " + file.path.string());
++        }
++        auto lease = _winHandleCache().Checkout(command.fileId, file);
++        const GuestArena::HostWrite destination(reinterpret_cast<void*>(command.destination), command.size);
++        if (!destination.Open()) throw std::runtime_error("APR: the read destination of " + file.path.string() + " is not writable guest memory");
++        if (command.size == 0) return;
++
++        auto& h = *lease.handle;
++        if (h.position != command.offset) {
++            LARGE_INTEGER target{};
++            target.QuadPart = static_cast<LONGLONG>(command.offset);
++            if (!SetFilePointerEx(h.handle, target, nullptr, FILE_BEGIN)) {
++                throw std::runtime_error("APR: seek failed for " + file.path.string());
++            }
++            h.position = command.offset;
++        }
++
++        // Read into the reusable thread-local 1 MiB host staging buffer and memcpy to guest memory
++        // so write-watched (PAGE_READONLY) and VEH demand-committed guest pages work without kernel
++        // ERROR_NOACCESS retries, while keeping Windows Cache Manager sequential read-ahead active.
++        char* staging = _winReadTls().StagingBuffer();
++        constexpr std::uint64_t kStagingChunk = 1024u * 1024u;
++        std::uint64_t read = 0;
++        bool reachedEof = false;
++        while (read < command.size) {
++            const auto want = static_cast<DWORD>(std::min<std::uint64_t>(command.size - read, kStagingChunk));
++            DWORD got = 0;
++            if (!ReadFile(h.handle, staging, want, &got, nullptr)) {
++                const DWORD err = GetLastError();
++                if (err == ERROR_HANDLE_EOF) {
++                    reachedEof = true;
++                    break;
++                }
++                throw std::runtime_error("APR: read failed for " + file.path.string() + " (win32=" + std::to_string(err) + ")");
++            }
++            if (got != 0) {
++                std::memcpy(reinterpret_cast<char*>(command.destination) + read, staging, got);
++                read += got;
++                h.position += got;
++            }
++            if (got < want) {
++                reachedEof = true;
++                break;
++            }
++        }
++        if (read != command.size) {
++            std::uint64_t fileSize = h.size;
++            if (!file.immutable) {
++                LARGE_INTEGER li{};
++                if (GetFileSizeEx(h.handle, &li)) fileSize = static_cast<std::uint64_t>(li.QuadPart);
++            }
++            if (!reachedEof || command.offset + read < fileSize) {
++                throw std::runtime_error("APR: read of " + file.path.string() + " at offset " + std::to_string(command.offset) + " returned " + std::to_string(read) + " of " + std::to_string(command.size) + " bytes");
++            }
++            std::memset(reinterpret_cast<char*>(command.destination) + read, 0, static_cast<std::size_t>(command.size - read));
++        }
++        return;
++    }
++#endif
+     std::ifstream stream(file.path, std::ios::binary);
+     if (!stream) throw std::runtime_error("APR: cannot open " + file.path.string());
+     stream.seekg(static_cast<std::streamoff>(command.offset));
+@@ -222,6 +592,7 @@ void _writeAddress(const Apr::WriteAddressCommand& command) {
+ std::array<std::atomic<std::uint32_t>, 256> g_counters{};
+ 
+ std::mutex& g_counterWrites = *new std::mutex();
++std::condition_variable& g_counterCv = *new std::condition_variable();
+ 
+ std::uint32_t _counter(std::uint32_t index) {
+     return g_counters[index % g_counters.size()].load(std::memory_order_acquire);
+@@ -264,18 +635,21 @@ std::uint64_t _applyCounterOperation(Apr::CounterOperation operation, std::uint6
+ 
+ void _writeCounter(const Apr::WriteCounterCommand& command) {
+     const auto field = _counterField(command.access);
+-    const std::lock_guard lock(g_counterWrites);
+-    const std::uint64_t current = _readCounter(command.counter, command.access);
+-    const std::uint64_t next = _applyCounterOperation(command.operation, current, command.value) & _fieldMask(field.bits);
+-    auto& low = g_counters[command.counter % g_counters.size()];
+-    if (field.bits == 64) {
+-        g_counters[(command.counter + 1u) % g_counters.size()].store(static_cast<std::uint32_t>(next >> 32u), std::memory_order_release);
+-        low.store(static_cast<std::uint32_t>(next), std::memory_order_release);
+-        return;
++    {
++        const std::lock_guard lock(g_counterWrites);
++        const std::uint64_t current = _readCounter(command.counter, command.access);
++        const std::uint64_t next = _applyCounterOperation(command.operation, current, command.value) & _fieldMask(field.bits);
++        auto& low = g_counters[command.counter % g_counters.size()];
++        if (field.bits == 64) {
++            g_counters[(command.counter + 1u) % g_counters.size()].store(static_cast<std::uint32_t>(next >> 32u), std::memory_order_release);
++            low.store(static_cast<std::uint32_t>(next), std::memory_order_release);
++        } else {
++            const auto mask = static_cast<std::uint32_t>(_fieldMask(field.bits) << field.shift);
++            const auto bits = static_cast<std::uint32_t>(next << field.shift);
++            low.store((low.load(std::memory_order_relaxed) & ~mask) | bits, std::memory_order_release);
++        }
+     }
+-    const auto mask = static_cast<std::uint32_t>(_fieldMask(field.bits) << field.shift);
+-    const auto bits = static_cast<std::uint32_t>(next << field.shift);
+-    low.store((low.load(std::memory_order_relaxed) & ~mask) | bits, std::memory_order_release);
++    g_counterCv.notify_all();
+ }
+ 
+ bool _waitSatisfied(std::uint32_t compare, std::uint64_t value, std::uint64_t reference) {
+@@ -578,15 +952,105 @@ struct ReadCursor {
+     std::uint64_t nextOffset = 0;
+ };
+ 
+-void _readResolved(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor& read) {
++Apr::ReadFileCommand _resolveReadCommand(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor& read) {
+     if (opcode != Apr::Opcode::ReadFile) {
+         if (!read.valid) throw std::runtime_error("APR: gather or scatter read without a preceding read");
+         command.fileId = read.fileId;
+         if (opcode == Apr::Opcode::ReadFileGather) command.destination = read.nextDestination;
+         if (opcode == Apr::Opcode::ReadFileScatter) command.offset = read.nextOffset;
+     }
+-    _readFile(command);
+     read = {true, command.fileId, command.destination + command.size, command.offset + command.size};
++    return command;
++}
++
++bool _destinationsOverlap(const std::vector<Apr::ReadFileCommand>& batch) {
++    for (std::size_t i = 0; i < batch.size(); ++i) {
++        const auto a0 = batch[i].destination;
++        const auto a1 = a0 + batch[i].size;
++        if (batch[i].size == 0) continue;
++        for (std::size_t j = i + 1; j < batch.size(); ++j) {
++            if (batch[j].size == 0) continue;
++            const auto b0 = batch[j].destination;
++            const auto b1 = b0 + batch[j].size;
++            if (a0 < b1 && b0 < a1) return true;
++        }
++    }
++    return false;
++}
++
++void _flushReadBatch(std::vector<Apr::ReadFileCommand>& batch) {
++    if (batch.empty()) return;
++    if (!_aprFastEnabled() || batch.size() == 1u) {
++        for (const auto& cmd : batch) _readFile(cmd);
++        batch.clear();
++        return;
++    }
++    // Coalesce contiguous reads on the same file into single larger reads.
++    constexpr std::uint64_t kMaxCoalescedBytes = 64u * 1024u * 1024u;
++    std::vector<Apr::ReadFileCommand> merged;
++    merged.reserve(batch.size());
++    std::uint64_t totalBytes = 0;
++    for (const auto& cmd : batch) {
++        totalBytes += cmd.size;
++        if (!merged.empty()) {
++            auto& prev = merged.back();
++            if (prev.fileId == cmd.fileId &&
++                prev.offset + prev.size == cmd.offset &&
++                prev.destination + prev.size == cmd.destination &&
++                prev.size + cmd.size <= kMaxCoalescedBytes) {
++                prev.size += cmd.size;
++                continue;
++            }
++        }
++        merged.push_back(cmd);
++    }
++    batch.clear();
++    if (merged.size() == 1u || totalBytes < (64u * 1024u) || _destinationsOverlap(merged)) {
++        for (const auto& cmd : merged) _readFile(cmd);
++        return;
++    }
++    struct ParallelBatch {
++        const std::vector<Apr::ReadFileCommand>* cmds;
++        std::atomic<std::size_t> next{0};
++        std::atomic<std::size_t> active{0};
++        std::mutex errMutex;
++        std::exception_ptr error;
++        std::mutex doneMutex;
++        std::condition_variable doneCv;
++        void Work() {
++            for (;;) {
++                const auto idx = next.fetch_add(1, std::memory_order_relaxed);
++                if (idx >= cmds->size()) break;
++                try {
++                    _readFile((*cmds)[idx]);
++                } catch (...) {
++                    std::lock_guard lock(errMutex);
++                    if (!error) error = std::current_exception();
++                }
++            }
++        }
++    };
++    auto state = std::make_shared<ParallelBatch>();
++    state->cmds = &merged;
++    const std::size_t helpers = std::min<std::size_t>(merged.size() - 1u, 7u);
++    state->active.store(helpers, std::memory_order_release);
++    auto& pool = _ioPool();
++    for (std::size_t h = 0; h < helpers; ++h) {
++        pool.Enqueue([state] {
++            state->Work();
++            if (state->active.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
++                std::lock_guard lock(state->doneMutex);
++                state->doneCv.notify_one();
++            }
++        });
++    }
++    // Caller participates directly so nested calls from pool workers cannot deadlock.
++    state->Work();
++    if (state->active.load(std::memory_order_acquire) != 0u) {
++        std::unique_lock lock(state->doneMutex);
++        state->doneCv.wait(lock, [&] { return state->active.load(std::memory_order_acquire) == 0u; });
++    }
++    if (state->error) std::rethrow_exception(state->error);
+ }
+ 
+ struct Deferred {
+@@ -596,30 +1060,62 @@ struct Deferred {
+ 
+ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::uint32_t start = 0, ReadCursor read = {}, bool defer = false) {
+     std::uint32_t cursor = start;
++    std::vector<Apr::ReadFileCommand> pendingReads;
++    const bool fast = _aprFastEnabled();
+     while (cursor < buffer.offset) {
+-        if (buffer.offset - cursor < Apr::NopHeaderBytes) throw std::runtime_error("APR: truncated command buffer");
++        if (buffer.offset - cursor < Apr::NopHeaderBytes) {
++            _flushReadBatch(pendingReads);
++            throw std::runtime_error("APR: truncated command buffer");
++        }
+         std::uint32_t first;
+         std::memcpy(&first, buffer.base + cursor, sizeof(first));
+         if (Apr::IsNopHeader(first)) {
+             const std::uint32_t bytes = Apr::NopDwords(first) * Apr::NopHeaderBytes;
+-            if (bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command");
++            if (bytes > buffer.offset - cursor) {
++                _flushReadBatch(pendingReads);
++                throw std::runtime_error("APR: malformed command");
++            }
+             cursor += bytes;
+             continue;
+         }
+-        if (cursor + sizeof(Apr::CommandHeader) > buffer.offset) throw std::runtime_error("APR: truncated command buffer");
++        if (cursor + sizeof(Apr::CommandHeader) > buffer.offset) {
++            _flushReadBatch(pendingReads);
++            throw std::runtime_error("APR: truncated command buffer");
++        }
+         Apr::CommandHeader header;
+         std::memcpy(&header, buffer.base + cursor, sizeof(header));
+         if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
+-            if (sizeof(Apr::CompactReadFileGatherCommand) > buffer.offset - cursor) throw std::runtime_error("APR: truncated compact gather command");
++            if (sizeof(Apr::CompactReadFileGatherCommand) > buffer.offset - cursor) {
++                _flushReadBatch(pendingReads);
++                throw std::runtime_error("APR: truncated compact gather command");
++            }
+             Apr::CompactReadFileGatherCommand command;
+             std::memcpy(&command, buffer.base + cursor, sizeof(command));
+             const auto offset = static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
+-            if (offset >= 0x10000000000ull) throw std::runtime_error("APR: malformed compact gather offset");
+-            _readResolved(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read);
++            if (offset >= 0x10000000000ull) {
++                _flushReadBatch(pendingReads);
++                throw std::runtime_error("APR: malformed compact gather offset");
++            }
++            const auto resolved = _resolveReadCommand(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read);
++            if (fast) pendingReads.push_back(resolved);
++            else _readFile(resolved);
+             cursor += sizeof(command);
+             continue;
+         }
+-        if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command");
++        if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) {
++            _flushReadBatch(pendingReads);
++            throw std::runtime_error("APR: malformed command");
++        }
++        if (header.opcode != Apr::Opcode::ReadFile &&
++            header.opcode != Apr::Opcode::ReadFileGather &&
++            header.opcode != Apr::Opcode::ReadFileScatter &&
++            header.opcode != Apr::Opcode::ReadFileGatherScatter &&
++            header.opcode != Apr::Opcode::ResetGatherScatterState &&
++            header.opcode != Apr::Opcode::PushMarker &&
++            header.opcode != Apr::Opcode::PopMarker &&
++            header.opcode != Apr::Opcode::SetMarker) {
++            _flushReadBatch(pendingReads);
++        }
+         switch (header.opcode) {
+         case Apr::Opcode::PushMarker:
+         case Apr::Opcode::PopMarker:
+@@ -628,9 +1124,12 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
+         case Apr::Opcode::ReadFile:
+         case Apr::Opcode::ReadFileGather:
+         case Apr::Opcode::ReadFileScatter:
+-        case Apr::Opcode::ReadFileGatherScatter:
+-            _readResolved(header.opcode, _read<Apr::ReadFileCommand>(buffer, cursor), read);
++        case Apr::Opcode::ReadFileGatherScatter: {
++            const auto resolved = _resolveReadCommand(header.opcode, _read<Apr::ReadFileCommand>(buffer, cursor), read);
++            if (fast) pendingReads.push_back(resolved);
++            else _readFile(resolved);
+             break;
++        }
+         case Apr::Opcode::ResetGatherScatterState:
+             read = {};
+             break;
+@@ -683,7 +1182,14 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
+             };
+             const std::uint64_t reference = (command.reference & command.mask) << unused;
+             if (defer && !_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) return Deferred{cursor, read};
+-            while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) PreciseSleepUs(50);
++            if (counter && fast) {
++                std::unique_lock lock(g_counterWrites);
++                while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) {
++                    g_counterCv.wait_for(lock, std::chrono::milliseconds(1));
++                }
++            } else {
++                while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) PreciseSleepUs(50);
++            }
+             break;
+         }
+         case Apr::Opcode::WriteKernelEventQueue: {
+@@ -710,9 +1216,64 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
+         }
+         cursor += header.bytes;
+     }
++    _flushReadBatch(pendingReads);
+     return std::nullopt;
+ }
+ 
++struct BufferClassification {
++    bool hasBarrier = false;
++    bool hasNotification = false;
++};
++
++BufferClassification _classifyBuffer(const std::uint8_t* base, std::uint32_t bytes) {
++    BufferClassification info{};
++    std::uint32_t cursor = 0;
++    while (cursor < bytes) {
++        if (bytes - cursor < Apr::NopHeaderBytes) { info.hasBarrier = true; return info; }
++        std::uint32_t first;
++        std::memcpy(&first, base + cursor, sizeof(first));
++        if (Apr::IsNopHeader(first)) {
++            const std::uint32_t len = Apr::NopDwords(first) * Apr::NopHeaderBytes;
++            if (len == 0 || len > bytes - cursor) { info.hasBarrier = true; return info; }
++            cursor += len;
++            continue;
++        }
++        if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
++            if (sizeof(Apr::CompactReadFileGatherCommand) > bytes - cursor) { info.hasBarrier = true; return info; }
++            cursor += sizeof(Apr::CompactReadFileGatherCommand);
++            continue;
++        }
++        if (cursor + sizeof(Apr::CommandHeader) > bytes) { info.hasBarrier = true; return info; }
++        Apr::CommandHeader header;
++        std::memcpy(&header, base + cursor, sizeof(header));
++        if (header.bytes < sizeof(header) || header.bytes > bytes - cursor) { info.hasBarrier = true; return info; }
++        switch (header.opcode) {
++        case Apr::Opcode::PushMarker:
++        case Apr::Opcode::PopMarker:
++        case Apr::Opcode::SetMarker:
++        case Apr::Opcode::ReadFile:
++        case Apr::Opcode::ReadFileGather:
++        case Apr::Opcode::ReadFileScatter:
++        case Apr::Opcode::ReadFileGatherScatter:
++        case Apr::Opcode::ResetGatherScatterState:
++            break;
++        case Apr::Opcode::WriteAddress:
++        case Apr::Opcode::WriteCounter:
++        case Apr::Opcode::WriteKernelEventQueue:
++        case Apr::Opcode::WriteAddressFromTimeCounter:
++        case Apr::Opcode::WriteAddressFromCounter:
++        case Apr::Opcode::WriteAddressFromCounterPair:
++            info.hasNotification = true;
++            break;
++        default:
++            info.hasBarrier = true;
++            return info;
++        }
++        cursor += header.bytes;
++    }
++    return info;
++}
++
+ }
+ 
+ extern "C" {
+@@ -737,6 +1298,12 @@ void AmmVirtualAddressRanges_nid_no_patch(std::uint64_t* start, std::uint64_t* e
+     if (multimapEnd) *multimapEnd = base + AmmReservedBytes;
+ }
+ 
++struct AsyncSubmission {
++    std::mutex mutex;
++    std::condition_variable cv;
++    bool done = false;
++};
++
+ struct AprQueue {
+     std::mutex submit;
+     std::mutex mutex;
+@@ -748,9 +1315,12 @@ struct AprQueue {
+         std::uint32_t id = 0;
+     };
+     std::deque<Work> pending;
++    std::unordered_map<std::uint32_t, std::shared_ptr<AsyncSubmission>> asyncInFlight;
++    std::uint32_t syncActive = 0;
+     bool running = false;
+     std::uint32_t submitted = 0;
+     std::uint32_t completed = 0;
++    std::uint32_t seqSubmitted = 0;
+ };
+ 
+ AprQueue* _startQueue() {
+@@ -789,14 +1359,56 @@ AprQueue& _queue(bool amm) {
+     return *queues[amm ? 1 : 0];
+ }
+ 
+-std::uint32_t _submit(const std::uint8_t* base, std::uint32_t bytes, bool amm) {
++void _drainAsyncReads(AprQueue& queue) {
++    std::unique_lock lock(queue.mutex);
++    queue.done.wait(lock, [&] { return queue.asyncInFlight.empty() && queue.syncActive == 0u; });
++}
++
++std::uint32_t _submit(const std::uint8_t* base, std::uint32_t bytes, bool amm, bool allowAsync = false) {
++    (void)allowAsync;
+     auto& queue = _queue(amm);
++    if (!amm && _aprFastEnabled()) {
++        const auto info = _classifyBuffer(base, bytes);
++        if (!info.hasBarrier) {
++            // Pure-read buffer: run directly on the caller thread WITHOUT holding queue.submit so
++            // multiple game threads execute concurrently and callers polling for completion never
++            // stall an extra frame/sleep waiting for a worker wakeup. Multi-read buffers still
++            // fan out across AprIoPool inside _execute().
++            std::uint32_t id = 0;
++            bool direct = false;
++            {
++                std::lock_guard lock(queue.mutex);
++                if (!queue.running && queue.pending.empty()) {
++                    id = ++queue.submitted;
++                    ++queue.syncActive;
++                    direct = true;
++                }
++            }
++            if (direct) {
++                struct SyncGuard {
++                    AprQueue& q;
++                    ~SyncGuard() {
++                        bool notify = false;
++                        {
++                            std::lock_guard lock(q.mutex);
++                            if (--q.syncActive == 0u) notify = true;
++                        }
++                        if (notify) q.done.notify_all();
++                    }
++                } guard{queue};
++                _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, const_cast<std::uint8_t*>(base)}, 0, {}, false);
++                return id;
++            }
++        }
++    }
+     std::lock_guard submitLock(queue.submit);
++    if (!amm) _drainAsyncReads(queue);
+     std::uint32_t id;
+     bool queued;
+     {
+         std::lock_guard lock(queue.mutex);
+         id = ++queue.submitted;
++        queue.seqSubmitted = id;
+         queued = queue.running || !queue.pending.empty();
+     }
+     const auto enqueue = [&](Deferred resume) {
+@@ -824,8 +1436,23 @@ std::uint32_t _submit(const std::uint8_t* base, std::uint32_t bytes, bool amm) {
+ 
+ void _waitSubmitted(std::uint32_t id, bool amm) {
+     auto& queue = _queue(amm);
+-    std::unique_lock lock(queue.mutex);
+-    queue.done.wait(lock, [&] { return queue.completed >= id || id > queue.submitted; });
++    std::shared_ptr<AsyncSubmission> sub;
++    {
++        std::unique_lock lock(queue.mutex);
++        if (id > queue.submitted) return;
++        if (const auto it = queue.asyncInFlight.find(id); it != queue.asyncInFlight.end()) {
++            sub = it->second;
++        } else if (id <= queue.seqSubmitted) {
++            queue.done.wait(lock, [&] { return queue.completed >= id || id > queue.submitted; });
++            return;
++        } else {
++            return;
++        }
++    }
++    if (sub) {
++        std::unique_lock subLock(sub->mutex);
++        sub->cv.wait(subLock, [&] { return sub->done; });
++    }
+ }
+ 
+ std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes) {
+@@ -901,7 +1528,7 @@ int APS5_VABI sceKernelAprGetFileStat(uint32_t id, FileStat* stat) {
+ int APS5_VABI sceKernelAprSubmitCommandBuffer(const Apr::CommandBufferObject* buffer, uint32_t priority) {
+     (void)priority;
+     if (!buffer) return _fail(GUEST_EINVAL);
+-    _submit(buffer->base, buffer->offset, false);
++    _submit(buffer->base, buffer->offset, false, false);
+     return 0;
+ }
+ 
+@@ -909,7 +1536,7 @@ int APS5_VABI sceKernelAprSubmitCommandBufferAndGetId(const Apr::CommandBufferOb
+     if (!id) return _fail(GUEST_EINVAL);
+     (void)priority;
+     if (!buffer) return _fail(GUEST_EINVAL);
+-    *id = _submit(buffer->base, buffer->offset, false);
++    *id = _submit(buffer->base, buffer->offset, false, true);
+     return 0;
+ }
+ 
+diff --git a/core/libs/tests/GuestAprRead.cpp b/core/libs/tests/GuestAprRead.cpp
+index da7ee7df7c..f16c8560c4 100644
+--- a/core/libs/tests/GuestAprRead.cpp
++++ b/core/libs/tests/GuestAprRead.cpp
+@@ -210,6 +210,62 @@ void TestQueries() {
+     std::uint32_t second = 0;
+     Require(sceKernelAprSubmitCommandBufferAndGetResult(&buffer, 1, &result, &second) == 0 && second == first + 1, "APR submission ids did not count up");
+     Require(sceKernelAprWaitCommandBuffer(second) == 0, "APR did not wait for the second submission");
++
++    // Coalesced contiguous gather reads inside one command buffer.
++    {
++        std::vector<std::uint8_t> out(256u * 1024u, 0xEE);
++        std::vector<std::uint8_t> cmds;
++        const auto append = [&](const auto& cmd) {
++            const auto pos = cmds.size();
++            cmds.resize(pos + sizeof(cmd));
++            std::memcpy(cmds.data() + pos, &cmd, sizeof(cmd));
++        };
++        append(Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, id, 0,
++            reinterpret_cast<std::uint64_t>(out.data()), 65536u, 4096u});
++        for (std::uint64_t chunk = 1; chunk < 4; ++chunk) {
++            append(Apr::ReadFileCommand{{Apr::Opcode::ReadFileGather, sizeof(Apr::ReadFileCommand)}, 0, 0,
++                0, 65536u, 4096u + chunk * 65536u});
++        }
++        Apr::CommandBufferObject buf{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(cmds.size()), 4,
++            static_cast<std::uint32_t>(cmds.size()), cmds.data()};
++        std::uint32_t cid = 0;
++        Require(sceKernelAprSubmitCommandBufferAndGetId(&buf, 0, &cid) == 0 && cid == second + 1, "coalesced gather submit failed");
++        Require(sceKernelAprWaitCommandBuffer(cid) == 0, "coalesced gather wait failed");
++        for (std::size_t i = 0; i < out.size(); ++i) Require(out[i] == FileByte(4096u + i), "coalesced gather returned wrong bytes");
++    }
++
++    // Intra-buffer parallel non-overlapping reads + inter-buffer concurrent async submissions.
++    {
++        constexpr std::size_t kBatches = 8;
++        constexpr std::size_t kReadsPerBatch = 4;
++        constexpr std::size_t kReadLen = 32768u;
++        std::vector<std::uint8_t> out(kBatches * kReadsPerBatch * kReadLen, 0xDD);
++        std::array<std::vector<std::uint8_t>, kBatches> cmdBufs;
++        std::array<std::uint32_t, kBatches> subIds{};
++        for (std::size_t b = 0; b < kBatches; ++b) {
++            for (std::size_t r = 0; r < kReadsPerBatch; ++r) {
++                const std::size_t slot = b * kReadsPerBatch + r;
++                const std::uint64_t off = static_cast<std::uint64_t>(slot) * 4111u + 13u;
++                const Apr::ReadFileCommand cmd{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, id, 0,
++                    reinterpret_cast<std::uint64_t>(out.data() + slot * kReadLen), kReadLen, off};
++                const auto pos = cmdBufs[b].size();
++                cmdBufs[b].resize(pos + sizeof(cmd));
++                std::memcpy(cmdBufs[b].data() + pos, &cmd, sizeof(cmd));
++            }
++            Apr::CommandBufferObject buf{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(cmdBufs[b].size()),
++                kReadsPerBatch, static_cast<std::uint32_t>(cmdBufs[b].size()), cmdBufs[b].data()};
++            Require(sceKernelAprSubmitCommandBufferAndGetId(&buf, 0, &subIds[b]) == 0, "parallel async submit failed");
++        }
++        for (std::size_t b = kBatches; b-- > 0;) {
++            Require(sceKernelAprWaitCommandBuffer(subIds[b]) == 0, "parallel async wait failed");
++        }
++        for (std::size_t slot = 0; slot < kBatches * kReadsPerBatch; ++slot) {
++            const std::uint64_t off = static_cast<std::uint64_t>(slot) * 4111u + 13u;
++            for (std::size_t i = 0; i < kReadLen; ++i) {
++                Require(out[slot * kReadLen + i] == FileByte(off + i), "parallel async read returned wrong bytes");
++            }
++        }
++    }
+ }
+ 
+ #ifdef _WIN32
+-- 
+2.56.1.windows.2
+
