@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(libSceSaveData): move save-data memory through host
+ buffers so watched guest pages never fail a read
+
+getMemory2 read the save-data memory file straight into the guest buffer. In
+AstroHybrid the game's memory belongs to Kyty, whose page manager keeps pages
+that back GPU resources read-only (or inaccessible) and reopens them from a
+vectored handler at the first user-mode access. A file read into such a page
+fails in the kernel with ERROR_NOACCESS and never faults, so getMemory2 would
+return SAVE_DATA_ERROR_INTERNAL for a save that is intact on disk. The
+HostWrite of the previous patch only opens pages AnyPS5's own write watch
+closed; it does nothing for Kyty's.
+
+Read into a host buffer and copy into the guest buffer, as libkernel's
+bounced positioned reads already do: the copy faults, the watcher reopens the
+page and records the write. setMemory2 now applies the journal from its host
+copy instead of the guest buffers, so the file gets exactly the journaled
+bytes and no kernel write reads from a page closed since the journal was made.
+
+This is hardening. The failure was only produced in a unit test; every
+getMemory2 call traced in the game returned OK, and it is not the cause of
+issue #526.
+
+savedata_memory_watched_pages closes the buffer's pages with VirtualProtect
+and reopens them from a vectored handler, like the watcher: the read fails
+without this change, with or without the HostWrite.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/libs/CMakeLists.txt                      |   7 +
+ .../libs/prx/libSceSaveData.native/Export.cpp |  18 ++-
+ .../libs/tests/SaveDataMemoryWatchedPages.cpp | 132 ++++++++++++++++++
+ 3 files changed, 152 insertions(+), 5 deletions(-)
+ create mode 100644 core/libs/tests/SaveDataMemoryWatchedPages.cpp
+
+diff --git a/core/libs/CMakeLists.txt b/core/libs/CMakeLists.txt
+index f32350a944..218d89c926 100644
+--- a/core/libs/CMakeLists.txt
++++ b/core/libs/CMakeLists.txt
+@@ -894,6 +894,13 @@ if(BUILD_TESTING)
+         add_test(NAME savedata_memory_host_write COMMAND savedata_memory_host_write_tests)
+         set_tests_properties(savedata_memory_host_write PROPERTIES TIMEOUT 20
+             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSaveData.native>")
++        add_test_executable(savedata_memory_watched_pages_tests tests/SaveDataMemoryWatchedPages.cpp)
++        target_include_directories(savedata_memory_watched_pages_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
++        target_link_libraries(savedata_memory_watched_pages_tests PRIVATE libSceSaveData.native libc)
++        configure_windows_unwind(savedata_memory_watched_pages_tests)
++        add_test(NAME savedata_memory_watched_pages COMMAND savedata_memory_watched_pages_tests)
++        set_tests_properties(savedata_memory_watched_pages PROPERTIES TIMEOUT 20
++            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSaveData.native>")
+     endif()
+     add_test_executable(savedata_memory_journal_tests tests/SaveDataMemoryJournal.cpp)
+     target_include_directories(savedata_memory_journal_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+diff --git a/core/libs/prx/libSceSaveData.native/Export.cpp b/core/libs/prx/libSceSaveData.native/Export.cpp
+index cb69c948f6..b4fcf9886d 100644
+--- a/core/libs/prx/libSceSaveData.native/Export.cpp
++++ b/core/libs/prx/libSceSaveData.native/Export.cpp
+@@ -564,15 +564,21 @@ static int getSaveDataMemory2(SaveDataMemoryGet2* get_param) {
+         if (!f) {
+             return SAVE_DATA_ERROR_INTERNAL;
+         }
++        // Read into host memory and copy from there. Another write watcher (Kyty's page manager in AstroHybrid)
++        // can keep the guest buffer's pages read-only or inaccessible and reopen them from a vectored handler at
++        // the first user-mode access. A file read straight into such a page fails in the kernel with
++        // ERROR_NOACCESS and never faults; the copy faults, as in libkernel's bounced reads.
++        std::vector<char> staging(d->buf_size);
+         f.seekg(static_cast<std::streamoff>(d->offset));
++        f.read(staging.data(), static_cast<std::streamsize>(staging.size()));
++        if (!f) {
++            return SAVE_DATA_ERROR_INTERNAL;
++        }
+         const GuestArena::HostWrite destination(d->buf, d->buf_size);
+         if (!destination.Open()) {
+             throw std::runtime_error("SaveData: the memory buffer is not writable");
+         }
+-        f.read(static_cast<char*>(d->buf), static_cast<std::streamsize>(d->buf_size));
+-        if (!f) {
+-            return SAVE_DATA_ERROR_INTERNAL;
+-        }
++        std::memcpy(d->buf, staging.data(), staging.size());
+     }
+     if (get_param->param != nullptr) {
+         std::memset(get_param->param, 0, sizeof(SaveDataParam));
+@@ -777,7 +783,9 @@ static int setSaveDataMemory2(const SaveDataMemorySet2* set_param) {
+         if (!staged) {
+             return SAVE_DATA_ERROR_INTERNAL;
+         }
+-        apply_memory_journal(memory, journal, writes);
++        // Apply the journal's own host copy, never the guest buffers: the file gets exactly the journaled bytes, and
++        // no kernel write reads from a page another watcher has closed since the journal was encoded.
++        apply_memory_journal(memory, journal, decode_memory_journal(journal, bytes, size));
+     }
+     if (set_param->param != nullptr) {
+         std::vector<char> pd(sizeof(SaveDataParam));
+diff --git a/core/libs/tests/SaveDataMemoryWatchedPages.cpp b/core/libs/tests/SaveDataMemoryWatchedPages.cpp
+new file mode 100644
+index 0000000000..8ee712e269
+--- /dev/null
++++ b/core/libs/tests/SaveDataMemoryWatchedPages.cpp
+@@ -0,0 +1,132 @@
++// Save-data memory on guest pages that another write watcher keeps closed.
++// In AstroHybrid, Kyty's page manager keeps pages that back GPU resources read-only or inaccessible and reopens them
++// from a vectored handler at the first user-mode access. A file read straight into such a page fails in the kernel with
++// ERROR_NOACCESS and never faults. getMemory2 and setMemory2 have to move the bytes through host memory, where a plain
++// copy faults and the watcher sees it.
++#include "prx/libSceSaveData/include/Api.hpp"
++#include "SceTypes.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <vector>
++
++namespace {
++
++std::atomic<std::uintptr_t> watchedBegin{0};
++std::atomic<std::uintptr_t> watchedEnd{0};
++std::atomic<int> reopened{0};
++
++void Require(bool value, const char* message) {
++    if (!value) {
++        std::fprintf(stderr, "Save-data memory on watched pages: %s\n", message);
++        std::exit(1);
++    }
++}
++
++// Stands in for the watcher: reopens the touched page and lets the access run again.
++LONG CALLBACK Reopen(EXCEPTION_POINTERS* info) {
++    const EXCEPTION_RECORD* record = info->ExceptionRecord;
++    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
++    const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
++    if (address < watchedBegin.load() || address >= watchedEnd.load()) return EXCEPTION_CONTINUE_SEARCH;
++    DWORD previous = 0;
++    if (VirtualProtect(reinterpret_cast<void*>(address & ~std::uintptr_t{0xfff}), 0x1000, PAGE_READWRITE, &previous) == 0) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    reopened.fetch_add(1);
++    return EXCEPTION_CONTINUE_EXECUTION;
++}
++
++void Close(char* pages, std::size_t bytes, DWORD protection) {
++    DWORD previous = 0;
++    Require(VirtualProtect(pages, bytes, protection, &previous) != 0, "close the watched pages");
++}
++
++std::string Read(const std::filesystem::path& path) {
++    std::ifstream file(path, std::ios::binary);
++    Require(file.is_open(), "open the save-data memory file");
++    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++}
++
++}  // namespace
++
++int main() {
++    constexpr std::size_t page = 0x1000;
++    constexpr std::size_t pages = 6;
++    constexpr std::size_t offset = 5;
++    // Several pages, well past any stdio buffer, so a direct read would go to the kernel in one piece.
++    std::string contents(4 * page + 77, '\0');
++    for (std::size_t i = 0; i < contents.size(); ++i) contents[i] = static_cast<char>('A' + (i * 7 + i / 13) % 26);
++    const auto previousDirectory = std::filesystem::current_path();
++    const auto root = std::filesystem::temp_directory_path() /
++        ("anyps5-save-watched-pages-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
++    Require(std::filesystem::create_directory(root), "create the save root");
++    std::filesystem::current_path(root);
++    const auto path = std::filesystem::path("_sd_mem/u7533/slot0.bin");
++    std::filesystem::create_directories(path.parent_path());
++    std::ofstream(path, std::ios::binary).write(contents.data(), static_cast<std::streamsize>(contents.size()));
++    Require(sceSaveDataInitialize3(nullptr) == 0, "initialize save data");
++
++    auto* region = static_cast<char*>(VirtualAlloc(nullptr, pages * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++    Require(region != nullptr, "allocate the watched pages");
++    watchedBegin = reinterpret_cast<std::uintptr_t>(region);
++    watchedEnd = watchedBegin.load() + pages * page;
++    void* handler = AddVectoredExceptionHandler(1, Reopen);
++    Require(handler != nullptr, "install the watcher");
++
++    // Read into read-only pages: the buffer starts inside a page and spans four more.
++    std::memset(region, '!', pages * page);
++    Close(region, pages * page, PAGE_READONLY);
++    char* buffer = region + page + 3;
++    const std::size_t bytes = contents.size() - offset;
++    SaveDataMemoryData data{};
++    data.buf = buffer;
++    data.buf_size = bytes;
++    data.offset = offset;
++    SaveDataMemoryGet2 get{};
++    get.user_id = 7533;
++    get.data = &data;
++    Require(sceSaveDataGetSaveDataMemory2(&get) == 0, "read save memory into read-only watched pages");
++    Require(std::memcmp(buffer, contents.data() + offset, bytes) == 0, "save memory bytes in the watched pages");
++    Require(buffer[-1] == '!' && buffer[bytes] == '!', "bytes around the buffer untouched");
++    Require(reopened.load() > 0, "the copy reached the watcher");
++
++    // Write from inaccessible pages: the file must end up with the guest bytes.
++    for (std::size_t i = 0; i < bytes; ++i) buffer[i] = static_cast<char>('a' + i % 26);
++    std::string expected = contents;
++    std::memcpy(expected.data() + offset, buffer, bytes);
++    Close(region, pages * page, PAGE_NOACCESS);
++    const int before = reopened.load();
++    SaveDataMemorySet2 set{};
++    set.user_id = 7533;
++    set.data = &data;
++    set.data_num = 1;
++    Require(sceSaveDataSetSaveDataMemory2(&set) == 0, "write save memory from inaccessible watched pages");
++    Require(reopened.load() > before, "the copy out reached the watcher");
++    Require(Read(path) == expected, "save-data memory file after the write");
++    Require(!std::filesystem::exists("_sd_mem/u7533/slot0.journal"), "journal applied and removed");
++
++    // And back: a second read into closed pages returns what was written.
++    Close(region, pages * page, PAGE_READONLY);
++    std::vector<char> copy(buffer, buffer + bytes);
++    Require(sceSaveDataGetSaveDataMemory2(&get) == 0, "read the written save memory back");
++    Require(std::memcmp(buffer, copy.data(), bytes) == 0, "read-back bytes");
++
++    Close(region, pages * page, PAGE_READWRITE);
++    RemoveVectoredExceptionHandler(handler);
++    VirtualFree(region, 0, MEM_RELEASE);
++    Require(sceSaveDataTerminate() == 0, "terminate save data");
++    std::filesystem::current_path(previousDirectory);
++    std::filesystem::remove_all(root);
++    return 0;
++}
+-- 
+2.56.1.windows.2
+
