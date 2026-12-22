@@ -62,8 +62,12 @@ BASE_PATCHES = [
     # A respawn that restarts the animation of an object whose section is unloading read an empty list
     # and left the reload screen spinning (#561).
     ("respawn_animation_empty_list_guard", "496385300C0000498B8D180C0000488D048048C1E005807C015700488B840190000000", "498B8D180C0000E32F416985300C0000A00000006690807C015700488B840190000000"),
+    # The ship reached the final boss before its section had loaded: the trigger that brings the boss out
+    # was missed and Astro was left floating in space. Raise the resume flag then; the game waits for the load (#644).
+    ("final_boss_resume_while_loading", "488B7F08488B87100600004885C0740E4883780800740766837802007401C3488B87401C0000483B87381C000074EF488B87701B0000483B87681B000074DF4881C7D0060000BE02000000E91020FFFF31C0C3CCCCCCCCCCCCCCCCCCCCCCCCCC", "488B7F08488B87100600004885C07442488B4808E33C66837802007535488D97D01B0000488B4270483B42687419488B42A0483B4298740F4881C7D00600006A025EE91920FFFF83B9A019000000750331C0C34881C7C0130000E9812F8403CC"),
 ]
-RESPAWN_ANIMATION_MARKER = "astrohybrid-upgrades-respawn-animation.txt"
+FINAL_LEVEL_PATCHES = ("respawn_animation_empty_list_guard", "final_boss_resume_while_loading")
+FINAL_LEVEL_MARKER = "astrohybrid-upgrades-final-level.txt"
 
 
 def log(message: str) -> None:
@@ -86,29 +90,30 @@ def apply_all(buffer: bytearray, name: str, original: bytes, patched: bytes) -> 
     return count
 
 
-def upgrade_respawn_animation(binary: Path) -> bool:
-    """Guard the respawn animation of an executable made by an older setup, once; True when it changed.
+def upgrade_final_level(binary: Path) -> bool:
+    """Add the final level guards to an executable made by an older setup, once; True when it changed.
 
-    Setup patches the base before it writes the variants; an install from before this patch keeps the
-    old code until its next setup. Only a unique match is changed, in place.
+    Setup patches the base before it writes the variants; an install from before these patches keeps
+    the old code until its next setup. Only a unique match is changed, in place.
     """
-    marker = binary.parent / RESPAWN_ANIMATION_MARKER
+    marker = binary.parent / FINAL_LEVEL_MARKER
     done = marker.read_text(encoding="utf-8").splitlines() if marker.is_file() else []
     if binary.name in done:
         return False
-    name, original, patched = next(entry for entry in BASE_PATCHES if entry[0].startswith("respawn_animation"))
-    old, new = bytes.fromhex(original), bytes.fromhex(patched)
     changed = False
     with binary.open("r+b") as handle, mmap.mmap(handle.fileno(), 0) as data:
-        index = data.find(old)
-        if index >= 0 and data.find(old, index + 1) < 0:
-            data[index:index + len(new)] = new
-            data.flush()
-            changed = True
+        for name, original, patched in BASE_PATCHES:
+            if name not in FINAL_LEVEL_PATCHES:
+                continue
+            old, new = bytes.fromhex(original), bytes.fromhex(patched)
+            index = data.find(old)
+            if index >= 0 and data.find(old, index + 1) < 0:
+                data[index:index + len(new)] = new
+                data.flush()
+                changed = True
+                log(f"==   {binary.name}: {name}")
     with marker.open("a", encoding="utf-8") as handle:
         handle.write(binary.name + "\n")
-    if changed:
-        log(f"==   {binary.name}: {name}")
     return changed
 
 
@@ -162,7 +167,7 @@ def main(argv: list[str]) -> int:
     base = bytearray(base_path.read_bytes())
     # Same base patches as the Windows setup (AstroHybrid.App/Services/GameSetup.cs): 16 MiB worker
     # command buffers, NULL-memcpy guards (#47, #50, #6, #159), the Garlic pool +256 MiB (#166) and the
-    # respawn animation guard (#561).
+    # final level guards (#561, #644).
     base_changed = False
     for name, original, patched in BASE_PATCHES:
         count = apply_all(base, name, bytes.fromhex(original), bytes.fromhex(patched))

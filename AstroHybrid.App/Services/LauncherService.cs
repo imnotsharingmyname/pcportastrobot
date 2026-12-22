@@ -509,8 +509,8 @@ namespace AstroHybrid.App.Services
                 {
                     setup.UpgradeCommandBufferTable(candidate);
                     setup.UpgradeHavokContactShapeGuard(candidate);
-                    // Dying while a section unloads could freeze the reload screen (#561).
-                    setup.UpgradeRespawnAnimationGuard(candidate);
+                    // The final level could freeze on a reload (#561) or never bring the boss out (#644).
+                    setup.UpgradeFinalLevelGuards(candidate);
                     // Undo the old controller patch in run-time copies created by earlier releases.
                     setup.SetFixed1080pCap(candidate, false);
                 }

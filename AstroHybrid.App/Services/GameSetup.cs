@@ -219,8 +219,8 @@ namespace AstroHybrid.App.Services
             bool havokPatched = ApplyHavokContactShapeNullGuard(baseBytes, Log);
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
-            bool respawnPatched = ApplyRespawnAnimationGuard(baseBytes, Log);
-            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || respawnPatched)
+            bool finalLevelPatched = ApplyFinalLevelGuards(baseBytes, Log);
+            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || finalLevelPatched)
                 File.WriteAllBytes(basePath, baseBytes);
             ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
@@ -832,7 +832,16 @@ namespace AstroHybrid.App.Services
         // The jump goes to the instruction the game itself jumps to when the object has no animation player.
         private const string RespawnAnimation = "496385300C0000498B8D180C0000488D048048C1E005807C015700488B840190000000";
         private const string RespawnAnimationGuarded = "498B8D180C0000E32F416985300C0000A00000006690807C015700488B840190000000";
-        private const string RespawnAnimationMarker = "astrohybrid-upgrades-respawn-animation.txt";
+        // The final boss section loads while Astro flies its last stretch. The stage manager waits for the boss objects
+        // before it listens to the trigger that brings the boss out, and that trigger lasts about 1.5 s: when the ship
+        // got there first, the boss never came out and Astro was left floating in space (#644).
+        //   "waiting for the boss" step: boss objects missing -> return
+        //   boss objects missing and FinalBossResumeTrigger fired -> raise the resume flag, as the next step does
+        // The section's own locator then does the game's "Blocking load" (the game holds until the section is ready),
+        // and the manager goes on with the boss. The code after the ret is the function's padding.
+        private const string BossResumeWait = "488B7F08488B87100600004885C0740E4883780800740766837802007401C3488B87401C0000483B87381C000074EF488B87701B0000483B87681B000074DF4881C7D0060000BE02000000E91020FFFF31C0C3CCCCCCCCCCCCCCCCCCCCCCCCCC";
+        private const string BossResumeWaitLoads = "488B7F08488B87100600004885C07442488B4808E33C66837802007535488D97D01B0000488B4270483B42687419488B42A0483B4298740F4881C7D00600006A025EE91920FFFF83B9A019000000750331C0C34881C7C0130000E9812F8403CC";
+        private const string FinalLevelMarker = "astrohybrid-upgrades-final-level.txt";
         // Upgrades of installs made by older versions, one marker file each: an executable listed there was
         // already checked for that upgrade.
         private const string UpgradeMarker = "astrohybrid-upgrades-1.2.7.txt";
@@ -1017,15 +1026,19 @@ namespace AstroHybrid.App.Services
         private static bool ApplyGarlicPoolPatch(byte[] data, Action<string> log) =>
             ApplyAll(data, new[] { ("garlic_pool_plus_256mib", GarlicPool, GarlicPoolRaised) }, log);
 
-        // The empty animation list guard (see RespawnAnimation).
-        private static bool ApplyRespawnAnimationGuard(byte[] data, Action<string> log) =>
-            ApplyAll(data, new[] { ("respawn_animation_empty_list_guard", RespawnAnimation, RespawnAnimationGuarded) }, log);
+        // The final level guards (see RespawnAnimation and BossResumeWait).
+        private static bool ApplyFinalLevelGuards(byte[] data, Action<string> log) =>
+            ApplyAll(data, new[]
+            {
+                ("respawn_animation_empty_list_guard", RespawnAnimation, RespawnAnimationGuarded),
+                ("final_boss_resume_while_loading", BossResumeWait, BossResumeWaitLoads),
+            }, log);
 
         // The same for an install set up by an older version, once per executable, as UpgradeCommandBufferTable.
-        public bool UpgradeRespawnAnimationGuard(string exeName, Action<string>? log = null)
+        public bool UpgradeFinalLevelGuards(string exeName, Action<string>? log = null)
         {
             log ??= _ => { };
-            var marker = Path.Combine(_runHybrid, RespawnAnimationMarker);
+            var marker = Path.Combine(_runHybrid, FinalLevelMarker);
             var done = File.Exists(marker)
                 ? new HashSet<string>(File.ReadAllLines(marker), StringComparer.OrdinalIgnoreCase)
                 : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1033,7 +1046,7 @@ namespace AstroHybrid.App.Services
             var path = Path.Combine(_runHybrid, exeName);
             if (!File.Exists(path)) return false;
             var bytes = File.ReadAllBytes(path);
-            bool patched = ApplyRespawnAnimationGuard(bytes, log);
+            bool patched = ApplyFinalLevelGuards(bytes, log);
             if (patched) File.WriteAllBytes(path, bytes);
             File.AppendAllLines(marker, new[] { exeName });
             return patched;
