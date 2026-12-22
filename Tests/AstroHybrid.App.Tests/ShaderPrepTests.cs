@@ -80,6 +80,7 @@ namespace AstroHybrid.App.Tests
             presentation["KYTY_GPU_WIDTH"] = "3440";
             presentation["KYTY_GPU_HEIGHT"] = "1440";
             presentation["KYTY_GPU_PRESENT_MODE"] = "Mailbox";
+            presentation["KYTY_MAILBOX_FREE_FLIPS"] = "1";
             presentation["KYTY_GPU_FULLSCREEN"] = "1";
             presentation["KYTY_CP_PRIORITY"] = "1";
             presentation["KYTY_SUBMIT_WAIT_BEFORE_SIGNAL"] = "1";

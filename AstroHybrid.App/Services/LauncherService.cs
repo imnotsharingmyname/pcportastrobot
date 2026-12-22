@@ -885,6 +885,11 @@ namespace AstroHybrid.App.Services
             // renderer falls back to FIFO when a driver offers no mailbox mode. It also applies with DLSS Frame
             // Generation: the generated frames go through the same swapchain (#15).
             env["KYTY_GPU_PRESENT_MODE"] = settings.VSync ? (settings.StrictVSync ? "Fifo" : "Mailbox") : "Immediate";
+            // Kyty 0280: show a Mailbox frame as soon as it is ready instead of at the next tick of a fixed 60 Hz
+            // clock, which held a 17 ms frame until 33 ms and kept VSync at 60 FPS on faster displays. Not with
+            // frame generation, whose own pacing was tuned on that clock.
+            bool mailboxFreeFlips = settings.VSync && !settings.StrictVSync && !dlssFrameGen && !fsrFrameGen;
+            env["KYTY_MAILBOX_FREE_FLIPS"] = mailboxFreeFlips ? "1" : "0";
             env["ASTROHYBRID_CONTROL_CENTRE_KEY"] = string.IsNullOrWhiteSpace(settings.ControlCentreKey) ? "F9" : settings.ControlCentreKey.Trim();
             var centreButtons = new[] { "guide", "touchpad", "back", "start" };
             var centreButton = (settings.ControlCentreButton ?? "guide").Trim().ToLowerInvariant();
