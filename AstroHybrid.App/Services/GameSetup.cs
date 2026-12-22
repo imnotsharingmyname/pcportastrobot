@@ -219,7 +219,8 @@ namespace AstroHybrid.App.Services
             bool havokPatched = ApplyHavokContactShapeNullGuard(baseBytes, Log);
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
-            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched)
+            bool respawnPatched = ApplyRespawnAnimationGuard(baseBytes, Log);
+            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || respawnPatched)
                 File.WriteAllBytes(basePath, baseBytes);
             ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
@@ -822,6 +823,16 @@ namespace AstroHybrid.App.Services
         // 0x97C00000 (2428 MiB), below the 2564 MiB the same routine picks on its other path.
         private const string GarlicPool = "B80000C08748C785";
         private const string GarlicPoolRaised = "B80000C09748C785";
+        // An animated level object restarts its animation when Astro respawns and reads the current entry of its
+        // animation list ([r13+0xC18] + index * 0xA0) without checking the list. A section that is being unloaded
+        // has already emptied it: the read at address 0x57 kills the game's RoomLoad thread and the reload screen
+        // spins forever. Seen in the final level, on dying in the ship section while the boss loads (#561).
+        //   movsxd rax, [r13+0xC30]; mov rcx, [r13+0xC18]; lea rax, [rax+rax*4]; shl rax, 5; cmp byte [rcx+rax+0x57], 0; ...
+        //   mov rcx, [r13+0xC18]; jrcxz +0x2F; imul eax, [r13+0xC30], 0xA0; nop; cmp byte [rcx+rax+0x57], 0; ...
+        // The jump goes to the instruction the game itself jumps to when the object has no animation player.
+        private const string RespawnAnimation = "496385300C0000498B8D180C0000488D048048C1E005807C015700488B840190000000";
+        private const string RespawnAnimationGuarded = "498B8D180C0000E32F416985300C0000A00000006690807C015700488B840190000000";
+        private const string RespawnAnimationMarker = "astrohybrid-upgrades-respawn-animation.txt";
         // Upgrades of installs made by older versions, one marker file each: an executable listed there was
         // already checked for that upgrade.
         private const string UpgradeMarker = "astrohybrid-upgrades-1.2.7.txt";
@@ -1005,6 +1016,28 @@ namespace AstroHybrid.App.Services
         // New setups: the larger Garlic pool, with the 16 MiB command buffers (see GarlicPool).
         private static bool ApplyGarlicPoolPatch(byte[] data, Action<string> log) =>
             ApplyAll(data, new[] { ("garlic_pool_plus_256mib", GarlicPool, GarlicPoolRaised) }, log);
+
+        // The empty animation list guard (see RespawnAnimation).
+        private static bool ApplyRespawnAnimationGuard(byte[] data, Action<string> log) =>
+            ApplyAll(data, new[] { ("respawn_animation_empty_list_guard", RespawnAnimation, RespawnAnimationGuarded) }, log);
+
+        // The same for an install set up by an older version, once per executable, as UpgradeCommandBufferTable.
+        public bool UpgradeRespawnAnimationGuard(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var marker = Path.Combine(_runHybrid, RespawnAnimationMarker);
+            var done = File.Exists(marker)
+                ? new HashSet<string>(File.ReadAllLines(marker), StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (done.Contains(exeName)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var bytes = File.ReadAllBytes(path);
+            bool patched = ApplyRespawnAnimationGuard(bytes, log);
+            if (patched) File.WriteAllBytes(path, bytes);
+            File.AppendAllLines(marker, new[] { exeName });
+            return patched;
+        }
 
         // Prevent worker command buffer exhaustion and NULL memcpy crashes in heavy scenes (#47, #50, #6, #159).
         // Raises the 5-worker command buffer MiB table (7,7,4,4,6 -> 16 each) and skips memcpy when dst is NULL.

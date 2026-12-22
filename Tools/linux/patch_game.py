@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import mmap
 import sys
 from pathlib import Path
 
@@ -58,7 +59,11 @@ BASE_PATCHES = [
     ("cmdbuf_null_memcpy_guard2", "4531FFEB0F49C1E4024D29E74983E7FC4D897E18488B7328", "4531FFEB5849C1E4024D29E74983E7FC4D897E18488B7328"),
     ("cmdbuf_null_memcpy_guard3", "4531FFEB134A8D04A5000000004929C74983E7FC4D897E18488B7320", "4531FFEB634A8D04A5000000004929C74983E7FC4D897E18488B7320"),
     ("garlic_pool_plus_256mib", "B80000C08748C785", "B80000C09748C785"),
+    # A respawn that restarts the animation of an object whose section is unloading read an empty list
+    # and left the reload screen spinning (#561).
+    ("respawn_animation_empty_list_guard", "496385300C0000498B8D180C0000488D048048C1E005807C015700488B840190000000", "498B8D180C0000E32F416985300C0000A00000006690807C015700488B840190000000"),
 ]
+RESPAWN_ANIMATION_MARKER = "astrohybrid-upgrades-respawn-animation.txt"
 
 
 def log(message: str) -> None:
@@ -79,6 +84,32 @@ def apply_all(buffer: bytearray, name: str, original: bytes, patched: bytes) -> 
         count += 1
         start = index + len(patched)
     return count
+
+
+def upgrade_respawn_animation(binary: Path) -> bool:
+    """Guard the respawn animation of an executable made by an older setup, once; True when it changed.
+
+    Setup patches the base before it writes the variants; an install from before this patch keeps the
+    old code until its next setup. Only a unique match is changed, in place.
+    """
+    marker = binary.parent / RESPAWN_ANIMATION_MARKER
+    done = marker.read_text(encoding="utf-8").splitlines() if marker.is_file() else []
+    if binary.name in done:
+        return False
+    name, original, patched = next(entry for entry in BASE_PATCHES if entry[0].startswith("respawn_animation"))
+    old, new = bytes.fromhex(original), bytes.fromhex(patched)
+    changed = False
+    with binary.open("r+b") as handle, mmap.mmap(handle.fileno(), 0) as data:
+        index = data.find(old)
+        if index >= 0 and data.find(old, index + 1) < 0:
+            data[index:index + len(new)] = new
+            data.flush()
+            changed = True
+    with marker.open("a", encoding="utf-8") as handle:
+        handle.write(binary.name + "\n")
+    if changed:
+        log(f"==   {binary.name}: {name}")
+    return changed
 
 
 def load_toml_patches(directory: Path, names: list[str]) -> list[tuple[str, bytes, bytes]]:
@@ -130,7 +161,8 @@ def main(argv: list[str]) -> int:
 
     base = bytearray(base_path.read_bytes())
     # Same base patches as the Windows setup (AstroHybrid.App/Services/GameSetup.cs): 16 MiB worker
-    # command buffers, NULL-memcpy guards (#47, #50, #6, #159) and the Garlic pool +256 MiB (#166).
+    # command buffers, NULL-memcpy guards (#47, #50, #6, #159), the Garlic pool +256 MiB (#166) and the
+    # respawn animation guard (#561).
     base_changed = False
     for name, original, patched in BASE_PATCHES:
         count = apply_all(base, name, bytes.fromhex(original), bytes.fromhex(patched))

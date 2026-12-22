@@ -80,6 +80,50 @@ namespace AstroHybrid.App.Tests
             Assert.Equal(data, File.ReadAllBytes(exe));
         }
 
+        private static readonly byte[] RespawnAnimation = Hex("496385300C0000498B8D180C0000488D048048C1E005807C015700488B840190000000");
+        private static readonly byte[] RespawnAnimationGuarded = Hex("498B8D180C0000E32F416985300C0000A00000006690807C015700488B840190000000");
+
+        private static byte[] Hex(string text)
+        {
+            var bytes = new byte[text.Length / 2];
+            for (int i = 0; i < bytes.Length; i++) bytes[i] = Convert.ToByte(text.Substring(2 * i, 2), 16);
+            return bytes;
+        }
+
+        [Fact]
+        public void RespawnAnimationUpgradeChangesOnlyItsSiteAndRunsOnce()
+        {
+            string exe = Path.Combine(_runHybrid, "AstroBot-NonRT-SoftAssert.exe");
+            var data = new byte[64 * 1024];
+            Buffer.BlockCopy(RespawnAnimation, 0, data, 4321, RespawnAnimation.Length);
+            File.WriteAllBytes(exe, data);
+            var expected = (byte[])data.Clone();
+            Buffer.BlockCopy(RespawnAnimationGuarded, 0, expected, 4321, RespawnAnimationGuarded.Length);
+
+            var setup = new GameSetup(_root);
+            Assert.True(setup.UpgradeRespawnAnimationGuard("AstroBot-NonRT-SoftAssert.exe"));
+            Assert.Equal(expected, File.ReadAllBytes(exe));
+
+            // The marker keeps the next launches from reading the executable again.
+            using (File.Open(exe, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Assert.False(setup.UpgradeRespawnAnimationGuard("AstroBot-NonRT-SoftAssert.exe"));
+        }
+
+        [Fact]
+        public void RespawnAnimationUpgradeLeavesAnUnknownVersionAlone()
+        {
+            string exe = Path.Combine(_runHybrid, "AstroBot.exe");
+            var data = new byte[4096];
+            Buffer.BlockCopy(RespawnAnimation, 0, data, 10, RespawnAnimation.Length);
+            Buffer.BlockCopy(RespawnAnimation, 0, data, 2000, RespawnAnimation.Length);
+            File.WriteAllBytes(exe, data);
+
+            var setup = new GameSetup(_root);
+            Assert.False(setup.UpgradeRespawnAnimationGuard("AstroBot.exe"));
+            Assert.False(setup.UpgradeRespawnAnimationGuard("AstroBot-NonRT.exe"));
+            Assert.Equal(data, File.ReadAllBytes(exe));
+        }
+
         public void Dispose()
         {
             if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);

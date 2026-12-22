@@ -279,6 +279,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         env[name] = value
     if args.hybrid:
         configure_hybrid_cache(env)
+        # An install set up before the respawn animation guard (#561) gets it once, without a new setup.
+        try:
+            from patch_game import upgrade_respawn_animation
+            upgrade_respawn_animation(binary)
+        except (ImportError, OSError, ValueError) as error:
+            log(f"== respawn animation upgrade skipped: {error}")
     log(f"== launching {binary}" + (" (hybrid)" if args.hybrid else ""))
     # Negative niceness (higher priority) needs privileges; without them the game
     # still runs, just at the normal level.
