@@ -301,11 +301,17 @@ namespace AstroHybrid.App.ViewModels
             ? "Ray Tracing ON: runs AstroBot.exe with full GI probes and ray-traced lighting shaders (higher GPU load)."
             : "Ray Tracing OFF: runs AstroBot-NonRT-SoftAssert.exe for faster performance and steadier frame times.";
 
-        // VSync sets the swapchain's present mode (FIFO), which frame generation presents through as well (#15).
+        // VSync sets the swapchain's present mode (Mailbox, or FIFO when strict). FSR frame generation presents through
+        // it; DLSS Frame Generation does not follow it, because NVIDIA supports the two together on Direct3D 12 only (#628).
         public bool IsVSyncAvailable => true;
-        public string VSyncNote => _mainViewModel.Settings.FrameGenMode == 0 && !FsrFrameGen
-            ? "Locks presentation to your screen's refresh (no tearing)."
-            : "Locks presentation to your screen's refresh (no tearing), generated frames included. Keep the frame generation target at or below your screen's refresh rate; with a G-Sync / FreeSync screen you can also leave VSync off.";
+        public string VSyncNote => VSyncNoteFor(_mainViewModel.Settings.FrameGenMode != 0, FsrFrameGen);
+
+        internal static string VSyncNoteFor(bool dlssFrameGen, bool fsrFrameGen) =>
+            dlssFrameGen
+                ? "NVIDIA frame generation does not follow VSync in this game (NVIDIA supports both together on Direct3D 12 only), so frames can tear while it runs. Keep its target at or below your screen's refresh rate, or motion gets uneven. If you see tearing, turn NVIDIA frame generation off or use a G-Sync / FreeSync screen."
+            : fsrFrameGen
+                ? "Locks presentation to your screen's refresh (no tearing), generated frames included. With a G-Sync / FreeSync screen you can also leave VSync off."
+                : "Locks presentation to your screen's refresh (no tearing).";
 
         public bool StrictVSync
         {

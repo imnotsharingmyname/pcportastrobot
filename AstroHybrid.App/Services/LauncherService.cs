@@ -738,8 +738,8 @@ namespace AstroHybrid.App.Services
             // VSync: Vulkan MAILBOX presentation (the default is immediate presentation): no tearing, and the
             // newest frame replaces a queued one instead of the game waiting on the display. FIFO made the game
             // wait for refreshes of high-refresh monitors (60/40 fps swings at 144 Hz, CPU and GPU idle); the
-            // renderer falls back to FIFO when a driver offers no mailbox mode. It also applies with DLSS Frame
-            // Generation: the generated frames go through the same swapchain (#15).
+            // renderer falls back to FIFO when a driver offers no mailbox mode. DLSS Frame Generation keeps the mode of
+            // the swapchain but does not follow it on Vulkan: its frames can tear with either choice (#628).
             env["KYTY_GPU_PRESENT_MODE"] = settings.VSync ? (settings.StrictVSync ? "Fifo" : "Mailbox") : "Immediate";
             env["ASTROHYBRID_CONTROL_CENTRE_KEY"] = string.IsNullOrWhiteSpace(settings.ControlCentreKey) ? "F9" : settings.ControlCentreKey.Trim();
             var centreButtons = new[] { "guide", "touchpad", "back", "start" };
