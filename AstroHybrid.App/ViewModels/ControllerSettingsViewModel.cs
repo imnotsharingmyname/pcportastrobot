@@ -19,7 +19,8 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // Index 5 is KeyBindings.KeyboardControllerIndex.
-        public string[] ControllerLabels => new[] { "Auto - the controller you press (recommended)", "PlayStation (DualSense, DualShock 4)", "Xbox", "Switch Pro (and compatible pads)", "Other / generic", "Keyboard & Mouse" };
+        private static readonly string[] ControllerLabelList = { "Auto - the controller you press (recommended)", "PlayStation (DualSense, DualShock 4)", "Xbox", "Switch Pro (and compatible pads)", "Other / generic", "Keyboard & Mouse" };
+        public string[] ControllerLabels => ControllerLabelList;
 
         public int ControllerIndex
         {
@@ -36,28 +37,36 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string[] PromptLabels => new[] { ControllerPrompts.PlayStationLabel, ControllerPrompts.XboxLabel };
+        private static readonly string[] PromptLabelList = { ControllerPrompts.PlayStationLabel, ControllerPrompts.XboxLabel };
+        public string[] PromptLabels => PromptLabelList;
 
-        public string[] CentreShortcutOptions => new[] { "F9", "Home", "F12", "Insert" };
-        public string[] CentreButtonOptions => new[] { "Home / PS / Xbox only", "Touchpad press", "Back / View / Create", "Start / Menu / Options" };
+        private static readonly string[] CentreShortcutList = { "F9", "Home", "F12", "Insert" };
+        private static readonly string[] CentreButtonOptionList = { "Home / PS / Xbox only", "Touchpad press", "Back / View / Create", "Start / Menu / Options" };
         private static readonly string[] CentreButtonValues = { "guide", "touchpad", "back", "start" };
+        public string[] CentreShortcutOptions => CentreShortcutList;
+        public string[] CentreButtonOptions => CentreButtonOptionList;
         public int CentreButtonIndex
         {
             get => Math.Max(0, Array.IndexOf(CentreButtonValues, _mainViewModel.Settings.ControlCentreButton));
             set
             {
-                if(value<0 || value>=CentreButtonValues.Length)return;
-                _mainViewModel.Settings.ControlCentreButton=CentreButtonValues[value];
-                OnPropertyChanged();_mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                if (value < 0 || value >= CentreButtonValues.Length) return;
+                string next = CentreButtonValues[value];
+                if (string.Equals(_mainViewModel.Settings.ControlCentreButton, next, StringComparison.OrdinalIgnoreCase)) return;
+                _mainViewModel.Settings.ControlCentreButton = next;
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
             }
         }
         public int CentreShortcutIndex
         {
-            get => Math.Max(0, Array.IndexOf(CentreShortcutOptions, _mainViewModel.Settings.ControlCentreKey));
+            get => Math.Max(0, Array.IndexOf(CentreShortcutList, _mainViewModel.Settings.ControlCentreKey));
             set
             {
-                if (value < 0 || value >= CentreShortcutOptions.Length) return;
-                _mainViewModel.Settings.ControlCentreKey = CentreShortcutOptions[value];
+                if (value < 0 || value >= CentreShortcutList.Length) return;
+                string next = CentreShortcutList[value];
+                if (string.Equals(_mainViewModel.Settings.ControlCentreKey, next, StringComparison.OrdinalIgnoreCase)) return;
+                _mainViewModel.Settings.ControlCentreKey = next;
                 OnPropertyChanged();
                 _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
             }
@@ -132,7 +141,8 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string[] RumbleLabels => new[] { "Off", "Almost off (5%)", "Minimal (10%)", "Very light (20%)", "Light (40%)", "Medium (70%, recommended)", "Full (100%)", "Strong (150%)", "Custom..." };
+        private static readonly string[] RumbleLabelList = { "Off", "Almost off (5%)", "Minimal (10%)", "Very light (20%)", "Light (40%)", "Medium (70%, recommended)", "Full (100%)", "Strong (150%)", "Custom..." };
+        public string[] RumbleLabels => RumbleLabelList;
 
         // Percent behind every label; -1 is the "Custom" row, which uses the number box.
         static readonly int[] RumblePresets = { 0, 5, 10, 20, 40, 70, 100, 150, -1 };
@@ -195,7 +205,8 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // Xbox/generic pads: how View/Back turns the right-stick tilt on (#146).
-        public string[] TiltModeLabels => new[] { "Hold View/Back to tilt", "Press View/Back to turn tilt on/off" };
+        private static readonly string[] TiltModeLabelList = { "Hold View/Back to tilt", "Press View/Back to turn tilt on/off" };
+        public string[] TiltModeLabels => TiltModeLabelList;
 
         public int TiltModeIndex
         {
@@ -213,7 +224,8 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string[] TiltStrengthLabels => new[] { "Very gentle (25%)", "Gentle (50%)", "Reduced (75%)", "Default (100%)", "Strong (150%)", "Very strong (200%)" };
+        private static readonly string[] TiltStrengthLabelList = { "Very gentle (25%)", "Gentle (50%)", "Reduced (75%)", "Default (100%)", "Strong (150%)", "Very strong (200%)" };
+        public string[] TiltStrengthLabels => TiltStrengthLabelList;
         static readonly int[] TiltStrengthPresets = { 25, 50, 75, 100, 150, 200 };
 
         public int TiltStrengthIndex
@@ -236,7 +248,8 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // DualSense adaptive triggers: off, lighter, or as the game asks (#160).
-        public string[] TriggerStrengthLabels => new[] { "Off", "Light (33%)", "Medium (66%)", "Full (as the game asks)" };
+        private static readonly string[] TriggerStrengthLabelList = { "Off", "Light (33%)", "Medium (66%)", "Full (as the game asks)" };
+        public string[] TriggerStrengthLabels => TriggerStrengthLabelList;
         static readonly int[] TriggerStrengthPresets = { 0, 33, 66, 100 };
 
         public int TriggerStrengthIndex

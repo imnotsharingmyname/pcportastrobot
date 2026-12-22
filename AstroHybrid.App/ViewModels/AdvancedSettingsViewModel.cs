@@ -15,7 +15,8 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // Lighting/Renderer
-        public string[] LightingLabels => new[] { "OFF - Faster lighting (Non-RT, recommended)", "ON - Ray Tracing (Original lighting)" };
+        private static readonly string[] LightingLabelList = { "OFF - Faster lighting (Non-RT, recommended)", "ON - Ray Tracing (Original lighting)" };
+        public string[] LightingLabels => LightingLabelList;
 
         public int LightingIndex
         {
@@ -60,7 +61,8 @@ namespace AstroHybrid.App.ViewModels
             "Arabic", "French (Canada)", "Czech", "Hungarian", "Greek", "Romanian", "Thai", "Vietnamese", "Indonesian", "Ukrainian",
         };
 
-        public string[] SpeedLabels => new[] { "100% - real time", "95%", "90%", "85%", "80%", "75% (recommended)" };
+        private static readonly string[] SpeedLabelList = { "100% - real time", "95%", "90%", "85%", "80%", "75% (recommended)" };
+        public string[] SpeedLabels => SpeedLabelList;
 
         public int SpeedIndex
         {
@@ -132,7 +134,8 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string[] PriorityOptions => new[] { "normal", "abovenormal", "high" };
+        private static readonly string[] PriorityOptionList = { "normal", "abovenormal", "high" };
+        public string[] PriorityOptions => PriorityOptionList;
 
         public int CpPriority
         {
@@ -148,7 +151,8 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public int[] CpPriorityOptions => new[] { 1, 2 };
+        private static readonly int[] CpPriorityOptionList = { 1, 2 };
+        public int[] CpPriorityOptions => CpPriorityOptionList;
 
         public bool MotionControls
         {
@@ -195,7 +199,8 @@ namespace AstroHybrid.App.ViewModels
         // Experimental Features
         public bool IsExperimentalExpanded { get; set; } = false;
 
-        public string[] AsyncStagingOptions => new[] { "Automatic (AMD on, others off)", "Off (compatibility)", "On (experimental)" };
+        private static readonly string[] AsyncStagingOptionList = { "Automatic (AMD on, others off)", "Off (compatibility)", "On (experimental)" };
+        public string[] AsyncStagingOptions => AsyncStagingOptionList;
         public int AsyncStagingIndex
         {
             get => _mainViewModel.Settings.AsyncVulkanStaging is bool enabled ? (enabled ? 2 : 1) : 0;
