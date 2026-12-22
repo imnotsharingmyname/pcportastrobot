@@ -691,17 +691,30 @@ namespace AstroHybrid.App.Services
             // Button prompts with the bound keys: Kyty swaps them in when the keyboard or mouse was used
             // last (always in Keyboard & Mouse mode) and gives the game's back after pad input.
             ZArchiveReader? archive = null;
+            Dictionary<string, byte[]>? packageEntries = null;
+            bool packageLoaded = false;
             try
             {
-                // The player's own textures: from the setup's app0 folder, else from its app0.zar (read only).
+                // The player's own textures: from the setup's app0 folder, else app0.zar, else app0-image.txt (.pkg).
                 byte[]? ReadGameFile(string guestPath)
                 {
                     var loose = Path.Combine(runHybrid, "app0", guestPath.Replace('/', Path.DirectorySeparatorChar));
                     if (File.Exists(loose)) return File.ReadAllBytes(loose);
                     var archivePath = Path.Combine(runHybrid, "app0.zar");
-                    if (!File.Exists(archivePath)) return null;
-                    archive ??= ZArchiveReader.Open(archivePath);
-                    return archive.Entries.TryGetValue(guestPath, out var entry) ? archive.ReadEntry(entry, CancellationToken.None) : null;
+                    if (File.Exists(archivePath))
+                    {
+                        archive ??= ZArchiveReader.Open(archivePath);
+                        return archive.Entries.TryGetValue(guestPath, out var entry) ? archive.ReadEntry(entry, CancellationToken.None) : null;
+                    }
+                    if (!packageLoaded)
+                    {
+                        packageLoaded = true;
+                        var packagePath = ResolvePackageImagePath(runHybrid, settings);
+                        var tool = PackageReader.ToolPath(_rootDirectory);
+                        if (packagePath != null && File.Exists(tool))
+                            packageEntries = PackageReader.ReadEntries(packagePath, KeyboardPrompts.RequiredGuestPaths(), tool);
+                    }
+                    return packageEntries != null && packageEntries.TryGetValue(guestPath, out var bytes) ? bytes : null;
                 }
                 if (KeyboardPrompts.WriteTable(runHybrid, ReadGameFile, KeyBindings.Effective(settings), AppendDebugLog) > 0)
                 {
@@ -754,9 +767,11 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_PRIORITY"] = settings.Priority;
             if (settings.CpPriority == 1 || settings.CpPriority == 2) env["KYTY_CP_PRIORITY"] = settings.CpPriority.ToString();
             env["ASTROHYBRID_PAD_MOTION"] = settings.MotionControls ? "1" : "0";
-            // Right-stick tilt on Xbox/generic pads: toggle instead of hold, and its strength (#146).
-            if (settings.TiltToggle) env["ASTROHYBRID_TILT_TOGGLE"] = "1";
+            // Right-stick tilt on Xbox/generic pads: toggle instead of hold, strength, and axis inversion (#146, #590).
+            env["ASTROHYBRID_TILT_TOGGLE"] = settings.TiltToggle ? "1" : "0";
             env["ASTROHYBRID_TILT_STRENGTH"] = Math.Max(25, Math.Min(200, settings.TiltStrength)).ToString();
+            env["ASTROHYBRID_TILT_INVERT_X"] = settings.TiltInvertX ? "1" : "0";
+            env["ASTROHYBRID_TILT_INVERT_Y"] = settings.TiltInvertY ? "1" : "0";
             // DualSense adaptive triggers: resistance and vibration in percent, 0 = off (#160).
             env["ASTROHYBRID_TRIGGER_STRENGTH"] = Math.Max(0, Math.Min(100, settings.TriggerStrength)).ToString();
             // DualSense speaker off: the controller speaker's sounds are dropped, wired or Bluetooth (#143).
@@ -794,11 +809,28 @@ namespace AstroHybrid.App.Services
                    File.Exists(Path.Combine(folder, "nvngx_dlssg.dll"));
         }
 
+        private static string? ResolvePackageImagePath(string runHybrid, AppSettings settings)
+        {
+            var recorded = GameSetup.ReadApp0Image(runHybrid);
+            if (!string.IsNullOrWhiteSpace(recorded) && File.Exists(recorded)) return recorded;
+            if (!string.IsNullOrWhiteSpace(settings.GameDumpPath) &&
+                GameSource.IsImage(settings.GameDumpPath) &&
+                GameSource.IsArchiveFile(settings.GameDumpPath))
+                return settings.GameDumpPath!.Trim().Trim('"').Trim();
+            return null;
+        }
+
         // Xbox prompts: patch the game's own icons and text into mods/; the dump and user mods are never modified.
         private void ApplyControllerPrompts(AppSettings settings)
         {
-            var archivePath = Path.Combine(_rootDirectory, "Build", "RunHybrid", "app0.zar");
+            var runHybrid = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+            // Ensure existing .pkg installs have sce_sys metadata (trophies, artwork, icon0.png) before launch (#555).
+            GameSource.EnsurePackageMetadata(_rootDirectory, PackageReader.ToolPath(_rootDirectory));
+
+            var archivePath = Path.Combine(runHybrid, "app0.zar");
             ZArchiveReader? archive = null;
+            Dictionary<string, byte[]>? packageEntries = null;
+            bool packageLoaded = false;
             try
             {
                 Func<string, byte[]?>? reader = null;
@@ -811,6 +843,23 @@ namespace AstroHybrid.App.Services
                             ? archive.ReadEntry(entry, CancellationToken.None)
                             : null;
                     };
+                }
+                else
+                {
+                    var packagePath = ResolvePackageImagePath(runHybrid, settings);
+                    var tool = PackageReader.ToolPath(_rootDirectory);
+                    if (packagePath != null && File.Exists(tool))
+                    {
+                        reader = guest =>
+                        {
+                            if (!packageLoaded)
+                            {
+                                packageLoaded = true;
+                                packageEntries = PackageReader.ReadEntries(packagePath, ControllerPrompts.RequiredGuestPaths(), tool);
+                            }
+                            return packageEntries != null && packageEntries.TryGetValue(guest, out var bytes) ? bytes : null;
+                        };
+                    }
                 }
                 ControllerPrompts.Sync(_rootDirectory, settings.ControllerPrompts, reader,
                     new[] { settings.GameDumpPath }, AppendDebugLog);

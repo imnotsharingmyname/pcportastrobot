@@ -46,6 +46,11 @@ namespace AstroHybrid.App.Services
             ("nx_ui_btn_basic_08.gnfp", "R1", "ui_buuton_ps5_cross.gnfp"), ("nx_ui_btn_basic_09.gnfp", "L1", "ui_buuton_ps5_cross.gnfp"),
         };
 
+        internal static IEnumerable<string> RequiredGuestPaths()
+        {
+            foreach (var (name, _, _) in Assets) yield return Folder + name;
+        }
+
         /// Writes runHybrid\prompts.bin for the bindings (KeyBindings.Effective). readGameFile reads a game
         /// path such as "data/prein/ui/gfx/x.gnfp" from the player's own dump. Returns the textures written;
         /// 0 (and no file) when the game's textures are not found.

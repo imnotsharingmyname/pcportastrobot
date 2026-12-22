@@ -15,7 +15,8 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // Lighting/Renderer
-        public string[] LightingLabels => new[] { "OFF - Faster lighting (Non-RT, recommended)", "ON - Ray Tracing (Original lighting)" };
+        private static readonly string[] LightingLabelList = { "OFF - Faster lighting (Non-RT, recommended)", "ON - Ray Tracing (Original lighting)" };
+        public string[] LightingLabels => LightingLabelList;
 
         public int LightingIndex
         {
@@ -60,7 +61,8 @@ namespace AstroHybrid.App.ViewModels
             "Arabic", "French (Canada)", "Czech", "Hungarian", "Greek", "Romanian", "Thai", "Vietnamese", "Indonesian", "Ukrainian",
         };
 
-        public string[] SpeedLabels => new[] { "100% - real time", "95%", "90%", "85%", "80%", "75% (recommended)" };
+        private static readonly string[] SpeedLabelList = { "100% - real time", "95%", "90%", "85%", "80%", "75% (recommended)" };
+        public string[] SpeedLabels => SpeedLabelList;
 
         public int SpeedIndex
         {
@@ -132,7 +134,8 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string[] PriorityOptions => new[] { "normal", "abovenormal", "high" };
+        private static readonly string[] PriorityOptionList = { "normal", "abovenormal", "high" };
+        public string[] PriorityOptions => PriorityOptionList;
 
         public int CpPriority
         {
@@ -148,7 +151,8 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public int[] CpPriorityOptions => new[] { 1, 2 };
+        private static readonly int[] CpPriorityOptionList = { 1, 2 };
+        public int[] CpPriorityOptions => CpPriorityOptionList;
 
         public bool MotionControls
         {
@@ -195,7 +199,8 @@ namespace AstroHybrid.App.ViewModels
         // Experimental Features
         public bool IsExperimentalExpanded { get; set; } = false;
 
-        public string[] AsyncStagingOptions => new[] { "Automatic (AMD on, others off)", "Off (compatibility)", "On (experimental)" };
+        private static readonly string[] AsyncStagingOptionList = { "Automatic (AMD on, others off)", "Off (compatibility)", "On (experimental)" };
+        public string[] AsyncStagingOptions => AsyncStagingOptionList;
         public int AsyncStagingIndex
         {
             get => _mainViewModel.Settings.AsyncVulkanStaging is bool enabled ? (enabled ? 2 : 1) : 0;
@@ -223,7 +228,7 @@ namespace AstroHybrid.App.ViewModels
 
         public string PriorityNote => "Process priority (above normal recommended) and the command-processor thread priority (2 = highest) keep other programs off the reserved core.";
 
-        public string MotionNote => "Enables accelerometer/gyroscope input for shake and tilt moves. Disable if your controller doesn't have motion sensors.";
+        public string MotionNote => "Enables physical accelerometer/gyroscope input on DualSense and Switch Pro controllers. Emulated right-stick tilt (View/Back + right stick) still works when this is off.";
 
         public string TriggerNote2 => "Enables DualSense trigger effect state reporting. The game ignores L2/R2 without it.";
 

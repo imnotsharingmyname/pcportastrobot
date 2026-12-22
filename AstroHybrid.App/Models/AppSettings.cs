@@ -135,6 +135,12 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("tiltStrength")]
         public int TiltStrength { get; set; } = 100;
 
+        [JsonPropertyName("tiltInvertX")]
+        public bool TiltInvertX { get; set; } = false;
+
+        [JsonPropertyName("tiltInvertY")]
+        public bool TiltInvertY { get; set; } = false;
+
         // DualSense speaker: the sounds the game plays on the controller's own speaker (#143). Off keeps
         // them silent (not moved to the PC speakers).
         [JsonPropertyName("dsSpeaker")]

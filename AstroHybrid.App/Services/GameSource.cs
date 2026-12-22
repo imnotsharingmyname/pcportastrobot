@@ -115,7 +115,36 @@ namespace AstroHybrid.App.Services
         }
 
         // The startup files of a package or image, checked the same way as a ZArchive's. In a PS5 package
-        // sce_sys/param.json is usually kept only as package metadata; it is copied into sce_sys here.
+        // sce_sys assets (param.json, artwork, icon0.png, trophy2/*, uds/*) live in outer CNT metadata
+        // under pkg_metadata/ instead of the inner PFS sce_sys/ folder; copy all non-internal metadata
+        // entries into sce_sys so .pkg installs match extracted folder installs (#555).
+        public const string PackageMetadataPrefix = "pkg_metadata/";
+        public const string PackageParamJson = "pkg_metadata/param.json";
+
+        public static bool IsPackageSceSysMetadata(string entryPath)
+        {
+            if (string.IsNullOrEmpty(entryPath) ||
+                !entryPath.StartsWith(PackageMetadataPrefix, StringComparison.OrdinalIgnoreCase))
+                return false;
+            var relative = entryPath.Substring(PackageMetadataPrefix.Length);
+            if (relative.Length == 0 || relative[0] == '/' || relative[0] == '\\' || relative[0] == '.')
+                return false;
+            if (relative.IndexOf('\\') >= 0) return false;
+            foreach (var segment in relative.Split('/'))
+            {
+                if (segment.Length == 0 || segment == "." || segment == "..") return false;
+            }
+            if (relative.Equals("fih_header.bin", StringComparison.OrdinalIgnoreCase) ||
+                relative.Equals("cnt_header.bin", StringComparison.OrdinalIgnoreCase) ||
+                relative.Equals("pfs_image_encrypted.bin", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (relative.IndexOf('/') < 0 &&
+                relative.StartsWith("entry_", StringComparison.OrdinalIgnoreCase) &&
+                relative.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return true;
+        }
+
         public static List<string> PackageSetupPaths(PackageReader.Listing listing)
         {
             if (!listing.HasGameFiles)
@@ -140,12 +169,91 @@ namespace AstroHybrid.App.Services
             if (paths.Count == 2) throw new InvalidDataException("No original .prx modules were found in sce_module.");
             foreach (var optional in new[] { "args.txt", "param.sfx" })
                 if (listing.Entries.TryGetValue(optional, out var entry) && !entry.IsDirectory) paths.Add(optional);
-            if (!listing.Entries.ContainsKey("sce_sys/param.json") && listing.Entries.ContainsKey(PackageParamJson))
-                paths.Add(PackageParamJson);
+            foreach (var entry in listing.Entries.Values)
+            {
+                if (entry.IsDirectory || !IsPackageSceSysMetadata(entry.Path)) continue;
+                var relative = entry.Path.Substring(PackageMetadataPrefix.Length);
+                if (!listing.Entries.ContainsKey("sce_sys/" + relative))
+                    paths.Add(entry.Path);
+            }
             return paths;
         }
 
-        public const string PackageParamJson = "pkg_metadata/param.json";
+        // Moves extracted pkg_metadata/* files into sce_sys/* (preserving subdirectories like trophy2/
+        // and uds/) without overwriting files already present in the inner PFS sce_sys/.
+        public static int MergePackageMetadata(string metadataRoot, string sceSysRoot)
+        {
+            if (!Directory.Exists(metadataRoot)) return 0;
+            var metaFull = Path.GetFullPath(metadataRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var sceSysFull = Path.GetFullPath(sceSysRoot);
+            var sceSysPrefix = sceSysFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(sceSysFull);
+            int moved = 0;
+            foreach (var file in Directory.GetFiles(metadataRoot, "*", SearchOption.AllDirectories))
+            {
+                var full = Path.GetFullPath(file);
+                if (!full.StartsWith(metaFull, StringComparison.OrdinalIgnoreCase)) continue;
+                var relative = full.Substring(metaFull.Length).Replace('\\', '/');
+                if (!IsPackageSceSysMetadata(PackageMetadataPrefix + relative)) continue;
+                var destination = Path.GetFullPath(Path.Combine(sceSysFull, relative.Replace('/', Path.DirectorySeparatorChar)));
+                if (!destination.StartsWith(sceSysPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                if (File.Exists(destination)) continue;
+                var parent = Path.GetDirectoryName(destination);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                File.Move(full, destination);
+                moved++;
+            }
+            return moved;
+        }
+
+        // Backfills missing sce_sys metadata (trophies, artwork, icon0.png) for existing .pkg installs
+        // created before #555 without requiring the user to re-run Setup. Writes only into the launcher's
+        // own Build\RunHybrid\app0\sce_sys (which points to Build\ZarSource\sce_sys for package installs).
+        public static bool EnsurePackageMetadata(string rootDirectory, string? packageTool = null)
+        {
+            try
+            {
+                var runHybrid = Path.Combine(rootDirectory, "Build", "RunHybrid");
+                var packagePath = GameSetup.ReadApp0Image(runHybrid);
+                if (string.IsNullOrWhiteSpace(packagePath) || !File.Exists(packagePath)) return false;
+                var sceSys = Path.Combine(runHybrid, "app0", "sce_sys");
+                if (!Directory.Exists(sceSys)) return false;
+                bool hasTrophy = File.Exists(Path.Combine(sceSys, "trophy2", "trophy00.ucp"));
+                bool hasArt = File.Exists(Path.Combine(sceSys, "pic0.png")) ||
+                              File.Exists(Path.Combine(sceSys, "pic1.png")) ||
+                              File.Exists(Path.Combine(sceSys, "icon0.png"));
+                if (hasTrophy && hasArt) return false;
+
+                var tool = packageTool ?? PackageReader.ToolPath(rootDirectory);
+                if (!File.Exists(tool)) return false;
+                var listing = PackageReader.List(packagePath!, tool);
+                var missing = new List<string>();
+                foreach (var entry in listing.Entries.Values)
+                {
+                    if (entry.IsDirectory || !IsPackageSceSysMetadata(entry.Path)) continue;
+                    var relative = entry.Path.Substring(PackageMetadataPrefix.Length);
+                    var dest = Path.Combine(sceSys, relative.Replace('/', Path.DirectorySeparatorChar));
+                    if (!File.Exists(dest)) missing.Add(entry.Path);
+                }
+                if (missing.Count == 0) return false;
+
+                var temp = Path.Combine(Path.GetTempPath(), "astrohybrid-pkgmeta-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    Directory.CreateDirectory(temp);
+                    PackageReader.Extract(packagePath!, temp, missing, null, tool);
+                    return MergePackageMetadata(Path.Combine(temp, "pkg_metadata"), sceSys) > 0;
+                }
+                finally
+                {
+                    if (Directory.Exists(temp)) try { GameSetup.DeleteTree(temp); } catch { }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         private static string MaterializePackage(string package, string output, IProgress<ArchiveProgress>? progress,
             CancellationToken cancellationToken, string? packageTool)
@@ -158,9 +266,7 @@ namespace AstroHybrid.App.Services
             Directory.CreateDirectory(output);
             PackageReader.Extract(package, output, paths, progress, packageTool, cancellationToken);
             var metadata = Path.Combine(output, "pkg_metadata");
-            var metadataParam = Path.Combine(metadata, "param.json");
-            if (File.Exists(metadataParam))
-                File.Move(metadataParam, Path.Combine(output, "sce_sys", "param.json"));
+            MergePackageMetadata(metadata, Path.Combine(output, "sce_sys"));
             if (Directory.Exists(metadata)) GameSetup.DeleteTree(metadata);
             progress?.Report(new ArchiveProgress(100, "Package setup files are ready.", 0, 0));
             return output;

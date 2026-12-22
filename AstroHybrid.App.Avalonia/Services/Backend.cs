@@ -52,6 +52,10 @@ public sealed class AppSettings
     public int ControllerPrompts { get; set; }
     public int RumblePercent { get; set; } = 100;
     public bool RumbleSwitchBoost { get; set; }
+    public bool TiltToggle { get; set; }
+    public int TiltStrength { get; set; } = 100;
+    public bool TiltInvertX { get; set; }
+    public bool TiltInvertY { get; set; }
     public bool DsWirelessSpeaker { get; set; }
     public int DsSpeakerVolume { get; set; } = 100;
     public bool DsWirelessHaptics { get; set; }
@@ -296,6 +300,29 @@ public sealed class Backend
         "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
     ];
 
+    internal static string[] RumbleArguments(AppSettings settings)
+    {
+        var percent = Math.Clamp(settings.RumblePercent, 0, 200);
+        var floor = settings.RumbleSwitchBoost ? Math.Min(255, 96 * percent / 100) : 0;
+        return
+        [
+            "--env", "ASTROHYBRID_RUMBLE_SCALE", percent.ToString(CultureInfo.InvariantCulture),
+            "--env", "ASTROHYBRID_RUMBLE_SWITCH_FLOOR", floor.ToString(CultureInfo.InvariantCulture),
+        ];
+    }
+
+    internal static string[] TiltArguments(AppSettings settings)
+    {
+        var strength = Math.Clamp(settings.TiltStrength > 0 ? settings.TiltStrength : 100, 25, 200);
+        return
+        [
+            "--env", "ASTROHYBRID_TILT_TOGGLE", settings.TiltToggle ? "1" : "0",
+            "--env", "ASTROHYBRID_TILT_STRENGTH", strength.ToString(CultureInfo.InvariantCulture),
+            "--env", "ASTROHYBRID_TILT_INVERT_X", settings.TiltInvertX ? "1" : "0",
+            "--env", "ASTROHYBRID_TILT_INVERT_Y", settings.TiltInvertY ? "1" : "0",
+        ];
+    }
+
     public void StartGame(AppSettings settings)
     {
         if (BuildChangeInProgress) { SetStatus("Wait for the build installation to finish"); return; }
@@ -404,6 +431,7 @@ public sealed class Backend
         }
         else {arguments.Add("--env");arguments.Add("ASTROHYBRID_FSR");arguments.Add("0");}
         arguments.Add("--env");arguments.Add("ASTROHYBRID_PAD_MOTION");arguments.Add(settings.PadMotion ? "1" : "0");
+        arguments.AddRange(TiltArguments(settings));
         if (!string.IsNullOrWhiteSpace(settings.OverlayMode))
         {
             arguments.Add("--env");
@@ -479,17 +507,7 @@ public sealed class Backend
             arguments.Add("ASTROHYBRID_PAD_PREFER");
             arguments.Add(settings.ControllerPref);
         }
-        if (settings.RumblePercent != 100)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_RUMBLE_SCALE");
-            arguments.Add(settings.RumblePercent.ToString());
-        }
-        arguments.Add("--env");
-        arguments.Add("ASTROHYBRID_RUMBLE_SWITCH_FLOOR");
-        arguments.Add(settings.RumbleSwitchBoost
-            ? (96 * settings.RumblePercent / 100).ToString()
-            : "0");
+        arguments.AddRange(RumbleArguments(settings));
         arguments.Add("--env");
         arguments.Add("ASTROHYBRID_DS_WIRELESS_SPEAKER");
         arguments.Add(settings.DsWirelessSpeaker ? "1" : "0");
