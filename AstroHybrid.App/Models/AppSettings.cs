@@ -19,6 +19,9 @@ namespace AstroHybrid.App.Models
 
         internal const int DefaultResolutionIndex = 2;
 
+        // 1920 x 1200 (#625), offered when the display lists it (HardwareDetector.DisplayOffers).
+        internal const int SixteenByTenIndex = 11;
+
         [JsonPropertyName("size")]
         public int Size { get; set; } = DefaultResolutionIndex;
 
@@ -354,6 +357,9 @@ namespace AstroHybrid.App.Models
 
         // Clamps out-of-range indices, syncs Ultrawide with 21:9/32:9 size presets, and turns off
         // hardware-gated NVIDIA options on systems that do not support them.
+
+        // AspectRatio names the game executable a preset runs: 16 (the game's own), 21 or 32. A 16:10 output runs the
+        // 16:9 one. The index is saved: new presets go last, and an older launcher reads one it lacks as 1920 x 1080.
         public static readonly (int Width, int Height, string Label, string ShortLabel, int AspectRatio)[] ResolutionPresets =
         {
             (1280, 720,  "1280 x 720",         "1280x720",  16),
@@ -367,6 +373,7 @@ namespace AstroHybrid.App.Models
             (5120, 2160, "5120 x 2160 (21:9)", "5120x2160", 21),
             (3840, 2160, "3840 x 2160 (4K)",   "3840x2160", 16),
             (960,  540,  "960 x 540 (540p)",   "960x540",   16),
+            (1920, 1200, "1920 x 1200 (16:10)", "1920x1200", 16),
         };
 
         public static int GetAspectRatio(int size) =>
@@ -378,7 +385,8 @@ namespace AstroHybrid.App.Models
         [JsonIgnore]
         public bool IsSuperUltrawideSize => GetAspectRatio(Size) == 32;
 
-        // The render resolution the game is given: the preset, or the ultrawide size when Ultrawide widens a 16:9 one.
+        // The output: the preset, or the ultrawide size when Ultrawide widens a 16:9 one. The game is given
+        // WindowSizeOptions.PictureSize of it, and picks its internal resolution by itself.
         public void ResolutionSize(out int width, out int height)
         {
             var preset = ResolutionPresets[Size >= 0 && Size < ResolutionPresets.Length ? Size : DefaultResolutionIndex];

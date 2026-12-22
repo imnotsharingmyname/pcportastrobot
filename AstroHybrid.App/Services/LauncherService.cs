@@ -446,10 +446,12 @@ namespace AstroHybrid.App.Services
         // inherited from the environment never overrides the launcher's choice.
         internal static void AddDisplayEnvironment(Dictionary<string, string> env, AppSettings settings)
         {
-            // Indices 0..3,9 = 16:9 (9 = 4K), indices 4,5,8 = 21:9, indices 6,7 = 32:9 (#58, #98)
+            // Indices 0..3,9,10 = 16:9 (9 = 4K), 4,5,8 = 21:9, 6,7 = 32:9 (#58, #98), 11 = 16:10 (#625). The renderer
+            // gets the picture's size; bars come from the difference with the window or the desktop.
             if (settings.Size >= 0 && settings.Size < AppSettings.ResolutionPresets.Length)
             {
-                settings.ResolutionSize(out int width, out int height);
+                settings.ResolutionSize(out int outputWidth, out int outputHeight);
+                WindowSizeOptions.PictureSize(outputWidth, outputHeight, out int width, out int height);
                 env["KYTY_GPU_WIDTH"] = width.ToString();
                 env["KYTY_GPU_HEIGHT"] = height.ToString();
             }

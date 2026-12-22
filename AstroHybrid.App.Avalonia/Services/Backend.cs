@@ -289,12 +289,17 @@ public sealed class Backend
         Action<string>? onLine = null, CancellationToken cancellationToken = default) =>
         await RunAsync(arguments, null, onLine, cancellationToken);
 
-    internal static string[] DisplayArguments(AppSettings settings) =>
-    [
-        "--env", "KYTY_GPU_WIDTH", settings.Width.ToString(CultureInfo.InvariantCulture),
-        "--env", "KYTY_GPU_HEIGHT", settings.Height.ToString(CultureInfo.InvariantCulture),
-        "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
-    ];
+    /// <summary>The picture's size, not the output's: a 16:10 output shows the game's 16:9 picture between bars.</summary>
+    internal static string[] DisplayArguments(AppSettings settings)
+    {
+        WindowSizeOptions.PictureSize(settings.Width, settings.Height, out var width, out var height);
+        return
+        [
+            "--env", "KYTY_GPU_WIDTH", width.ToString(CultureInfo.InvariantCulture),
+            "--env", "KYTY_GPU_HEIGHT", height.ToString(CultureInfo.InvariantCulture),
+            "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
+        ];
+    }
 
     public void StartGame(AppSettings settings)
     {
