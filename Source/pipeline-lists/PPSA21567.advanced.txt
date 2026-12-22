@@ -6,6 +6,8 @@ It adds what the Normal lists (the shipped list and the hybrid list, recorded wi
 1920x1080 during the first ~75 s of each level) do not cover: the RT variant's passes, bosses, hero levels, later
 stretches and late effects. Entries already prepared by the Normal lists are recognised in milliseconds.
 Keys, offsets and hashes only: no shader code (kyty_pipeline_list verify).
+Extended 2026-12-22 (kyty_pipeline_list merge) with the pipelines recorded by a walk with 360 degree camera turns through
+14 levels, the galaxy map and the planets, plus a 20-minute session: 98 new here, 22 of them in none of the three lists.
 Made 2026-12-20 with kyty_pipeline_list export, then verify (no code) and check (resolves against the game).
   shaders 1069 (vertex 539, pixel 386, compute 144; 4 merged stages; 5718352 code bytes referenced)
-  permutations 1245, pipelines 1314 (30 mesh, 35 without a pixel stage)
+  permutations 1245, pipelines 1412 (30 mesh, 37 without a pixel stage)
