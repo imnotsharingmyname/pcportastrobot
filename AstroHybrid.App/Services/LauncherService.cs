@@ -17,6 +17,19 @@ namespace AstroHybrid.App.Services
         private readonly string _rootDirectory;
         private readonly SettingsManager _settingsManager;
 
+        // Run-AstroHybrid.bat returns this when the run logs were in use and no game was started.
+        internal const int LogsInUseExitCode = 32;
+
+        // How long a game that was told to end may take before the player is told. Closing normally takes a few
+        // seconds at most: Windows only has to release the game's memory.
+        internal TimeSpan CloseTimeout { get; set; } = TimeSpan.FromSeconds(20);
+        internal TimeSpan LogsTimeout { get; set; } = TimeSpan.FromSeconds(3);
+
+        // When the last run script was started: only logs written since then belong to that run.
+        internal DateTime? LastLaunchStartedUtc { get; private set; }
+
+        private string RunHybridPath => Path.Combine(_rootDirectory, "Build", "RunHybrid");
+
         public LauncherService(string rootDirectory)
         {
             _rootDirectory = rootDirectory;
@@ -54,6 +67,9 @@ namespace AstroHybrid.App.Services
             if (tooLongPath != null)
                 throw new InvalidOperationException(tooLongPath + ".");
 
+            // Before anything below touches the game's executables or logs.
+            await Task.Run(() => EnsureNoGameLeft());
+
             // Auto-heal any 01.007.000 AstroBot-NonRT*.exe created by v1.2.15-1.2.22 with the shifted .ahpat header.
             Patch0107.RepairCorruptedHeaderIfNeeded(runHybridPath);
 
@@ -75,12 +91,20 @@ namespace AstroHybrid.App.Services
                     proceed = app.Dispatcher.Invoke(() => ShaderPrepWindow.PrepareBeforePlay(this, envVars));
                 }
                 if (!proceed) return 0;
+                // The preparation runs the game's executable too, and "Play now" ends it.
+                await Task.Run(() => EnsureNoGameLeft());
             }
 
+            return await RunGameAsync(envVars);
+        }
+
+        // Runs Run-AstroHybrid.bat and returns the game's exit code once Windows has really closed the game.
+        internal async Task<int> RunGameAsync(IReadOnlyDictionary<string, string> envVars)
+        {
             var psi = new ProcessStartInfo
             {
                 FileName = "cmd.exe",
-                Arguments = $"/c \"{batPath}\"",
+                Arguments = $"/c \"{Path.Combine(_rootDirectory, "Run-AstroHybrid.bat")}\"",
                 WorkingDirectory = _rootDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -93,14 +117,7 @@ namespace AstroHybrid.App.Services
                 psi.EnvironmentVariables[kvp.Key] = kvp.Value;
             }
 
-            using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-
-            var tcs = new TaskCompletionSource<int>();
-
-            process.Exited += (sender, e) =>
-            {
-                tcs.SetResult(process.ExitCode);
-            };
+            using var process = new Process { StartInfo = psi };
 
             process.OutputDataReceived += (sender, e) =>
             {
@@ -118,11 +135,171 @@ namespace AstroHybrid.App.Services
                 }
             };
 
+            LastLaunchStartedUtc = DateTime.UtcNow;
             process.Start();
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
+            LogLaunch($"run script started (cmd process {process.Id})");
 
-            return await tcs.Task;
+            return await Task.Run(() => WaitForGame(process));
+        }
+
+        // One line per event of the current start in astrohybrid-debug.log, all with the same start time.
+        private void LogLaunch(string message) =>
+            AppendDebugLog($"Launch {LastLaunchStartedUtc:yyyyMMdd'T'HHmmss.fff'Z'}: {message}.");
+
+        // Follows the game itself, not only the cmd.exe that waits for it. That cmd.exe never returns while Windows
+        // cannot finish closing the game, and the launcher then stayed at "Launching" with Play disabled; and a
+        // cmd.exe that is ended leaves the game running without it.
+        private int WaitForGame(Process script)
+        {
+            GameInstance? game = null;
+            bool scriptEndedFirst = false;
+            var sinceStart = Stopwatch.StartNew();
+            Stopwatch? closing = null;
+            try
+            {
+                while (true)
+                {
+                    bool scriptEnded = script.WaitForExit(0);
+                    if (game == null)
+                    {
+                        foreach (var candidate in GameInstance.Find(RunHybridPath))
+                        {
+                            if (game == null && candidate.ParentId == script.Id) game = candidate;
+                            else candidate.Dispose();
+                        }
+                        if (game != null) LogLaunch($"game started: {game}");
+                    }
+                    if (game == null)
+                    {
+                        if (scriptEnded)
+                        {
+                            int code = script.ExitCode;
+                            LogLaunch($"run script ended with code {code}; no game process was seen");
+                            if (code == LogsInUseExitCode) throw GameInstanceException.LogsInUse(LogUsers());
+                            return code;
+                        }
+                    }
+                    else
+                    {
+                        var state = game.State;
+                        if (state == GameInstanceState.Exited)
+                        {
+                            int code = !scriptEndedFirst && script.WaitForExit(2000) ? script.ExitCode : game.ExitCode;
+                            LogLaunch($"game process {game.Id} exited with code {code} after {sinceStart.Elapsed.TotalSeconds:0} s");
+                            return code;
+                        }
+                        if (scriptEnded && !scriptEndedFirst)
+                        {
+                            scriptEndedFirst = true;
+                            LogLaunch($"run script ended with code {script.ExitCode} but game process {game.Id} is still there; waiting for the game");
+                        }
+                        if (state == GameInstanceState.Closing)
+                        {
+                            closing ??= Stopwatch.StartNew();
+                            if (closing.Elapsed >= CloseTimeout)
+                            {
+                                LogLaunch($"game process {game.Id} was told to end (code {game.ExitCode}) but Windows has not finished closing it after {closing.Elapsed.TotalSeconds:0} s");
+                                // The script would wait for as long as the game takes, holding the run logs.
+                                try { if (!script.HasExited) script.Kill(); }
+                                catch (Exception ex) when (ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception) { }
+                                throw GameInstanceException.NotClosed(game, closing.Elapsed);
+                            }
+                        }
+                    }
+                    // Often at first, to catch a game that ends at once; rarely if none ever shows up.
+                    double seconds = sinceStart.Elapsed.TotalSeconds;
+                    Thread.Sleep(game != null ? 250 : seconds < 5 ? 50 : seconds < 30 ? 250 : 5000);
+                }
+            }
+            finally { game?.Dispose(); }
+        }
+
+        // A game left by an earlier start (a closed launcher, RecompLauncher, a frozen game ended in Task Manager)
+        // must be gone before the next one: it still has its memory, its saves and the run logs. One that is
+        // closing gets CloseTimeout to finish; one that is running is never touched here.
+        internal void EnsureNoGameLeft()
+        {
+            var games = GameInstance.Find(RunHybridPath);
+            try
+            {
+                foreach (var game in games)
+                {
+                    if (game.State == GameInstanceState.Running)
+                    {
+                        AppendDebugLog($"Start blocked: the game is already running ({game}).");
+                        throw GameInstanceException.Running(game);
+                    }
+                    WaitUntilClosed(game);
+                }
+            }
+            finally { games.ForEach(game => game.Dispose()); }
+
+            var clock = Stopwatch.StartNew();
+            while (RunLogs().Any(IsInUse))
+            {
+                if (clock.Elapsed >= LogsTimeout)
+                {
+                    var users = LogUsers();
+                    AppendDebugLog($"Start blocked: the run logs are in use by {(users.Length == 0 ? "an unknown program" : users)}.");
+                    throw GameInstanceException.LogsInUse(users);
+                }
+                Thread.Sleep(100);
+            }
+        }
+
+        // Ends the games of this installation, for a player who asked for it, and waits until Windows confirms.
+        internal void EndRunningGames()
+        {
+            var games = GameInstance.Find(RunHybridPath);
+            try
+            {
+                foreach (var game in games)
+                {
+                    AppendDebugLog($"Ending the game at the player's request ({game}).");
+                    var refused = game.RequestExit();
+                    if (refused != null)
+                    {
+                        AppendDebugLog($"Windows refused to end game process {game.Id}: {refused}");
+                        throw GameInstanceException.EndRefused(game, refused);
+                    }
+                }
+                games.ForEach(WaitUntilClosed);
+            }
+            finally { games.ForEach(game => game.Dispose()); }
+        }
+
+        private void WaitUntilClosed(GameInstance game)
+        {
+            var clock = Stopwatch.StartNew();
+            if (!game.WaitForExit(CloseTimeout))
+            {
+                AppendDebugLog($"Windows has not finished closing an earlier game after {clock.Elapsed.TotalSeconds:0} s ({game}).");
+                throw GameInstanceException.NotClosed(game, clock.Elapsed);
+            }
+            AppendDebugLog($"An earlier game finished closing after {clock.Elapsed.TotalSeconds:0.0} s ({game}).");
+        }
+
+        private string[] RunLogs() => new[] { "hybrid-run.out.log", "hybrid-run.err.log" }
+            .Select(name => Path.Combine(_rootDirectory, "Logs", name)).ToArray();
+
+        // Opens the log the way cmd's redirection does, without changing it.
+        private static bool IsInUse(string path)
+        {
+            try
+            {
+                using var log = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+                return false;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException || ex is DirectoryNotFoundException || ex is UnauthorizedAccessException) { return false; }
+            catch (IOException) { return true; }
+        }
+
+        private string LogUsers()
+        {
+            var log = RunLogs().FirstOrDefault(IsInUse);
+            return log == null ? "" : GameInstance.DescribeFileUsers(log);
         }
 
         public async Task<ShaderPrep.Result> PrepareShadersAsync(Dictionary<string, string> variables, IProgress<string>? status, CancellationToken ct)
@@ -230,7 +407,19 @@ namespace AstroHybrid.App.Services
 
             using (ct.Register(() => { try { if (!process.HasExited) process.Kill(); } catch { } }))
             {
-                await Task.Run(() => process.WaitForExit());
+                // A cancelled helper that Windows cannot close must not keep "Play now" waiting; the check
+                // before the game starts reports it.
+                await Task.Run(() =>
+                {
+                    Stopwatch? cancelled = null;
+                    while (!process.WaitForExit(250))
+                    {
+                        if (!ct.IsCancellationRequested) continue;
+                        cancelled ??= Stopwatch.StartNew();
+                        if (cancelled.Elapsed >= CloseTimeout) return;
+                    }
+                    if (!ct.IsCancellationRequested) process.WaitForExit(); // the rest of its output
+                });
             }
             if (ct.IsCancellationRequested) return ShaderPrep.Result.Cancelled;
             if (sawNoList) return ShaderPrep.Result.NoList;
@@ -905,39 +1094,16 @@ namespace AstroHybrid.App.Services
             }
         }
 
-        public bool IsGameRunning()
+        // The game of this installation that is running or that Windows is still closing, or null.
+        internal string? DescribeGame(out bool closing)
         {
-            return GameProcesses().Length > 0;
-        }
-
-        public void KillGameProcesses()
-        {
-            foreach (var proc in GameProcesses())
+            var games = GameInstance.Find(RunHybridPath);
+            try
             {
-                try { proc.Kill(); } catch { }
+                closing = games.Count > 0 && games.All(game => game.State != GameInstanceState.Running);
+                return games.FirstOrDefault()?.ToString();
             }
-        }
-
-        private static Process[] GameProcesses()
-        {
-            var names = new[]
-            {
-                "AstroBot",
-                "AstroBot-NonRT",
-                "AstroBot-NonRT-SoftAssert",
-                "AstroBot-Ultrawide",
-                "AstroBot-NonRT-Ultrawide",
-                "AstroBot-NonRT-Ultrawide-SoftAssert",
-                "AstroBot-SuperUltrawide",
-                "AstroBot-NonRT-SuperUltrawide",
-                "AstroBot-NonRT-SuperUltrawide-SoftAssert"
-            };
-            var list = new List<Process>();
-            foreach (var name in names)
-            {
-                list.AddRange(Process.GetProcessesByName(name));
-            }
-            return list.ToArray();
+            finally { games.ForEach(game => game.Dispose()); }
         }
     }
 }

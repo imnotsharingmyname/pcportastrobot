@@ -209,6 +209,13 @@ namespace AstroHybrid.App
                 int exitCode = await new LauncherService(GetRootDirectory()).LaunchGameAsync(_settings, hardware);
                 Shutdown(exitCode);
             }
+            catch (GameInstanceException ex)
+            {
+                // A game that is still running or closing: no window here, so say it where a front end can read it.
+                LogDebug("--play: " + ex.Message);
+                try { Console.Error.WriteLine(ex.Message); } catch { }
+                Shutdown(2);
+            }
             catch (Exception ex)
             {
                 LogException(ex);
