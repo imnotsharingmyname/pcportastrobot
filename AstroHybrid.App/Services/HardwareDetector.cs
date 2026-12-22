@@ -80,6 +80,8 @@ namespace AstroHybrid.App.Services
                     info.ScreenWidth = (int)System.Windows.SystemParameters.PrimaryScreenWidth;
                     info.ScreenHeight = (int)System.Windows.SystemParameters.PrimaryScreenHeight;
                 }
+                for (int mode = 0; EnumDisplaySettings(null, mode, ref dm); mode++)
+                    info.DisplaySizes.Add((dm.dmPelsWidth, dm.dmPelsHeight));
             }
             catch
             {
@@ -410,6 +412,9 @@ namespace AstroHybrid.App.Services
                 var preset = presets[index];
                 if (preset.AspectRatio > maxAspect || ResolutionExceedsDisplay(pc, index))
                     continue;
+                // The same picture as 1920 x 1080, plus bars in a window: left to the player.
+                if (index == AppSettings.SixteenByTenIndex)
+                    continue;
                 if (best < 0) { best = index; continue; }
                 var current = presets[best];
                 if (preset.AspectRatio > current.AspectRatio ||
@@ -440,6 +445,14 @@ namespace AstroHybrid.App.Services
                 (preset.Width > pc.ScreenWidth || preset.Height > pc.ScreenHeight);
         }
 
+        // Whether the primary display runs at the preset's size or lists it among its modes.
+        internal static bool DisplayOffers(HardwareInfo? pc, int size)
+        {
+            var preset = AppSettings.ResolutionPresets[size];
+            return pc != null && ((pc.ScreenWidth == preset.Width && pc.ScreenHeight == preset.Height) ||
+                pc.DisplaySizes.Contains((preset.Width, preset.Height)));
+        }
+
         internal static int RecommendUpscaler(HardwareInfo pc, int size, bool xessInstalled)
         {
             if (pc.RtxSeries >= 20)
@@ -451,7 +464,8 @@ namespace AstroHybrid.App.Services
 
                 // One Sky Garden comparison on v1.2.30 favored the game's own upscaling
                 // over DLSS Balanced on a desktop RTX 2080 SUPER at 1920x1080.
-                if (resolution.Width == 1920 && resolution.Height == 1080 && gpu != null && gpu.Vendor == "NVIDIA" &&
+                WindowSizeOptions.PictureSize(resolution.Width, resolution.Height, out int width, out int height);
+                if (width == 1920 && height == 1080 && gpu != null && gpu.Vendor == "NVIDIA" &&
                     (Regex.IsMatch(gpu.PnpDeviceId, @"^PCI\\VEN_10DE&DEV_1E81(?:[&\\]|$)", RegexOptions.IgnoreCase) ||
                      (gpu.PnpDeviceId.Length == 0 && string.Equals(gpu.Name, "NVIDIA GeForce RTX 2080 SUPER", StringComparison.OrdinalIgnoreCase))))
                     return 0;

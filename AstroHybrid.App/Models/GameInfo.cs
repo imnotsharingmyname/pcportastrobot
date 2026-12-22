@@ -96,6 +96,9 @@ namespace AstroHybrid.App.Models
         public int ScreenWidth { get; set; } = 1920;
         public int ScreenHeight { get; set; } = 1080;
         public int RefreshRate { get; set; } = 60;
+
+        // Every size the primary display lists, at any refresh rate.
+        public System.Collections.Generic.HashSet<(int Width, int Height)> DisplaySizes { get; } = new System.Collections.Generic.HashSet<(int Width, int Height)>();
     }
 
     public class ControllerInfo

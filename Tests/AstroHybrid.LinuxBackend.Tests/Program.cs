@@ -23,15 +23,18 @@ foreach (bool fullscreen in new[] { false, true })
         }))
         throw new Exception("Incorrect display arguments");
 }
+// 1920 x 1200 (#625) is the window; the picture the renderer keeps in shape is 16:9.
+var sixteenByTen = Backend.DisplayArguments(new AppSettings { Width = 1920, Height = 1200 });
+if (sixteenByTen[2] != "1920" || sixteenByTen[5] != "1080") throw new Exception("16:10 would stretch the picture");
+DisplaySizeTests.Check();
 if (!OperatingSystem.IsLinux())
 {
-    Console.WriteLine("Display argument checks passed. Process lifecycle checks require Linux.");
+    Console.WriteLine("Display checks passed. Process lifecycle checks require Linux.");
     return;
 }
 var root = Directory.CreateTempSubdirectory("astrohybrid-backend-test-").FullName;
 try
 {
-    DisplaySizeTests.Check();
     var scripts = Path.Combine(root, "Tools", "linux");
     Directory.CreateDirectory(scripts);
     var backend = new Backend(root);

@@ -38,11 +38,19 @@ namespace AstroHybrid.App.ViewModels
 
         // Resolution: group 16:9 presets first (including 540p and 4K) before 21:9/32:9 ultrawide options,
         // while keeping underlying AppSettings.Size storage indices unchanged for saved configs.
-        private static readonly int[] ResolutionDisplayOrder = { 10, 0, 1, 2, 3, 9, 4, 5, 8, 6, 7 };
+        // 1920 x 1200 is listed when the display offers it, or when it is the saved choice. It goes last, so that its
+        // coming and going never moves another entry under the selected index.
+        private static readonly int[] ResolutionDisplayOrder = { 10, 0, 1, 2, 3, 9, 4, 5, 8, 6, 7, AppSettings.SixteenByTenIndex };
 
-        public string[] ResolutionLabels => ResolutionDisplayOrder.Select(i =>
-            AppSettings.ResolutionPresets[i].Label +
-            (HardwareDetector.ResolutionExceedsDisplay(_mainViewModel.HardwareInfo, i) ? " — exceeds display" : "")).ToArray();
+        internal static int[] ListedResolutions(HardwareInfo? pc, int savedSize) => ResolutionDisplayOrder.Where(i =>
+            i != AppSettings.SixteenByTenIndex || i == savedSize || HardwareDetector.DisplayOffers(pc, i)).ToArray();
+
+        internal static string ResolutionLabel(HardwareInfo? pc, int size) => AppSettings.ResolutionPresets[size].Label +
+            (HardwareDetector.ResolutionExceedsDisplay(pc, size) ? " — exceeds display" :
+             size == AppSettings.SixteenByTenIndex && pc != null && !HardwareDetector.DisplayOffers(pc, size) ? " — not offered by display" : "");
+
+        public string[] ResolutionLabels => ListedResolutions(_mainViewModel.HardwareInfo, _mainViewModel.Settings.Size)
+            .Select(i => ResolutionLabel(_mainViewModel.HardwareInfo, i)).ToArray();
 
         public int ResolutionIndex
         {
@@ -201,12 +209,20 @@ namespace AstroHybrid.App.ViewModels
 
         public bool IsWindowSizeEnabled => !Fullscreen;
 
-        public string WindowSizeNote => WindowSizeOptions.Description;
+        public string WindowSizeNote
+        {
+            get
+            {
+                _mainViewModel.Settings.ResolutionSize(out int width, out int height);
+                return WindowSizeOptions.Note(width, height);
+            }
+        }
 
         private void RefreshWindowSizeChoices()
         {
             OnPropertyChanged(nameof(WindowSizeLabels));
             OnPropertyChanged(nameof(WindowSizeIndex));
+            OnPropertyChanged(nameof(WindowSizeNote));
         }
 
         // Ultrawide render-space patch (issue #29/#33/#58).

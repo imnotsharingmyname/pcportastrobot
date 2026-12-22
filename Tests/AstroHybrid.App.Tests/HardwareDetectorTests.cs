@@ -1,5 +1,6 @@
 using AstroHybrid.App.Models;
 using AstroHybrid.App.Services;
+using AstroHybrid.App.ViewModels;
 using Xunit;
 
 namespace AstroHybrid.App.Tests
@@ -41,6 +42,37 @@ namespace AstroHybrid.App.Tests
             var pc = new HardwareInfo { ScreenWidth = 3440, ScreenHeight = 1440 };
             Assert.True(HardwareDetector.ResolutionExceedsDisplay(pc, 9));
             Assert.False(HardwareDetector.ResolutionExceedsDisplay(pc, 5));
+        }
+
+        // #625: 1920 x 1200 is listed when the display runs at it or lists it, and stays listed while it is the choice.
+        [Theory]
+        [InlineData(1920, 1200, false, 2, true, "1920 x 1200 (16:10)")]
+        [InlineData(3840, 2160, true, 2, true, "1920 x 1200 (16:10)")]
+        [InlineData(3440, 1440, false, 2, false, "1920 x 1200 (16:10) — not offered by display")]
+        [InlineData(3440, 1440, false, 11, true, "1920 x 1200 (16:10) — not offered by display")]
+        [InlineData(1920, 1080, false, 11, true, "1920 x 1200 (16:10) — exceeds display")]
+        public void SixteenByTenFollowsTheDisplay(int width, int height, bool inModes, int savedSize, bool listed, string label)
+        {
+            var pc = new HardwareInfo { ScreenWidth = width, ScreenHeight = height };
+            pc.DisplaySizes.Add((1920, 1080));
+            if (inModes) pc.DisplaySizes.Add((1920, 1200));
+
+            var sizes = GraphicsSettingsViewModel.ListedResolutions(pc, savedSize);
+
+            Assert.Equal(listed, System.Array.IndexOf(sizes, AppSettings.SixteenByTenIndex) >= 0);
+            Assert.Equal(label, GraphicsSettingsViewModel.ResolutionLabel(pc, AppSettings.SixteenByTenIndex));
+            // The other entries keep their places, whether it is listed or not.
+            Assert.Equal(new[] { 10, 0, 1, 2, 3, 9, 4, 5, 8, 6, 7 }, System.Linq.Enumerable.Take(sizes, 11));
+            Assert.Equal("1920 x 1080", GraphicsSettingsViewModel.ResolutionLabel(pc, 2));
+        }
+
+        [Fact]
+        public void SixteenByTenDisplayIsStillRecommendedSixteenByNine()
+        {
+            var pc = new HardwareInfo { ScreenWidth = 1920, ScreenHeight = 1200 };
+            pc.DisplaySizes.Add((1920, 1200));
+
+            Assert.Equal(2, HardwareDetector.RecommendResolution(pc));
         }
 
         [Theory]
