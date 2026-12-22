@@ -11,12 +11,28 @@ namespace AstroHybrid.App.ViewModels
     public class ControllerSettingsViewModel : ViewModelBase
     {
         private readonly MainWindowViewModel _mainViewModel;
+        private AppSettings _observedSettings;
+        private bool _isCustomRumble;
 
         public ControllerSettingsViewModel(MainWindowViewModel mainViewModel)
         {
             _mainViewModel = mainViewModel;
-            _mainViewModel.PropertyChanged += (sender, e) => OnPropertyChanged(string.Empty);
+            _observedSettings = _mainViewModel.Settings;
+            _isCustomRumble = IsNonPresetRumblePercent(_observedSettings.EffectiveRumblePercent);
+            _mainViewModel.PropertyChanged += OnMainViewModelPropertyChanged;
         }
+
+        private void OnMainViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (!ReferenceEquals(_observedSettings, _mainViewModel.Settings))
+            {
+                _observedSettings = _mainViewModel.Settings;
+                _isCustomRumble = IsNonPresetRumblePercent(_observedSettings.EffectiveRumblePercent);
+            }
+            OnPropertyChanged(string.Empty);
+        }
+
+        private static bool IsNonPresetRumblePercent(int percent) => Array.IndexOf(RumblePresets, percent) < 0;
 
         // Index 5 is KeyBindings.KeyboardControllerIndex.
         private static readonly string[] ControllerLabelList = { "Auto - the controller you press (recommended)", "PlayStation (DualSense, DualShock 4)", "Xbox", "Switch Pro (and compatible pads)", "Other / generic", "Keyboard & Mouse" };
@@ -151,6 +167,7 @@ namespace AstroHybrid.App.ViewModels
         {
             get
             {
+                if (_isCustomRumble) return RumblePresets.Length - 1;
                 int percent = _mainViewModel.Settings.EffectiveRumblePercent;
                 int index = Array.IndexOf(RumblePresets, percent);
                 return index >= 0 ? index : RumblePresets.Length - 1;
@@ -161,33 +178,61 @@ namespace AstroHybrid.App.ViewModels
                 if (RumblePresets[value] < 0)
                 {
                     // "Custom": keep the strength and unlock the number box.
-                    OnPropertyChanged(nameof(RumbleIndex));
-                    OnPropertyChanged(nameof(IsCustomRumble));
+                    if (!_isCustomRumble)
+                    {
+                        _isCustomRumble = true;
+                        OnPropertyChanged(nameof(RumbleIndex));
+                        OnPropertyChanged(nameof(IsCustomRumble));
+                    }
                     return;
                 }
-                SetRumblePercent(RumblePresets[value]);
+
+                bool wasCustom = _isCustomRumble;
+                _isCustomRumble = false;
+                if (!SetRumblePercent(RumblePresets[value]) && wasCustom)
+                {
+                    OnPropertyChanged(nameof(RumbleIndex));
+                    OnPropertyChanged(nameof(IsCustomRumble));
+                }
             }
         }
 
-        public bool IsCustomRumble => RumblePresets[RumbleIndex] < 0;
+        public bool IsCustomRumble => _isCustomRumble || RumblePresets[RumbleIndex] < 0;
 
         public int RumbleCustomPercent
         {
             get => _mainViewModel.Settings.EffectiveRumblePercent;
-            set => SetRumblePercent(value);
+            set
+            {
+                bool wasCustom = _isCustomRumble;
+                _isCustomRumble = true;
+                if (!SetRumblePercent(value))
+                {
+                    if (!wasCustom)
+                    {
+                        OnPropertyChanged(nameof(RumbleIndex));
+                        OnPropertyChanged(nameof(IsCustomRumble));
+                    }
+                    if (value != _mainViewModel.Settings.EffectiveRumblePercent)
+                    {
+                        OnPropertyChanged(nameof(RumbleCustomPercent));
+                    }
+                }
+            }
         }
 
-        private void SetRumblePercent(int percent)
+        private bool SetRumblePercent(int percent)
         {
             var settings = _mainViewModel.Settings;
             int clamped = RumbleSetting.ClampPercent(percent);
-            if (settings.RumblePercent == clamped) return;
+            if (settings.RumblePercent == clamped) return false;
             settings.RumblePercent = clamped;
             settings.Rumble = RumbleSetting.ToLegacyIndex(clamped);
             OnPropertyChanged(nameof(RumbleIndex));
             OnPropertyChanged(nameof(RumbleCustomPercent));
             OnPropertyChanged(nameof(IsCustomRumble));
             _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            return true;
         }
 
         public bool SwitchBoost
