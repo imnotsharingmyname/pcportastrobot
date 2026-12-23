@@ -81,6 +81,10 @@ if not "%ASTROHYBRID_DRAW_PREP_TUNING%"=="0" (
   if not defined KYTY_DRAW_PREP_SPIN_US set KYTY_DRAW_PREP_SPIN_US=10
   if not defined KYTY_DRAW_PREP_COLD_SPIN_US set KYTY_DRAW_PREP_COLD_SPIN_US=5
 )
+rem Kyty 0300: the helpers also find the buffers a draw only reads; the command processor just checks that the
+rem answer still holds. A/B 2026-12-23, Sky Garden, no limit: CP 20.9 -> 18.9 ms per frame, 48 -> 52.6 FPS, same
+rem picture. KYTY_DRAW_PREP_VIEWS=0 turns it off.
+if not defined KYTY_DRAW_PREP_VIEWS set KYTY_DRAW_PREP_VIEWS=1
 if not defined ASTROHYBRID_PRIORITY set ASTROHYBRID_PRIORITY=abovenormal
 if not defined KYTY_GPU_WIDTH set KYTY_GPU_WIDTH=1920
 if not defined KYTY_GPU_HEIGHT set KYTY_GPU_HEIGHT=1080
