@@ -15,7 +15,7 @@ namespace AstroHybrid.App.Services
     // wildcarded) that is unique in the game, plus an offset. 'code' anchors are the address of the match plus
     // 'delta'; 'ref' anchors are the target of the rip-relative / call / jmp field at 'disp' in the match (ends at
     // 'end'), for data and for code that is not unique by itself. Every anchor matches exactly once in 01.018.000
-    // and 01.019.000.
+    // and 01.019.000, except an 'optional' one, which was only looked up in 01.019.000.
     //
     // A mod is a list of chunks. A chunk is written either into the patch section (at: { s: offset }) or at an
     // anchor (at: { a: id }); its bytes come with fixups [field offset, end of instruction, target] that become
@@ -43,6 +43,7 @@ namespace AstroHybrid.App.Services
             public byte[] Pattern = Array.Empty<byte>();
             public bool[] Fixed = Array.Empty<bool>();
             public int Delta, Disp, End;
+            public bool Optional;           // a game without it keeps the other fixes
         }
 
         internal sealed class Chunk
@@ -94,6 +95,7 @@ namespace AstroHybrid.App.Services
                 var (p, f) = Pattern(a.Value.GetProperty("pat").GetString()!);
                 var anchor = new Anchor { Id = a.Name, Kind = a.Value.GetProperty("kind").GetString()!, Pattern = p, Fixed = f };
                 if (a.Value.TryGetProperty("delta", out var d)) anchor.Delta = d.GetInt32();
+                anchor.Optional = a.Value.TryGetProperty("optional", out var o) && o.GetBoolean();
                 if (anchor.Kind == "ref")
                 {
                     anchor.Disp = a.Value.GetProperty("disp").GetInt32();
@@ -268,14 +270,14 @@ namespace AstroHybrid.App.Services
                 var pe = Pe.Read(exe);
                 if (pe.Has(".kyfix")) { log("fork patches: the executable already has a patch section"); return null; }
                 var hits = FindAll(exe, pe, data.Anchors.Values);
-                var bad = hits.Where(h => h.Value.Count != 1).Select(h => $"{h.Key}={h.Value.Count}").ToList();
+                var bad = hits.Where(h => h.Value.Count != 1 && !data.Anchors[h.Key].Optional).Select(h => $"{h.Key}={h.Value.Count}").ToList();
                 if (bad.Count > 0)
                 {
                     log("fork patches: not applied, these anchors are missing or not unique: " + string.Join(", ", bad));
                     return null;
                 }
                 var state = new State { Version = version };
-                foreach (var a in data.Anchors.Values)
+                foreach (var a in data.Anchors.Values.Where(a => hits[a.Id].Count == 1))
                 {
                     long at = hits[a.Id][0];
                     ulong guest = a.Kind == "code"
@@ -285,7 +287,7 @@ namespace AstroHybrid.App.Services
                 }
                 // Every game-code chunk must hold the game's own bytes.
                 foreach (var mod in data.Mods)
-                    foreach (var c in mod.On.Where(c => c.Anchor != null))
+                    foreach (var c in Present(mod, state).Where(c => c.Anchor != null))
                     {
                         long f = pe.FileOffset(state.Anchors[c.Anchor!], c.Bytes.Length);
                         if (f < 0 || c.Expect == null || !Matches(exe, f, c.Expect, c.ExpectFixed!))
@@ -294,7 +296,7 @@ namespace AstroHybrid.App.Services
                             return null;
                         }
                     }
-                log($"fork patches: {data.Anchors.Count} anchors resolved for {version}");
+                log($"fork patches: {state.Anchors.Count} of {data.Anchors.Count} anchors resolved for {version}");
                 return state;
             }
             catch (Exception ex)
@@ -303,6 +305,10 @@ namespace AstroHybrid.App.Services
                 return null;
             }
         }
+
+        // The chunks of a mod this game has a place for: all but the ones at an optional anchor it lacks.
+        private static IEnumerable<Chunk> Present(Mod mod, State state) =>
+            mod.On.Where(c => c.Anchor == null || state.Anchors.ContainsKey(c.Anchor));
 
         // The bytes of a chunk at its address (fixups filled in).
         internal static (ulong Guest, byte[] Bytes) Place(Data data, State state, Chunk c)
@@ -353,7 +359,7 @@ namespace AstroHybrid.App.Services
                 }
 
                 uint rawPointer = ((uint)exe.Length + fileAlign - 1) / fileAlign * fileAlign;
-                var sites = data.Fixes.On.Where(c => c.Anchor != null).ToList();
+                var sites = Present(data.Fixes, state).Where(c => c.Anchor != null).ToList();
                 int records = sites.Sum(c => 8 + c.Bytes.Length);
                 var result = new byte[rawPointer + data.SectionSize + records + BackFooter];
                 Buffer.BlockCopy(exe, 0, result, 0, exe.Length);
@@ -382,14 +388,14 @@ namespace AstroHybrid.App.Services
                 Put(sizeOfImage);
                 Put((uint)pe.SectionCount);
                 BackMagic.CopyTo(result, back);
-                foreach (var c in data.Fixes.On)
+                foreach (var c in Present(data.Fixes, state))
                 {
                     var (guest, bytes) = Place(data, state, c);
                     long f = grown.FileOffset(guest, bytes.Length);
                     if (f < 0) throw new InvalidDataException($"0x{guest:x} is outside the executable");
                     Buffer.BlockCopy(bytes, 0, result, (int)f, bytes.Length);
                 }
-                log($"fork patches: physics fixes applied ({data.Fixes.On.Count} chunks)");
+                log($"fork patches: physics fixes applied ({sites.Count} spots)");
                 return result;
             }
             catch (Exception ex)

@@ -245,16 +245,39 @@ def gen():
     data = {'format': 1, 'source': 'Astro Bot 1.018 AstroHybrid patches (forkgen.py)',
             'section': {'guest': '%#x' % SEC_GUEST, 'vsize': '%#x' % SEC_VSIZE},
             'anchors': anchors, 'mods': mods}
+    add_ground_release(data)
     json.dump(data, open(OUT, 'w'), indent=1)
     print('anchors', len(anchors), 'mods', len(mods), '->', OUT)
-    for k, v in anchors.items(): print(' ', k, v['kind'], v['guest_1018'], len(v['pat']) // 2, 'bytes')
+    for k, v in anchors.items(): print(' ', k, v['kind'], v.get('guest_1018', ''), len(v['pat']) // 2, 'bytes')
+
+# ---------------------------------------------------------------- jumps above 85 FPS
+# Not one of the 01.018.000 patches: found and written on 01.019.000 (Docs/PHYSICS_FIXES.md, "Jumps that do not leave
+# the ground"). The anchor is optional: a game without this code keeps every other fix. The site ends right before the
+# game's own jne (taken = in the air), which stays.
+GROUND_RELEASE_OLD = ('C5FA109384000000' 'C5FA104364' 'C5FA109B48020000' 'C5E0C2C001' 'C5F0C2CA02' 'C5F854C1' 'C5F97EC0' 'A801')
+GROUND_RELEASE_NEW = ('C5FA104364'                # vmovss   xmm0, [rbx+0x64]      upward speed
+                      'C5F82E8348020000'          # vucomiss xmm0, [rbx+0x248]     JumpSpeedThresh
+                      '7620'                      # jbe      past the jne          not jumping
+                      '813D00000000' '8A4B863C'   # cmp      dword [frame time], 1/61
+                      '720E'                      # jb       to the jne (ZF = 0)   above 61 FPS the speed is enough
+                      'C5F82E8B84000000'          # vucomiss xmm1, [rbx+0x84]      0 <= speed measured last frame
+                      '0F96C0' '84C0' '90')       # setbe al; test al, al; nop
+FRAME_TIME_1018 = '0x8ff0048'
+def add_ground_release(data):
+    frame_time = next(k for k, v in data['anchors'].items() if v['guest_1018'] == FRAME_TIME_1018)
+    data['anchors']['g0'] = {'kind': 'code', 'pat': GROUND_RELEASE_OLD + '0F85????????', 'delta': 0, 'optional': True,
+                             'guest_1019': '0x302da41'}
+    data['mods'][0]['on'].append({'at': {'a': 'g0'}, 'hex': GROUND_RELEASE_NEW, 'fix': [[17, 25, frame_time]],
+                                  'expect': GROUND_RELEASE_OLD})
 
 # ---------------------------------------------------------------- reference applier (what the launcher does)
 def resolve(code, data):
     res = {}; problems = []
     for aid, a in data['anchors'].items():
         p, m = hex_pat(a['pat']); h = find_all(code, p, m)
-        if len(h) != 1: problems.append((aid, a['guest_1018'], len(h))); continue
+        if len(h) != 1:
+            if not a.get('optional'): problems.append((aid, a['guest_1018'], len(h)))
+            continue
         if a['kind'] == 'code': res[aid] = h[0] + a['delta']
         else: res[aid] = h[0] + a['end'] + struct.unpack_from('<i', code, h[0] + a['disp'])[0] + a.get('delta', 0)
     return res, problems
@@ -279,6 +302,7 @@ def verify(installed):
     for m in data['mods']:
         if m['id'] == 'fixes':
             for c in m['on']:
+                if 'a' in c['at'] and c['at']['a'] not in res: continue   # optional
                 addr, b = chunk_bytes(c, res, sg); got = inst(addr, len(b)); nbytes += len(b)
                 if got != b:
                     bad += 1; k = next((i for i in range(len(b)) if got is None or got[i] != b[i]), 0)
@@ -297,6 +321,6 @@ if __name__ == '__main__':
             else: code = elf_code(d)   # PS5 ELF: first LOAD segment
             res, problems = resolve(code, data)
             print(os.path.basename(p), 'resolved', len(res), 'of', len(data['anchors']), 'problems', problems)
-            moved = sum(1 for k, v in res.items() if v != int(data['anchors'][k]['guest_1018'], 16))
+            moved = sum(1 for k, v in res.items() if v != int(data['anchors'][k].get('guest_1018', hex(v)), 16))
             print('  anchors at a different address than 1.018:', moved)
     elif cmd == 'verify': verify(sys.argv[2])

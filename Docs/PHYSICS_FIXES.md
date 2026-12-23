@@ -71,6 +71,23 @@ that a 60 FPS step would not have added. It applies only when the vertical accel
 take-off frame, and is limited to 0.03 per frame. Simulated: the top of the jump is the same at any frame rate (0.1845
 vs 0.1853 at 60 FPS).
 
+## Jumps that do not leave the ground (above 85 FPS)
+
+**Seen in:** Follow the Light and Boing Bonanza, on platforms that bob: Astro plays the jump but stays on the floor, or
+leaves it late and jumps low. Of 10 jumps, 3 failed at 90 FPS, 4 at 120 and 7 at 141; none at 60.
+
+**Cause:** the ground check counts Astro as standing when the floor is closer than `CastThreshExtra` (0.02), a distance per
+frame. The first step of a jump is 0.028 at 60 FPS but 0.019 at 90. There is a second test for that case: moving up
+faster than `JumpSpeedThresh` (0.75) means "in the air", but only if the speed measured over the last frame was not
+downwards. On a platform that is going down it was, so Astro is put back on the floor, which makes the next measured
+speed downwards again, until the jump speed has run out.
+
+**Where:** 01.019.000 0x302da41, 41 bytes in the ground caster, before the game's own `jne`.
+
+**Fix:** when the frame is shorter than 1/61 s, the upward speed alone is enough. At 60 FPS and below the test is the
+game's own. This one is not from the 01.018.000 patch set; its anchor is optional, so a game version without this code
+keeps the other fixes.
+
 ## Jack-in-the-box pads launch twice as high
 
 **Seen in:** the Fan Club level (jack-in-the-box): Astro is thrown far too high, or lands off the plate.

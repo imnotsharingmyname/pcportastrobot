@@ -48,7 +48,7 @@ namespace AstroHybrid.App.Tests
             using var doc = Json();
             var root = doc.RootElement;
             var anchors = root.GetProperty("anchors").EnumerateObject().ToList();
-            var guest1018 = anchors.ToDictionary(a => a.Name, a => Hex(a.Value.GetProperty("guest_1018").GetString()!));
+            var guest1018 = anchors.ToDictionary(a => a.Name, a => Hex((a.Value.TryGetProperty("guest_1018", out var g18) ? g18 : a.Value.GetProperty("guest_1019")).GetString()!));
 
             // Code anchors and expected game bytes, at their 01.018.000 addresses.
             var regions = new List<(Region R, string? Anchor)>();
@@ -248,6 +248,23 @@ namespace AstroHybrid.App.Tests
             game.Exe[offset] ^= 0xff;
             Assert.Null(ForkPatches.Resolve(game.Exe, "01.018.000", _log.Add));
             Assert.Contains(_log, l => l.Contains("missing or not unique") && l.Contains(id + "=0"));
+        }
+
+        [Fact]
+        public void AGameWithoutAnOptionalAnchorKeepsTheOtherFixes()
+        {
+            var game = FakeGame.Create();
+            var data = ForkPatches.Load();
+            var optional = data.Anchors.Values.Single(a => a.Optional);
+            long at = FakeGame.CodeOffset((ulong)game.PatternAt[optional.Id]);
+            game.Exe[at] ^= 0xff;
+            var state = ForkPatches.Resolve(game.Exe, "01.018.000", _log.Add);
+            Assert.NotNull(state);
+            Assert.Equal(data.Anchors.Count - 1, state!.Anchors.Count);
+            var patched = ForkPatches.ApplyFixes(game.Exe, state, _log.Add);
+            Assert.NotNull(patched);
+            Assert.Equal(game.Exe.Skip((int)at).Take(optional.Pattern.Length), patched!.Skip((int)at).Take(optional.Pattern.Length));
+            Assert.Equal(game.Exe, ForkPatches.RemoveFixes(patched!, _log.Add));
         }
 
         [Fact]
