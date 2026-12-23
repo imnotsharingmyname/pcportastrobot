@@ -14,15 +14,23 @@ the 16:9 seams are black on several rows, the scene shows just outside both
 seams, and the corners of the box are black, so the wings stay black until the
 iris opens past the seams. Pause, logos and dark scenes keep their earlier
 handling. Based on LLMLevi's prototype and RX 7900 XTX test in #578.
+
+Keep the wings black while the pause frame fades out after Restart or Leave
+Planet. The 16:9 edge darkens first, so the menu check stopped matching and the
+blue bands (and the 32:9 white right end) stayed visible for about 0.6 s. The
+bands are now recognized by their blue on every row (with the flat white right
+end in 32:9), at least four times brighter than the strip next to the seams.
+The same check covers most frames in which the menu is still being drawn. It
+allows for the gray noise that the game adds to the picture.
 ---
  CMakeLists.txt                                |   4 +
- .../shaders/gpu_video_out_side_fill.frag      |  38 ++++
- .../shaders/gpu_video_out_side_fill.vert      | 176 ++++++++++++++++
- .../presentation/window/menuSideFill.h        |  54 +++++
- .../presentation/window/swapchain.cpp         | 139 ++++++++++++-
- .../presentation/window/windowInternal.h      |  15 ++
- tests/ShaderRecompilerComputeTests.cpp        | 191 ++++++++++++++++++
- 7 files changed, 606 insertions(+), 11 deletions(-)
+ .../shaders/gpu_video_out_side_fill.frag      |  38 +++
+ .../shaders/gpu_video_out_side_fill.vert      | 224 +++++++++++++++
+ .../presentation/window/menuSideFill.h        |  54 ++++
+ .../presentation/window/swapchain.cpp         | 139 +++++++++-
+ .../presentation/window/windowInternal.h      |  15 +
+ tests/ShaderRecompilerComputeTests.cpp        | 262 ++++++++++++++++++
+ 7 files changed, 725 insertions(+), 11 deletions(-)
  create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.frag
  create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
  create mode 100644 src/graphics/presentation/window/menuSideFill.h
@@ -95,10 +103,10 @@ index 0000000..275a432
 +}
 diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
 new file mode 100644
-index 0000000..bf1c769
+index 0000000..fb44339
 --- /dev/null
 +++ b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,224 @@
 +#version 450
 +
 +layout(binding = 0) uniform sampler2D source;
@@ -169,11 +177,56 @@ index 0000000..bf1c769
 +	return true;
 +}
 +
++// The blue of the pause bands at any step of a fade: next to no red, and green well below blue. The game adds
++// up to 18/255 of gray noise to the whole frame. It moves the three channels together, so green is compared
++// without it, and `noise` (the brightest probe of the black strip next to the seams) is allowed in the red.
++bool PauseBlue(vec3 c, float noise) {
++	const float slack = 2.0 / 255.0;
++	const float chroma = c.b - c.r;
++	return c.r <= 0.1 * c.b + noise + slack && c.g - c.r <= 0.7 * chroma + slack && chroma >= 0.6 * c.b;
++}
++
++// The pause frame while it fades to black (Restart, Leave Planet) or while its menu is drawn. The edge of the
++// 16:9 box is dark, so the frame does not look like a lit menu, but the bands stay in the outer wings and dim
++// with the frame for about 0.6 s. They keep their blue on every row up to the outer edge; in 32:9 the right
++// end is a flat white that goes out last. A dark wide scene has neither those colors on every row nor wings
++// four times brighter than the strip next to the seams (`margin`).
++bool PauseBands(int left, int right, int width, int height, float margin) {
++	const vec3 end = pixel(width - 1, height / 2);
++	const float flatness = 5.0 / 255.0 + 0.1 * end.g;
++	bool blue_end = true;
++	bool white_end = end.g >= 28.0 / 255.0;
++	float left_band = 1.0;
++	float right_band = 1.0;
++	float inner_band = 1.0;
++	for (int row = 0; row < 9; ++row) {
++		const int y = row * (height - 1) / 8;
++		const vec3 left_outer = pixel(0, y);
++		const vec3 left_inner = pixel(left / 4, y);
++		const vec3 right_outer = pixel(width - 1, y);
++		const vec3 right_middle = pixel(right + (width - right) * 3 / 4, y);
++		const vec3 right_inner = pixel(right + (width - right) * 5 / 16, y);
++		if (!PauseBlue(left_outer, margin) || !PauseBlue(left_inner, margin)) {
++			return false;
++		}
++		blue_end = blue_end && PauseBlue(right_outer, margin) && PauseBlue(right_middle, margin);
++		white_end = white_end && PauseBlue(right_inner, margin) && difference(right_outer, end) <= flatness &&
++		            difference(right_middle, end) <= flatness &&
++		            difference(right_outer, right_outer.ggg) <= flatness;
++		left_band = min(left_band, min(left_outer.b, left_inner.b));
++		right_band = min(right_band, min(right_outer.b, right_middle.b));
++		inner_band = min(inner_band, right_inner.b);
++	}
++	const float band = min(left_band, white_end ? inner_band : right_band);
++	return (white_end || blue_end) && band >= 8.0 / 255.0 && margin <= 0.25 * band;
++}
++
 +void main() {
 +	// Cull the triangle unless the frame has either:
 +	//  (1) two matching, flat non-black gutters and a visible seam at both 16:9 edges (e.g. logo screen),
 +	//  (2) a dark-framed 16:9 menu (e.g. pause/options) whose inner margins outside 16:9 are uniformly near-black
-+	//      while stray outer bands (such as blue stripes or the 32:9 white right edge) appear further out, or
++	//      while stray outer bands (such as blue stripes or the 32:9 white right edge) appear further out,
++	//      also while that menu fades to black (PauseBands), or
 +	//  (3) a centered 16:9 black transition wipe with the wide scene still visible outside it (CenteredWipe).
 +	gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
 +	side = gl_InstanceIndex;
@@ -245,17 +298,19 @@ index 0000000..bf1c769
 +	const int m1 = max(m0 + 1, min(12, min_gutter / 4));
 +	const int m2 = max(m1 + 1, min(24, min_gutter / 2));
 +	const int inner_probe = min(16, source_center.z / 4);
++	float margin = 0.0;
 +	float stray_outer = 0.0;
 +	int left_in = 0;
 +	int right_in = 0;
 +	for (int row = 0; row < 9; ++row) {
 +		const int y = row * (height - 1) / 8;
-+		if (difference(pixel(left - m0, y), vec3(0.0)) > 20.0 / 255.0 ||
-+		    difference(pixel(left - m1, y), vec3(0.0)) > 20.0 / 255.0 ||
-+		    difference(pixel(left - m2, y), vec3(0.0)) > 20.0 / 255.0 ||
-+		    difference(pixel(right + m0 - 1, y), vec3(0.0)) > 20.0 / 255.0 ||
-+		    difference(pixel(right + m1 - 1, y), vec3(0.0)) > 20.0 / 255.0 ||
-+		    difference(pixel(right + m2 - 1, y), vec3(0.0)) > 20.0 / 255.0) {
++		margin = max(margin, difference(pixel(left - m0, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(left - m1, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(left - m2, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(right + m0 - 1, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(right + m1 - 1, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(right + m2 - 1, y), vec3(0.0)));
++		if (margin > 20.0 / 255.0) {
 +			return;
 +		}
 +		stray_outer = max(stray_outer, difference(pixel(0, y), vec3(0.0)));
@@ -267,7 +322,8 @@ index 0000000..bf1c769
 +		left_in += int(difference(pixel(left + inner_probe, y), vec3(0.0)) >= 18.0 / 255.0);
 +		right_in += int(difference(pixel(right - 1 - inner_probe, y), vec3(0.0)) >= 18.0 / 255.0);
 +	}
-+	if (stray_outer < 28.0 / 255.0 || max(left_in, right_in) < 4) {
++	const bool lit_menu = stray_outer >= 28.0 / 255.0 && max(left_in, right_in) >= 4;
++	if (!lit_menu && !PauseBands(left, right, width, height, margin)) {
 +		return;
 +	}
 +	// Extend the dark pause frame cleanly to black on both sides.
@@ -592,10 +648,10 @@ index f5b0e78..04c6487 100644
  	SDL_Event        event {};
  	bool             need_exit = false;
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index b327bf7..5198a87 100644
+index b327bf7..94d0306 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
-@@ -22587,6 +22587,192 @@ public:
+@@ -22587,6 +22587,263 @@ public:
              "the picture area was not filtered like a full target");
    }
  
@@ -723,6 +779,77 @@ index b327bf7..5198a87 100644
 +      }
 +      Require(name, "dark-frame guard", run(frame, automatic) == frame,
 +              "dark-framed pause detector modified a wide scene");
++      // The pause frame fading to black after Restart or Leave Planet: the 16:9 edge is dark already and the
++      // bands dim with the frame. Colors from captures: blue bands, and the flat white right end in 32:9.
++      // `noise` is the gray noise that the game adds to the frame (up to 18 levels at full brightness).
++      struct FadeStep {
++        u32 band_top, band_bottom, right_end, strip, noise;
++      };
++      const auto add_noise = [](u32 color, u32 level) {
++        u32 result = color & 0xff000000u;
++        for (const u32 shift : {0u, 8u, 16u}) {
++          result |= std::min(255u, ((color >> shift) & 0xffu) + level) << shift;
++        }
++        return result;
++      };
++      const auto fade_frame = [&](const FadeStep &step, u32 center) {
++        for (u32 y = 0; y < height; ++y) {
++          for (u32 x = 0; x < width; ++x) {
++            const u32 from_edge = std::min(x, width - 1 - x);
++            // In 32:9 the blue reaches further in and the white end covers the right part.
++            const bool band = from_edge < (step.right_end != 0u ? gutter * 7 / 10 : gutter / 2 - 2);
++            const u32 blue = y < height / 2 ? step.band_top : step.band_bottom;
++            const bool end = step.right_end != 0 && x > width - 1 - (gutter * 3 / 8);
++            frame[y * width + x] =
++                in_center(x) ? center
++                             : add_noise(end ? step.right_end : band ? blue : step.strip,
++                                         (x * 7 + y * 11) % (step.noise + 1));
++          }
++        }
++      };
++      const u32 dark_center = 0xff0c0c0cu;
++      for (const u32 right_end : {0u, 0xffffffffu}) {
++        const bool white = right_end != 0u;
++        if (white && gutter < 60) {
++          continue; // The probes of the black strip and of the blue next to the white end overlap.
++        }
++        for (const auto &step : {FadeStep {0xff672207u, 0xffdc6e02u, right_end, dark, 18u},
++                                 FadeStep {0xff6d280fu, 0xffa57610u, right_end, 0xff0e0804u, 4u},
++                                 FadeStep {0xff411401u, 0xff5a3500u, right_end, 0xff010101u, 8u},
++                                 FadeStep {0xff240600u, 0xff351c00u, white ? 0xffa6a5a5u : 0u, dark, 3u},
++                                 FadeStep {0xff0a0000u, 0xff130500u, white ? 0xff252525u : 0u, dark, 1u}}) {
++          fade_frame(step, dark_center);
++          expect_fill(dark, automatic);
++          expect_fill(dark, black);
++        }
++      }
++      // Dark scenes with the same black strip next to the seams keep their wings: other light colors, a band on
++      // one side only, a band that does not reach every row, and a uniformly dark blue night.
++      const auto expect_kept = [&](const char *what) {
++        Require(name, what, run(frame, automatic) == frame, "a dark wide scene lost its wings");
++      };
++      for (const u32 light : {0xff205080u, 0xff60a060u, 0xff808080u, 0xffa0a010u, 0xff80307cu, 0xffffaa78u}) {
++        fade_frame({light, light, 0u, dark, 8u}, dark_center);
++        expect_kept("dark scene lights");
++      }
++      fade_frame({0xff672207u, 0xffdc6e02u, 0u, dark, 8u}, dark_center);
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = static_cast<u32>(plan.right_begin); x < width; ++x) {
++          frame[y * width + x] = dark;
++        }
++      }
++      expect_kept("one-sided light");
++      fade_frame({0xff672207u, 0xffdc6e02u, 0u, dark, 8u}, dark_center);
++      for (u32 x = 0; x < width; ++x) {
++        frame[x] = in_center(x) ? dark_center : dark;
++      }
++      expect_kept("partial light");
++      if (gutter >= 60) {
++        fade_frame({dark, dark, 0xffc0c0c0u, dark, 8u}, dark_center);
++        expect_kept("white wall on the right");
++      }
++      fade_frame({0xff140805u, 0xff1a0a05u, 0u, 0xff0f0503u, 0u}, dark_center);
++      expect_kept("dark blue night");
 +      // Black transition wipe in the centered 16:9 HUD (the iris between levels): the wings turn
 +      // black at every opening size until it reaches the 16:9 seams (#578, from LLMLevi's prototype).
 +      const int box_left = plan.source_center.x;
@@ -788,7 +915,7 @@ index b327bf7..5198a87 100644
    void CheckSamplerBorderColors() {
      constexpr const char *name = "SamplerBorderColors";
      auto &context = RuntimeRenderer();
-@@ -59361,6 +59547,11 @@ int main(int argc, char **argv) {
+@@ -59361,6 +59618,11 @@ int main(int argc, char **argv) {
      vulkan.CheckPresentBoxDownscale();
      return 0;
    }
