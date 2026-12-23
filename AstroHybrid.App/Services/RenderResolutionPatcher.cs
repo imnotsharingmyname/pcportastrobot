@@ -31,6 +31,13 @@ namespace AstroHybrid.App.Services
                 3, width, height, Array.Empty<int>(), new[] { 0, 4, 8, 12, 16 })
         };
 
+        private static Site LightTileSite((int Width, int Height)[] sourceTiers, (int Width, int Height)[] targetTiers,
+            bool allowMissing)
+        {
+            var site = NativeUltrawidePatcher.BuildLightTileSite(sourceTiers, targetTiers);
+            return new Site(site.Name, site.Signature, site.Replacement, site.ExpectedCount, allowMissing);
+        }
+
         // Select tier 4 where the game publishes the active render tier. This keeps
         // the 4K allocations for both TAA history images and selects the 4K output.
         private static readonly Site[] Fixed4KSites =
@@ -46,24 +53,118 @@ namespace AstroHybrid.App.Services
         internal static string CreateFixed4KVariant(string sourcePath) =>
             CreateVariant(sourcePath, "Fixed4K", "Fixed 4K", Fixed4KSites);
 
-        internal static (int Width, int Height) Scaled4KRenderSize(int percent)
+        internal static int DefaultUltrawideRenderScalePercent(int upscaleMode, int dlssQuality)
+        {
+            if (upscaleMode == 1)
+            {
+                return dlssQuality switch
+                {
+                    1 => 58,  // Balanced
+                    2 => 50,  // Performance
+                    3 => 100, // DLAA
+                    _ => 67   // Quality
+                };
+            }
+            if (upscaleMode == 2 || upscaleMode == 3)
+                return 67;
+            return 100;
+        }
+
+        internal static (int Width, int Height) Scaled4KRenderSize(int percent, int aspectRatio = 16)
         {
             if (percent < 50 || percent > 100)
                 throw new InvalidDataException("Set the 4K render scale to a value from 50% to 100%.");
 
-            // 128 × 72 is the smallest 16:9 block aligned to the game's 64 × 8 requirements.
-            const int blocksAt4K = 30;
-            int blocks = (percent * blocksAt4K + 50) / 100;
-            return (128 * blocks, 72 * blocks);
+            return NativeUltrawidePatcher.ScaledRenderSize(aspectRatio, percent);
         }
 
-        internal static string CreateScaled4KVariant(string sourcePath, int percent)
+        internal static string CreateScaled4KVariant(string sourcePath, int percent, int aspectRatio = 16, string suffix = "Fixed4K")
         {
             if (percent == 100)
-                return CreateFixed4KVariant(sourcePath);
-            var size = Scaled4KRenderSize(percent);
-            var sites = Fixed4KSites.Concat(InternalSizeSites(size.Width, size.Height)).ToArray();
-            return CreateVariant(sourcePath, "Fixed4K", "Fixed 4K output", sites);
+                return CreateVariant(sourcePath, suffix, "Fixed 4K", Fixed4KSites);
+            var size = Scaled4KRenderSize(percent, aspectRatio);
+            if (aspectRatio == 16)
+            {
+                var sites = Fixed4KSites.Concat(InternalSizeSites(size.Width, size.Height)).ToArray();
+                return CreateVariant(sourcePath, suffix, "Fixed 4K output", sites);
+            }
+
+            var profile = NativeUltrawidePatcher.GetProfileForAspect(aspectRatio)
+                ?? throw new InvalidDataException($"Unsupported ultrawide aspect ratio: {aspectRatio}.");
+            var targetTiers = new[] { size, size, size, size, size };
+            return CreateVariantWithFallbackTiers(sourcePath, suffix, $"Fixed {aspectRatio}:9 output",
+                profile.Tiers, targetTiers, Fixed4KSites);
+        }
+
+        /// <summary>
+        /// Fixed 1080p for the wide executables: locks the profile's own tier 1 (2432x1016 or 2304x648) where the
+        /// game publishes the active render tier. Every per-tier table already matches that tier. Giving the five
+        /// tiers one size instead left dynamic resolution free to change tier, as in 16:9 (#620).
+        /// </summary>
+        internal static string CreateFixed1080pVariant(string sourcePath, int aspectRatio)
+        {
+            if (aspectRatio == 16)
+                return CreateFixed1080pVariant(sourcePath);
+
+            var profile = NativeUltrawidePatcher.GetProfileForAspect(aspectRatio)
+                ?? throw new InvalidDataException($"Unsupported ultrawide aspect ratio: {aspectRatio}.");
+            var size = profile.Fixed1080pSize;
+            // Native executables already carry these tiers, so only the selection changes there. Older wide
+            // executables with the stock tiers receive the profile's sizes and tables as well.
+            return CreateVariantWithFallbackTiers(sourcePath, "Fixed1080p", $"Fixed {size.Width}x{size.Height}",
+                profile.Tiers, profile.Tiers, new[] { UltrawideTierSelectionSite(NativeUltrawidePatcher.Fixed1080pTier) });
+        }
+
+        // The selection that Fixed4KSites locks to tier 4, with another tier in "mov eax, <tier>".
+        private static Site UltrawideTierSelectionSite(int tier)
+        {
+            const int tierImmediate = 26;
+            var selection = Fixed4KSites[0];
+            var replacement = (byte[])selection.Replacement.Clone();
+            replacement[tierImmediate] = (byte)tier;
+            return new Site(selection.Name, selection.Signature, replacement, selection.Count);
+        }
+
+        internal static string? TryCreateUltrawideNativeVariant(string sourcePath, int percent, int aspectRatio)
+        {
+            if (aspectRatio != 21 && aspectRatio != 32)
+                return null;
+            try
+            {
+                string suffix = "Native" + percent.ToString(CultureInfo.InvariantCulture);
+                return CreateScaled4KVariant(sourcePath, percent, aspectRatio, suffix);
+            }
+            catch (InvalidDataException)
+            {
+                return null;
+            }
+        }
+
+        private static string CreateVariantWithFallbackTiers(string sourcePath, string suffix, string mode,
+            (int Width, int Height)[] nativeTiers, (int Width, int Height)[] targetTiers, Site[] extraSites)
+        {
+            Site[] BuildProfileSites((int Width, int Height)[] sourceTiers, bool allowMissingTables)
+            {
+                var tierSites = NativeUltrawidePatcher.BuildTierSites(sourceTiers, targetTiers);
+                var wetness = NativeUltrawidePatcher.BuildWetnessTierSite(sourceTiers, targetTiers);
+                return extraSites
+                    .Concat(tierSites.Select(site => new Site(site.Name, site.Signature, site.Replacement, site.ExpectedCount)))
+                    .Append(new Site(wetness.Name, wetness.Signature, wetness.Replacement, wetness.ExpectedCount,
+                        allowMissing: allowMissingTables))
+                    .Append(LightTileSite(sourceTiers, targetTiers, allowMissingTables))
+                    .ToArray();
+            }
+
+            try
+            {
+                return CreateVariant(sourcePath, suffix, mode, BuildProfileSites(nativeTiers, allowMissingTables: false));
+            }
+            catch (InvalidDataException)
+            {
+                // Older executables can still match all six stock tier signatures without the wetness or light-tile tables.
+                var stockSites = BuildProfileSites(NativeUltrawidePatcher.Standard16By9Tiers, allowMissingTables: true);
+                return CreateVariant(sourcePath, suffix, mode, stockSites);
+            }
         }
 
         private static string CreateVariant(string sourcePath, string suffix, string mode, Site[] sites)
@@ -147,8 +248,9 @@ namespace AstroHybrid.App.Services
             }
             foreach (var site in sites)
             {
-                if (offsets[site].Count != site.Count)
-                    throw Unsupported(mode, site, offsets[site].Count.ToString(CultureInfo.InvariantCulture));
+                int found = offsets[site].Count;
+                if (found != site.Count && !(site.AllowMissing && found == 0))
+                    throw Unsupported(mode, site, found.ToString(CultureInfo.InvariantCulture));
             }
             return offsets;
         }
@@ -162,6 +264,7 @@ namespace AstroHybrid.App.Services
             internal readonly byte[] Signature;
             internal readonly byte[] Replacement;
             internal readonly int Count;
+            internal readonly bool AllowMissing;
 
             internal Site(string name, string hex, int count, int width, int height,
                 int[] widths, int[] heights)
@@ -181,6 +284,17 @@ namespace AstroHybrid.App.Services
                 Count = 1;
                 Signature = Parse(hex);
                 Replacement = Parse(replacement);
+                if (Signature.Length != Replacement.Length)
+                    throw new ArgumentException("A game patch needs equal-length signatures and replacements.");
+            }
+
+            internal Site(string name, byte[] signature, byte[] replacement, int count, bool allowMissing = false)
+            {
+                Name = name;
+                Count = count;
+                AllowMissing = allowMissing;
+                Signature = signature;
+                Replacement = replacement;
                 if (Signature.Length != Replacement.Length)
                     throw new ArgumentException("A game patch needs equal-length signatures and replacements.");
             }
