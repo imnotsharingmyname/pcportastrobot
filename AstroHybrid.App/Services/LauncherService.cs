@@ -734,6 +734,8 @@ namespace AstroHybrid.App.Services
             // Game language (AnyPS5 console language number); Auto maps the Windows display language.
             int language = settings.Language >= 0 && settings.Language <= 30 ? settings.Language : WindowsLanguage();
             env["ANYPS5_LANGUAGE"] = language.ToString();
+            var fontWarning = CheckSystemFontsDirectory(_rootDirectory);
+            if (fontWarning != null) AppendDebugLog(fontWarning);
 
             // VSync: Vulkan MAILBOX presentation (the default is immediate presentation): no tearing, and the
             // newest frame replaces a queued one instead of the game waiting on the display. FIFO made the game
@@ -859,6 +861,30 @@ namespace AstroHybrid.App.Services
             match = Regex.Match(name, @"RX\s*\d{4}(?:\s*XT)?", RegexOptions.IgnoreCase);
             if (match.Success) return match.Value;
             return name;
+        }
+
+        // System fonts check (#507): Astro Bot renders prompts, notifications and options via PS5 system
+        // fonts (Build\RunHybrid\anyps5-fonts). Log a clear diagnostic when that folder is missing or incomplete.
+        internal static string? CheckSystemFontsDirectory(string rootDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(rootDirectory)) return null;
+            var fontsDir = Path.Combine(rootDirectory, "Build", "RunHybrid", "anyps5-fonts");
+            if (!Directory.Exists(fontsDir))
+                return $"system fonts missing: '{fontsDir}' was not found; menus and prompts may fall back or render blank (#507).";
+            int count = 0;
+            foreach (var file in Directory.EnumerateFiles(fontsDir))
+            {
+                var ext = Path.GetExtension(file);
+                if (ext.Equals(".ttf", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".ttc", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".otf", StringComparison.OrdinalIgnoreCase))
+                {
+                    count++;
+                }
+            }
+            if (count < 20)
+                return $"system fonts incomplete: found {count} font file(s) in '{fontsDir}' (expected 20 Noto substitutes).";
+            return null;
         }
 
         // The console language number for the Windows display language; English (United States) when unknown.

@@ -237,6 +237,25 @@ def configure_hybrid_cache(env: dict[str, str]) -> None:
         env.setdefault("ASTROHYBRID_CACHE_TITLE_ID", TITLE_ID)
 
 
+def configure_system_fonts(run: Path, env: dict[str, str]) -> None:
+    """Point libSceFont at bundled Noto substitutes when anyps5-fonts is not beside the binary (#507)."""
+    if env.get("ANYPS5_SYSTEM_FONTS"):
+        return
+
+    def has_fonts(directory: Path) -> bool:
+        if not directory.is_dir():
+            return False
+        return any(p.is_file() and p.suffix.lower() in (".ttf", ".ttc", ".otf") for p in directory.iterdir())
+
+    if has_fonts(run / "anyps5-fonts"):
+        return
+    for candidate in (RUN_HYBRID / "anyps5-fonts", ROOT / "anyps5-fonts", ROOT / "fonts"):
+        if has_fonts(candidate):
+            env["ANYPS5_SYSTEM_FONTS"] = str(candidate)
+            return
+    log(f"== warning: system fonts (anyps5-fonts) not found under {run}; run Tools/linux/get-fonts.sh to avoid blank menu text")
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     run = RUN_HYBRID if args.hybrid else RUN
     binary = run / (args.exe or "AstroBot")
@@ -277,6 +296,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         env.setdefault("KYTY_UPLOAD_DMA_COMPUTE", "1")
     for name, value in args.env:
         env[name] = value
+    configure_system_fonts(run, env)
     if args.hybrid:
         configure_hybrid_cache(env)
     log(f"== launching {binary}" + (" (hybrid)" if args.hybrid else ""))
