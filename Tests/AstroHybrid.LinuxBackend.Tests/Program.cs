@@ -23,6 +23,19 @@ foreach (bool fullscreen in new[] { false, true })
         }))
         throw new Exception("Incorrect display arguments");
 }
+foreach (var (index, value) in new[] { (0, "auto"), (1, "black"), (-1, "auto") })
+{
+    var display = Backend.DisplayArguments(new AppSettings
+    {
+        Width = 5120, Height = 1440, Ultrawide = true, UltrawideSideFill = index,
+    });
+    if (!display.Skip(9).SequenceEqual(new[]
+        {
+            "--env", "ASTROHYBRID_NATIVE_ULTRAWIDE", "1",
+            "--env", "ASTROHYBRID_UW_16X9_SIDES", value,
+        }))
+        throw new Exception("Incorrect native ultrawide side fill arguments");
+}
 if (!OperatingSystem.IsLinux())
 {
     Console.WriteLine("Display argument checks passed. Process lifecycle checks require Linux.");
