@@ -20,6 +20,8 @@
 #   ASTROHYBRID_LSFG_PERF=0 lsfg-vk quality mode (default: performance mode)
 #   ASTROHYBRID_MIN_GAME_STEP_HZ  lowest real-time game step, 7..30 (default: 7 when setup added the
 #                           physics fixes, else 30)
+#   ASTROHYBRID_MAX_GAME_STEP_HZ  highest real-time game step, 60..240 (default: 240 when setup added the
+#                           physics fixes, else 120)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -132,11 +134,12 @@ if [ -z "${ASTROHYBRID_GAME_SPEED:-}" ] && [ -f "$features" ]; then
         fi
     fi
 fi
-# Game-step floor, as LauncherService does: real-time speed down to 7 FPS when setup added the physics fixes
-# (they keep the physics stable below 30 FPS); otherwise kyty_gpu keeps its 30 FPS floor.
-if [ -z "${ASTROHYBRID_MIN_GAME_STEP_HZ:-}" ] && [ -f "$features" ] \
+# Game-step range, as LauncherService does: real-time speed from 7 to 240 FPS when setup added the physics fixes
+# (without them physics break below 30 FPS and jumps above 85); otherwise kyty_gpu keeps its 30..120 range.
+if [ -f "$features" ] \
     && grep -Eq '"PhysicsFixes"[[:space:]]*:[[:space:]]*true' "$features"; then
-    export ASTROHYBRID_MIN_GAME_STEP_HZ=7
+    export ASTROHYBRID_MIN_GAME_STEP_HZ="${ASTROHYBRID_MIN_GAME_STEP_HZ:-7}"
+    export ASTROHYBRID_MAX_GAME_STEP_HZ="${ASTROHYBRID_MAX_GAME_STEP_HZ:-240}"
 fi
 
 # Start through Run-AstroHybrid.bat, as the launcher's Play button does, so Linux gets the same defaults

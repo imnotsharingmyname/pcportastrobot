@@ -2,14 +2,15 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Subject: [PATCH] feat(physics): real-time game step from 7 to 240 Hz
 
-Floor: ASTROHYBRID_MIN_GAME_STEP_HZ (7..30, default 30) lets the game keep
-real-time speed below 30 FPS. The launcher sets it only when the delta-time
-physics fixes are in the game executable; without the variable the floor of
-patch 0064 stays (#188, #227).
+ASTROHYBRID_MIN_GAME_STEP_HZ (7..30) and ASTROHYBRID_MAX_GAME_STEP_HZ
+(60..240) widen the range in which the game keeps real-time speed. The
+launcher sets them only when the delta-time physics fixes are in the game
+executable. Without the variables the range stays at 30..120 Hz: below it
+bridges disappear (#188, #227), and above it more jumps fail to leave the
+ground (#508).
 
-Ceiling: 120 -> 240 Hz (ASTROHYBRID_MAX_GAME_STEP_HZ, 60..240). The step
-stopped at 1/120 s, so above 120 FPS every frame advanced more game time than
-had passed: 240 FPS ran the game at twice its speed.
+With the ceiling at 120 Hz every frame above 120 FPS advances more game time
+than has passed: at 240 FPS the game runs at twice its speed.
 
 The range, the held limit and the speed scale are now in gameStep.h, with
 tests. Between 30 and 120 FPS the values handed to the game are the same.
@@ -18,10 +19,10 @@ The floor is from Randomgamerw's PR 612 (its patch 0141), renumbered.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  CMakeLists.txt                         |  5 ++
- src/graphics/presentation/gameStep.h   | 51 +++++++++++++++++
+ src/graphics/presentation/gameStep.h   | 52 +++++++++++++++++
  src/graphics/presentation/videoOut.cpp | 16 +++---
- tests/GameStepTests.cpp                | 78 ++++++++++++++++++++++++++
- 4 files changed, 143 insertions(+), 7 deletions(-)
+ tests/GameStepTests.cpp                | 80 ++++++++++++++++++++++++++
+ 4 files changed, 146 insertions(+), 7 deletions(-)
  create mode 100644 src/graphics/presentation/gameStep.h
  create mode 100644 tests/GameStepTests.cpp
 
@@ -57,10 +58,10 @@ index 6b431be..32ba3cd 100644
  
 diff --git a/src/graphics/presentation/gameStep.h b/src/graphics/presentation/gameStep.h
 new file mode 100644
-index 0000000..be7bca0
+index 0000000..aa48a0b
 --- /dev/null
 +++ b/src/graphics/presentation/gameStep.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,52 @@
 +#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_GAMESTEP_H_
 +#define EMULATOR_SRC_GRAPHICS_PRESENTATION_GAMESTEP_H_
 +
@@ -75,11 +76,12 @@ index 0000000..be7bca0
 +// the range the game no longer runs in real time: slower below `min`, faster above `max`.
 +struct GameStepRange {
 +	double min = 30.0;
-+	double max = 240.0;
++	double max = 120.0;
 +};
 +
-+// ASTROHYBRID_MIN_GAME_STEP_HZ (7..30, default 30) and ASTROHYBRID_MAX_GAME_STEP_HZ (60..240, default 240). Anything
-+// that is not a number keeps the default.
++// ASTROHYBRID_MIN_GAME_STEP_HZ (7..30, default 30) and ASTROHYBRID_MAX_GAME_STEP_HZ (60..240, default 120). Anything
++// that is not a number keeps the default. The launcher widens the range only for a game executable with the physics
++// fixes: without them bridges break below 30 Hz, and more jumps fail to leave the ground above 120.
 +[[nodiscard]] inline GameStepRange ParseGameStepRange(const char* min_hz, const char* max_hz) {
 +	const auto parse = [](const char* text, double low, double high, double fallback) {
 +		if (text == nullptr) {
@@ -113,7 +115,7 @@ index 0000000..be7bca0
 +
 +#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_GAMESTEP_H_
 diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
-index 4b55ddf..7e13967 100644
+index 4b55ddf..eb88a2e 100644
 --- a/src/graphics/presentation/videoOut.cpp
 +++ b/src/graphics/presentation/videoOut.cpp
 @@ -30,6 +30,7 @@
@@ -129,7 +131,7 @@ index 4b55ddf..7e13967 100644
  // scales the result (90 = 10% slower). Every
  // present writes the measured frame rate there (the limit itself when the cadence holds it), clamped
 -// to 20..120. ASTROHYBRID_GAME_STEP_ADDR overrides the address; the block is checked first.
-+// to 30..240 (gameStep.h). ASTROHYBRID_GAME_STEP_ADDR overrides the address; the block is checked first.
++// to 30..120, or 7..240 with the physics fixes (gameStep.h). ASTROHYBRID_GAME_STEP_ADDR overrides the address; the block is checked first.
  void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t limit) {
  	static const bool enabled = [] {
  		const char* value = std::getenv("ASTROHYBRID_GAME_SPEED");
@@ -145,9 +147,9 @@ index 4b55ddf..7e13967 100644
  	// do not break spawners, disappearing bridges/scarecrows (#188, #227), or collision triggers.
 -	rate = std::clamp(rate, 30.0, 120.0) / step.scale;
 -	if (std::abs(rate - *step.fps) < 0.75) {
-+	// ASTROHYBRID_MIN_GAME_STEP_HZ (7..30) lowers the floor; the launcher sets it only when the
-+	// delta-time physics fixes are patched into the game executable. The ceiling is 240 Hz
-+	// (ASTROHYBRID_MAX_GAME_STEP_HZ): at 120 Hz the game ran up to twice as fast on faster displays.
++	// ASTROHYBRID_MIN_GAME_STEP_HZ (7..30) lowers the floor and ASTROHYBRID_MAX_GAME_STEP_HZ (60..240) raises the
++	// ceiling. The launcher sets them only when the delta-time physics fixes are patched into the game executable.
++	// With the ceiling at 120 Hz the game runs up to twice as fast on a 240 Hz display.
 +	static const GameStepRange range =
 +	    ParseGameStepRange(std::getenv("ASTROHYBRID_MIN_GAME_STEP_HZ"), std::getenv("ASTROHYBRID_MAX_GAME_STEP_HZ"));
 +	const double rate = GameStepRate(step.ema, limit, range, step.scale);
@@ -157,10 +159,10 @@ index 4b55ddf..7e13967 100644
  	*step.fps = rate;
 diff --git a/tests/GameStepTests.cpp b/tests/GameStepTests.cpp
 new file mode 100644
-index 0000000..bf2947e
+index 0000000..43dc8c1
 --- /dev/null
 +++ b/tests/GameStepTests.cpp
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,80 @@
 +// Real-time game speed (graphics/presentation/gameStep.h): the range of the game step, its two variables, the frame-rate
 +// limit, the speed scale, and that game time follows real time inside the range.
 +#include "graphics/presentation/gameStep.h"
@@ -192,17 +194,17 @@ index 0000000..bf2947e
 +void TestRange() {
 +	const auto defaults = ParseGameStepRange(nullptr, nullptr);
 +	CheckNear(defaults.min, 30.0, "default floor");
-+	CheckNear(defaults.max, 240.0, "default ceiling");
++	CheckNear(defaults.max, 120.0, "default ceiling");
 +	CheckNear(ParseGameStepRange("7", nullptr).min, 7.0, "floor 7");
 +	CheckNear(ParseGameStepRange("1", nullptr).min, 7.0, "a floor below 7 is 7");
 +	CheckNear(ParseGameStepRange("90", nullptr).min, 30.0, "a floor above 30 is 30");
-+	CheckNear(ParseGameStepRange(nullptr, "120").max, 120.0, "ceiling 120, as before");
++	CheckNear(ParseGameStepRange(nullptr, "240").max, 240.0, "ceiling 240");
 +	CheckNear(ParseGameStepRange(nullptr, "1000").max, 240.0, "a ceiling above 240 is 240");
 +	CheckNear(ParseGameStepRange(nullptr, "10").max, 60.0, "a ceiling below 60 is 60");
 +	for (const char* bad: {"", "abc", "7x", "nan", "inf"}) {
 +		const auto range = ParseGameStepRange(bad, bad);
 +		CheckNear(range.min, 30.0, std::string("floor from '") + bad + "'");
-+		CheckNear(range.max, 240.0, std::string("ceiling from '") + bad + "'");
++		CheckNear(range.max, 120.0, std::string("ceiling from '") + bad + "'");
 +	}
 +}
 +
@@ -214,11 +216,13 @@ index 0000000..bf2947e
 +	CheckNear(GameStepRate(20.0, 0, range, 1.0), 30.0, "the floor without the physics fixes");
 +	CheckNear(GameStepRate(20.0, 0, ParseGameStepRange("7", nullptr), 1.0), 20.0, "20 FPS with the floor at 7");
 +	CheckNear(GameStepRate(60.0, 0, range, 0.75), 80.0, "75% speed at 60 FPS");
-+	// Above 120 FPS the step used to stay at 1/120 s: at 240 FPS the game ran twice as fast.
-+	for (const double fps: {90.0, 120.0, 144.0, 165.0, 200.0, 240.0}) {
-+		CheckNear(fps / GameStepRate(fps, 0, range, 1.0), 1.0, "game seconds per second at " + std::to_string(fps));
++	// Above 120 FPS the default step stays at 1/120 s: at 240 FPS the game runs twice as fast. The range the launcher asks
++	// for with the physics fixes keeps real time.
++	CheckNear(240.0 / GameStepRate(240.0, 0, range, 1.0), 2.0, "the default ceiling at 240 FPS");
++	const GameStepRange wide = ParseGameStepRange("7", "240");
++	for (const double fps: {7.0, 20.0, 60.0, 90.0, 120.0, 144.0, 165.0, 200.0, 240.0}) {
++		CheckNear(fps / GameStepRate(fps, 0, wide, 1.0), 1.0, "game seconds per second at " + std::to_string(fps));
 +	}
-+	CheckNear(240.0 / GameStepRate(240.0, 0, ParseGameStepRange(nullptr, "120"), 1.0), 2.0, "the old ceiling at 240 FPS");
 +}
 +
 +void TestChanged() {
@@ -239,6 +243,3 @@ index 0000000..bf2947e
 +	}
 +	return g_failures == 0 ? 0 : 1;
 +}
--- 
-2.56.1.windows.2
-

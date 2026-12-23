@@ -267,6 +267,17 @@ namespace AstroHybrid.App.Tests
             Assert.Equal(game.Exe, ForkPatches.RemoveFixes(patched!, _log.Add));
         }
 
+        [Theory]
+        [InlineData(true, "7", "240")]
+        [InlineData(false, "30", "120")]
+        public void OnlyAnExecutableWithTheFixesGetsTheWideGameStepRange(bool fixes, string low, string high)
+        {
+            var env = new Dictionary<string, string>();
+            LauncherService.AddGameStepRange(env, fixes);
+            Assert.Equal(low, env["ASTROHYBRID_MIN_GAME_STEP_HZ"]);
+            Assert.Equal(high, env["ASTROHYBRID_MAX_GAME_STEP_HZ"]);
+        }
+
         [Fact]
         public void TheBallLaunchCodeIsCalledFromTheJumpFix()
         {

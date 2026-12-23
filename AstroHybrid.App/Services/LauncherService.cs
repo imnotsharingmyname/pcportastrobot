@@ -444,6 +444,15 @@ namespace AstroHybrid.App.Services
 
         // Output resolution, Window size and Fullscreen. The window variables are always written, so a value
         // inherited from the environment never overrides the launcher's choice.
+        /// <summary>The rates at which the game keeps real-time speed. Without the physics fixes in the executable that
+        /// starts (Services/ForkPatches.cs) the range is 30..120: below it bridges and scarecrows disappear, and above it
+        /// more jumps fail to leave the ground (#508). With them it is 7..240.</summary>
+        internal static void AddGameStepRange(Dictionary<string, string> env, bool physicsFixes)
+        {
+            env["ASTROHYBRID_MIN_GAME_STEP_HZ"] = physicsFixes ? "7" : "30";
+            env["ASTROHYBRID_MAX_GAME_STEP_HZ"] = physicsFixes ? "240" : "120";
+        }
+
         internal static void AddDisplayEnvironment(Dictionary<string, string> env, AppSettings settings)
         {
             // Indices 0..3,9 = 16:9 (9 = 4K), indices 4,5,8 = 21:9, indices 6,7 = 32:9 (#58, #98)
@@ -560,12 +569,9 @@ namespace AstroHybrid.App.Services
             env["ASTROHYBRID_GAME_SPEED"] = (settings.RealSpeed && (features == null || features.RealTimeSpeed)) ? "1" : "0";
             if (features != null && features.GameStepAddress != 0)
                 env["ASTROHYBRID_GAME_STEP_ADDR"] = "0x" + features.GameStepAddress.ToString("x");
-            // The game step normally stays at 30 Hz or more (below that bridges and scarecrows disappear). With the
-            // delta-time physics fixes in the executable that starts (Services/ForkPatches.cs) it keeps real-time speed
-            // down to 7 FPS.
             bool physicsFixes = ForkPatches.FileHasFixes(Path.Combine(runHybrid,
                 env.TryGetValue("ASTROHYBRID_EXE", out string started) ? started : "AstroBot.exe"));
-            env["ASTROHYBRID_MIN_GAME_STEP_HZ"] = physicsFixes ? "7" : "30";
+            AddGameStepRange(env, physicsFixes);
             try { new GameSetup(_rootDirectory).RecordPhysicsFixes(physicsFixes); }
             catch (Exception ex) { AppendDebugLog($"physics fixes not recorded: {ex.Message}"); }
             var speedValues = new[] { "100", "95", "90", "85", "80", "75" };
