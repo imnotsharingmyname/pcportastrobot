@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix: keep LOD report access traps out of passive tracing
+
+Make permission-trapping LOD discovery an explicit opt-in and handle its faults before GPU readback in the hybrid bridge. Test original page permissions and resume a real Windows read with the diagnostic enabled.
+---
+ CMakeLists.txt                 |  3 +++
+ src/common/hangTrace.cpp       |  6 ++---
+ src/common/hangTrace.h         |  3 ++-
+ src/hybrid/kytyGpuBridge.cpp   |  9 +++++++
+ tests/ProfilerCounterTests.cpp | 45 ++++++++++++++++++++++++++++++++++
+ 5 files changed, 62 insertions(+), 4 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431be..2ef5dae 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1308,6 +1308,9 @@ if(BUILD_TESTING)
+ 	add_test(NAME hang_watchdog_fatal_shutdown COMMAND $<TARGET_FILE:hang_watchdog_tests> --fatal-shutdown)
+ 	set_tests_properties(hang_watchdog_fire hang_watchdog_fatal_shutdown PROPERTIES TIMEOUT 15)
+ 	add_test(NAME profiler_counters COMMAND $<TARGET_FILE:profiler_counter_tests>)
++	if(WIN32)
++		add_test(NAME hang_trace_lod_watch COMMAND $<TARGET_FILE:profiler_counter_tests> --lod-watch-opt-in)
++	endif()
+ 	add_test(NAME cpu_placement COMMAND $<TARGET_FILE:cpu_placement_tests>)
+ 	add_test(NAME cpu_placement_recorder COMMAND $<TARGET_FILE:cpu_placement_tests> --mode cp+recorder)
+ 	add_test(NAME cpu_placement_vcache_sets COMMAND $<TARGET_FILE:cpu_placement_tests> --vcache sets)
+diff --git a/src/common/hangTrace.cpp b/src/common/hangTrace.cpp
+index 1d15345..5f809b5 100644
+--- a/src/common/hangTrace.cpp
++++ b/src/common/hangTrace.cpp
+@@ -1536,13 +1536,13 @@ void RecordLodStats(const void* destination, uint32_t size, uint32_t control) {
+ 	g_pending_lod_rows.push_back(std::move(row));
+ }
+ 
+-namespace {
+-
+ bool LodWatchEnabled() {
+-	static const bool enabled = Enabled() && EnvFlag("KYTY_HANG_TRACE_LOD_WATCH", true);
++	static const bool enabled = Enabled() && EnvFlag("KYTY_HANG_TRACE_LOD_WATCH", false);
+ 	return enabled;
+ }
+ 
++namespace {
++
+ // Caller holds g_watch_mutex.
+ void RestoreWatchedPagesLocked() {
+ #ifdef _WIN32
+diff --git a/src/common/hangTrace.h b/src/common/hangTrace.h
+index df00b18..b25538e 100644
+--- a/src/common/hangTrace.h
++++ b/src/common/hangTrace.h
+@@ -156,10 +156,11 @@ void RecordAprRead(uint32_t file_id, std::string_view host_path, uint64_t file_o
+ // GET_LOD_STATS: call before the emulator writes the destination.
+ void RecordLodStats(const void* destination, uint32_t size, uint32_t control);
+ 
+-// LOD report consumer discovery (KYTY_HANG_TRACE_LOD_WATCH, default on with the trace): after
++// LOD report consumer discovery (opt in with KYTY_HANG_TRACE_LOD_WATCH=1): after
+ // the emulator writes a report, its plain read/write pages are briefly made inaccessible; the
+ // first guest access is logged (pc, registers, surrounding code bytes) and the original
+ // protection restored. Disarm before the emulator itself reads or writes the report.
++[[nodiscard]] bool LodWatchEnabled();
+ void DisarmLodReportWatch();
+ void ArmLodReportWatch(const void* destination, uint32_t size);
+ // Called from the host access-violation handler. Returns true when the fault was a watch hit.
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 6334b35..bbefbba 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -573,6 +573,15 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+ 		case CoreAccess::Execute: access = GpuAccess::Execute; break;
+ 		default: return false;
+ 	}
++	if (HangTrace::Enabled() && HangTrace::LodWatchEnabled()) {
++		const uint64_t registers[] = {info.rax, info.rbx, info.rcx, info.rdx, info.rsi, info.rdi,
++		                              info.rbp, info.rsp, info.r8, info.r9, info.r10, info.r11,
++		                              info.r12, info.r13, info.r14, info.r15};
++		if (HangTrace::HandleLodWatchFault(info.access_violation_vaddr, access == GpuAccess::Write,
++		                                  info.exception_address, registers, "(host thread)")) {
++			return true;
++		}
++	}
+ 	if (Libs::Graphics::FaultCost::MapEnabled()) {
+ 		Libs::Graphics::FaultCost::SetFaultInstruction(info.exception_address);
+ 	}
+diff --git a/tests/ProfilerCounterTests.cpp b/tests/ProfilerCounterTests.cpp
+index 9c29b96..5c463d4 100644
+--- a/tests/ProfilerCounterTests.cpp
++++ b/tests/ProfilerCounterTests.cpp
+@@ -1,4 +1,5 @@
+ #include "common/hangTrace.h"
++#include "common/hostException.h"
+ #include "common/profiler.h"
+ 
+ #include <algorithm>
+@@ -12,6 +13,13 @@
+ #include <thread>
+ #include <vector>
+ 
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
+ // Per-thread profiler counters (common/profiler.h): totals summed over every thread, blocks reused
+ // after a thread exits with their totals kept, and a timing comparison of the counting paths
+ // (KYTY_PROFILE_COUNTERS=shared restores the previous one).
+@@ -28,6 +36,37 @@ void Check(bool value, const char* text) {
+ 	}
+ }
+ 
++#if defined(_WIN32)
++bool HandleTestLodRead(const Common::HostException::ExceptionInfo& info) {
++	const uint64_t registers[16] {};
++	return info.access_violation_type == Common::HostException::AccessViolationType::Read &&
++	       HangTrace::HandleLodWatchFault(info.access_violation_vaddr, false, 0, registers, "test");
++}
++
++void TestLodWatch(bool opt_in) {
++	Check(HangTrace::LodWatchEnabled() == opt_in, "LOD page watch must require explicit opt-in");
++	void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
++	Check(page != nullptr, "allocate LOD test page");
++	auto* value = static_cast<volatile uint32_t*>(page);
++	*value = 42;
++	for (int report = 0; report < 2048; report++) {
++		HangTrace::ArmLodReportWatch(page, sizeof(uint32_t));
++	}
++	MEMORY_BASIC_INFORMATION info {};
++	Check(VirtualQuery(page, &info, sizeof(info)) != 0 &&
++	          info.Protect == (opt_in ? PAGE_NOACCESS : PAGE_READWRITE),
++	      "unexpected page protection during traced LOD reporting");
++	if (opt_in) {
++		Check(Common::HostException::InstallFirstAccessHandler(HandleTestLodRead),
++		      "install LOD first-chance handler");
++	}
++	Check(*value == 42, "LOD watch changed the report value");
++	Check(VirtualQuery(page, &info, sizeof(info)) != 0 && info.Protect == PAGE_READWRITE,
++	      "the LOD watch did not restore original access");
++	Check(VirtualFree(page, 0, MEM_RELEASE) != 0, "release LOD test page");
++}
++#endif
++
+ void SetSink(CounterSink sink) {
+ 	Profiler::Detail::g_event_sink.store(sink, std::memory_order_relaxed);
+ }
+@@ -341,6 +380,12 @@ int main(int argc, char** argv) {
+ 	// HangTrace::Enabled (read once), for the instrumentation timing; nothing here writes files.
+ #if defined(_WIN32)
+ 	(void)_putenv_s("KYTY_HANG_TRACE", "1");
++	const bool lod_watch_opt_in = argc == 2 && std::strcmp(argv[1], "--lod-watch-opt-in") == 0;
++	(void)_putenv_s("KYTY_HANG_TRACE_LOD_WATCH", lod_watch_opt_in ? "1" : "");
++	TestLodWatch(lod_watch_opt_in);
++	if (lod_watch_opt_in) {
++		return 0;
++	}
+ #else
+ 	(void)setenv("KYTY_HANG_TRACE", "1", 1);
+ #endif

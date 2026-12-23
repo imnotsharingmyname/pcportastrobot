@@ -1,0 +1,665 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf: skip draws without output before the draw path, by default
+
+Occlusion queries draw geometry that only tests against a read-only depth
+target. With occlusion counting off (KYTY_GPU_OCCLUSION=0, the default) the
+guest gets an always-visible result that does not depend on those draws.
+KYTY_READONLY_DEPTH_DRAW_ELISION already skipped them, opt-in and only after
+the draw path had taken the preparation, resolved the depth target and run
+the register checks.
+
+The preparing thread now decides it from the registers and programs
+(SkipReadyDepthDraw), and the engine drops the draw at its commit once its
+certificate holds and the depth target has no pending HTile clear. The first
+one of a frame on each depth target still takes the whole path.
+
+The switch is on by default. 0 draws them again, and "verify" takes the early
+decision but runs the whole path and counts the draws it would have recorded.
+
+Builds on GrimacingSoftly's read-only depth draw elision.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |  18 ++
+ .../host_gpu/renderer/drawPrep/drawPrep.cpp   |  72 ++++++++
+ .../host_gpu/renderer/drawPrep/drawPrep.h     |  13 ++
+ src/graphics/host_gpu/renderer/render.h       |  15 ++
+ src/graphics/host_gpu/renderer/renderDraw.cpp | 112 +++++++++++--
+ src/graphics/host_gpu/renderer/renderDraw.h   |  20 +++
+ tests/ShaderRecompilerComputeTests.cpp        | 155 ++++++++++++++++++
+ 7 files changed, 390 insertions(+), 15 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7d70f81..c197ce7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1422,6 +1422,24 @@ if(BUILD_TESTING)
+ 	set_tests_properties(pipeline_prefetch_draw_run PROPERTIES
+ 		ENVIRONMENT "KYTY_PIPELINE_PREFETCH=1;KYTY_DRAW_RUN=exit;KYTY_PIPELINE_COLD_SALT=128"
+ 		TIMEOUT 180)
++	# KYTY_READONLY_DEPTH_DRAW_ELISION: the default, the early decision against the whole draw path,
++	# and the switches that turn it off.
++	add_test(NAME depth_draw_skip_rules COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --read-only-depth-draw-only)
++	add_test(NAME depth_draw_skip_hint COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-planning-hint-only enabled)
++	add_test(NAME depth_draw_skip_hint_off COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-planning-hint-only disabled)
++	set_tests_properties(depth_draw_skip_hint_off PROPERTIES ENVIRONMENT "KYTY_READONLY_DEPTH_DRAW_ELISION=0")
++	add_test(NAME depth_draw_skip_hint_occlusion COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-planning-hint-only disabled)
++	set_tests_properties(depth_draw_skip_hint_occlusion PROPERTIES ENVIRONMENT "KYTY_GPU_OCCLUSION=1")
++	add_test(NAME depth_draw_skip COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-prep-engine-only)
++	add_test(NAME depth_draw_skip_inline COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-prep-engine-only)
++	set_tests_properties(depth_draw_skip_inline PROPERTIES ENVIRONMENT "KYTY_DRAW_PREP=inline")
++	add_test(NAME depth_draw_skip_verify COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-prep-engine-only)
++	set_tests_properties(depth_draw_skip_verify PROPERTIES
++		ENVIRONMENT "KYTY_READONLY_DEPTH_DRAW_ELISION=verify;KYTY_DRAW_PREP_BINDINGS=1;KYTY_DRAW_PREP_VERIFY=exit")
++	add_test(NAME depth_draw_skip_off COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-prep-engine-only)
++	set_tests_properties(depth_draw_skip_off PROPERTIES ENVIRONMENT "KYTY_READONLY_DEPTH_DRAW_ELISION=0")
++	set_tests_properties(depth_draw_skip depth_draw_skip_inline depth_draw_skip_verify depth_draw_skip_off
++		PROPERTIES TIMEOUT 180)
+ 	add_test(NAME vram_budget COMMAND $<TARGET_FILE:vram_budget_tests>)
+ 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
+ 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index a65a4b2..b8a472d 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -990,6 +990,22 @@ bool Validate(PreparedDraw& prepared, bool pixel_active,
+ 	return true;
+ }
+ 
++bool ValidateSkipped(PreparedDraw& prepared) {
++	Failure failure = Failure::None;
++	if (!prepared.ok || !CertificateHolds(prepared, failure)) {
++		return false;
++	}
++	if (DepthElisionMode() == DepthElision::Verify) {
++		return true; // the whole path validates and counts it again
++	}
++	Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepCommitted);
++	OwnedCounters::Add(g_totals.committed, 1);
++	if (Profiler::FrameEventsOn()) {
++		CountCertificate(prepared);
++	}
++	return true;
++}
++
+ // KYTY_DRAW_PREP_DISPATCH: per-reason fallback counts of dispatch preparations (the 10 s line).
+ std::array<std::atomic<uint64_t>, static_cast<size_t>(Failure::Mismatch) + 1u> g_dispatch_fallback_reasons;
+ 
+@@ -1191,6 +1207,7 @@ namespace {
+ void HashForRepeatTrace(Engine::Slot& slot) {
+ 	if (slot.kind == DrawKind::Dispatch) {
+ 		slot.run_key = 0; // not a draw: no run, not in the draw repeat trace
++		slot.prepared.skip_ready = false;
+ 		return;
+ 	}
+ 	slot.run_targets_key = 0;
+@@ -1198,6 +1215,9 @@ void HashForRepeatTrace(Engine::Slot& slot) {
+ 	// A wrong prediction only costs the draw its optional binding plan and run key.
+ 	// Commit still validates its shader reads, resolves the target and checks for writes.
+ 	slot.omit_optional_plans = slot.prepared.ok && MightOmitDepthDraw(slot.registers.context, slot.prepared.pixel_active);
++	slot.prepared.skip_ready = slot.omit_optional_plans &&
++	                           SkipReadyDepthDraw(slot.registers.context, slot.registers.user_config, slot.prepared) &&
++	                           hw_checks_quiet(slot.registers.context, slot.registers.user_config);
+ 	slot.run_key = !slot.omit_optional_plans && DrawRun::Enabled() ? DrawRun::StructureKey(slot.registers.context,
+ 	                                                          slot.registers.user_config,
+ 	                                                          slot.prepared, &slot.run_targets_key,
+@@ -2023,6 +2043,27 @@ void PrintDrawPrepSummary() {
+ 	last_committed = committed;
+ 	last_fallbacks = fallbacks;
+ }
++
++// KYTY_READONLY_DEPTH_DRAW_ELISION=verify: the draw was decided early to have no output, and then
++// took the whole path.
++void CountSkipVerify(bool has_output, const Engine::Slot& slot) {
++	const auto checks = g_totals.depth_skip_checks.fetch_add(1, std::memory_order_relaxed) + 1u;
++	if (has_output) {
++		const auto count = g_totals.depth_skip_mismatches.fetch_add(1, std::memory_order_relaxed) + 1u;
++		if (count <= 16u) {
++			std::printf("Read-only depth draw verify: a draw decided early was drawn (vs=0x%" PRIx64
++			            " ps=0x%" PRIx64 " z=0x%" PRIx64 ")\n",
++			            slot.registers.shaders.GetVs().es_regs.data_addr,
++			            slot.registers.shaders.GetPs().ps_regs.data_addr,
++			            slot.registers.context.GetDepthRenderTarget().z_read_base_addr);
++		}
++	}
++	if ((checks & 0xffffu) == 1u) {
++		std::printf("Read-only depth draw verify: %" PRIu64 " checks, %" PRIu64 " mismatches\n", checks,
++		            g_totals.depth_skip_mismatches.load(std::memory_order_relaxed));
++	}
++}
++
+ } // namespace
+ 
+ void Engine::Commit(Slot& slot) {
+@@ -2033,6 +2074,34 @@ void Engine::Commit(Slot& slot) {
+ 	}
+ 	auto&      scheduler = m_renderer.GetCommandScheduler();
+ 	auto&      executor  = m_renderer.GetRenderExecutor();
++	// KYTY_READONLY_DEPTH_DRAW_ELISION: a draw without output ends here.
++	const bool skip = slot.prepared.skip_ready &&
++	                  executor.SkipPreparedDepthDraw(slot.registers.context, slot.prepared);
++	if (skip && DepthElisionMode() != DepthElision::Verify) {
++		Profiler::CountFrameWork(slot.kind == DrawKind::Index ? Profiler::FrameWork::DrawIndex
++		                                                      : Profiler::FrameWork::DrawAuto);
++		OwnedCounters::Add(g_totals.depth_skipped, 1);
++		if (CpGaps::Enabled()) {
++			const auto skipped = g_totals.depth_skipped.load(std::memory_order_relaxed);
++			if ((skipped & 0xffffu) == 1u) {
++				std::printf("Read-only depth draws dropped before the draw path: %" PRIu64 "\n", skipped);
++			}
++		}
++		if (RepeatTrace::Enabled()) {
++			auto record      = slot.repeat;
++			record.packet    = slot.repeat_packet;
++			record.committed = true;
++			record.failure   = static_cast<uint8_t>(Failure::None);
++			RepeatTrace::OnDraw(record);
++		}
++		if (m_after_commit) {
++			m_after_commit();
++		}
++		CommitStats::EndDraw();
++		CommitStats::StepMark(CommitStats::Step::GapCommitTail);
++		return;
++	}
++	executor.m_draw_has_output = false;
+ 	const auto previous  = scheduler.BindRegisters(slot.registers.context,
+ 	                                               slot.registers.user_config,
+ 	                                               slot.registers.shaders);
+@@ -2055,6 +2124,9 @@ void Engine::Commit(Slot& slot) {
+ 		executor.DrawAuto(slot.submit_id, scheduler.Current(), slot.auto_args);
+ 	}
+ 	executor.m_in_engine_commit = false;
++	if (skip) {
++		CountSkipVerify(executor.m_draw_has_output, slot);
++	}
+ 	executor.m_run_key          = 0;
+ 	executor.m_run_targets_key  = 0;
+ 	executor.m_run_swap_key     = 0;
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+index 1096654..ae071e7 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+@@ -137,6 +137,11 @@ struct Totals {
+ 	std::atomic<uint64_t> dispatch_unused {0};
+ 	std::atomic<uint64_t> dispatch_verify_checks {0};
+ 	std::atomic<uint64_t> dispatch_verify_mismatches {0};
++	// KYTY_READONLY_DEPTH_DRAW_ELISION: draws dropped before the draw path, and with "verify" the
++	// early decisions compared with the whole path and those whose draw recorded something.
++	std::atomic<uint64_t> depth_skipped {0};
++	std::atomic<uint64_t> depth_skip_checks {0};
++	std::atomic<uint64_t> depth_skip_mismatches {0};
+ };
+ [[nodiscard]] Totals& GetTotals();
+ 
+@@ -148,6 +153,9 @@ struct PreparedDraw {
+ 	bool                                                ok      = false;
+ 	Failure                                             failure = Failure::None;
+ 	bool                                                pixel_active = false;
++	// A draw's registers and programs leave it without output (SkipReadyDepthDraw, renderDraw.h),
++	// and its register checks neither stop the emulator nor log (hw_checks_quiet).
++	bool                                                skip_ready = false;
+ 	std::array<Prospero::ColorComponentMapping, 8>      target_export_mapping {};
+ 	PipelineCache::GraphicsPrograms                     programs;
+ 	ShaderVertexInputInfo                               vertex_info;
+@@ -235,6 +243,11 @@ void Prepare(PipelineCache& pipeline_cache, const RegisterSnapshot& registers, b
+ [[nodiscard]] bool Validate(PreparedDraw& prepared, bool pixel_active,
+                             std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping);
+ 
++// Validate for a draw that is skipped (RenderExecutor::SkipPreparedDepthDraw): only the certificate,
++// since the bound registers are the preparation's and none of its outputs is used. A failure is not
++// counted: the draw then takes the whole path, whose Validate counts it.
++[[nodiscard]] bool ValidateSkipped(PreparedDraw& prepared);
++
+ // KYTY_DRAW_PREP_VERIFY: compares committed outputs with a serial preparation's (the pixel stage
+ // only when it is active). Returns true when equal; otherwise counts, logs and (exit mode) stops.
+ bool VerifyCommitted(bool pixel_active, const PipelineCache::GraphicsPrograms& programs,
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 5138b4e..1180c5d 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1161,6 +1161,10 @@ public:
+ 	void NotePreparedValidated() noexcept { m_prepared_validated = true; }
+ 	// KYTY_DRAW_PREP_BINDINGS texturememo: the memo draw-prep threads read hints from (FindHint).
+ 	[[nodiscard]] const TextureBindingMemo& GetTextureMemo() const noexcept { return m_texture_memo; }
++	// KYTY_READONLY_DEPTH_DRAW_ELISION: whether the engine may drop a committed draw its preparing
++	// thread found without output (SkipReadyDepthDraw, renderDraw.h). GPU thread, in draw order.
++	[[nodiscard]] bool SkipPreparedDepthDraw(const HW::Context& registers,
++	                                         DrawPrep::PreparedDraw& prepared);
+ 
+ private:
+ 	void DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args);
+@@ -1416,6 +1420,16 @@ private:
+ 		TextureCache::RepeatLookup lookup;
+ 	};
+ 	DepthTargetDescMemo        m_depth_target_memo {};
++	// The depth target of the last draw skipped by the whole draw path (NoteSkippedDepthTarget).
++	struct SkippedDepthTarget {
++		bool                  valid = false;
++		HW::DepthRenderTarget registers {};
++		uint64_t              frame      = 0;
++		uint64_t              htile      = 0; // 0: no HTile
++		uint32_t              base_layer = 0;
++	};
++	SkippedDepthTarget         m_skipped_depth {};
++	void NoteSkippedDepthTarget(const HW::Context& registers, const RenderDepthInfo& depth);
+ 	// A target lookup of `desc` (equal to the description `record` was made for, if it is valid):
+ 	// the proven repeat of the recorded lookup (TextureCache::TryRepeatLookup), otherwise
+ 	// FindImage, recording into `record`. Null `record`: FindImage (colorRenderTarget.cpp).
+@@ -1627,6 +1641,7 @@ private:
+ 	                            const PipelineCache::Pipeline& pipeline, const RenderState& rendering,
+ 	                            bool recorded);
+ 	bool          m_in_engine_commit   = false;
++	bool          m_draw_has_output    = false; // the draw went past its elision check or was a target operation
+ 	bool          m_prepared_validated = false; // RefreshShaders accepted the draw's preparation
+ 	uint32_t      m_run_slice_offset   = 0;
+ 	// KYTY_MRT_SPLIT (renderDraw.cpp AliasedColorSlots): the colour slots this pass of a draw may bind
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 94f3274..dd2faeb 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -2345,6 +2345,14 @@ static bool DrawRunProgramEligible(const ShaderRecompiler::IR::CompiledShaderInf
+ 	return true;
+ }
+ 
++// The stage writes no guest memory, image, GDS or statistics buffer.
++static bool DepthDrawProgramPure(const ShaderRecompiler::IR::CompiledShaderInfo& program) {
++	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
++	return DrawRunProgramEligible(program) &&
++	       std::none_of(program.bindings.descriptors.begin(), program.bindings.descriptors.end(),
++	                    [](const auto& descriptor) { return descriptor.kind == Kind::MipStats; });
++}
++
+ bool DepthDrawHasNoOutput(const RenderDepthInfo& depth,
+                           const ShaderRecompiler::IR::CompiledShaderInfo* vertex,
+                           const ShaderPixelInputInfo* pixel) {
+@@ -2353,25 +2361,30 @@ bool DepthDrawHasNoOutput(const RenderDepthInfo& depth,
+ 	    vertex->stage != ShaderType::Vertex) {
+ 		return false;
+ 	}
+-	const auto pure = [](const ShaderRecompiler::IR::CompiledShaderInfo& program) {
+-		using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+-		return DrawRunProgramEligible(program) &&
+-		       std::none_of(program.bindings.descriptors.begin(), program.bindings.descriptors.end(),
+-		                    [](const auto& descriptor) { return descriptor.kind == Kind::MipStats; });
+-	};
+-	return pure(*vertex) && (pixel == nullptr ||
+-	       (pixel->stage.program != nullptr && pixel->stage.program->stage == ShaderType::Pixel &&
+-	        pure(*pixel->stage.program)));
++	return DepthDrawProgramPure(*vertex) &&
++	       (pixel == nullptr ||
++	        (pixel->stage.program != nullptr && pixel->stage.program->stage == ShaderType::Pixel &&
++	         DepthDrawProgramPure(*pixel->stage.program)));
+ }
+ 
+-static bool SyntheticDepthElisionEnabled() {
+-	static const bool enabled = [] {
+-		const auto* value = std::getenv("KYTY_READONLY_DEPTH_DRAW_ELISION");
+-		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
+-	return enabled && !OcclusionCounter::Enabled();
++DepthElision ParseDepthElision(const char* value) {
++	if (value == nullptr) {
++		return DepthElision::On;
++	}
++	return std::strcmp(value, "0") == 0        ? DepthElision::Off
++	       : std::strcmp(value, "verify") == 0 ? DepthElision::Verify
++	                                           : DepthElision::On;
+ }
+ 
++DepthElision DepthElisionMode() {
++	static const auto mode = OcclusionCounter::Enabled()
++	                             ? DepthElision::Off
++	                             : ParseDepthElision(std::getenv("KYTY_READONLY_DEPTH_DRAW_ELISION"));
++	return mode;
++}
++
++static bool SyntheticDepthElisionEnabled() { return DepthElisionMode() != DepthElision::Off; }
++
+ bool MightOmitDepthDraw(const HW::Context& ctx, bool pixel_active) {
+ 	static const bool prepare = [] {
+ 		const auto* value = std::getenv("KYTY_READONLY_DEPTH_DRAW_PREP");
+@@ -2388,6 +2401,30 @@ bool MightOmitDepthDraw(const HW::Context& ctx, bool pixel_active) {
+ 	       !rc.depth_clear_enable && !rc.stencil_clear_enable && !rc.copy_depth_to_color && !rc.copy_stencil_to_color;
+ }
+ 
++bool SkipReadyDepthDraw(const HW::Context& ctx, const HW::UserConfig& user_config,
++                        const DrawPrep::PreparedDraw& prepared) {
++	if (!prepared.ok || !MightOmitDepthDraw(ctx, prepared.pixel_active) ||
++	    ctx.GetDepthRenderTarget().z_info.format == Prospero::DepthFormat::kInvalid ||
++	    PipelineCache::TessellationActive(user_config) || graphics_debug_dump_enabled() ||
++	    ctx.GetShaderRegisters().AlphaToMask()) { // the draw path's pixel stage may be active then
++		return false;
++	}
++	// ConsumeMetadataColorOperation, ResolveColorTargets and DepthStencilCopy.
++	const auto  mode     = ctx.GetColorControl().mode;
++	const auto& override = ctx.GetDepthRenderOverride();
++	if (IsMetadataColorMode(mode) || mode == static_cast<uint8_t>(CbColorMode::Resolve) ||
++	    override.force_z_dirty || override.force_stencil_dirty) {
++		return false;
++	}
++	const auto* vertex = prepared.vertex_info.stage.program;
++	const auto* pixel  = prepared.pixel_active ? prepared.pixel_info.stage.program : nullptr;
++	return prepared.programs.vertex[0] && !prepared.programs.vertex[1] && vertex != nullptr &&
++	       vertex->stage == ShaderType::Vertex && DepthDrawProgramPure(*vertex) &&
++	       (!prepared.pixel_active ||
++	        (prepared.programs.pixel && pixel != nullptr && pixel->stage == ShaderType::Pixel &&
++	         DepthDrawProgramPure(*pixel)));
++}
++
+ // Synthetic occlusion dumps publish their guest result independently of rasterization.
+ static bool ReadOnlyDepthDraw(RenderContext& context, const DrawRenderState& state,
+                               std::span<const ShaderVertexInputInfo> vertex_stages) {
+@@ -2404,6 +2441,46 @@ static bool ReadOnlyDepthDraw(RenderContext& context, const DrawRenderState& sta
+ 	         context.GetTextureCache().IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer));
+ }
+ 
++// The draw path skipped a draw on this depth target: later draws with the same depth registers in
++// this frame may be skipped without resolving it again (SkipPreparedDepthDraw).
++void RenderExecutor::NoteSkippedDepthTarget(const HW::Context& registers, const RenderDepthInfo& depth) {
++	auto&       memo     = m_skipped_depth;
++	const auto& z        = registers.GetDepthRenderTarget();
++	const auto& metadata = depth.desc.info.metadata;
++	std::memcpy(&memo.registers, &z, sizeof(z));
++	memo.frame      = m_context.GetTextureCache().Frame();
++	memo.htile      = metadata.kind == ImageMetadataKind::Htile ? metadata.range.address : 0;
++	memo.base_layer = depth.desc.view_info.base_layer;
++	memo.valid      = true;
++}
++
++// The early form of ReadOnlyDepthDraw, before anything of the draw runs. The preparing thread found
++// that the registers and programs give no output (SkipReadyDepthDraw); what is left is what only the
++// ordered commit knows: the certificate of the preparation, and that the depth target has no
++// pending HTile clear, which the draw would consume. The first skipped draw of a frame on each
++// target takes the whole path, so the texture cache still sees the target once per frame.
++bool RenderExecutor::SkipPreparedDepthDraw(const HW::Context& registers, DrawPrep::PreparedDraw& prepared) {
++	const auto& memo = m_skipped_depth;
++	const auto& z    = registers.GetDepthRenderTarget();
++	if (!memo.valid || std::memcmp(&memo.registers, &z, sizeof(z)) != 0) {
++		return false;
++	}
++	if (Fsr::FrameGenActive() && registers.GetRenderTargetMask() != 0) [[unlikely]] {
++		return false; // NoteHudlessDraw
++	}
++	RenderLockGuard lock(m_context.GetMutex());
++	auto&           cache = m_context.GetTextureCache();
++	if (memo.frame != cache.Frame() ||
++	    (memo.htile != 0 && cache.IsMetaCleared(memo.htile, memo.base_layer)) ||
++	    m_context.GetOcclusionCounter().DebugLogActive() || !DrawPrep::ValidateSkipped(prepared)) {
++		return false;
++	}
++	// As after ReadOnlyDepthDraw: the next draw establishes its own targets and bindings.
++	m_run_active = false;
++	m_run.valid  = false;
++	return true;
++}
++
+ // KYTY_PIPELINE_SKIP: whether a draw may be skipped while the driver builds its new pipeline
+ // because the picture is all it changes: no stage writes guest memory or images (DrawRunProgramEligible),
+ // no guest occlusion query counts its samples, it clears no depth or stencil, it is no mesh draw,
+@@ -3975,6 +4052,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		                           buffer.GetShaders().GetVs().es_regs.data_addr);
+ 	}
+ 	if (CopyDepthToColor(buffer, draw, emit, state)) {
++		m_draw_has_output = true;
+ 		m_run_active = false; // the copy is not a draw of the run
+ 		return;
+ 	}
+@@ -3985,6 +4063,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		// No command was recorded. A subsequent draw must establish its own targets/bindings.
+ 		m_run_active = false;
+ 		m_run.valid = false;
++		NoteSkippedDepthTarget(buffer.GetRegisters(), state.depth_info);
+ 		if (CpGaps::Enabled()) {
+ 			static thread_local uint64_t omitted = 0;
+ 			if ((++omitted % 65536) == 1) {
+@@ -3993,6 +4072,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		}
+ 		return;
+ 	}
++	m_draw_has_output = true; // KYTY_READONLY_DEPTH_DRAW_ELISION=verify (Engine::Commit)
+ 	// CommitStats: image transitions recorded while this draw is committed.
+ 	const auto stats_transitions = CommitStats::Enabled() ? Image::RecordedTransitions() : uint64_t {0};
+ 	if (m_context.GetPipelineCache().PipelinePrefetchEnabled() &&
+@@ -5014,6 +5094,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
+ 	if (ConsumeMetadataColorOperation(buffer, args.render_target_slice_offset) ||
+ 	    DepthStencilCopy(buffer) ||
+ 	    ResolveColorTargets(buffer, args.render_target_slice_offset)) {
++		m_draw_has_output = true;
+ 		ResetBindings();
+ 		return;
+ 	}
+@@ -5171,6 +5252,7 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
+ 	if (ConsumeMetadataColorOperation(buffer, args.render_target_slice_offset) ||
+ 	    DepthStencilCopy(buffer) ||
+ 	    ResolveColorTargets(buffer, args.render_target_slice_offset)) {
++		m_draw_has_output = true;
+ 		ResetBindings();
+ 		return;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.h b/src/graphics/host_gpu/renderer/renderDraw.h
+index c997c66..0bf220e 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.h
++++ b/src/graphics/host_gpu/renderer/renderDraw.h
+@@ -10,13 +10,26 @@ namespace Libs::Graphics {
+ 
+ namespace HW {
+ class Context;
++class UserConfig;
+ } // namespace HW
+ 
+ struct ShaderVertexInputInfo;
+ struct ShaderPixelInputInfo;
+ struct RenderDepthInfo;
++namespace DrawPrep {
++struct PreparedDraw;
++} // namespace DrawPrep
+ namespace ShaderRecompiler::IR { struct CompiledShaderInfo; }
+ 
++// KYTY_READONLY_DEPTH_DRAW_ELISION: draws that only test against a read-only depth target (the
++// geometry of occlusion queries) are skipped while occlusion counting is off (KYTY_GPU_OCCLUSION=0:
++// the guest gets an always-visible result that does not depend on them). Default on; 0 draws them;
++// "verify" also takes the early decision of each prepared draw (SkipReadyDepthDraw), but runs the
++// whole draw path and counts the draws it would have recorded.
++enum class DepthElision : uint8_t { Off, On, Verify };
++[[nodiscard]] DepthElision ParseDepthElision(const char* value);
++[[nodiscard]] DepthElision DepthElisionMode();
++
+ // Only a hint for optional worker planning. Ordered target and shader checks decide elision.
+ [[nodiscard]] bool MightOmitDepthDraw(const HW::Context& ctx, bool pixel_active);
+ 
+@@ -26,6 +39,13 @@ namespace ShaderRecompiler::IR { struct CompiledShaderInfo; }
+                                         const ShaderRecompiler::IR::CompiledShaderInfo* vertex,
+                                         const ShaderPixelInputInfo* pixel);
+ 
++// Whether these registers and prepared programs can only give a draw without output, whatever the
++// command processor finds at its commit, except for a pending HTile clear of its depth target: no
++// colour, depth or stencil write, no target operation (copy, resolve, metadata) and pure shaders.
++// Any thread, once the preparation is complete.
++[[nodiscard]] bool SkipReadyDepthDraw(const HW::Context& ctx, const HW::UserConfig& user_config,
++                                      const DrawPrep::PreparedDraw& prepared);
++
+ [[nodiscard]] std::pair<int32_t, uint32_t>
+ ResolveDrawOffsets(uint32_t index_offset, const ShaderVertexInputInfo& vs_input_info);
+ 
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index b327bf7..fdcd152 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -18282,6 +18282,100 @@ public:
+         shaders.SetPsShaderBase(pixel_addresses[0]);
+       }
+ 
++      // KYTY_READONLY_DEPTH_DRAW_ELISION: draws that only test against the depth target. The first
++      // of a frame takes the whole draw path, which skips it; the engine drops the others at once
++      // ("verify": they take the whole path too, which must agree). A pending HTile clear is still
++      // consumed by the draw that finds it, and a draw that writes depth is never dropped.
++      if (mode != DrawPrep::Mode::Off && DepthElisionMode() != DepthElision::Off) {
++        HW::DepthRenderTarget depth_target{};
++        depth_target.z_info = HW::DepthZInfo::Decode(0x22900983u);
++        depth_target.stencil_info = HW::DepthStencilInfo::Decode(0x00100980u);
++        depth_target.z_read_base_addr = base + depth_offset;
++        depth_target.z_write_base_addr = base + depth_offset;
++        depth_target.htile_data_base_addr = base + htile_offset;
++        depth_target.size = {extent - 1, extent - 1, true};
++        registers.SetDepthRenderTarget(depth_target);
++        HW::DepthControl depth_control{};
++        depth_control.z_enable = true;
++        depth_control.zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways);
++        registers.SetDepthControl(depth_control);
++        shaders.SetPsShaderBase(pixel_addresses[0]);
++        // The early decision needs quiet register checks (their logs are spent after 16 runs).
++        for (int i = 0; i < 16; i++) {
++          uc_check(processor.GetUcfg());
++          hw_check(scheduler.Current());
++        }
++        constexpr uint64_t query_draws = 4;
++        std::vector<u32> queries;
++        for (uint64_t i = 0; i < query_draws; i++) {
++          queries.insert(queries.end(), draw.begin(), draw.end());
++        }
++        const bool verify = DepthElisionMode() == DepthElision::Verify;
++        const auto *code_cert = std::getenv("KYTY_DRAW_PREP_CODE_CERT");
++        const bool prepares = code_cert == nullptr || std::strcmp(code_cert, "0") != 0;
++        const auto run_queries = [&](const char *stage, uint64_t expected_early) {
++          expected_early = prepares ? expected_early : 0u;
++          const auto skipped = totals.depth_skipped.load();
++          const auto checks = totals.depth_skip_checks.load();
++          const auto mismatches = totals.depth_skip_mismatches.load();
++          const auto query_commits = totals.committed.load();
++          clear();
++          registers.SetRenderTargetMask(0);
++          {
++            Pm4Execution execution;
++            Require(name, stage,
++                    processor.Process(execution, queries) == Pm4ProcessResult::Complete,
++                    "the stream of depth-tested draws did not complete");
++          }
++          registers.SetRenderTargetMask(0xf);
++          const auto pixels = read();
++          const auto early = totals.depth_skipped.load() - skipped;
++          const auto checked = totals.depth_skip_checks.load() - checks;
++          Require(name, stage,
++                  early == (verify ? 0u : expected_early) &&
++                      checked == (verify ? expected_early : 0u) &&
++                      totals.depth_skip_mismatches.load() == mismatches &&
++                      totals.committed.load() - query_commits == (prepares ? query_draws : 0u),
++                  "dropped early " + std::to_string(early) + ", verified " +
++                      std::to_string(checked) + ", mismatches " +
++                      std::to_string(totals.depth_skip_mismatches.load() - mismatches) +
++                      ", committed " +
++                      std::to_string(totals.committed.load() - query_commits) + "; expected " +
++                      std::to_string(expected_early) + " early decisions");
++          Require(name, stage,
++                  std::all_of(pixels.begin(), pixels.end(), [](u32 value) { return value == 0; }),
++                  "a draw without colour output changed the colour target");
++        };
++        run_queries("depth-tested draws", query_draws - 1u);
++        run_queries("depth-tested draws, known target", query_draws);
++        Require(name, "pending HTile clear",
++                texture_cache.TouchMeta(base + htile_offset, 0, true) &&
++                    texture_cache.IsMetaCleared(base + htile_offset, 0),
++                "the depth target has no HTile entry to mark as cleared");
++        run_queries("depth-tested draws after an HTile clear", query_draws - 1u);
++        Require(name, "consumed HTile clear", !texture_cache.IsMetaCleared(base + htile_offset, 0),
++                "the pending HTile clear was dropped with its draw");
++        depth_control.z_write_enable = true;
++        registers.SetDepthControl(depth_control);
++        run_queries("depth-writing draws", 0u);
++        registers.SetDepthControl({});
++        registers.SetDepthRenderTarget({});
++        // The next draws with colour establish their own targets and bindings.
++        clear();
++        shaders.SetPsShaderBase(pixel_addresses[0]);
++        {
++          Pm4Execution execution;
++          Require(name, "command stream after dropped draws",
++                  processor.Process(execution, stream) == Pm4ProcessResult::Complete,
++                  "the draw stream did not complete");
++        }
++        const auto after_queries = read();
++        check("draws after dropped draws", after_queries);
++        Require(name, "pixels after dropped draws", after_queries == serial,
++                "the draws after the dropped ones differ from the serial draws");
++        shaders.SetPsShaderBase(pixel_addresses[0]);
++      }
++
+       // KYTY_DRAW_PREP_BINDINGS hwcheck and dynamic (P4b-1b), inline mode: once the logs these
+       // registers trigger are spent (each at most 16 times), uc_check and hw_check are quiet, so
+       // each committed draw skips them; its viewports and scissors come from its plan. Verify
+@@ -57938,6 +58032,12 @@ static void CheckReadOnlyDepthDraw() {
+   ShaderPixelInputInfo pixel{};
+   pixel.stage.program = &ps;
+   const auto eligible = [&] { return DepthDrawHasNoOutput(depth, &vs, &pixel); };
++  Require(name, "switch",
++          ParseDepthElision(nullptr) == DepthElision::On &&
++              ParseDepthElision("1") == DepthElision::On &&
++              ParseDepthElision("0") == DepthElision::Off &&
++              ParseDepthElision("verify") == DepthElision::Verify,
++          "KYTY_READONLY_DEPTH_DRAW_ELISION is on by default, 0 turns it off");
+   Require(name, "read-only draw", eligible() && DepthDrawHasNoOutput(depth, &vs, nullptr),
+           "read-only geometry was retained");
+   depth.depth_write_enable = true;
+@@ -57973,6 +58073,61 @@ static void CheckReadOnlyDepthDraw() {
+     Require(name, "non-attachment output", !eligible(), "side effects were discarded");
+     vs.bindings.descriptors.clear();
+   }
++  // The early decision of a prepared draw (SkipReadyDepthDraw), from registers and programs alone.
++  if (DepthElisionMode() != DepthElision::Off) {
++    HW::Context ctx{};
++    HW::UserConfig user_config{};
++    user_config.SetPrimitiveType(Prospero::PrimitiveType::kTriList);
++    auto target = ctx.GetDepthRenderTarget();
++    target.z_info = HW::DepthZInfo::Decode(0x22900983u);
++    target.z_read_base_addr = target.z_write_base_addr = 0x10000;
++    ctx.SetDepthRenderTarget(target);
++    HW::DepthControl dc{};
++    dc.z_enable = true;
++    ctx.SetDepthControl(dc);
++    const auto prepared_owner = std::make_unique<DrawPrep::PreparedDraw>();
++    auto &prepared = *prepared_owner;
++    prepared.ok = true;
++    prepared.vertex_info.stage.program = &vs;
++    prepared.programs.vertex[0] = {.id = 1, .module = vk::ShaderModule(reinterpret_cast<VkShaderModule>(uintptr_t{1}))};
++    const auto ready = [&] { return SkipReadyDepthDraw(ctx, user_config, prepared); };
++    Require(name, "early", ready(), "a prepared draw without output was not decided early");
++    prepared.ok = false;
++    Require(name, "early, no preparation", !ready(), "a failed preparation was decided early");
++    prepared.ok = true;
++    prepared.pixel_active = true;
++    Require(name, "early, missing pixel program", !ready(), "a draw without its pixel program");
++    prepared.pixel_info.stage.program = &ps;
++    prepared.programs.pixel = prepared.programs.vertex[0];
++    Require(name, "early, pixel program", ready(), "a pure pixel program was refused");
++    ps.has_address_writes = true;
++    Require(name, "early, pixel stores", !ready(), "pixel address writes were discarded");
++    ps.has_address_writes = false;
++    vs.info.buffers.emplace_back().written = true;
++    Require(name, "early, vertex stores", !ready(), "vertex buffer writes were discarded");
++    vs.info.buffers.clear();
++    const auto color_control = ctx.GetColorControl();
++    for (const uint8_t mode : {uint8_t{2}, uint8_t{3}, uint8_t{5}, uint8_t{6}}) {
++      auto control = color_control;
++      control.mode = mode;
++      ctx.SetColorControl(control);
++      Require(name, "early, colour operation", !ready(), "a metadata or resolve operation was discarded");
++    }
++    ctx.SetColorControl(color_control);
++    auto depth_override = ctx.GetDepthRenderOverride();
++    depth_override.force_z_dirty = true;
++    ctx.SetDepthRenderOverride(depth_override);
++    Require(name, "early, depth copy", !ready(), "a depth copy was discarded");
++    depth_override.force_z_dirty = false;
++    ctx.SetDepthRenderOverride(depth_override);
++    dc.z_write_enable = true;
++    ctx.SetDepthControl(dc);
++    Require(name, "early, depth write", !ready(), "a depth write was discarded");
++    dc.z_write_enable = false;
++    ctx.SetDepthControl(dc);
++    user_config.SetPrimitiveType(Prospero::PrimitiveType::kPatch);
++    Require(name, "early, tessellation", !ready(), "a tessellated draw was decided early");
++  }
+   pixel.stage.program = nullptr;
+   Require(name, "missing shader", !eligible(), "unresolved pixel stage accepted");
+   std::printf("[host]    %-32s ok\n", name);

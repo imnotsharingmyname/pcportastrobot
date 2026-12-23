@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf: let the game's queue run beside DLSS-G, opt-in
+
+DLSS-G blocks the presenting queue, which is also Kyty's graphics queue,
+while it makes the generated frames. At FG 3x that is one stop of about
+6.3 ms per game frame, and a frame that finishes before or after it comes
+out 6 ms early or late. ASTROHYBRID_DLSSG_QUEUE_PARALLEL=1 selects
+Streamline's eBlockNoClientQueues for Vulkan.
+
+Without the block nothing orders DLSS-G's reads of the tagged depth and
+motion vectors before the next copies. Streamline hands a copy out again
+two presents later, so a tag now waits for the runtime's input fence of the
+present before the last one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/graphics/host_gpu/renderer/frameGen.cpp   | 68 ++++++++++++++++++-
+ src/graphics/host_gpu/renderer/frameGen.h     |  6 +-
+ .../host_gpu/renderer/frameGenPolicy.h        | 19 ++++++
+ .../presentation/window/vulkanWindow.cpp      |  2 +-
+ tests/FrameGenPolicyTests.cpp                 | 18 +++++
+ 5 files changed, 109 insertions(+), 4 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
+index 88d9232..94b1ac1 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.cpp
++++ b/src/graphics/host_gpu/renderer/frameGen.cpp
+@@ -6,6 +6,7 @@
+ #include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/upscalerPaths.h"
+ #include "graphics/host_gpu/renderer/upscalerCamera.h"
++#include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/presentation/videoOut.h"
+ 
+ #include <algorithm>
+@@ -61,7 +62,7 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 	}
+ 	return nullptr;
+ }
+-void OnDeviceReady() {}
++void OnDeviceReady(VkDevice) {}
+ void SetWindow(void*) {}
+ bool Loaded() {
+ 	return false;
+@@ -225,6 +226,12 @@ struct State {
+ 	// ASTROHYBRID_DLSSG_DISPLAY_CAP: the Reflex frame limit last given for it (0 = none).
+ 	bool                       display_cap = false;
+ 	uint32_t                   cap_us = 0;
++	// ASTROHYBRID_DLSSG_QUEUE_PARALLEL (frameGen.h): the runtime's input fence, under options_mutex.
++	bool                        queue_parallel = false;
++	VkDevice                    device         = VK_NULL_HANDLE;
++	VkSemaphore                 input_fence    = VK_NULL_HANDLE;
++	FrameGenPolicy::InputFences input_values;
++	std::atomic<uint64_t>       input_waits {0}, input_wait_ns {0};
+ };
+ 
+ State& Get() {
+@@ -265,6 +272,9 @@ bool ApplyOptionsLocked(State& s) {
+ 	sl::DLSSGOptions   options {};
+ 	options.mode                = s.options_enabled ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+ 	options.numFramesToGenerate = plan.frames_to_gen;
++	if (s.queue_parallel) {
++		options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
++	}
+ 	if (s.require_inputs) {
+ 		// Off between tagged frames without releasing DLSS-G's resources (no hitch when it resumes).
+ 		options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+@@ -331,6 +341,11 @@ void Summary(sl::Result state_result, const sl::DLSSGState& state) {
+ 	            static_cast<unsigned long long>(tags), static_cast<unsigned long long>(tag_failures),
+ 	            static_cast<unsigned long long>(sleeps), s.camera_valid ? "yes" : "no",
+ 	            s.frames_generated + 1, reported_fps, s.switches);
++	if (s.queue_parallel) {
++		std::printf("DLSS-G 10s: the game's queue runs beside DLSS-G; %llu tags waited for earlier inputs (%.1f ms)\n",
++		            static_cast<unsigned long long>(s.input_waits.exchange(0, std::memory_order_relaxed)),
++		            static_cast<double>(s.input_wait_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
++	}
+ 	if (s.display_fit || s.display_cap) {
+ 		std::printf("DLSS-G 10s: display fit %ux of %ux, display %.0f Hz, %u changes, screen limit %.1f FPS\n", s.fit.current + 1,
+ 		            s.fit.requested + 1, s.refresh_hz, s.fit_changes, s.cap_us != 0 ? 1e6 / s.cap_us : 0.0);
+@@ -427,6 +442,9 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_REQUIRE_TAGS"); value != nullptr && value[0] != '\0') {
+ 		s.require_inputs = std::strcmp(value, "0") != 0;
+ 	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_QUEUE_PARALLEL"); value != nullptr && value[0] != '\0') {
++		s.queue_parallel = std::strcmp(value, "0") != 0;
++	}
+ 	// Off until the first frame with inputs: loading screens present before the game's temporal pass.
+ 	s.options_enabled = !s.require_inputs;
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_DYNAMIC_RES");
+@@ -451,11 +469,12 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 	return s.api.gipa;
+ }
+ 
+-void OnDeviceReady() {
++void OnDeviceReady(VkDevice device) {
+ 	auto& s = Get();
+ 	if (s.api.gipa == nullptr) {
+ 		return;
+ 	}
++	s.device = device;
+ 	const auto fetch = [&](sl::Feature feature, const char* name) {
+ 		void* function = nullptr;
+ 		return s.api.feature_function(feature, name, function) == sl::Result::eOk ? function : nullptr;
+@@ -519,6 +538,9 @@ void OnDeviceReady() {
+ 		std::printf("DLSS-G: while frames are generated, the frames shown are limited to just under the display's "
+ 		            "refresh rate (ASTROHYBRID_DLSSG_DISPLAY_CAP=0: no limit)\n");
+ 	}
++	if (s.queue_parallel) {
++		std::printf("DLSS-G: the game's queue is not blocked while frames are generated (ASTROHYBRID_DLSSG_QUEUE_PARALLEL)\n");
++	}
+ 	ApplyOptions();
+ 	s.active.store(true, std::memory_order_release);
+ 	if (s.require_inputs) {
+@@ -766,6 +788,10 @@ void PresentEnd(uint64_t frame) {
+ 		{
+ 			std::scoped_lock lock(s.options_mutex);
+ 			state_result = s.api.dlssg_get_state(viewport, state, nullptr);
++			if (s.queue_parallel && state_result == sl::Result::eOk && state.inputsProcessingCompletionFence != nullptr) {
++				s.input_fence = reinterpret_cast<VkSemaphore>(state.inputsProcessingCompletionFence);
++				s.input_values.Presented(state.lastPresentInputsProcessingCompletionFenceValue);
++			}
+ 		}
+ 		if (state_result == sl::Result::eOk) {
+ 			s.presents++;
+@@ -827,6 +853,41 @@ void SetCamera(const float* c) {
+ 	s.camera_wanted = false;
+ }
+ 
++namespace {
++// ASTROHYBRID_DLSSG_QUEUE_PARALLEL: before the tag records copies into images DLSS-G may still read.
++// The value belongs to an earlier present, so it is normally there already.
++void WaitForReusedInputs(State& s) {
++	VkSemaphore fence = VK_NULL_HANDLE;
++	uint64_t    value = 0;
++	{
++		std::scoped_lock lock(s.options_mutex);
++		fence = s.input_fence;
++		value = s.input_values.BeforeTag();
++	}
++	if (fence == VK_NULL_HANDLE || value == 0) {
++		return;
++	}
++	const auto& d       = VULKAN_HPP_DEFAULT_DISPATCHER;
++	uint64_t    reached = 0;
++	if (d.vkGetSemaphoreCounterValue(s.device, fence, &reached) == VK_SUCCESS && reached >= value) {
++		return;
++	}
++	VkSemaphoreWaitInfo wait {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
++	wait.semaphoreCount = 1;
++	wait.pSemaphores    = &fence;
++	wait.pValues        = &value;
++	const auto begin    = NowNs();
++	const auto result   = d.vkWaitSemaphores(s.device, &wait, 200'000'000);
++	s.input_wait_ns.fetch_add(static_cast<uint64_t>(NowNs() - begin), std::memory_order_relaxed);
++	if (s.input_waits.fetch_add(1, std::memory_order_relaxed) < 8 || result != VK_SUCCESS) {
++		std::printf("DLSS-G: a tag waited %.2f ms for its inputs to be read (value %llu, at %llu) -> %d\n",
++		            static_cast<double>(NowNs() - begin) / 1e6, static_cast<unsigned long long>(value),
++		            static_cast<unsigned long long>(reached), static_cast<int>(result));
++		std::fflush(stdout);
++	}
++}
++} // namespace
++
+ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& motion,
+               const float jitter_uv[2], uint32_t width, uint32_t height) {
+ 	if (Fsr::FrameGenActive()) {
+@@ -889,6 +950,9 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 	sl::ResourceTag    tags[]     = {
+         sl::ResourceTag(&depth_res, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, extent_ptr),
+         sl::ResourceTag(&motion_res, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, extent_ptr)};
++	if (s.queue_parallel) {
++		WaitForReusedInputs(s);
++	}
+ 	sl::ViewportHandle viewport {0};
+ 	if (s.api.set_tag(*token, viewport, tags, 2, reinterpret_cast<sl::CommandBuffer*>(cmd)) !=
+ 	    sl::Result::eOk) {
+diff --git a/src/graphics/host_gpu/renderer/frameGen.h b/src/graphics/host_gpu/renderer/frameGen.h
+index 27bae97..676a206 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.h
++++ b/src/graphics/host_gpu/renderer/frameGen.h
+@@ -46,6 +46,10 @@
+ // ASTROHYBRID_DLSSG_DISPLAY_CAP (default 1; 0 = off; a fixed multiplier and no ASTROHYBRID_DLSSG_FPS_CAP):
+ // while frames are generated and the game has no frame rate limit, a Reflex frame limit (which DLSS-G
+ // applies to the frames shown) just under the refresh rate (frameGenPolicy.h, DisplayCapUs).
++// ASTROHYBRID_DLSSG_QUEUE_PARALLEL=1 (default 0): sl::DLSSGQueueParallelismMode::eBlockNoClientQueues. By
++// default the presenting queue, which is also the game's graphics queue, stands still while the
++// generated frames are made; with 1 the next game frame runs beside them, and a tag waits on the host
++// until the runtime has read the inputs whose copies it reuses (frameGenPolicy.h, InputFences).
+ // One "DLSS-G 10s:" console line every 10 s with the runtime's status and frames presented.
+ namespace Libs::Graphics::FrameGen {
+ 
+@@ -57,7 +61,7 @@ namespace Libs::Graphics::FrameGen {
+ // Streamline can associate the swapchain with its window).
+ [[nodiscard]] bool Loaded();
+ // After the device: Reflex, DLSS-G options and the runtime state.
+-void OnDeviceReady();
++void OnDeviceReady(VkDevice device);
+ // The window's handle (HWND), from the surface created through Streamline: its display's refresh rate.
+ void SetWindow(void* hwnd);
+ [[nodiscard]] bool Active();
+diff --git a/src/graphics/host_gpu/renderer/frameGenPolicy.h b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+index 058b590..fe133a0 100644
+--- a/src/graphics/host_gpu/renderer/frameGenPolicy.h
++++ b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+@@ -114,6 +114,25 @@ struct PresentGate {
+ 	return gate;
+ }
+ 
++// ASTROHYBRID_DLSSG_QUEUE_PARALLEL=1: with DLSSGQueueParallelismMode::eBlockNoClientQueues nothing orders
++// DLSS-G's reads of the tagged depth and motion vectors before the command buffers that follow.
++// Streamline copies both at the tag and hands a copy out again two presents later, so a tag may only
++// record once the runtime has consumed the inputs of the present before the last one.
++struct InputFences {
++	uint64_t latest   = 0; // DLSSGState::lastPresentInputsProcessingCompletionFenceValue
++	uint64_t previous = 0;
++
++	// Every present moves on, also one that generated nothing and left the fence where it was.
++	void Presented(uint64_t value) noexcept {
++		previous = latest;
++		latest   = std::max(latest, value);
++	}
++	// The value to reach before the next tag's copies are written (0: nothing to wait for).
++	[[nodiscard]] uint64_t BeforeTag() const noexcept {
++		return previous;
++	}
++};
++
+ // The constants of a frame reset DLSS-G's history unless the previous frame was tagged too (after
+ // a loading screen, a menu or any present that was not interpolated) with a valid camera.
+ [[nodiscard]] inline bool HistoryValid(bool previous_camera_valid, bool previous_frame_tagged,
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index ae14f4f..0a94736 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -2397,7 +2397,7 @@ void WindowContext::CreateVulkan() {
+ 	if (HasExtension(device_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+ 		LowLatency::OnDeviceCreated(static_cast<VkDevice>(graphic_ctx.device));
+ 	}
+-	FrameGen::OnDeviceReady();
++	FrameGen::OnDeviceReady(static_cast<VkDevice>(graphic_ctx.device));
+ 	Xess::OnDeviceReady(static_cast<VkInstance>(graphic_ctx.instance),
+ 	                    static_cast<VkPhysicalDevice>(graphic_ctx.physical_device),
+ 	                    static_cast<VkDevice>(graphic_ctx.device));
+diff --git a/tests/FrameGenPolicyTests.cpp b/tests/FrameGenPolicyTests.cpp
+index 8a004e1..f1efc85 100644
+--- a/tests/FrameGenPolicyTests.cpp
++++ b/tests/FrameGenPolicyTests.cpp
+@@ -198,6 +198,23 @@ void TestDisplayCap() {
+ 
+ } // namespace
+ 
++void TestInputFences() {
++	InputFences f;
++	Require(f.BeforeTag() == 0, "no present yet: nothing to wait for");
++	f.Presented(1);
++	Require(f.BeforeTag() == 0, "one present: its copies are not handed out again yet");
++	f.Presented(2);
++	Require(f.BeforeTag() == 1, "two presents: the first one's inputs must have been read");
++	f.Presented(3);
++	Require(f.BeforeTag() == 2, "the present before the last one");
++	// Presents that generate nothing leave the fence where it was; the copies of the last tagged
++	// frame are still handed out two presents later.
++	f.Presented(3);
++	Require(f.BeforeTag() == 3, "an untagged present moves on");
++	f.Presented(0);
++	Require(f.BeforeTag() == 3 && f.latest == 3, "a present without a value never goes back");
++}
++
+ int main() {
+ 	TestDynamicResOptionsPlan();
+ 	TestResizeDirtyPolicy();
+@@ -210,6 +227,7 @@ int main() {
+ 	TestDisplayFitLeavesFittingOutputAlone();
+ 	TestDisplayFitRestoredUnderAGameLimit();
+ 	TestDisplayCap();
++	TestInputFences();
+ 	std::printf("FrameGenPolicyTests: all passed\n");
+ 	return 0;
+ }
