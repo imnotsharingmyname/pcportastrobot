@@ -1089,7 +1089,13 @@ namespace AstroHybrid.App.ViewModels
                 var diagTip = Has("KYTY_DEVICE_FAULT_DIAGNOSTICS=0")
                     ? " To identify the exact GPU draw/shader on retry, launch with KYTY_DEVICE_FAULT_DIAGNOSTICS=1 and use 'Export Support Logs'."
                     : "";
-                return $"Vulkan reported device loss (driver reset or GPU fault). The exit code alone does not prove VRAM exhaustion. Try Frame Generation off and disable third-party GPU overlays when reproducing, and attach both run logs.{diagTip}{detail}";
+                // The fixed internal resolutions run a patched executable (LauncherService, ASTROHYBRID_EXE); its name
+                // is in the log. With the stock light tables, Fixed 1080p hangs the GPU in Mana Tree (path_maker_mana_tree).
+                var fixedMatch = System.Text.RegularExpressions.Regex.Match(text, @"AstroBot[\w.-]*-(Fixed1080p|Fixed4K)[\w.-]*\.exe", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                var resolutionTip = fixedMatch.Success
+                    ? $" This run used {(fixedMatch.Groups[1].Value.EndsWith("4K", StringComparison.OrdinalIgnoreCase) ? "Fixed 4K temporal output" : "Fixed 1920 × 1080")}: if it stops at the same place again, set the Render profile to 'Dynamic (game)' in Graphics Settings and retry."
+                    : "";
+                return $"Vulkan reported device loss (driver reset or GPU fault). The exit code alone does not prove VRAM exhaustion. Try Frame Generation off and disable third-party GPU overlays when reproducing, and attach both run logs.{resolutionTip}{diagTip}{detail}";
             }
             if (Has("ErrorOutOfDeviceMemory") || Has("failed to create image") || Has("allocate sparse image memory failed"))
                 return "Vulkan could not allocate GPU resources. This can involve the device VRAM budget, allocation limits or system backing memory (common on 8 GB VRAM / 16 GB RAM laptops) even when Task Manager shows free VRAM. Try Fixed 1080p render resolution, Frame Generation off, and closing background apps; attach both run logs if it persists.";

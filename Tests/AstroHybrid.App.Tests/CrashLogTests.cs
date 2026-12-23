@@ -58,6 +58,26 @@ namespace AstroHybrid.App.Tests
             Assert.Contains("DrawIndex submit=59996", hint);
         }
 
+        [Theory]
+        [InlineData("AstroBot-Fixed1080p.exe", "Fixed 1920 × 1080")]
+        [InlineData("AstroBot-NonRT-SoftAssert-Fixed1080p.exe", "Fixed 1920 × 1080")]
+        [InlineData("AstroBot-Fixed4K.exe", "Fixed 4K temporal output")]
+        public void DeviceLostWithAFixedRenderResolutionSuggestsTheDynamicOne(string exe, string mode)
+        {
+            var log = "ARGS: X:\\Games\\Build\\RunHybrid\\" + exe + " -package -sequence product\nMasterSemaphore: wait for tick 33841 failed: ErrorDeviceLost";
+            var hint = MainWindowViewModel.HintFromLog(log, null, out var whole);
+            Assert.False(whole);
+            Assert.Contains(mode, hint);
+            Assert.Contains("'Dynamic (game)'", hint);
+        }
+
+        [Fact]
+        public void DeviceLostWithTheDynamicResolutionDoesNotMentionIt()
+        {
+            var log = "ARGS: AstroBot.exe -package -sequence product\nMasterSemaphore: wait for tick 33841 failed: ErrorDeviceLost";
+            Assert.DoesNotContain("Dynamic (game)", MainWindowViewModel.HintFromLog(log, null, out _));
+        }
+
         [Fact]
         public void KytyNotImplementedIsExtractedFromLog()
         {
