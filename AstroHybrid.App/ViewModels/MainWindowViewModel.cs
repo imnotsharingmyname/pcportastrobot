@@ -391,6 +391,19 @@ namespace AstroHybrid.App.ViewModels
                 return;
             }
 
+            var gpuWarning = HardwareDetector.DescribeGpuRequirementWarning(HardwareInfo);
+            if (!string.IsNullOrEmpty(gpuWarning))
+            {
+                var proceed = MessageBox.Show(
+                    $"{gpuWarning}\n\nTry launching anyway?",
+                    "AstroHybrid - GPU Requirement Warning",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No);
+                if (proceed != MessageBoxResult.Yes)
+                    return;
+            }
+
             IsLaunching = true;
             StatusMessage = "Launching Astro Bot...";
             // Free the decoded key art while the game runs; it reloads when the game exits.
@@ -1067,21 +1080,57 @@ namespace AstroHybrid.App.ViewModels
             bool Has(string s) => text.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0;
             if (Has("could not reserve") && Has("guest direct memory")) {
                 wholeMessage = true;
-                return "Windows could not allocate the guest's direct-memory backing store. This is system commit/page-file pressure, not GPU VRAM. Enable a system-managed paging file on a drive with enough free space, close memory-heavy applications, then restart the game. Do not delete game files or saves.";
+                return "Windows could not allocate the guest's direct-memory backing store (13.5 GB commit). This is system commit/page-file pressure — NOT GPU VRAM and NOT missing mesh shader support. Enable a system-managed paging file on a drive with enough free space, close memory-heavy applications, then restart the game. Do not delete game files or saves.";
             }
             if (Has("VK_ERROR_DEVICE_LOST") || Has("ErrorDeviceLost"))
-                return "Vulkan reported device loss. This can come from a driver reset or an invalid GPU workload; the exit code does not prove VRAM exhaustion. Please attach both run logs. Try Frame Generation off and disable third-party GPU overlays when reproducing.";
+            {
+                var hangMatch = System.Text.RegularExpressions.Regex.Match(text, @"likely hang\s+([^\r\n]+)");
+                var detail = hangMatch.Success ? $"\n\nLast unfinished GPU operation: {hangMatch.Groups[1].Value.Trim()}" : "";
+                var diagTip = Has("KYTY_DEVICE_FAULT_DIAGNOSTICS=0")
+                    ? " To identify the exact GPU draw/shader on retry, launch with KYTY_DEVICE_FAULT_DIAGNOSTICS=1 and use 'Export Support Logs'."
+                    : "";
+                return $"Vulkan reported device loss (driver reset or GPU fault). The exit code alone does not prove VRAM exhaustion. Try Frame Generation off and disable third-party GPU overlays when reproducing, and attach both run logs.{diagTip}{detail}";
+            }
             if (Has("ErrorOutOfDeviceMemory") || Has("failed to create image") || Has("allocate sparse image memory failed"))
-                return "Vulkan could not allocate GPU resources. This can involve the device budget, allocation limits or system backing memory even when Task Manager shows free VRAM. Try a lower resolution and Frame Generation off; attach both run logs if it persists.";
-            if (Has("VK_EXT_mesh_shader") || Has("meshShader"))
+                return "Vulkan could not allocate GPU resources. This can involve the device VRAM budget, allocation limits or system backing memory (common on 8 GB VRAM / 16 GB RAM laptops) even when Task Manager shows free VRAM. Try Fixed 1080p render resolution, Frame Generation off, and closing background apps; attach both run logs if it persists.";
+            bool meshShaderMissing =
+                Has("has no mesh shaders") ||
+                Has("no VK_EXT_mesh_shader") ||
+                Has("VK_EXT_mesh_shader without the meshShader feature") ||
+                (Has("VK_EXT_mesh_shader") && (Has("does not support") || Has("not supported") || Has("missing") || Has("failed"))) ||
+                (Has("meshShader") && (Has("does not support") || Has("not supported") || Has("missing") || Has("failed")));
+            if (meshShaderMissing)
             {
                 wholeMessage = true;
-                return "Your GPU or Vulkan driver does not support VK_EXT_mesh_shader (required by Astro Bot's NGG mesh shaders).\n\nIf you have an RTX 20+, RX 6000+, or Intel Arc GPU, update your GPU drivers or select your discrete GPU in Graphics Settings.\n(Older GPUs such as GTX 10/16 or RX 5000/RDNA1 lack hardware mesh shader support.)";
+                var gpuMatch = System.Text.RegularExpressions.Regex.Match(text, @"[Tt]he GPU ""([^""\r\n]+)"" (?:does not support it|has no mesh shaders)");
+                var gpuLead = gpuMatch.Success
+                    ? $"The GPU \"{gpuMatch.Groups[1].Value}\" or its Vulkan driver does not support VK_EXT_mesh_shader (required by Astro Bot's NGG mesh shaders)."
+                    : "Your GPU or Vulkan driver does not support VK_EXT_mesh_shader (required by Astro Bot's NGG mesh shaders).";
+                return $"{gpuLead}\n\n" +
+                       "There is no setting or configuration option to bypass this requirement — hardware mesh shaders are strictly required.\n\n" +
+                       "If you have an NVIDIA GTX 16 / RTX 20+, AMD RX 6000+, or Intel Arc GPU, update your GPU drivers or select your discrete GPU in Graphics Settings.\n" +
+                       "(Older GPUs such as NVIDIA GTX 10 series or older — e.g. GTX 1080 — AMD RX 5000/RDNA1 or older, and Intel UHD/Iris Xe lack hardware mesh shader support.)";
+            }
+            // Kyty fatal "Not implemented (...)" assertion (e.g. #354).
+            var kytyNotImpl = System.Text.RegularExpressions.Regex.Match(text, @"Not implemented\s*\(([^)\r\n]+)\)\s*in\s+([^\r\n]+)");
+            if (kytyNotImpl.Success)
+            {
+                var rawLoc = kytyNotImpl.Groups[2].Value.Trim();
+                int slash = rawLoc.LastIndexOfAny(new[] { '/', '\\' });
+                var location = slash >= 0 ? rawLoc.Substring(slash + 1) : rawLoc;
+                return $"The renderer hit an unimplemented GPU command ({kytyNotImpl.Groups[1].Value.Trim()} in {location}). Please attach both run logs and note the level where it occurred.";
             }
             // A PS5 system function the runtime does not provide yet (#73, #53): name it so it can be reported.
             var notImplemented = System.Text.RegularExpressions.Regex.Match(text, @"what\(\):\s+(\S[^\r\n]*?) not implemented");
             if (notImplemented.Success)
                 return $"The game called a PS5 system function that AstroHybrid does not support yet ({notImplemented.Groups[1].Value}). Please report this with the logs; it usually happens at the same place every time.";
+            // Linux ptrace/seccomp restriction blocking self process_vm_readv (#623).
+            if (Has("process_vm_readv failed with errno 1"))
+                return "The runtime could not read guest memory via process_vm_readv (errno 1 / EPERM). On Linux this is caused by a sandbox, container, or kernel ptrace restriction; check kernel.yama.ptrace_scope or sandbox permissions.";
+            // Boot-time AudioPropagation query failure (#571).
+            var audioProp = System.Text.RegularExpressions.Regex.Match(text, @"sceAudioPropagationSystemQueryMemory failed\s*:\s*(0x[0-9a-fA-F]+)");
+            if (audioProp.Success)
+                return $"Audio initialization failed in sceAudioPropagationSystemQueryMemory ({audioProp.Groups[1].Value}). Please export and attach support logs (include your Windows audio output device/channel format).";
             if (Has("param.json or param.sfo not found"))
                 return "The game's files could not be found (param.json). The dump was probably moved, renamed or is on a drive that is not connected. Reconnect it, or use 'Repair Installation' on the Installation page and pick the dump's current folder.";
             // Game asserts in the asset loader (#54, #47, #80, #130): seen only on game version 01.007.000.
@@ -1092,6 +1141,19 @@ namespace AstroHybrid.App.ViewModels
                        ((gameVersion ?? "").StartsWith(GameValidator.KnownBadVersion)
                            ? "Your dump is game version 01.007.000, which is known to crash this way. Please update the dump to 01.019.000 and run 'Repair Installation'."
                            : "This is known from game version 01.007.000; 01.019.000 is recommended. If your dump is already 01.019.000, please report it with the logs.");
+            }
+            // Concise AnyPS5 fatal crash summary (prevents thread-dump tails from hiding the real crash site).
+            var fatalMatch = System.Text.RegularExpressions.Regex.Match(
+                text,
+                @"FATAL:\s*([^\r\n]+)(?:\r?\n\s*rip\s+([^\r\n]+))?(?:\r?\n\s*((?:read|write) of [^\r\n]+|guest assert/break[^\r\n]*))?");
+            if (fatalMatch.Success)
+            {
+                var summary = "Fatal error: " + fatalMatch.Groups[1].Value.Trim();
+                if (fatalMatch.Groups[2].Success && !string.IsNullOrWhiteSpace(fatalMatch.Groups[2].Value))
+                    summary += $"\nLocation: {fatalMatch.Groups[2].Value.Trim()}";
+                if (fatalMatch.Groups[3].Success && !string.IsNullOrWhiteSpace(fatalMatch.Groups[3].Value))
+                    summary += $"\nDetail: {fatalMatch.Groups[3].Value.Trim()}";
+                return summary + "\n\nUse 'Export Support Logs' on the Installation page when reporting this issue.";
             }
             return null;
         }

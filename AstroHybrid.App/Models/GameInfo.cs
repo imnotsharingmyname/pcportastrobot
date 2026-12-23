@@ -42,6 +42,10 @@ namespace AstroHybrid.App.Models
         public bool SupportsXess { get; set; } = false;
         // Intel Arc (Xe-HPG, Xe2, Xe3) runs XeSS on its XMX matrix engines: the best image and speed.
         public bool XessXmx { get; set; } = false;
+        // Hardware VK_EXT_mesh_shader support (required by Astro Bot's NGG mesh shaders):
+        // true = known supported, false = known unsupported (e.g., GTX 10xx, RX 5000, Intel UHD/Iris Xe),
+        // null = unknown (defer to Vulkan check at launch).
+        public bool? SupportsMeshShaders { get; set; } = null;
 
         public string KindLabel => IsDiscrete ? "discrete" : IsIntegrated ? "integrated" : "graphics";
 
@@ -69,14 +73,31 @@ namespace AstroHybrid.App.Models
                 if (Gpus.Count == 0) return null;
                 if (SelectedGpuIndex >= 0 && SelectedGpuIndex < Gpus.Count) return Gpus[SelectedGpuIndex];
                 // Automatic mirrors what the renderer does: a discrete card wins over integrated
-                // graphics; an RTX card wins over other discrete cards.
+                // graphics; an RTX card wins over other discrete cards; a mesh-shader-capable card
+                // wins over one known to lack hardware VK_EXT_mesh_shader.
                 foreach (var gpu in Gpus)
                     if (gpu.IsDiscrete && gpu.RtxSeries >= 20) return gpu;
                 foreach (var gpu in Gpus)
+                    if (gpu.IsDiscrete && gpu.SupportsMeshShaders != false) return gpu;
+                foreach (var gpu in Gpus)
                     if (gpu.IsDiscrete) return gpu;
+                foreach (var gpu in Gpus)
+                    if (gpu.SupportsMeshShaders == true) return gpu;
                 foreach (var gpu in Gpus)
                     if (gpu.IsPrimaryDisplay) return gpu;
                 return Gpus[0];
+            }
+        }
+
+        public bool? SupportsMeshShaders => SelectedGpu?.SupportsMeshShaders;
+
+        public GpuAdapter? FirstMeshShaderCapableGpu
+        {
+            get
+            {
+                foreach (var gpu in Gpus)
+                    if (gpu.SupportsMeshShaders == true) return gpu;
+                return null;
             }
         }
 
