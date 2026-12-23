@@ -88,6 +88,29 @@ speed downwards again, until the jump speed has run out.
 game's own. This one is not from the 01.018.000 patch set; its anchor is optional, so a game version without this code
 keeps the other fixes.
 
+## Volcano shots and ball bumpers fall short
+
+**Seen in:** Hieroglitch Pyramid (#553, #357). With the ball, the volcano shot to the door falls just short, and the bumpers
+throw Astro a third lower. Frame generation brings it out because it lowers the game's own frame rate; at the same rate
+the shot is the same with it on or off.
+
+**Cause:** two different ones.
+
+- Volcano (hero state 334): the shot speed is set after the step, so one full frame of gravity (8.1·dt) is taken from it
+  before the first move. Also the horizontal speed is distance / (flight time + dt), and the arc itself loses height as
+  jumps do. At 30 FPS a 7.31 shot lands at 6.72; at 60 at 7.10.
+- Ball bumper (state 338): on the way out, a frame of 1/30 s puts Astro back where he was one frame earlier (0.36 lower)
+  although he is already going up. He rises 0.78 instead of 1.17.
+
+**Where:** inside the jump fix above, new code at 0x12009170 (`Tools/fork/ball_launch.s`). It takes over the jump fix's own
+state check and the place where it saves the speed before the step, so no other game code is touched.
+
+**Fix:** state 334 also gets the 60 FPS arc. At the shot, the part a 60 FPS game would not have lost is worked out and added to
+the position on every step of the flight (the game keeps its own copy of the speed and would overwrite it there). A jump
+that comes from state 338 starts from the height the bumper left him at. Nothing changes at 57 FPS and above.
+
+Measured on 01.019.000 at 30 FPS: shot 7.09, bumper 1.18.
+
 ## Jack-in-the-box pads launch twice as high
 
 **Seen in:** the Fan Club level (jack-in-the-box): Astro is thrown far too high, or lands off the plate.

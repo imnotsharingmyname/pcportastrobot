@@ -245,7 +245,7 @@ def gen():
     data = {'format': 1, 'source': 'Astro Bot 1.018 AstroHybrid patches (forkgen.py)',
             'section': {'guest': '%#x' % SEC_GUEST, 'vsize': '%#x' % SEC_VSIZE},
             'anchors': anchors, 'mods': mods}
-    add_ground_release(data)
+    add_ground_release(data); add_ball_launch(data)
     json.dump(data, open(OUT, 'w'), indent=1)
     print('anchors', len(anchors), 'mods', len(mods), '->', OUT)
     for k, v in anchors.items(): print(' ', k, v['kind'], v.get('guest_1018', ''), len(v['pat']) // 2, 'bytes')
@@ -269,6 +269,33 @@ def add_ground_release(data):
                              'guest_1019': '0x302da41'}
     data['mods'][0]['on'].append({'at': {'a': 'g0'}, 'hex': GROUND_RELEASE_NEW, 'fix': [[17, 25, frame_time]],
                                   'expect': GROUND_RELEASE_OLD})
+
+# ---------------------------------------------------------------- the ball's launches below 57 FPS
+# Not one of the 01.018.000 patches either: ball_launch.s, all of it inside the section (no game address). It takes over
+# two spots of the jump correction's own code: where it saves the speed before the step and where it looks at the state.
+BALL_AT, BALL_BEFORE = 0x9170, 0x9300       # the code, and its part that runs before the step
+BALL_LAUNCH = (
+    '3D4E0100000F8490000000C705C701000000000000C705C101000000000000C705BB0100000000000083F8247569813DA001'
+    '0000520100000F8545010000C4C17A108C24B40C0000C5F82E0D780100000F862D010000C5FA1085B0FDFFFFC5F82E05BEA0'
+    'FFFF0F8617010000C5FA59C1C5FA58055C010000C4C1782E8424940C00000F86FB000000C4C17A118424940C0000E9EC0000'
+    '0083F827C3C4C17A108C24B40C0000C5F82E0D1B0100007670C5F857C0C5F82E055DA0FFFF7262C5FA1095B0FDFFFFC5F82E'
+    '1557A0FFFF7650C5EA5D1551A0FFFFC5EA5C1541A0FFFFC5EA5905E9000000C5FA1105F1000000C5EA5905D5000000C5FA5E'
+    'C1C4C17A598C24B00C0000C5FA110DCF000000C4C17A598C24B80C0000C5FA110DC5000000C5FA1085B0FDFFFFC5FA5D05F9'
+    '9FFFFFC5FA590DA5000000C4C172588C24900C0000C4C17A118C24900C0000C5FA590D8D000000C4C172588C24940C0000C4'
+    'C17A118C24940C0000C5FA590D75000000C4C172588C24980C0000C4C17A118C24980C000039C0C300000000000000000000'
+    '9C418B8424B40C00008905799FFFFF418B8424940C0000890527000000498B8424901A00004885C074038B40788905150000'
+    '009DC30000000000803F000040409A99014100000000000000000000000000000000000000000000000000000000')
+def add_ball_launch(data):
+    c = data['mods'][0]['on'][0]; assert c['at'] == {'s': '0'}; b = bytearray.fromhex(c['hex']); assert len(b) == BALL_AT
+    def call(at, old, to, tail):
+        old = bytes.fromhex(old); assert b[at:at + len(old)] == old, hex(at)
+        new = b'\xe8' + struct.pack('<i', to - (at + 5)) + bytes.fromhex(tail); assert len(new) == len(old)
+        b[at:at + len(old)] = new
+    # mov eax, [r12+0xcb4]; mov [speed before], eax -> call b; nop
+    call(0x3107, '418B8424B40C0000' '890573010000', BALL_BEFORE, '660F1F840000000000')
+    # cmp eax, 0x24; je +9; cmp eax, 0x27; jne skip -> call f; jne skip; nop
+    call(0x315B, '83F824' '7409' '83F827' '0F85CD000000', BALL_AT, '0F85D0000000' '0F1F00')
+    c['hex'] = (bytes(b) + bytes.fromhex(BALL_LAUNCH)).hex().upper()
 
 # ---------------------------------------------------------------- reference applier (what the launcher does)
 def resolve(code, data):

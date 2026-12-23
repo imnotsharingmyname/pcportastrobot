@@ -1118,6 +1118,18 @@ New code at `0x12003100`:
     1200323f  c3                             ret
 ```
 
+## Volcano shots and ball bumpers
+
+No game code of its own: it changes two spots of the new code above. The code at `0x12009170` is `Tools/fork/ball_launch.s`.
+
+```
+    12003107  e8f4610000                     call 0x12009300          was mov eax, [r12 + 0xcb4]; mov [0x12003288], eax
+    1200310c  660f1f840000000000             nop
+    1200315b  e810600000                     call 0x12009170          was cmp eax, 0x24; je 0x12003169; cmp eax, 0x27; jne 0x12003236
+    12003160  0f85d0000000                   jne 0x12003236
+    12003166  0f1f00                         nop
+```
+
 ## Bot rescue soft-lock
 
 Hook at `0x50782b8`, game code:

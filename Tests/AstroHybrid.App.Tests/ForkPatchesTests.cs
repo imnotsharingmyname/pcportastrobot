@@ -268,6 +268,23 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void TheBallLaunchCodeIsCalledFromTheJumpFix()
+        {
+            // Tools/fork/ball_launch.s: the two calls inside the fixes' own section land on its two entry points
+            var code = ForkPatches.Load().Fixes.On.Single(c => c.Anchor == null).Bytes;
+            int Target(int at)
+            {
+                Assert.Equal(0xe8, code[at]);
+                return at + 5 + BitConverter.ToInt32(code, at + 1);
+            }
+            Assert.Equal(0x9170, Target(0x315b));
+            Assert.Equal(new byte[] { 0x3d, 0x4e, 0x01, 0x00, 0x00 }, code.Skip(0x9170).Take(5));   // cmp eax, 334
+            int before = Target(0x3107);
+            Assert.InRange(before, 0x9170, code.Length - 1);
+            Assert.Equal(0x9c, code[before]);                                                        // pushfq
+        }
+
+        [Fact]
         public void ResolveRefusesAGameWithAnAnchorTwice()
         {
             var game = FakeGame.Create();

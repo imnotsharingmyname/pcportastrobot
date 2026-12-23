@@ -22,12 +22,14 @@ brackets where they differ.
 | Cloth and inflatables explode (octopus, flags) | ApCloth runs 1/60 s substeps (works with the port's own ApCloth clamp) |
 | Jack-in-the-box pads launch twice as high | the pad reads the real frame time |
 | Astro jumps lower at low FPS | the jump arc keeps its 60 FPS height (semi-implicit Euler correction in the jump/fall states) |
+| Volcano shots fall short and ball bumpers throw Astro lower (#553) | the shot and the bumper launch keep their 60 FPS arc |
 | Water and paint come out in clumps, half the amount | the fluid GPU task runs 2–4 substeps, emitters pour per game-second instead of per frame |
 | Punched objects fly too far | punched objects get the push they would get at 60 FPS |
 | Bot rescue soft-lock | the rescue sequence runs with 60 FPS timing |
 
-All of these were tested in play on 01.018.000. On 01.019.000 the bridges and punches were
-checked in play; the rest are the same patches at the spots found by pattern.
+The volcano and bumper fix was made and measured on 01.019.000. The others were tested in play on 01.018.000; on
+01.019.000 the bridges, jumps, pads and punches were checked in play and the rest are the same patches at the spots found by
+pattern.
 
 ## Still broken
 
