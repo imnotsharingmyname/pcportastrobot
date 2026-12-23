@@ -54,6 +54,7 @@
     <Compile Include="InstallationManagerTests.cs" />
     <Compile Include="CrashLogTests.cs" />
     <Compile Include="GameSetupPatchTests.cs" />
+    <Compile Include="TriggerStateTests.cs" />
     <Compile Include="ShaderPrepTests.cs" />
     <Compile Include="FrameGenLaunchTests.cs" />
     <Compile Include="PresentationSettingsTests.cs" />

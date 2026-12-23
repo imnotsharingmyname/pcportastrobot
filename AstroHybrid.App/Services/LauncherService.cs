@@ -507,6 +507,8 @@ namespace AstroHybrid.App.Services
                 var setup = new GameSetup(_rootDirectory);
                 foreach (var candidate in candidates.Concat(new[] { "AstroBot.exe" }).Distinct())
                 {
+                    // The ship's shots exploded at the muzzle at most frame rates other than 30 and 60 FPS (#522, #527).
+                    setup.UpgradeShipBullets(candidate);
                     setup.UpgradeCommandBufferTable(candidate);
                     setup.UpgradeHavokContactShapeGuard(candidate);
                     // Undo the old controller patch in run-time copies created by earlier releases.
@@ -766,7 +768,10 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_DS_SPEAKER"] = "0";
                 env["ASTROHYBRID_DS_WIRELESS_SPEAKER"] = "0";
             }
-            env["APS5_PAD_TRIGGER_STATE"] = settings.TriggerState ? "1" : "0";
+            // The game reads L2/R2 through the trigger effect state on every pad and on the keyboard. Without it the ship does
+            // not shoot (#522), a full sponge, the Gatcha lever (#534) and the ship exit after a boss (#463) do nothing. It was a
+            // checkbox until 1.2.41; a saved "triggerState": false is ignored. The force on a DualSense is TriggerStrength.
+            env["APS5_PAD_TRIGGER_STATE"] = "1";
             if (settings.SkipIntro) env["ASTROHYBRID_SKIP_INTRO"] = "1";
             foreach (var pair in Trophies.TrophyNotificationOptions.Environment(settings.TrophyNotifications, settings.TrophyNotificationPosition,
                          settings.TrophyNotificationDuration, settings.TrophyNotificationSize, settings.TrophyNotificationSound, settings.TrophyNotificationVolume))
