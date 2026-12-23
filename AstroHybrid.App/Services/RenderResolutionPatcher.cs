@@ -47,21 +47,11 @@ namespace AstroHybrid.App.Services
                 "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8")
         };
 
-        internal static string CreateFixed1080pVariant(string sourcePath, int aspectRatio = 16)
-        {
-            if (aspectRatio == 16)
-                return CreateVariant(sourcePath, "Fixed1080p", "Fixed 1080p", Fixed1080pSites);
+        internal static string CreateFixed1080pVariant(string sourcePath) =>
+            CreateVariant(sourcePath, "Fixed1080p", "Fixed 1080p", Fixed1080pSites);
 
-            var profile = NativeUltrawidePatcher.GetProfileForAspect(aspectRatio)
-                ?? throw new InvalidDataException($"Unsupported ultrawide aspect ratio: {aspectRatio}.");
-            var target = profile.Fixed1080pSize;
-            var targetTiers = new[] { target, target, target, target, target };
-            return CreateVariantWithFallbackTiers(sourcePath, "Fixed1080p", $"Fixed {target.Width}x{target.Height}",
-                profile.Tiers, targetTiers, Array.Empty<Site>());
-        }
-
-        internal static string CreateFixed4KVariant(string sourcePath, string suffix = "Fixed4K") =>
-            CreateVariant(sourcePath, suffix, "Fixed 4K", Fixed4KSites);
+        internal static string CreateFixed4KVariant(string sourcePath) =>
+            CreateVariant(sourcePath, "Fixed4K", "Fixed 4K", Fixed4KSites);
 
         internal static int DefaultUltrawideRenderScalePercent(int upscaleMode, int dlssQuality)
         {
@@ -91,7 +81,7 @@ namespace AstroHybrid.App.Services
         internal static string CreateScaled4KVariant(string sourcePath, int percent, int aspectRatio = 16, string suffix = "Fixed4K")
         {
             if (percent == 100)
-                return CreateFixed4KVariant(sourcePath, suffix);
+                return CreateVariant(sourcePath, suffix, "Fixed 4K", Fixed4KSites);
             var size = Scaled4KRenderSize(percent, aspectRatio);
             if (aspectRatio == 16)
             {
@@ -104,6 +94,35 @@ namespace AstroHybrid.App.Services
             var targetTiers = new[] { size, size, size, size, size };
             return CreateVariantWithFallbackTiers(sourcePath, suffix, $"Fixed {aspectRatio}:9 output",
                 profile.Tiers, targetTiers, Fixed4KSites);
+        }
+
+        /// <summary>
+        /// Fixed 1080p for the wide executables: locks the profile's own tier 1 (2432x1016 or 2304x648) where the
+        /// game publishes the active render tier. Every per-tier table already matches that tier. Giving the five
+        /// tiers one size instead left dynamic resolution free to change tier, as in 16:9 (#620).
+        /// </summary>
+        internal static string CreateFixed1080pVariant(string sourcePath, int aspectRatio)
+        {
+            if (aspectRatio == 16)
+                return CreateFixed1080pVariant(sourcePath);
+
+            var profile = NativeUltrawidePatcher.GetProfileForAspect(aspectRatio)
+                ?? throw new InvalidDataException($"Unsupported ultrawide aspect ratio: {aspectRatio}.");
+            var size = profile.Fixed1080pSize;
+            // Native executables already carry these tiers, so only the selection changes there. Older wide
+            // executables with the stock tiers receive the profile's sizes and tables as well.
+            return CreateVariantWithFallbackTiers(sourcePath, "Fixed1080p", $"Fixed {size.Width}x{size.Height}",
+                profile.Tiers, profile.Tiers, new[] { UltrawideTierSelectionSite(NativeUltrawidePatcher.Fixed1080pTier) });
+        }
+
+        // The selection that Fixed4KSites locks to tier 4, with another tier in "mov eax, <tier>".
+        private static Site UltrawideTierSelectionSite(int tier)
+        {
+            const int tierImmediate = 26;
+            var selection = Fixed4KSites[0];
+            var replacement = (byte[])selection.Replacement.Clone();
+            replacement[tierImmediate] = (byte)tier;
+            return new Site(selection.Name, selection.Signature, replacement, selection.Count);
         }
 
         internal static string? TryCreateUltrawideNativeVariant(string sourcePath, int percent, int aspectRatio)

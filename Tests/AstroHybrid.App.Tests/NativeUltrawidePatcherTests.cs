@@ -116,16 +116,38 @@ namespace AstroHybrid.App.Tests
             string fixedName = RenderResolutionPatcher.CreateFixed1080pVariant(sourcePath, aspectRatio);
             Assert.Equal(Path.GetFileNameWithoutExtension(exeName) + "-Fixed1080p.exe", fixedName);
 
+            // The game stays on its own tier 1 (#620) and that tier is the advertised size.
+            var profile = NativeUltrawidePatcher.GetProfile(superUw);
+            Assert.Equal((expectedW, expectedH), profile.Tiers[NativeUltrawidePatcher.Fixed1080pTier]);
+            Assert.Equal((expectedW, expectedH), profile.Fixed1080pSize);
+
+            // Only the tier selection changes: the size, wetness and light-tile tables already match every wide tier.
             byte[] patched = File.ReadAllBytes(Path.Combine(_runtime, fixedName));
-            byte[] expectedWidthTable = RepeatInt32(expectedW, 5);
-            byte[] expectedHeightTable = RepeatInt32(expectedH, 5);
-            byte[] expectedTable16 = NativeUltrawidePatcher.BuildTable16(
-                new[] { (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH) });
-            Assert.True(ContainsBytes(patched, expectedWidthTable));
-            Assert.True(ContainsBytes(patched, expectedHeightTable));
-            Assert.True(ContainsBytes(patched, expectedTable16));
-            Assert.True(ContainsBytes(patched, NativeUltrawidePatcher.BuildLightTileTables(
-                new[] { (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH) })));
+            int selection = FindPattern(fixture, ParseHex(TierSelection));
+            byte[] expected = (byte[])fixture.Clone();
+            byte[] locked = ParseHex(TierOneSelection);
+            Buffer.BlockCopy(locked, 0, expected, selection, locked.Length);
+            Assert.Equal(expected, patched);
+            Assert.Equal(fixture, File.ReadAllBytes(sourcePath));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(2)]
+        public void Fixed1080pRejectsWideExecutablesWithoutAUniqueTierSelection(int count)
+        {
+            byte[] original = CreateFullNativeFixture(out _, out _, out _, out _, out _, out _, out _, out _, out _, out _,
+                tierSelections: count);
+            Assert.True(NativeUltrawidePatcher.Apply(original, superUltrawide: false));
+            string file = Path.Combine(_runtime, "AstroBot-Ultrawide.exe");
+            File.WriteAllBytes(file, original);
+
+            var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateFixed1080pVariant(file, 21));
+
+            Assert.Contains("render tier selection", error.Message);
+            Assert.Contains("Select Dynamic (game)", error.Message);
+            Assert.Equal(original, File.ReadAllBytes(file));
+            Assert.Single(Directory.GetFiles(_runtime));
         }
 
         [Fact]
@@ -133,7 +155,7 @@ namespace AstroHybrid.App.Tests
         {
             var (stock, _) = RenderResolutionFixture.Create();
             byte[] table = NativeUltrawidePatcher.BuildTable16(NativeUltrawidePatcher.Standard16By9Tiers);
-            byte[] original = Combine(stock, table, table);
+            byte[] original = Combine(stock, table, table, ParseHex(TierSelection));
             string file = Path.Combine(_runtime, "AstroBot-Ultrawide.exe");
             File.WriteAllBytes(file, original);
 
@@ -155,17 +177,18 @@ namespace AstroHybrid.App.Tests
             int aspectRatio, bool scaled4K, bool hasWetnessTable)
         {
             var profile = NativeUltrawidePatcher.GetProfile(aspectRatio == 32);
-            var size = scaled4K ? RenderResolutionPatcher.Scaled4KRenderSize(67, aspectRatio) : profile.Fixed1080pSize;
+            // Scaled 4K gives every tier the scaled size and locks tier 4. Fixed 1080p keeps the profile's tiers and locks tier 1.
+            var size = RenderResolutionPatcher.Scaled4KRenderSize(67, aspectRatio);
+            var tiers = scaled4K ? new[] { size, size, size, size, size } : profile.Tiers;
             var (original, expected) = RenderResolutionFixture.Create(patchedWidth: size.Width, patchedHeight: size.Height);
-            if (scaled4K)
-            {
-                original = Combine(original, ParseHex("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8"));
-                expected = Combine(expected, ParseHex("80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8"));
-            }
+            if (!scaled4K)
+                expected = WithTiers(original, tiers);
+            original = Combine(original, ParseHex(TierSelection));
+            expected = Combine(expected, ParseHex(scaled4K ? TierFourSelection : TierOneSelection));
             if (hasWetnessTable)
             {
                 original = Combine(original, NativeUltrawidePatcher.BuildTable16(NativeUltrawidePatcher.Standard16By9Tiers));
-                expected = Combine(expected, NativeUltrawidePatcher.BuildTable16(new[] { size, size, size, size, size }));
+                expected = Combine(expected, NativeUltrawidePatcher.BuildTable16(tiers));
             }
             string file = Path.Combine(_runtime, "AstroBot-Ultrawide.exe");
             File.WriteAllBytes(file, original);
@@ -305,7 +328,7 @@ namespace AstroHybrid.App.Tests
         public void LegacyWideLaunchPreservesAnamorphicPresentation()
         {
             var (stock, _) = RenderResolutionFixture.Create();
-            File.WriteAllBytes(Path.Combine(_runtime, "AstroBot-Ultrawide.exe"), stock);
+            File.WriteAllBytes(Path.Combine(_runtime, "AstroBot-Ultrawide.exe"), Combine(stock, ParseHex(TierSelection)));
             File.WriteAllText(Path.Combine(_runtime, "astrohybrid-game.json"),
                 $"{{\"TitleId\":\"PPSA21567\",\"UltrawidePatchVersion\":{NativeUltrawidePatcher.CurrentPatchVersion}}}");
 
@@ -345,6 +368,25 @@ namespace AstroHybrid.App.Tests
             Assert.Equal("0.000", env100["ASTROHYBRID_UPSCALER_LOD_BIAS"]);
         }
 
+        // Render tier selection as shipped, and with the game locked to tier 1 or 4.
+        private const string TierSelection = "80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8";
+        private const string TierOneSelection = "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8010000009039C8";
+        private const string TierFourSelection = "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8";
+
+        // The stock sizes of RenderResolutionFixture.Create replaced tier by tier.
+        private static byte[] WithTiers(byte[] stock, (int Width, int Height)[] tiers)
+        {
+            var result = (byte[])stock.Clone();
+            foreach (var site in NativeUltrawidePatcher.BuildTierSites(NativeUltrawidePatcher.Standard16By9Tiers, tiers))
+            {
+                int replaced = 0;
+                for (int offset; (offset = FindPattern(result, site.Signature)) >= 0; replaced++)
+                    Buffer.BlockCopy(site.Replacement, 0, result, offset, site.Replacement.Length);
+                Assert.Equal(site.ExpectedCount, replaced);
+            }
+            return result;
+        }
+
         internal static byte[] CreateNativeVariantFixture(bool superUltrawide)
         {
             byte[] fixture = CreateFullNativeFixture(out _, out _, out _, out _, out _, out _, out _, out _, out _, out _);
@@ -355,7 +397,8 @@ namespace AstroHybrid.App.Tests
         private static byte[] CreateFullNativeFixture(
             out int clampOffset, out int cam1Offset, out int cam2Offset,
             out int videoOutOffset, out int taaSharpenOffset, out int uiOffset,
-            out int inv960Offset, out int orthoDispOffset, out int slotOffset, out int expectedDisp)
+            out int inv960Offset, out int orthoDispOffset, out int slotOffset, out int expectedDisp,
+            int tierSelections = 1)
         {
             var (tierStock, _) = RenderResolutionFixture.Create();
 
@@ -398,8 +441,9 @@ namespace AstroHybrid.App.Tests
             WriteCode(ParseHex("488B054B05F30D448BB8000500004539EF7D28"));
             WriteCode(ParseHex("488B050105F30D3998040500007D34"));
 
-            // Include the render tier selection site (Fixed4KSites) so native tier-4 lock tests exercise the real binary site.
-            WriteCode(ParseHex("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8"));
+            // Include the render tier selection site (Fixed4KSites) so native tier lock tests exercise the real binary site.
+            for (int i = 0; i < tierSelections; i++)
+                WriteCode(ParseHex(TierSelection));
 
             // Pad .elf0 to 0x200 alignment
             int elf0RawSize = ((int)codeMs.Length + 0x1FF) & ~0x1FF;

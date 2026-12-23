@@ -18,6 +18,9 @@ namespace AstroHybrid.App.Services
     {
         internal const int CurrentPatchVersion = 5;
 
+        // The wide tier that Fixed 1080p locks: 2432x1016 (21:9) or 2304x648 (32:9), the profile's Fixed1080pSize.
+        internal const int Fixed1080pTier = 1;
+
         internal sealed class Profile
         {
             internal readonly int AspectCategory; // 21 or 32
