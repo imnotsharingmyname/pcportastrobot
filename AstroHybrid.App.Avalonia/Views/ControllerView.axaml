@@ -80,7 +80,7 @@
           <TextBlock Text="DualSense Features (Triggers, Speaker &amp; Haptics)" Classes="section"
                      Margin="0,0,0,10" />
           <TextBlock Classes="body" TextWrapping="Wrap"
-                     Text="Adaptive trigger state is forwarded from the game when trigger state is on. The wireless options use the controller's Bluetooth HID channels." />
+                     Text="The game reads L2/R2 through the trigger effect state, which is always on. The wireless options use the controller's Bluetooth HID channels." />
           <CheckBox x:Name="DsSpeakerBox" Content="DualSense Wireless Speaker over Bluetooth"
                     IsCheckedChanged="OnCheckCommitted" Margin="0,12,0,0" />
           <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,8,0,0">

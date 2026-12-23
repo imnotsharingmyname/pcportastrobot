@@ -12,6 +12,37 @@ spec.loader.exec_module(game)
 
 
 class RuntimeVariantTests(unittest.TestCase):
+    def ship_bullet_image(self, patched=False, skip=None):
+        return b"--".join(bytes.fromhex(new if patched else old) for name, old, new in game.SHIP_BULLET if name != skip)
+
+    def test_setup_adds_the_ship_bullet_patch_to_every_variant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.multiple(game, BASE_PATCHES=[], LIGHTING=[("lighting", "4141", "4242")],
+                                ULTRAWIDE=("wide", "4343", "4444"), SOFT_ASSERT=("assert", "4545", "4646")):
+                (root / "AstroBot").write_bytes(b"AA-CC-EE-" + self.ship_bullet_image() + b"-end")
+                game.main(["--run", str(root), "--game", str(root)])
+            for name in ("AstroBot", *game.GENERATED_VARIANTS):
+                self.assertTrue((root / name).read_bytes().endswith(b"-" + self.ship_bullet_image(True) + b"-end"), name)
+
+    def test_existing_install_gets_the_ship_bullet_patch_once(self):
+        before = b"head" + self.ship_bullet_image() + b"tail"
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "AstroBot-NonRT-SoftAssert"
+            binary.write_bytes(before)
+            self.assertTrue(game.upgrade_ship_bullets(binary))
+            self.assertEqual(binary.read_bytes(), b"head" + self.ship_bullet_image(True) + b"tail")
+            binary.write_bytes(before)  # the marker keeps later launches from reading it again
+            self.assertFalse(game.upgrade_ship_bullets(binary))
+            self.assertEqual(binary.read_bytes(), before)
+
+    def test_ship_bullet_patch_is_all_or_nothing(self):
+        for data in (before for name, _, _ in game.SHIP_BULLET
+                     for before in (self.ship_bullet_image(skip=name), self.ship_bullet_image() * 2)):
+            buffer = bytearray(data)
+            self.assertFalse(game.apply_ship_bullets(buffer))
+            self.assertEqual(bytes(buffer), data)
+
     def test_rebuild_only_uses_variants_created_in_current_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

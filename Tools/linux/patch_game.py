@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import mmap
 import sys
 from pathlib import Path
 
@@ -50,6 +51,15 @@ LIGHTING = [
     ("non-tiled lighting", "4584f60f84f10800004531f64c8d3d", "4584f6e9f2080000904531f64c8d3d"),
     ("lighting shaders off", "0fb682a00700008887e4050000", "b80000000090908887e4050000"),
 ]
+# The bullets of Astro's ship exploded at the muzzle at most frame rates other than 30 and 60 FPS: they hit the invisible
+# sphere that pushes loose objects away from the player (#522, #527). They now ignore it, as they do the ship and the
+# pilot. All of it or nothing; the last entry is only looked at. See ShipBullet in GameSetup.cs.
+SHIP_BULLET = [
+    ("gaps", "E9AFE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC5FA100560809E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", "E9AFE993FE3D182607097429FFA060010000CCCCC5FA100560809E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FE80BFCF0800000075CEB001C3CCCCCC"),
+    ("call", "488B8530FEFFFF488B7808488B07FF906001000084C00F8529FFFFFF", "488B8530FEFFFF488B7808488B07E82FF9FFFF9084C00F8529FFFFFF"),
+    ("vtable", "554889E55350488D05DB0394024889FB4889074881C700070000E811C6C0FA48", "554889E55350488D05DB0394024889FB4889074881C700070000E811C6C0FA48"),
+]
+SHIP_BULLET_MARKER = "astrohybrid-upgrades-ship-bullet.txt"
 CMDBUF_TABLE_16 = "1000000010000000100000001000000010000000100020003000400008000000"
 BASE_PATCHES = [
     ("cmdbuf_worker_mib_table", "0700000007000000040000000400000006000000100020003000400008000000", CMDBUF_TABLE_16),
@@ -63,6 +73,37 @@ BASE_PATCHES = [
 
 def log(message: str) -> None:
     print(message, flush=True)
+
+
+def apply_ship_bullets(data) -> bool:
+    """Patch a bytearray or a writable mapping in place; True when it changed."""
+    places = []
+    for name, original, patched in SHIP_BULLET:
+        old = bytes.fromhex(original)
+        index = data.find(old)
+        if index < 0 or data.find(old, index + 1) >= 0:
+            log(f"==   ship bullet patch skipped ({name}: {'none' if index < 0 else 'several'} found)")
+            return False
+        places.append((index, bytes.fromhex(patched)))
+    for index, new in places:
+        data[index:index + len(new)] = new
+    log("==   ship bullet patch applied")
+    return True
+
+
+def upgrade_ship_bullets(binary: Path) -> bool:
+    """The same for an executable made by an older setup, once; True when it changed."""
+    marker = binary.parent / SHIP_BULLET_MARKER
+    done = marker.read_text(encoding="utf-8").splitlines() if marker.is_file() else []
+    if binary.name in done:
+        return False
+    with binary.open("r+b") as handle, mmap.mmap(handle.fileno(), 0) as data:
+        changed = apply_ship_bullets(data)
+        if changed:
+            data.flush()
+    with marker.open("a", encoding="utf-8") as handle:
+        handle.write(binary.name + "\n")
+    return changed
 
 
 def apply_all(buffer: bytearray, name: str, original: bytes, patched: bytes) -> int:
@@ -129,6 +170,8 @@ def main(argv: list[str]) -> int:
         raise SystemExit(f"{base_path} is missing; run setup first")
 
     base = bytearray(base_path.read_bytes())
+    if apply_ship_bullets(base):
+        base_path.write_bytes(base)
     # Same base patches as the Windows setup (AstroHybrid.App/Services/GameSetup.cs): 16 MiB worker
     # command buffers, NULL-memcpy guards (#47, #50, #6, #159) and the Garlic pool +256 MiB (#166).
     base_changed = False
