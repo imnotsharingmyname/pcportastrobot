@@ -38,7 +38,7 @@ GENERATED_VARIANTS = (
     "AstroBot-NonRT-SuperUltrawide-SoftAssert",
 )
 
-ULTRAWIDE_PATCH_VERSION = 5
+ULTRAWIDE_PATCH_VERSION = 6
 
 # (name, original hex, patched hex) ported from AstroHybrid.App/Services/GameSetup.cs.
 SOFT_ASSERT = (
@@ -85,6 +85,10 @@ _UI_INV960_SIG = bytes.fromhex("8000005358FF7FBF8988883A000049BF00008028BD378635
 _UI_ORTHO1080_SIG = bytes.fromhex("C5FA100531710A08C5F8100D35750908C5FA10153D620A08")
 _CAM_BCAST_ASPECT_SIG = bytes.fromhex("C4E27918D0C4E279188738020000C4E269A8CBC4E2791815")
 _CAM_PUB_ASPECT_SIG = bytes.fromhex("C5FA118060010000C5FA108338020000C5FA118064010000")
+# World map camera limits (VA 0x6fb8b65) and the 16/9 pointer clamp (VA 0x8745280); see
+# TryApplyMapCameraLimits in NativeUltrawidePatcher.cs.
+_MAP_CAMERA_LIMIT_SIG = bytes.fromhex("C4E37921C02BC5F25988880200004584ED7427C5F81013")
+_POINTER_CLAMP_SIG = bytes.fromhex("0AD7A3BC8FC2753D00000000398EE33F0000803F00000000")
 _FONT_MAX_WIDTH_SIG = bytes.fromhex("488B054B05F30D448BB8000500004539EF7D28")
 _FONT_MAX_WIDTH_REP = bytes.fromhex("488B054B05F30D41BF000F0000904539EF7D28")
 _FONT_MAX_HEIGHT_SIG = bytes.fromhex("488B050105F30D3998040500007D34")
@@ -260,6 +264,25 @@ def _locate_rodata_slot(buffer: bytearray, code_file_offset: int) -> tuple[int, 
     return None
 
 
+def _apply_map_camera_limits(buffer: bytearray) -> bool:
+    """Measure the visible world map width with the unpatched 16/9 constant instead of the wide camera aspect."""
+    limit_hits = _find_all(buffer, _MAP_CAMERA_LIMIT_SIG, 2)
+    clamp_hits = _find_all(buffer, _POINTER_CLAMP_SIG, 2)
+    if len(limit_hits) != 1 or len(clamp_hits) != 1:
+        return False
+    instruction = limit_hits[0] + 6  # vmulss xmm1, xmm1, [rax+0x288]
+    instruction_va = _map_offset_to_va(buffer, instruction)
+    aspect_va = _map_offset_to_va(buffer, clamp_hits[0] + 12)
+    if instruction_va is None or aspect_va is None:
+        return False
+    delta = aspect_va - (instruction_va + 8)
+    if not -0x80000000 <= delta <= 0x7FFFFFFF:
+        return False
+    buffer[instruction + 3] = 0x0D  # ModRM: [rip+disp32], xmm1
+    struct.pack_into("<i", buffer, instruction + 4, delta)
+    return True
+
+
 def apply_native_ultrawide(buffer: bytearray, aspect_category: int) -> bool:
     """Apply selective Hor+ camera aspect and native 21:9/32:9 VideoOut/TAA/tiers/UI patches."""
     profile = ULTRAWIDE_PROFILES[aspect_category]
@@ -275,6 +298,8 @@ def apply_native_ultrawide(buffer: bytearray, aspect_category: int) -> bool:
     if len(m1) == 1 and len(m2) == 1:
         buffer[m1[0] + 12 : m1[0] + 16] = aspect_bytes
         buffer[m2[0] + 12 : m2[0] + 16] = aspect_bytes
+        if not _apply_map_camera_limits(buffer):
+            log(f"==   ultrawide {aspect_category}:9: world map camera limits skipped; the map can rest off centre")
     else:
         if apply_all(buffer, f"ultrawide {aspect_category}:9 legacy", _LEGACY_ASPECT_SIG, aspect_bytes) == 0:
             return False

@@ -13,10 +13,11 @@ namespace AstroHybrid.App.Services
     ///   2. Native VideoOut (VA 0x6b2deb), composition canvas (0x1061056), pause background (0x10613aa),
     ///      PSSR velocity (0x77cdf9b), display float pair (0x873f150), and 64x8-aligned internal render tiers.
     ///   3. 2D UI orthographic width (VA 0x87359b0) scaled to 2 * aspect so 16:9 UI stays centered without stretching.
+    ///   4. World map camera limits (VA 0x6fb8b65) measured with the 16:9 view width, so the map follows the ship as in 16:9.
     /// </summary>
     internal static class NativeUltrawidePatcher
     {
-        internal const int CurrentPatchVersion = 5;
+        internal const int CurrentPatchVersion = 6;
 
         // The wide tier that Fixed 1080p locks: 2432x1016 (21:9) or 2304x648 (32:9), the profile's Fixed1080pSize.
         internal const int Fixed1080pTier = 1;
@@ -142,6 +143,17 @@ namespace AstroHybrid.App.Services
         private static readonly byte[] CamBcastAspectSig = ParseHex("C4E27918D0C4E279188738020000C4E269A8CBC4E2791815");
         private static readonly byte[] CamPubAspectSig = ParseHex("C5FA118060010000C5FA108338020000C5FA118064010000");
 
+        // World map camera limits (VA 0x6fb89a0). The game keeps the visible part of the map inside a rectangle
+        // authored for 16:9: viewWidth = 2 * distance * tan(fov / 2) * camera aspect ([rax+0x288]), then the
+        // camera moves sideways until both edges fit. A wider view does not fit, so the camera leans on one
+        // edge and jumps to the other one when the ship crosses the middle.
+        //   vmulss xmm1, xmm1, [rax+0x288]  (at offset +6)
+        private static readonly byte[] MapCameraLimitSig = ParseHex("C4E37921C02BC5F25988880200004584ED7427C5F81013");
+        private const int MapCameraLimitInstruction = 6;
+        // The 16/9 upper clamp of the 2D pointer (VA 0x8745280, at offset +12), which the selective patch keeps.
+        private static readonly byte[] PointerClampSig = ParseHex("0AD7A3BC8FC2753D00000000398EE33F0000803F00000000");
+        private const int PointerClampAspect = 12;
+
         // FontOutputSurface.cpp upper-bound validation (VA 0x12f9666 & 0x12f96b0): Astro Bot allocates
         // level-title / rescued-bot name banners up to 3456x480 (90% of the 4K UI canvas) and rejects
         // surfaces wider than displayWidth or taller than displayHeight with a solid-white 1x1 fallback.
@@ -180,6 +192,10 @@ namespace AstroHybrid.App.Services
                 else
                     return false;
             }
+            else if (!TryApplyMapCameraLimits(data, profile, log))
+            {
+                log($"ultrawide ({profile.AspectCategory}:9): world map camera limits skipped; the map can rest off centre");
+            }
 
             if (!patchNativeTargets)
                 return true;
@@ -211,6 +227,30 @@ namespace AstroHybrid.App.Services
             log($"native ultrawide ({profile.AspectCategory}:9): patched VideoOut/canvas/TAA/tiers/UI to {profile.OutputWidth}x{profile.OutputHeight}" +
                 (hudCentered ? " (HUD 16:9 centered)" : "") +
                 (camOverridden ? " (camera aspect unified)" : ""));
+            return true;
+        }
+
+        // Measures the visible map width with the unpatched 16/9 constant instead of the wide camera aspect:
+        // the camera then takes the same path as in 16:9 and the wider view only shows more on both sides.
+        private static bool TryApplyMapCameraLimits(byte[] data, Profile profile, Action<string> log)
+        {
+            var limitMatches = FindAll(data, MapCameraLimitSig, 2);
+            var clampMatches = FindAll(data, PointerClampSig, 2);
+            if (limitMatches.Count != 1 || clampMatches.Count != 1)
+                return false;
+
+            int instruction = limitMatches[0] + MapCameraLimitInstruction;
+            if (!TryMapFileOffsetToVa(data, instruction, out ulong instructionVa) ||
+                !TryMapFileOffsetToVa(data, clampMatches[0] + PointerClampAspect, out ulong aspectVa))
+                return false;
+
+            long delta = (long)(aspectVa - (instructionVa + 8UL));
+            if (delta < int.MinValue || delta > int.MaxValue)
+                return false;
+
+            data[instruction + 3] = 0x0D; // ModRM: [rip+disp32], xmm1
+            WriteInt32(data, instruction + 4, (int)delta);
+            log($"ultrawide ({profile.AspectCategory}:9): world map camera limits use the 16:9 view width (0x{aspectVa:X})");
             return true;
         }
 

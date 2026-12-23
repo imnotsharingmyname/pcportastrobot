@@ -89,6 +89,48 @@ namespace AstroHybrid.App.Tests
                 NativeUltrawidePatcher.BuildLightTileTables(NativeUltrawidePatcher.Standard16By9Tiers)));
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void MapCameraLimitsMeasureThe16By9ViewWidth(bool superUltrawide)
+        {
+            byte[] fixture = CreateFullNativeFixture(out int clampOffset, out _, out _, out _, out _, out _, out _, out _, out _, out _);
+            int before = FindPattern(fixture, ParseHex(MapCameraLimit));
+            Assert.True(before >= 0);
+
+            Assert.True(NativeUltrawidePatcher.Apply(fixture, superUltrawide));
+
+            // Same bytes around the instruction, and vmulss xmm1, xmm1, [rip+disp32] instead of [rax+0x288].
+            Assert.Equal(before, FindPattern(fixture, ParseHex("C4E37921C02BC5F2590D")));
+            Assert.Equal(ParseHex("4584ED7427C5F81013"), Slice(fixture, before + 14, 9));
+            // The operand is the 2D pointer clamp, which stays at 16/9 in the wide executables.
+            const int codeRaw = 0x200;
+            const long codeVa = 0x401000, rodataVa = 0x500000;
+            long nextInstruction = codeVa + (before + 14 - codeRaw);
+            Assert.Equal(rodataVa + PointerClampPrefix.Length / 2,
+                nextInstruction + BitConverter.ToInt32(fixture, before + 10));
+            Assert.Equal(16.0f / 9.0f, BitConverter.ToSingle(fixture, clampOffset));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(2)]
+        public void MapCameraLimitsAreLeftAloneWhenTheSiteIsNotUnique(int count)
+        {
+            byte[] fixture = CreateFullNativeFixture(out _, out int cam1Offset, out _, out int videoOutOffset, out _, out _,
+                out _, out _, out _, out _, mapCameraLimits: count);
+            var logs = new System.Collections.Generic.List<string>();
+
+            Assert.True(NativeUltrawidePatcher.Apply(fixture, superUltrawide: false, logs.Add));
+
+            Assert.Contains(logs, line => line.Contains("map camera limits skipped"));
+            Assert.False(ContainsBytes(fixture, ParseHex("C4E37921C02BC5F2590D")));
+            Assert.Equal(count > 0, ContainsBytes(fixture, ParseHex(MapCameraLimit)));
+            // The rest of the wide patch does not depend on it.
+            Assert.Equal(2.3888889f, BitConverter.ToSingle(fixture, cam1Offset), 4);
+            Assert.Equal(3440, BitConverter.ToInt32(fixture, videoOutOffset));
+        }
+
         [Fact]
         public void LegacyExecutableWithoutNativeSitesFallsBackToAllOccurrences()
         {
@@ -372,6 +414,10 @@ namespace AstroHybrid.App.Tests
         private const string TierSelection = "80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8";
         private const string TierOneSelection = "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8010000009039C8";
         private const string TierFourSelection = "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8";
+        // World map camera limits: vmulss xmm1, xmm1, [rax+0x288] at offset +6.
+        private const string MapCameraLimit = "C4E37921C02BC5F25988880200004584ED7427C5F81013";
+        // Bytes before the 16/9 pointer clamp (VA 0x8745274).
+        private const string PointerClampPrefix = "0AD7A3BC8FC2753D00000000";
 
         // The stock sizes of RenderResolutionFixture.Create replaced tier by tier.
         private static byte[] WithTiers(byte[] stock, (int Width, int Height)[] tiers)
@@ -398,7 +444,7 @@ namespace AstroHybrid.App.Tests
             out int clampOffset, out int cam1Offset, out int cam2Offset,
             out int videoOutOffset, out int taaSharpenOffset, out int uiOffset,
             out int inv960Offset, out int orthoDispOffset, out int slotOffset, out int expectedDisp,
-            int tierSelections = 1)
+            int mapCameraLimits = 1, int tierSelections = 1)
         {
             var (tierStock, _) = RenderResolutionFixture.Create();
 
@@ -445,6 +491,10 @@ namespace AstroHybrid.App.Tests
             for (int i = 0; i < tierSelections; i++)
                 WriteCode(ParseHex(TierSelection));
 
+            // World map camera limits (VA 0x6fb8b5f).
+            for (int i = 0; i < mapCameraLimits; i++)
+                WriteCode(ParseHex(MapCameraLimit));
+
             // Pad .elf0 to 0x200 alignment
             int elf0RawSize = ((int)codeMs.Length + 0x1FF) & ~0x1FF;
             byte[] elf0Bytes = new byte[elf0RawSize];
@@ -454,9 +504,9 @@ namespace AstroHybrid.App.Tests
             using var roMs = new MemoryStream();
             void WriteRo(byte[] b) => roMs.Write(b, 0, b.Length);
 
-            WriteRo(new byte[] { 0xAA, 0xBB, 0xCC, 0xDD });
+            WriteRo(ParseHex(PointerClampPrefix));
             clampOffset = elf2Raw + (int)roMs.Position;
-            WriteRo(ParseHex("398EE33F0000803F"));
+            WriteRo(ParseHex("398EE33F0000803F00000000"));
 
             int cam1Rel = (int)roMs.Position;
             WriteRo(ParseHex("FFFF7FFFFFFF7F7F00000000398EE33F0000000000000000"));
