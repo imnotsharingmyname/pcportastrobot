@@ -157,6 +157,21 @@ pushes him out: his vertical speed goes from -5.1 to +8.4.
 **Fix:** below 57 FPS the ray starts as high as the frame took him down: his fall, or his horizontal step (the game lowers him
 by it to keep him on slopes), plus this step's gravity. Never less than the game's 0.1. The anchor is optional.
 
+## The prize box at the end of a level
+
+**Seen in:** the end of the levels. Astro flies out on the controller, L2 + R2 launches it, and a prize box goes round in front.
+At 30 FPS the ship passes through the box and nothing happens (reported by Hakirus on #661).
+
+**Cause:** the box's trigger looks at where Astro is once per frame. It is 0.7 long. The ship is at 30 to 40 units/s when it
+gets there: 0.65 per frame at 60 FPS, 1.2 at 30. It is in front of the trigger in one frame and behind it in the next.
+
+**Where (01.019.000):** the write of the ship's speed while it flies out, 0x44fb06c, calls 0x12009410, which notes the time.
+The trigger's own inverse matrix, made every frame at 0x163e1d3, goes through 0x12009430 (`Tools/fork/goal_flight.s`).
+
+**Fix:** below 57 FPS, and only while the ship flies out, triggers are as much longer on each axis as the ship goes in one frame.
+At 30 FPS that is 0.67 on each side. The box that does not count waits 10 units away, so it is not hit by mistake. The anchors
+are optional.
+
 ## Jack-in-the-box pads launch twice as high
 
 **Seen in:** the Fan Club level (jack-in-the-box): Astro is thrown far too high, or lands off the plate.

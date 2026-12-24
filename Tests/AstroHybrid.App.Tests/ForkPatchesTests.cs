@@ -255,7 +255,7 @@ namespace AstroHybrid.App.Tests
         {
             var data = ForkPatches.Load();
             var optionals = data.Anchors.Values.Where(a => a.Optional).ToList();
-            Assert.Equal(10, optionals.Count);  // jumps above 85 FPS, the ball's eight pushes, landing on thin floors
+            Assert.Equal(12, optionals.Count);  // jumps above 85 FPS, the ball's eight pushes, landing on thin floors, the prize box's two
             foreach (var optional in optionals)
             {
                 var game = FakeGame.Create();
@@ -317,10 +317,39 @@ namespace AstroHybrid.App.Tests
             var (_, _, target) = Assert.Single(site.Fixups);
             int at = Convert.ToInt32(target.Substring(2), 16);
             Assert.Equal(new byte[] { 0xC4, 0xC1, 0x7A, 0x10, 0x47, 0x28 }, main.Bytes.Skip(at).Take(6));
-            var frameTime = main.Fixups.Where(f => f.Item1 > at).ToList();
+            var frameTime = main.Fixups.Where(f => f.Item1 > at && f.Item1 < at + 0x90).ToList();
             Assert.Equal(2, frameTime.Count);
             Assert.Single(frameTime.Select(f => f.Item3).Distinct());
             Assert.Equal(0.0175f, BitConverter.ToSingle(main.Bytes, at + 0x74));      // nothing changes at 57 FPS and above
+        }
+
+        [Fact]
+        public void TheExitFlightMakesTheTriggersAsMuchLongerAsTheShipGoesInAFrame()
+        {
+            // Tools/fork/goal_flight.s: each call replaces one instruction of the game, and that same instruction is in the code
+            var data = ForkPatches.Load();
+            var main = data.Fixes.On.Single(c => c.Anchor == null);
+            int At(string anchor, byte[] game, int size)
+            {
+                var site = data.Fixes.On.Single(c => c.Anchor == anchor);
+                Assert.Equal(game, site.Expect!);
+                Assert.Equal(size, site.Bytes.Length);
+                Assert.Equal(0xE8, site.Bytes[0]);
+                var (from, to, target) = Assert.Single(site.Fixups);
+                Assert.Equal((1, 5), (from, to));
+                int at = Convert.ToInt32(target.Substring(2), 16);
+                Assert.Equal(game, main.Bytes.Skip(at).Take(size));
+                return at;
+            }
+            int flight = At("e1", new byte[] { 0xC4, 0xC1, 0x7A, 0x11, 0x87, 0x88, 0x08, 0x00, 0x00 }, 9);  // the ship's speed
+            int grow = At("e2", new byte[] { 0xC4, 0xE2, 0x71, 0xB8, 0xD8 }, 5);                            // every trigger
+            Assert.Equal(0x20, grow - flight);
+            Assert.Single(main.Fixups.Where(f => f.Item1 > flight));                  // the frame time
+            Assert.Equal(new byte[8], main.Bytes.Skip(flight + 0xF0).Take(8));        // no flight yet: triggers are as in the game
+            Assert.Equal(0.0175f, BitConverter.ToSingle(main.Bytes, flight + 0xF8));  // nothing changes at 57 FPS and above
+            // The box is 0.7 long and the ship goes at up to 40: at 57 FPS it still fits, at 30 FPS it does not
+            float speed = BitConverter.ToSingle(main.Bytes, flight + 0xD0);
+            Assert.True(speed * 0.0175f <= 0.7001f && speed / 30 > 0.7f);
         }
 
         [Theory]

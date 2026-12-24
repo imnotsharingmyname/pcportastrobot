@@ -1133,6 +1133,16 @@ No game code of its own: it changes two spots of the new code above. The code at
     060e41e9  90                             nop
 ```
 
+## The prize box at the end of a level
+
+01.019.000 addresses. The code at `0x12009410` and `0x12009430` is `Tools/fork/goal_flight.s`.
+
+```
+    044fb06c  e89fe3b00d                     call 0x12009410          was vmovss dword ptr [r15 + 0x888], xmm0
+    044fb071  0f1f4000                       nop
+    0163e1d3  e858b29c10                     call 0x12009430          was vfmadd231ps xmm3, xmm1, xmm0
+```
+
 ## Bot rescue soft-lock
 
 Hook at `0x50782b8`, game code:

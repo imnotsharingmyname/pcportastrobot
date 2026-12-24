@@ -246,6 +246,7 @@ def gen():
             'section': {'guest': '%#x' % SEC_GUEST, 'vsize': '%#x' % SEC_VSIZE},
             'anchors': anchors, 'mods': mods}
     add_ground_release(data); fix_cloth_steps(data); add_ball_launch(data); add_ball_pushes(data); add_ground_sweep(data)
+    add_goal_flight(data)
     json.dump(data, open(OUT, 'w'), indent=1)
     print('anchors', len(anchors), 'mods', len(mods), '->', OUT)
     for k, v in anchors.items(): print(' ', k, v['kind'], v.get('guest_1018', ''), len(v['pat']) // 2, 'bytes')
@@ -349,6 +350,30 @@ def add_ground_sweep(data):
     data['anchors']['r1'] = {'kind': 'code', 'pat': SWEEP_OLD + 'C5FA118590FDFFFF', 'delta': 0, 'optional': True,
                              'guest_1019': '0x60e41e4'}
     on.append({'at': {'a': 'r1'}, 'hex': 'E80000000090', 'fix': [[1, 5, 's:%x' % SWEEP_AT]], 'expect': SWEEP_OLD})
+
+# ---------------------------------------------------------------- the prize box of the exit flight below 57 FPS
+# Not one of the 01.018.000 patches: goal_flight.s. While the ship flies out of a level, the triggers on its way are as much
+# longer as it goes in one frame, so it cannot jump over the one that gives the box.
+GOAL_AT, GOAL_GROW = 0x9410, 0x20             # the code, and its part that every trigger calls
+GOAL_FLIGHT = (
+    'C4C17A1187880800000F3148C1E2204809D0488905D7000000C3000000000000C4E271B8D848833DC3000000000F84810000'
+    '00C5FA103500000000C5F82E35B5000000766F4889C10F3148C1E2204809D0482B059800000048C1E81E7557C5CA5D359600'
+    '0000C4E27918F6C5C859355D000000C5F81039C4E34140FF71C578104110C4433940C072C5F8104120C4E37940C074C4C140'
+    '56F8C5C056F8C5F851FFC5C0563D38000000C5C858F7C5C05EFEC5D859E7C348C7053000000000000000C300000000000000'
+    '0000000000000000000020420000204200002042000000000000000000000000000000000000803F0000000000000000295C'
+    '8F3CCDCCCC3D')
+GOAL_FRAME_TIME = 0x37                      # its read of the game's frame time
+GOAL_SITES = (                              # anchor, its address on 01.019.000, the game's bytes, what follows, our code
+    ('e1', '0x44fb06c', 'C4C17A118788080000', 'C5FA1083C4060000', GOAL_AT),
+    ('e2', '0x163e1d3', 'C4E271B8D8', 'C5E859C4C5D059D4C5F059CCC5F8118330060000', GOAL_AT + GOAL_GROW))
+def add_goal_flight(data):
+    frame_time = next(k for k, v in data['anchors'].items() if v.get('guest_1018') == FRAME_TIME_1018)
+    on = data['mods'][0]['on']; c = on[0]; assert c['at'] == {'s': '0'} and len(c['hex']) <= 2 * GOAL_AT
+    c['hex'] = c['hex'].ljust(2 * GOAL_AT, '0') + GOAL_FLIGHT
+    c['fix'].append([GOAL_AT + GOAL_FRAME_TIME, GOAL_AT + GOAL_FRAME_TIME + 4, frame_time])
+    for k, at, old, after, to in GOAL_SITES:
+        data['anchors'][k] = {'kind': 'code', 'pat': old + after, 'delta': 0, 'optional': True, 'guest_1019': at}
+        on.append({'at': {'a': k}, 'hex': 'E800000000' + '0F1F4000' * (len(old) == 18), 'fix': [[1, 5, 's:%x' % to]], 'expect': old})
 
 # ---------------------------------------------------------------- cloth: one step with more sub-steps
 # The 01.018.000 patch ran ApCloth::Step m times with dt/m. The step clears the outside forces when it ends, so gravity

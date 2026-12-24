@@ -25,11 +25,12 @@ brackets where they differ.
 | Volcano shots fall short and ball bumpers throw Astro lower (#553) | the shot and the bumper launch keep their 60 FPS arc |
 | The ball of Going Loco is launched too high at low FPS and too low above 60 | jump boards, bumpers and slingshots push as at 60 FPS |
 | Astro crosses thin floors when he lands (the rails of Winter Wonder) | the ground ray starts as high as he fell in the frame |
+| The ship passes through the prize box at the end of a level | while it flies out, triggers are as much longer as it goes in one frame |
 | Water and paint come out in clumps, half the amount | the fluid GPU task runs 2–4 substeps, emitters pour per game-second instead of per frame |
 | Punched objects fly too far | punched objects get the push they would get at 60 FPS |
 | Bot rescue soft-lock | the rescue sequence runs with 60 FPS timing |
 
-The volcano, bumper, Going Loco and thin floor fixes were made and measured on 01.019.000. The others were tested in play on 01.018.000; on
+The volcano, bumper, Going Loco, thin floor and prize box fixes were made and measured on 01.019.000. The others were tested in play on 01.018.000; on
 01.019.000 the bridges, jumps, pads and punches were checked in play and the rest are the same patches at the spots found by
 pattern.
 
