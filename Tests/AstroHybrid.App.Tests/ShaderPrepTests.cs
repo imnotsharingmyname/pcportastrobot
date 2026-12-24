@@ -85,6 +85,7 @@ namespace AstroHybrid.App.Tests
             presentation["KYTY_CP_PRIORITY"] = "1";
             presentation["KYTY_SUBMIT_WAIT_BEFORE_SIGNAL"] = "1";
             presentation["KYTY_DRAW_PREP_VIEWS"] = "1";
+            presentation["KYTY_READ_FAULT_CPU_BYTES"] = "1";
             presentation["ASTROHYBRID_FPS_LIMIT"] = "120";
             presentation["Path"] = @"C:\Other";
             Assert.False(ShaderPrep.Needed(_root, settings, presentation));

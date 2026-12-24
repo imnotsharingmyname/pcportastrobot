@@ -37,6 +37,8 @@ namespace AstroHybrid.App.Services
             "KYTY_PIPELINE_LIST", "KYTY_PIPELINE_LIST_CROSS", "KYTY_PIPELINE_LIST_PREPARE",
             // Which thread looks up the buffers a draw reads (Kyty 0300).
             "KYTY_DRAW_PREP_VIEWS",
+            // Whether the game waits for the GPU to read bytes the GPU did not write (Kyty 0302).
+            "KYTY_READ_FAULT_CPU_BYTES",
             // Whether a draw waits for its new pipeline or is skipped meanwhile: nothing it builds changes.
             SkipSwitch
         };
