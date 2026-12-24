@@ -532,13 +532,15 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_EXE"] = chosen;
             }
 
-            if (settings.Fixed4K || settings.Fixed1080p)
+            if (settings.Fixed4K || settings.Fixed1368p || settings.Fixed1080p)
             {
                 var source = env.TryGetValue("ASTROHYBRID_EXE", out string chosen) ? chosen : "AstroBot.exe";
                 string path = Path.Combine(runHybrid, source);
                 env["ASTROHYBRID_EXE"] = settings.Fixed4K
                     ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
-                    : RenderResolutionPatcher.CreateFixed1080pVariant(path);
+                    : settings.Fixed1368p
+                        ? RenderResolutionPatcher.CreateFixed1368pVariant(path)
+                        : RenderResolutionPatcher.CreateFixed1080pVariant(path);
             }
 
             // FPS limit
