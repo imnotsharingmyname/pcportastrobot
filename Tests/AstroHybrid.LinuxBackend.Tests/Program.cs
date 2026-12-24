@@ -123,6 +123,11 @@ b.join()
         !File.ReadAllBytes(originalFile).SequenceEqual(original))
         throw new Exception("The generated executable or its file permissions are incorrect");
 
+    var result = await backend.CheckAsync(root).WaitAsync(TimeSpan.FromSeconds(10));
+    var lines = result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    if (!result.Success || lines.Length != 4000 || lines.Distinct().Count() != 4000)
+        throw new Exception("Concurrent setup output was lost or corrupted");
+
     // Fixed 2432 x 1368 locks tier 1 the same way and launches its own variant.
     File.WriteAllText(backend.Script, """
 import sys
@@ -141,11 +146,6 @@ if sys.argv[1] == "run":
     if (backend.StatusMessage != "Game exited (code 18)" || !File.ReadAllBytes(tier1Destination).SequenceEqual(patchedTier1) ||
         File.GetUnixFileMode(tier1Destination) != originalMode || !File.ReadAllBytes(originalFile).SequenceEqual(original))
         throw new Exception("Fixed 1368p did not launch the tier 1 variant: " + backend.StatusMessage);
-
-    var result = await backend.CheckAsync(root).WaitAsync(TimeSpan.FromSeconds(10));
-    var lines = result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-    if (!result.Success || lines.Length != 4000 || lines.Distinct().Count() != 4000)
-        throw new Exception("Concurrent setup output was lost or corrupted");
     FsrProviderTests.Run();
     Console.WriteLine("Linux backend regression checks passed.");
 }
