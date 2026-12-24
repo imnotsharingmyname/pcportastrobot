@@ -25,10 +25,10 @@ namespace AstroHybrid.App.Tests
             finally { if (Directory.Exists(root)) Directory.Delete(root,true); }
         }
         [Theory]
-        [InlineData(true, false, "Mailbox")]
-        [InlineData(true, true, "Fifo")]
-        [InlineData(false, true, "Immediate")]
-        public void StrictVsyncIsOptInAndOffRemainsImmediate(bool enabled, bool strict, string? expected)
+        [InlineData(true, false, "Mailbox", "1")]
+        [InlineData(true, true, "Fifo", "0")]
+        [InlineData(false, true, "Immediate", "0")]
+        public void StrictVsyncIsOptInAndOffRemainsImmediate(bool enabled, bool strict, string? expected, string freeFlips)
         {
             var root = Path.Combine(Path.GetTempPath(), "astro-vsync-"+Guid.NewGuid().ToString("N"));
             try
@@ -37,6 +37,8 @@ namespace AstroHybrid.App.Tests
                 var env = new LauncherService(root).BuildEnvironmentVariables(new AppSettings { VSync=enabled, StrictVSync=strict }, null, "NVIDIA");
                 env.TryGetValue("KYTY_GPU_PRESENT_MODE",out var actual);
                 Assert.Equal(expected,actual);
+                // Only the default VSync presents between ticks of Kyty's 60 Hz clock (0280).
+                Assert.Equal(freeFlips,env["KYTY_MAILBOX_FREE_FLIPS"]);
             }
             finally { if (Directory.Exists(root)) Directory.Delete(root,true); }
         }

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(pipeline-cache): run periodic driver-cache saves in
+ Windows background I/O mode
+
+Lower PipelineCacheSaver thread priority to THREAD_PRIORITY_BELOW_NORMAL and bracket periodic WriteDriverCache(true) snapshots with THREAD_MODE_BACKGROUND_BEGIN/END on Windows so 150+ MiB driver-cache serialization and disk I/O do not preempt CP/Present threads or contend with game disk reads. Orthogonal to PR #591 (which avoids redundant dirty saves); exit saves remain normal priority for fast shutdown.
+---
+ .../renderer/pipeline/pipelineCache.cpp       | 24 ++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index ed4cf59..51640c8 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -6154,6 +6154,9 @@ struct PipelineCache::DriverCacheSaver {
+ 
+ 	void Run(const std::stop_token& stop) {
+ 		Profiler::SetThreadName("PipelineCacheSaver");
++#if defined(_WIN32)
++		(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++#endif
+ 		Common::PlaceCurrentThreadCold();
+ 		std::mutex                  mutex;
+ 		std::condition_variable_any wake;
+@@ -6165,7 +6168,26 @@ struct PipelineCache::DriverCacheSaver {
+ 			}
+ 			// Count only what the serialized data can contain: pipelines created before it.
+ 			const auto covered = created.load(std::memory_order_acquire);
+-			const auto written = cache.WriteDriverCache(true);
++			uint64_t   written = 0;
++			{
++				// Periodic saves serialize and compare/write 150+ MiB in the background: lower both
++				// CPU scheduling and disk I/O priority so they do not contend with CP or Present.
++				struct BackgroundSaveScope {
++#if defined(_WIN32)
++					bool active = false;
++					BackgroundSaveScope() {
++						active = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0;
++					}
++					~BackgroundSaveScope() {
++						if (active) {
++							(void)SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
++						}
++					}
++#endif
++				} background_scope;
++				(void)background_scope;
++				written = cache.WriteDriverCache(true);
++			}
+ 			const auto now     = CompileClockNs();
+ 			last_save_ns       = now;
+ 			if (written == WriteOversized) {
+-- 
+2.56.1.windows.2
+

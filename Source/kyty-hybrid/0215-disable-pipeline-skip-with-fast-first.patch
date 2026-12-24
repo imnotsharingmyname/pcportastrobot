@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Disable KYTY_PIPELINE_SKIP=1 when fast-first is active
+
+With fast-first a new pipeline is built unoptimized and used at once, so
+KYTY_PIPELINE_SKIP=1 only loses world and object geometry: the preset set it
+together with fast-first and dropped up to 7,249 draws per level.
+KYTY_PIPELINE_SKIP=auto (Kyty 0174, now the preset value) stays allowed: it
+skips nothing while the pipelines the command processor builds are quick, as
+with prepared caches, and only starts after a slow build shows that the caches
+do not cover the run.
+
+Rebased on Kyty 0174 (PR #601) from PR #602's 0215.
+---
+ .../host_gpu/renderer/pipeline/pipelineCache.cpp    |  5 +++--
+ .../host_gpu/renderer/pipeline/pipelineFastFirst.h  | 13 +++++++++++++
+ tests/PipelineFastFirstTests.cpp                    | 12 ++++++++++++
+ 3 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index db384e4..fbac28a 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -5902,7 +5902,7 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 			m_fast_first = std::make_unique<FastFirstState>(*this);
+ 			PipelineCacheLog("Pipeline fast-first: new pipelines are built unoptimized and "
+ 			                 "optimized in the background (driver-cache probe: {}); pipeline "
+-			                 "prefetch (KYTY_PIPELINE_PREFETCH) is off with it",
++			                 "prefetch (KYTY_PIPELINE_PREFETCH) and KYTY_PIPELINE_SKIP=1 are off with it",
+ 			                 !m_fast_first->probe_supported ? "unsupported"
+ 			                 : m_fast_first->probe_all      ? "every pipeline"
+ 			                 : m_known != nullptr           ? "pipelines known to be cached"
+@@ -5918,7 +5918,8 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 	// that only change the picture are skipped while their pipeline builds, as with KYTY_PIPELINE_SKIP=1.
+ 	const char* skip_value = std::getenv("KYTY_PIPELINE_SKIP");
+ 	const bool  skip_auto  = skip_value != nullptr && std::strcmp(skip_value, "auto") == 0;
+-	const bool  skip       = (skip_auto || EnvU64("KYTY_PIPELINE_SKIP", 0) != 0) && m_library == nullptr;
++	const bool  skip       = PipelineSkipAllowed(EnvU64("KYTY_PIPELINE_SKIP", 0) != 0, skip_auto, m_library != nullptr,
++	                                              m_fast_first != nullptr);
+ 	if (prefetch || skip) {
+ 		const auto threads = skip ? std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_THREADS", 3), 1, 8)
+ 		                          : std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREFETCH_THREADS", 2), 1, 4);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+index 009a466..a409b7e 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+@@ -61,6 +61,19 @@ namespace Libs::Graphics {
+ [[nodiscard]] inline bool PipelineFastFirstRequested(uint32_t vendor_id) {
+ 	return FastFirstForVendor(std::getenv("KYTY_PIPELINE_FAST_FIRST"), vendor_id);
+ }
++// Whether draws may be skipped while their pipeline builds (KYTY_PIPELINE_SKIP). Graphics pipeline libraries
++// never skip. With fast-first a new pipeline is built unoptimized and used at once, so KYTY_PIPELINE_SKIP=1 only
++// loses geometry (the preset used to set it with fast-first and dropped up to 7,249 draws per level). =auto
++// (Kyty 0174, the preset value) stays allowed with fast-first: it skips nothing while every pipeline the CP builds
++// is quick, as with prepared caches, and only starts after a build of KYTY_PIPELINE_SKIP_AUTO_MS or more shows
++// that the caches do not cover the run (0.2 - 1.3 s per build on an RTX 5070 Ti, a 20 s stall at a level start).
++[[nodiscard]] inline bool PipelineSkipAllowed(bool requested, bool auto_mode, bool has_library,
++                                              bool has_fast_first) noexcept {
++	if (has_library) return false;
++	if (auto_mode) return true;
++	return requested && !has_fast_first;
++}
++
+ [[nodiscard]] inline uint64_t FastFirstNowNs() {
+ 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	                                 std::chrono::steady_clock::now().time_since_epoch())
+diff --git a/tests/PipelineFastFirstTests.cpp b/tests/PipelineFastFirstTests.cpp
+index 89bbfe3..7713a52 100644
+--- a/tests/PipelineFastFirstTests.cpp
++++ b/tests/PipelineFastFirstTests.cpp
+@@ -33,6 +33,18 @@ int main() {
+ 		CHECK(!FastFirstForVendor("amd", 0x1002u));
+ 	}
+ 
++	// KYTY_PIPELINE_SKIP: =1 is off with pipeline libraries or fast-first; =auto is off only with libraries.
++	{
++		CHECK(!PipelineSkipAllowed(false, false, false, false));
++		CHECK(PipelineSkipAllowed(true, false, false, false));
++		CHECK(!PipelineSkipAllowed(true, false, true, false));
++		CHECK(!PipelineSkipAllowed(true, false, false, true));
++		CHECK(!PipelineSkipAllowed(true, false, true, true));
++		CHECK(PipelineSkipAllowed(false, true, false, false));
++		CHECK(PipelineSkipAllowed(false, true, false, true));
++		CHECK(!PipelineSkipAllowed(false, true, true, true));
++	}
++
+ 	// Retire list: nothing expires early, expired entries leave in order, age 0 keeps all.
+ 	{
+ 		FastFirstRetireList<int> list;
+-- 
+2.56.1.windows.2
+

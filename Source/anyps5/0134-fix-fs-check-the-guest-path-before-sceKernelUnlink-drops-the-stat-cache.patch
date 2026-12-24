@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(fs): check the guest path before sceKernelUnlink drops
+ the stat cache
+
+0131 read the raw path to decide whether to clear the /app0/ stat cache, so
+an unmapped or unterminated path crashed libkernel instead of returning
+EFAULT (CTest guest_kernel_sys). Use the checked copy, as sceKernelStat and
+sceKernelOpen do.
+---
+ core/libs/prx/libkernel/File/src/Open.cpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/File/src/Open.cpp b/core/libs/prx/libkernel/File/src/Open.cpp
+index 8b75adcb899aa241646ff834932991028e846d3a..b285dedf012adf2bc0604a5cb8c527ce6af7fdf9 100644
+--- a/core/libs/prx/libkernel/File/src/Open.cpp
++++ b/core/libs/prx/libkernel/File/src/Open.cpp
+@@ -588,13 +588,13 @@ int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb,
+ }
+ 
+ int APS5_VABI sceKernelUnlink(const char* path) {
+-    if (path != nullptr && IsImmutableApp0StatPath(path)) {
++    std::string copy;
++    if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceErrorFromErrno(error);
++    if (IsImmutableApp0StatPath(copy)) {
+         auto& cache = GetApp0StatCache();
+         std::unique_lock lock(cache.mutex);
+         cache.entries.clear();
+     }
+-    std::string copy;
+-    if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceErrorFromErrno(error);
+     path = copy.c_str();
+     if (copy.empty()) return SceErrorFromErrno(2);
+     if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot);
+-- 
+2.56.1.windows.2
+
