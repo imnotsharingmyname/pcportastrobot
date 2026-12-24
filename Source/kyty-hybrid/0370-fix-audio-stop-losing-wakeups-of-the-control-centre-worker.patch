@@ -10,9 +10,9 @@ never returned. Change the revision under the mutex, then notify.
 The control_centre_audio test now opens, closes and destroys the object
 repeatedly and fails with a message instead of waiting for CTest's timeout.
 ---
- src/hybrid/cheats/astroControlCentreAudio.h | 17 ++++++++++-------
- tests/ControlCentreAudioTests.cpp           | 17 +++++++++++++++++
- 2 files changed, 27 insertions(+), 7 deletions(-)
+ src/hybrid/cheats/astroControlCentreAudio.h | 17 +++++++++------
+ tests/ControlCentreAudioTests.cpp           | 24 +++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 7 deletions(-)
 
 diff --git a/src/hybrid/cheats/astroControlCentreAudio.h b/src/hybrid/cheats/astroControlCentreAudio.h
 index 55cd029a77f2abdecab4c2d6ca28f25ed360aa91..4db95dd5b73d3cf7f2c2a9371cfa6d0869ef19e1 100644
@@ -45,10 +45,10 @@ index 55cd029a77f2abdecab4c2d6ca28f25ed360aa91..4db95dd5b73d3cf7f2c2a9371cfa6d08
  };
  }
 diff --git a/tests/ControlCentreAudioTests.cpp b/tests/ControlCentreAudioTests.cpp
-index 13feadf6a6a44802bb10bf9fc1e0515376b9cf8e..7d0147475be00b7d76fd41460ef7e606f9a8cc41 100644
+index 13feadf6a6a44802bb10bf9fc1e0515376b9cf8e..2a670641e1764c21ea6b65cab46f65c1a5d19045 100644
 --- a/tests/ControlCentreAudioTests.cpp
 +++ b/tests/ControlCentreAudioTests.cpp
-@@ -3,13 +3,30 @@
+@@ -3,13 +3,37 @@
  #include <array>
  #include <cstdio>
  #include <cmath>
@@ -67,11 +67,18 @@ index 13feadf6a6a44802bb10bf9fc1e0515376b9cf8e..7d0147475be00b7d76fd41460ef7e606
 +    std::jthread watchdog([](std::stop_token stop) {
 +        for(int i=0;i<300 && !stop.stop_requested();++i)SDL_Delay(50);
 +        if(stop.stop_requested())return;
-+        std::puts("FAIL: the audio worker did not stop");std::fflush(stdout);std::_Exit(1);
++        std::puts("FAIL: the audio worker did not answer or stop");std::fflush(stdout);std::_Exit(1);
 +    });
 +    const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(2);
 +    int cycles=0;
-+    for(;cycles<2000 && std::chrono::steady_clock::now()<limit;++cycles){SystemAudio audio;audio.Active(1);audio.Active(0);}
++    for(;std::chrono::steady_clock::now()<limit;++cycles) {
++        SystemAudio audio;audio.Active(1);
++        while(!audio.Read().ready)std::this_thread::yield();
++        audio.Active(0);
++        // The worker is now on its way to sleep: destroy the object at slightly different moments of it.
++        const auto until=std::chrono::steady_clock::now()+std::chrono::microseconds(cycles%21);
++        while(std::chrono::steady_clock::now()<until){}
++    }
 +    std::printf("Audio worker stopped in all %d open and close cycles\n",cycles);
 +}
  int main() {
