@@ -143,6 +143,20 @@ Measured on 01.019.000, the jump board to the goal (up / forward speed, height g
 
 The board aims at the goal, so the ball lands there in every case; the arc is what changes.
 
+## Landing on thin floors
+
+**Seen in:** Winter Wonder. The green rail at the back throws Astro onto a red one. At 30 FPS he goes through it and is thrown off
+the level.
+
+**Cause:** the ground ray starts 0.1 above Astro's feet. He falls at 5 units/s, 0.08 in a 60 FPS frame but 0.17 in a 30 FPS one,
+so in the frame where he crosses the rail the ray already starts below its top and finds nothing. The rail's collision then
+pushes him out: his vertical speed goes from -5.1 to +8.4.
+
+**Where (01.019.000):** the read of the ray's height, 0x60e41e4, calls new code at 0x12009380 (`Tools/fork/ground_sweep.s`).
+
+**Fix:** below 57 FPS the ray starts as high as the frame took him down: his fall, or his horizontal step (the game lowers him
+by it to keep him on slopes), plus this step's gravity. Never less than the game's 0.1. The anchor is optional.
+
 ## Jack-in-the-box pads launch twice as high
 
 **Seen in:** the Fan Club level (jack-in-the-box): Astro is thrown far too high, or lands off the plate.

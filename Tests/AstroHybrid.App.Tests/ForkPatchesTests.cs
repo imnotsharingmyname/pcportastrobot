@@ -255,7 +255,7 @@ namespace AstroHybrid.App.Tests
         {
             var data = ForkPatches.Load();
             var optionals = data.Anchors.Values.Where(a => a.Optional).ToList();
-            Assert.Equal(9, optionals.Count);   // jumps above 85 FPS, and the ball's eight pushes
+            Assert.Equal(10, optionals.Count);  // jumps above 85 FPS, the ball's eight pushes, landing on thin floors
             foreach (var optional in optionals)
             {
                 var game = FakeGame.Create();
@@ -303,6 +303,24 @@ namespace AstroHybrid.App.Tests
                 }
                 Assert.Equal(1f / 60f, BitConverter.ToSingle(section, at));
             }
+        }
+
+        [Fact]
+        public void TheGroundRayStartIsReadThroughTheSweep()
+        {
+            // Tools/fork/ground_sweep.s: the call replaces the read of the ray's height, and the code starts with that same read
+            var data = ForkPatches.Load();
+            var main = data.Fixes.On.Single(c => c.Anchor == null);
+            var site = data.Fixes.On.Single(c => c.Anchor == "r1");
+            Assert.Equal(new byte[] { 0xC4, 0xC1, 0x7A, 0x10, 0x47, 0x28 }, site.Expect!);
+            Assert.Equal(new byte[] { 0xE8, 0, 0, 0, 0, 0x90 }, site.Bytes);
+            var (_, _, target) = Assert.Single(site.Fixups);
+            int at = Convert.ToInt32(target.Substring(2), 16);
+            Assert.Equal(new byte[] { 0xC4, 0xC1, 0x7A, 0x10, 0x47, 0x28 }, main.Bytes.Skip(at).Take(6));
+            var frameTime = main.Fixups.Where(f => f.Item1 > at).ToList();
+            Assert.Equal(2, frameTime.Count);
+            Assert.Single(frameTime.Select(f => f.Item3).Distinct());
+            Assert.Equal(0.0175f, BitConverter.ToSingle(main.Bytes, at + 0x74));      // nothing changes at 57 FPS and above
         }
 
         [Theory]

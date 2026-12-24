@@ -24,11 +24,12 @@ brackets where they differ.
 | Astro jumps lower at low FPS | the jump arc keeps its 60 FPS height (semi-implicit Euler correction in the jump/fall states) |
 | Volcano shots fall short and ball bumpers throw Astro lower (#553) | the shot and the bumper launch keep their 60 FPS arc |
 | The ball of Going Loco is launched too high at low FPS and too low above 60 | jump boards, bumpers and slingshots push as at 60 FPS |
+| Astro crosses thin floors when he lands (the rails of Winter Wonder) | the ground ray starts as high as he fell in the frame |
 | Water and paint come out in clumps, half the amount | the fluid GPU task runs 2–4 substeps, emitters pour per game-second instead of per frame |
 | Punched objects fly too far | punched objects get the push they would get at 60 FPS |
 | Bot rescue soft-lock | the rescue sequence runs with 60 FPS timing |
 
-The volcano, bumper and Going Loco fixes were made and measured on 01.019.000. The others were tested in play on 01.018.000; on
+The volcano, bumper, Going Loco and thin floor fixes were made and measured on 01.019.000. The others were tested in play on 01.018.000; on
 01.019.000 the bridges, jumps, pads and punches were checked in play and the rest are the same patches at the spots found by
 pattern.
 
@@ -115,3 +116,12 @@ At 60 FPS he rides through the intro. With the port's F6 (fixed 60 Hz step) he a
 
 **Next step if someone picks it up:** run Astro's whole movement (follow the floor, move, look for the floor) twice with half
 the frame time while he stands on a floor that moves, as in issue 1. Both are the same loop, 0x3031030.
+
+### 4. Winter Wonder: Astro slides off the red rail at 20 FPS
+
+**Where:** Winter Wonder (`dlc_christmas`), the green ramp at the back that throws Astro onto the red rail.
+
+**What happens:** at 30 FPS he used to go through the rail; that is fixed (the ground ray starts as high as he fell in the
+frame). At 20 FPS he now lands on it, but he slides off right after, 2 of 2 tries. At 30 and 60 FPS he stays on it.
+
+**Next step if someone picks it up:** the landing works, so look at the frames after it. Not investigated yet.
