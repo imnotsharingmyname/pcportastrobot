@@ -89,6 +89,31 @@
                                   Style="{StaticResource ModernCheckBoxStyle}"/>
                         <TextBlock Text="{Binding ShaderCacheNote}" Style="{StaticResource MutedTextStyle}" Margin="28,4,0,10" TextWrapping="Wrap"/>
 
+                        <!-- Shader preparation: Normal (quick default) or Advanced (optional, longer). ShaderPrep.Mode. -->
+                        <Grid Margin="28,0,0,0" IsEnabled="{Binding ShaderCache}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Style="{StaticResource BodyTextStyle}" Text="Shader preparation" VerticalAlignment="Center" Width="150"/>
+                            <ComboBox Grid.Column="1"
+                                      AutomationProperties.Name="Shader preparation"
+                                      ItemsSource="{Binding ShaderPrepModeLabels}"
+                                      SelectedIndex="{Binding ShaderPrepModeIndex}"
+                                      Style="{StaticResource ModernComboBoxStyle}" HorizontalAlignment="Stretch" MaxWidth="440"/>
+                        </Grid>
+                        <TextBlock Text="{Binding ShaderPrepNote}" Style="{StaticResource MutedTextStyle}" Margin="28,6,0,0" TextWrapping="Wrap"/>
+                        <Grid Margin="28,8,0,10" IsEnabled="{Binding ShaderCache}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="{Binding ShaderPrepStatus}" Style="{StaticResource BodyTextStyle}" TextWrapping="Wrap"
+                                       VerticalAlignment="Center" Margin="0,0,12,0" AutomationProperties.Name="Shader preparation state"/>
+                            <Button Grid.Column="1" Content="Prepare now" Command="{Binding PrepareShadersNowCommand}"
+                                    Style="{StaticResource SecondaryButtonStyle}" MinWidth="140" Padding="14,6,14,6" VerticalAlignment="Center"/>
+                        </Grid>
+
                         <CheckBox Content="Draw Prep Tuning (reduces CP spin with background apps)"
                                   IsChecked="{Binding DrawPrepTuning}"
                                   Style="{StaticResource ModernCheckBoxStyle}"/>
