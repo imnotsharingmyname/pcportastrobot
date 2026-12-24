@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] diag(device-loss): shorter report that names the GPU
+
+A device-loss report starts with what the GPU was running, but players send the last lines of the
+console. In #583 and #621 the driver reported more than 100 faulting addresses, one line
+each, and they pushed out the header, the breadcrumbs and the start-up lines that name the GPU.
+
+- The console gets the first 16 fault addresses and a count of the rest. All of them go to
+  _device_fault_addresses.txt, next to _device_fault.nv-gpudmp.
+- The report names the GPU, its vendor and device IDs, and the driver.
+- Next to "likely hang", the report prints the KYTY_LOOP_GUARD variables for that operation's
+  shaders. An endless shader loop looks like any other hang in the breadcrumbs: in Mana Tree with
+  Fixed 1080p (the setup of #496) the lighting pixel shader never left its per-tile light list, and
+  one more run with the loop guard showed it.
+
+Shader code and defaults stay the same. DeviceCompatTests covers the address cap and the
+shader list.
+---
+ src/graphics/host_gpu/breadcrumbLogic.h       | 41 ++++++++++++++++
+ .../host_gpu/diagnosticCheckpoints.cpp        | 47 +++++++++++++++++--
+ src/graphics/host_gpu/gpuBreadcrumbs.cpp      | 14 +++++-
+ tests/DeviceCompatTests.cpp                   | 27 +++++++++++
+ 4 files changed, 123 insertions(+), 6 deletions(-)
+
+diff --git a/src/graphics/host_gpu/breadcrumbLogic.h b/src/graphics/host_gpu/breadcrumbLogic.h
+index 46651fe..270335b 100644
+--- a/src/graphics/host_gpu/breadcrumbLogic.h
++++ b/src/graphics/host_gpu/breadcrumbLogic.h
+@@ -1,7 +1,10 @@
+ #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_BREADCRUMBLOGIC_H_
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_BREADCRUMBLOGIC_H_
+ 
++#include <cinttypes>
+ #include <cstdint>
++#include <cstdio>
++#include <string>
+ 
+ // GPU breadcrumbs (KYTY_GPU_BREADCRUMBS, gpuBreadcrumbs.h): the pure parts, tested without a device
+ // (tests/DeviceCompatTests.cpp).
+@@ -48,6 +51,44 @@ struct InFlight {
+ 	return {.first = done_before, .last = begun};
+ }
+ 
++// How many of a device-fault report's addresses go to the console. A driver can report hundreds
++// (one per faulting page or engine), and players send the last lines of the console, so an
++// unbounded list pushes out the lines that say what was running. _device_fault_addresses.txt gets
++// all of them.
++inline constexpr uint32_t FaultConsoleAddresses = 16;
++
++struct FaultAddressLines {
++	uint32_t printed = 0;
++	uint32_t omitted = 0;
++};
++
++[[nodiscard]] constexpr FaultAddressLines ConsoleFaultAddresses(uint32_t count) noexcept {
++	const uint32_t printed = count < FaultConsoleAddresses ? count : FaultConsoleAddresses;
++	return {.printed = printed, .omitted = count - printed};
++}
++
++// The KYTY_LOOP_GUARD_SHADERS value that guards the shaders an operation ran (guest shader hashes,
++// 0: not known): a draw's (op 1 and 2) vertex and pixel shaders, a dispatch's (op 0 and 9) compute
++// shader. Empty for any other operation and when no hash is known.
++[[nodiscard]] inline std::string LoopGuardShaders(uint32_t op, uint64_t vs, uint64_t ps, uint64_t cs) {
++	std::string list;
++	const auto  add = [&list](uint64_t hash) {
++		if (hash == 0) {
++			return;
++		}
++		char text[24] = {};
++		std::snprintf(text, sizeof(text), "%s0x%016" PRIx64, list.empty() ? "" : ",", hash);
++		list += text;
++	};
++	if (op == 1 || op == 2) {
++		add(vs);
++		add(ps);
++	} else if (op == 0 || op == 9) {
++		add(cs);
++	}
++	return list;
++}
++
+ } // namespace Libs::Graphics::Breadcrumbs
+ 
+ #endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_BREADCRUMBLOGIC_H_ */
+diff --git a/src/graphics/host_gpu/diagnosticCheckpoints.cpp b/src/graphics/host_gpu/diagnosticCheckpoints.cpp
+index a473c72..2cfaf1b 100644
+--- a/src/graphics/host_gpu/diagnosticCheckpoints.cpp
++++ b/src/graphics/host_gpu/diagnosticCheckpoints.cpp
+@@ -1,6 +1,7 @@
+ #include "common/hangWatchdog.h"
+ #include "common/logging/log.h"
+ #include "graphics/host_gpu/aftermath.h"
++#include "graphics/host_gpu/breadcrumbLogic.h"
+ #include "graphics/host_gpu/gpuBreadcrumbs.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/commandRecorder.h"
+@@ -150,17 +151,35 @@ static void DumpDeviceFault(GraphicContext& graphics) {
+ 			std::printf("  vendor binary written to _device_fault.nv-gpudmp\n");
+ 		}
+ 	}
+-	for (uint32_t i = 0; i < std::min<size_t>(counts.addressInfoCount, addresses.size()); i++) {
++	const auto address_count =
++	    static_cast<uint32_t>(std::min<size_t>(counts.addressInfoCount, addresses.size()));
++	const auto console = Breadcrumbs::ConsoleFaultAddresses(address_count);
++	// The whole list, next to the vendor binary: the log below is silent unless Kyty is told to write one.
++	auto* list = address_count != 0 ? std::fopen("_device_fault_addresses.txt", "w") : nullptr;
++	for (uint32_t i = 0; i < address_count; i++) {
+ 		const auto& address = addresses[i];
+-		std::printf("  address[%u]: %s at 0x%016" PRIx64 " (precision 0x%" PRIx64 ")\n", i,
+-		            vk::to_string(address.addressType).c_str(),
+-		            static_cast<uint64_t>(address.reportedAddress),
+-		            static_cast<uint64_t>(address.addressPrecision));
++		if (i < console.printed) {
++			std::printf("  address[%u]: %s at 0x%016" PRIx64 " (precision 0x%" PRIx64 ")\n", i,
++			            vk::to_string(address.addressType).c_str(),
++			            static_cast<uint64_t>(address.reportedAddress),
++			            static_cast<uint64_t>(address.addressPrecision));
++		}
++		if (list != nullptr) {
++			std::fprintf(list, "address[%u]: %s at 0x%016" PRIx64 " (precision 0x%" PRIx64 ")\n", i,
++			             vk::to_string(address.addressType).c_str(),
++			             static_cast<uint64_t>(address.reportedAddress),
++			             static_cast<uint64_t>(address.addressPrecision));
++		}
+ 		LOGF("  address[%u]: %s at 0x%016" PRIx64 " (precision 0x%" PRIx64 ")\n", i,
+ 		     vk::to_string(address.addressType).c_str(),
+ 		     static_cast<uint64_t>(address.reportedAddress),
+ 		     static_cast<uint64_t>(address.addressPrecision));
+ 	}
++	const bool listed = list != nullptr && std::fclose(list) == 0;
++	if (console.omitted != 0) {
++		std::printf("  ... %u more address(es)%s\n", console.omitted,
++		            listed ? ", all in _device_fault_addresses.txt" : " not shown");
++	}
+ 	for (uint32_t i = 0; i < std::min<size_t>(counts.vendorInfoCount, vendors.size()); i++) {
+ 		const auto& vendor = vendors[i];
+ 		std::printf("  vendor[%u]: \"%s\" code=0x%016" PRIx64 " data=0x%016" PRIx64 "\n", i,
+@@ -173,6 +192,23 @@ static void DumpDeviceFault(GraphicContext& graphics) {
+ 	std::fflush(stdout);
+ }
+ 
++// Which GPU and driver lost the device. The start-up lines that name them are often cut from the
++// logs players send; physical-device queries still work after the loss.
++static void PrintLostDevice(const GraphicContext& graphics) {
++	if (graphics.physical_device == nullptr) {
++		return;
++	}
++	vk::PhysicalDeviceDriverProperties driver {};
++	vk::PhysicalDeviceProperties2      properties {};
++	properties.pNext = &driver;
++	graphics.physical_device.getProperties2(&properties);
++	const auto& p = properties.properties;
++	std::printf("  GPU: %s, vendor 0x%04x device 0x%04x, driver %s (%s)\n", p.deviceName.data(),
++	            p.vendorID, p.deviceID, driver.driverName.data(), driver.driverInfo.data());
++	LOGF("  GPU: %s, vendor 0x%04x device 0x%04x, driver %s (%s)\n", p.deviceName.data(), p.vendorID,
++	     p.deviceID, driver.driverName.data(), driver.driverInfo.data());
++}
++
+ void WaitForDeviceLossDiagnostics(uint32_t start_ms) {
+ 	using Clock = std::chrono::steady_clock;
+ 	const auto start = Clock::now();
+@@ -204,6 +240,7 @@ void DumpDeviceLossDiagnostics(GraphicContext& graphics, uint64_t tick, bool que
+ 	std::printf("--- Device loss: submission/wait tick=%" PRIu64 ", KYTY_DEVICE_FAULT_DIAGNOSTICS=%d ---\n",
+ 	            tick, DeviceFaultDiagnosticsEnabled());
+ 	LOGF("--- Device loss: submission/wait tick=%" PRIu64 " ---\n", tick);
++	PrintLostDevice(graphics);
+ 	DumpDeviceFault(graphics);
+ 	if (const auto violations = CommandRecorder::GuardViolations(); violations != 0) {
+ 		std::printf("  Kyty command guard (KYTY_CMD_GUARD): %" PRIu64 " violation(s) before the loss\n", violations);
+diff --git a/src/graphics/host_gpu/gpuBreadcrumbs.cpp b/src/graphics/host_gpu/gpuBreadcrumbs.cpp
+index b9453bb..c4c03c4 100644
+--- a/src/graphics/host_gpu/gpuBreadcrumbs.cpp
++++ b/src/graphics/host_gpu/gpuBreadcrumbs.cpp
+@@ -337,7 +337,19 @@ void PrintState(const char* when, bool loss) {
+ 		}
+ 		if (loss && !ops.empty() && ops.front().sequence == flight.first) {
+ 			std::printf("    -> the likely hang is this queue's oldest unfinished operation:\n");
+-			PrintCheckpoint("likely hang", ops.front());
++			const auto& hang = ops.front();
++			PrintCheckpoint("likely hang", hang);
++			// An endless shader loop (bad data in a linked list, for example) looks like any other
++			// hang here; the loop guard tells them apart in one more run.
++			if (const auto shaders = Breadcrumbs::LoopGuardShaders(hang.op, ShaderHash(hang.vs),
++			                                                       ShaderHash(hang.ps), ShaderHash(hang.cs));
++			    !shaders.empty()) {
++				std::printf("    to test for an endless shader loop, run again with KYTY_LOOP_GUARD=20000 "
++				            "KYTY_LOOP_GUARD_SHADERS=%s (a \"Loop guard\" line confirms it)\n",
++				            shaders.c_str());
++				LOGF("    loop guard for this operation: KYTY_LOOP_GUARD=20000 KYTY_LOOP_GUARD_SHADERS=%s\n",
++				     shaders.c_str());
++			}
+ 		}
+ 	}
+ 	std::fflush(stdout);
+diff --git a/tests/DeviceCompatTests.cpp b/tests/DeviceCompatTests.cpp
+index 8a5f960..5b6c3fc 100644
+--- a/tests/DeviceCompatTests.cpp
++++ b/tests/DeviceCompatTests.cpp
+@@ -211,6 +211,32 @@ void TestBreadcrumbs() {
+ 	Expect(c.first == 1 && c.last == 3, "breadcrumbs: nothing completed yet");
+ }
+ 
++void TestDeviceLossReport() {
++	using namespace Libs::Graphics::Breadcrumbs;
++	// The console keeps the first addresses and counts the rest; _device_fault_addresses.txt has all of them.
++	const auto none = ConsoleFaultAddresses(0);
++	Expect(none.printed == 0 && none.omitted == 0, "device loss: no fault address");
++	const auto few = ConsoleFaultAddresses(FaultConsoleAddresses);
++	Expect(few.printed == FaultConsoleAddresses && few.omitted == 0,
++	       "device loss: as many addresses as the console takes");
++	const auto many = ConsoleFaultAddresses(4096);
++	Expect(many.printed == FaultConsoleAddresses && many.omitted == 4096 - FaultConsoleAddresses,
++	       "device loss: a long address list is cut and counted");
++	// The loop guard's shader list: the stages the operation ran, as KYTY_LOOP_GUARD_SHADERS reads it.
++	Expect(LoopGuardShaders(1, 0xcf1834bb2d5ac83d, 0x29f510e599735988, 0x1) ==
++	           "0xcf1834bb2d5ac83d,0x29f510e599735988",
++	       "loop guard: an indexed draw's vertex and pixel shaders, not the last compute shader");
++	Expect(LoopGuardShaders(2, 0xab, 0, 0) == "0x00000000000000ab",
++	       "loop guard: a draw without a pixel shader");
++	Expect(LoopGuardShaders(2, 0, 0xab, 0) == "0x00000000000000ab",
++	       "loop guard: no leading comma when only the pixel shader is known");
++	Expect(LoopGuardShaders(0, 0x1, 0x2, 0xcd) == "0x00000000000000cd" &&
++	           LoopGuardShaders(9, 0x1, 0x2, 0xcd) == "0x00000000000000cd",
++	       "loop guard: a dispatch's compute shader only");
++	Expect(LoopGuardShaders(1, 0, 0, 0xcd).empty() && LoopGuardShaders(3, 0x1, 0x2, 0x3).empty(),
++	       "loop guard: unknown hashes and other operations give no list");
++}
++
+ void TestDepthClamp() {
+ 	// With VK_EXT_depth_clip_enable (NVIDIA, as before): always clamped, clipping set apart.
+ 	Expect(DepthClampEnable(true, true) && DepthClampEnable(true, false),
+@@ -279,6 +305,7 @@ int main() {
+ 	TestQuirkMode();
+ 	TestComputeWave64Split();
+ 	TestBreadcrumbs();
++	TestDeviceLossReport();
+ 	if (g_failures != 0) {
+ 		std::printf("DeviceCompatTests: failed: %d check(s)\n", g_failures);
+ 		return 1;
+-- 
+2.56.1.windows.2
+

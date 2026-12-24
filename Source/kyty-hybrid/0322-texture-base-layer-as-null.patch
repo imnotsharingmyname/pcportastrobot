@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid-contributors <noreply@localhost>
+Subject: [PATCH] fix(textures): bind a texture view past the last layer as
+ null
+
+#665: the session ended in sponge_dirty_bath with "texture base layer is out of bounds", while parts
+of the level were streaming in. TextureViewInfo exits when a T# names a first layer that the image
+does not have. For a T# that is not an array, any BASE_ARRAY but 0 does that, and
+ValidImageDescriptor checks the field only for arrays.
+
+BuildTextureDescription already binds the other descriptors it cannot use as null and logs each
+reason once (KYTY_SKIP_INVALID, on by default). It now does the same for this one. The log line
+prints the eight dwords, which the exit did not: they tell a stale table slot from a real view of
+one slice, which would need its own support. KYTY_SKIP_INVALID=0 still exits.
+
+null_texture_desc covers a 2D T# with and without a base layer, the last layer of an array, and an
+array view that starts inside and past the array. Not reproduced in the game.
+---
+ .../renderer/pipeline/descriptors.cpp         |  9 ++++-
+ .../host_gpu/renderer/pipeline/descriptors.h  |  4 ++
+ tests/NullTextureDescTests.cpp                | 39 ++++++++++++++++++-
+ 3 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index ac235e7..4aa2689 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -783,7 +783,7 @@ static TextureCache::ImageDesc SkipTextureDescriptor(const ShaderRecompiler::IR:
+                                                      const ShaderTextureResource& descriptor,
+                                                      const char* why, std::atomic_bool& logged);
+ 
+-static TextureCache::ImageDesc BuildTextureDescription(
++TextureCache::ImageDesc BuildTextureDescription(
+     const ShaderRecompiler::IR::ImageResource& resource, const ShaderTextureResource& descriptor) {
+ 	const bool storage = resource.written;
+ 	const bool skip    = Common::SkipInvalidEnabled();
+@@ -930,6 +930,13 @@ static TextureCache::ImageDesc BuildTextureDescription(
+ 		static std::atomic_bool logged {false};
+ 		return SkipTextureDescriptor(resource, descriptor, "texture data outside guest memory", logged);
+ 	}
++	// A first layer the image does not have (TextureViewInfo exits over it). A T# that is not an array
++	// has one layer here, so any BASE_ARRAY but 0 is past its end.
++	if (skip && resource.dimension != ShaderRecompiler::Decoder::ImageDimension::Dim3D &&
++	    descriptor.BaseArray5() >= image_layers) {
++		static std::atomic_bool logged {false};
++		return SkipTextureDescriptor(resource, descriptor, "texture base layer out of range", logged);
++	}
+ 
+ 	auto pixel_format = surface_format.vk_format;
+ 	if (resource.depth_compare) {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index 810269d..9c553a0 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -114,6 +114,10 @@ bool WriteMipStatsFields(const ShaderRecompiler::IR::CompiledShaderInfo& program
+ [[nodiscard]] TextureCache::ImageDesc
+ NullTextureDesc(const ShaderRecompiler::IR::ImageResource& resource,
+                 TextureCache::BindingType binding);
++// The description a draw binds for a T#: NullTextureDesc when the T# cannot be used.
++[[nodiscard]] TextureCache::ImageDesc
++BuildTextureDescription(const ShaderRecompiler::IR::ImageResource& resource,
++                        const ShaderTextureResource&               descriptor);
+ 
+ [[nodiscard]] vk::DescriptorType
+ NativeDescriptorType(ShaderRecompiler::IR::DescriptorBindingKind kind);
+diff --git a/tests/NullTextureDescTests.cpp b/tests/NullTextureDescTests.cpp
+index 3fd05b0..d8d0ffb 100644
+--- a/tests/NullTextureDescTests.cpp
++++ b/tests/NullTextureDescTests.cpp
+@@ -12,7 +12,44 @@ static void Check(bool value, const char* message) {
+ 	}
+ }
+ 
++// A linear 64x64 RGBA8 T#.
++static ShaderTextureResource Texture(Prospero::ImageType type, uint32_t last_slice,
++                                     uint32_t base_layer) {
++	ShaderTextureResource t {};
++	t.fields[0] = 0x01000000u; // address 0x100000000
++	t.fields[1] = (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) | (3u << 30u);
++	t.fields[2] = 15u | (63u << 14u);
++	t.fields[3] = 0xfacu | (static_cast<uint32_t>(type) << 28u);
++	t.fields[4] = last_slice | (base_layer << 16u);
++	return t;
++}
++
++// A first layer the image does not have is bound as null (it used to end the session).
++static void TestBaseLayer() {
++	using Dimension = ShaderRecompiler::Decoder::ImageDimension;
++	ShaderRecompiler::IR::ImageResource resource {};
++	resource.numeric_class = Prospero::TextureNumericClass::Float;
++	resource.dimension     = Dimension::Dim2D;
++	const auto plain = BuildTextureDescription(resource, Texture(Prospero::ImageType::kColor2D, 0, 0));
++	Check(!plain.info.data.Empty() && plain.info.extent.width == 64 && plain.view_info.base_layer == 0,
++	      "an ordinary 2D texture must keep its own description");
++	const auto past = BuildTextureDescription(resource, Texture(Prospero::ImageType::kColor2D, 0, 1));
++	Check(past.info.data.Empty(), "a 2D texture with a base layer must be bound as null");
++	const auto slice = BuildTextureDescription(resource, Texture(Prospero::ImageType::kColor2DArray, 3, 3));
++	Check(!slice.info.data.Empty() && slice.info.resources.layers == 4 &&
++	          slice.view_info.base_layer == 3 && slice.view_info.layer_count == 1,
++	      "the last layer of an array must stay selectable");
++	resource.dimension = Dimension::Dim2DArray;
++	const auto array = BuildTextureDescription(resource, Texture(Prospero::ImageType::kColor2DArray, 3, 1));
++	Check(!array.info.data.Empty() && array.view_info.base_layer == 1 &&
++	          array.view_info.layer_count == 3,
++	      "an array view from a later layer must keep the remaining layers");
++	const auto array_past = BuildTextureDescription(resource, Texture(Prospero::ImageType::kColor2DArray, 3, 4));
++	Check(array_past.info.data.Empty(), "an array view past the last layer must be bound as null");
++}
++
+ int main() {
++	TestBaseLayer();
+ 	ShaderRecompiler::IR::ImageResource resource {};
+ 	resource.numeric_class = Prospero::TextureNumericClass::Float;
+ 	resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+@@ -50,5 +87,5 @@ int main() {
+ 	Check(signed_integer.info.pixel_format == vk::Format::eR32Sint &&
+ 	          signed_integer.view_info.aspect == vk::ImageAspectFlagBits::eColor,
+ 	      "non-comparison signed storage stub changed");
+-	std::puts("null_texture_desc: 7 descriptor checks passed (no Vulkan device created)");
++	std::puts("null_texture_desc: 12 descriptor checks passed (no Vulkan device created)");
+ }
+-- 
+2.56.1.windows.2
+
