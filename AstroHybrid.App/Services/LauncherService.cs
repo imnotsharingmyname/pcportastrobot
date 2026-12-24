@@ -509,6 +509,7 @@ namespace AstroHybrid.App.Services
                 {
                     setup.UpgradeCommandBufferTable(candidate);
                     setup.UpgradeHavokContactShapeGuard(candidate);
+                    setup.UpgradeBonePaletteTrim(candidate, AppendDebugLog);
                     // Undo the old controller patch in run-time copies created by earlier releases.
                     setup.SetFixed1080pCap(candidate, false);
                 }
