@@ -21,6 +21,8 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
+import struct
 import sys
 from pathlib import Path
 
@@ -60,6 +62,15 @@ BASE_PATCHES = [
     ("garlic_pool_plus_256mib", "B80000C08748C785", "B80000C09748C785"),
 ]
 
+# Bone palettes without their unused bones (#619, #622): the same patch as ApplyBonePaletteTrim in GameSetup.cs, by
+# xXJSONDeruloXx (#667), which explains the crash and the registers. Keep both alike: Tests/Fixtures/bone-palette-trim.txt
+# holds what the two must write.
+PALETTE_COPY = bytes.fromhex("4529EC4539FC4C89E6450F42FC4989D44889CA4C89F9E8")
+PALETTE_UPLOAD = re.compile(
+    rb"\x41\x80\x7E\x14\x00\x0F\x85.{4}\x41\x8B\x4E\x10\x48\x85\xC9\x0F\x84.{4}\x4C\x8B\x6B\x18", re.DOTALL)
+PALETTE_NOTE = bytes.fromhex("488B45B8458D440D0066458944C416E9")  # + rel32 of memcpy_s
+PALETTE_SIZE = bytes.fromhex("418B4E1081F900600000750D410FB756168D42FF39C80F42CA85C9C3")
+
 
 def log(message: str) -> None:
     print(message, flush=True)
@@ -79,6 +90,52 @@ def apply_all(buffer: bytearray, name: str, original: bytes, patched: bytes) -> 
         count += 1
         start = index + len(patched)
     return count
+
+
+def code_segment(exe: bytes | bytearray, inside: int) -> tuple[int, int, int] | None:
+    """The ELF program header (its offset) of the executable segment holding `inside`, and where that starts and ends."""
+    if exe[:4] != b"\x7fELF":
+        return None
+    table, = struct.unpack_from("<Q", exe, 32)
+    size, count = struct.unpack_from("<HH", exe, 54)
+    for header in range(table, table + size * count, size):
+        kind, flags, start = struct.unpack_from("<IIQ", exe, header)
+        length, = struct.unpack_from("<Q", exe, header + 32)
+        if kind == 1 and flags & 1 and start <= inside < start + length:
+            return header, start, start + length
+    return None
+
+
+def apply_bone_palette_trim(exe: bytearray) -> bool:
+    """Upload only the bone matrices the game copied, not the 512 the shader has room for."""
+    copies = [match.start() for match in re.finditer(re.escape(PALETTE_COPY), exe)]
+    sites = [match.start() + 11 for match in PALETTE_UPLOAD.finditer(exe)]
+    segment = code_segment(exe, copies[0]) if len(copies) == 1 and len(sites) == 7 else None
+    if segment is None:
+        log(f"==   bone palette trim skipped (copy matches={len(copies)}, upload matches={len(sites)})")
+        return False
+    header, start, end = segment
+    # The relinker ends the code section of AstroBot.exe at the next multiple of 0x200 and leaves zeros after the game's
+    # code. The same bytes follow the segment here (its last page is loaded whole), so the stubs get the same address.
+    limit = start + (end - start + 0x1FF & ~0x1FF)
+    size = len(PALETTE_NOTE) + 4 + len(PALETTE_SIZE)
+    zeros = exe.rfind(bytes(size + 4), max(start, limit - 256 - 4), limit)
+    if zeros < 0 or not all(start <= site < end for site in sites):
+        log("==   bone palette trim skipped (no free space after the code)")
+        return False
+    note = zeros + 4
+    trim = note + len(PALETTE_NOTE) + 4
+    call = copies[0] + len(PALETTE_COPY) - 1
+    memcpy = call + 5 + struct.unpack_from("<i", exe, call + 1)[0]
+    exe[note:note + size] = PALETTE_NOTE + struct.pack("<i", memcpy - trim) + PALETTE_SIZE
+    struct.pack_into("<i", exe, call + 1, note - (call + 5))
+    for site in sites:
+        exe[site:site + 7] = b"\xE8" + struct.pack("<i", trim - (site + 5)) + b"\x66\x90"
+    if note + size > end:
+        in_file, in_memory = struct.unpack_from("<QQ", exe, header + 32)
+        struct.pack_into("<QQ", exe, header + 32, max(in_file, limit - start), max(in_memory, limit - start))
+    log(f"==   bone palette trim applied (copy=0x{call:x}, stubs=0x{note:x})")
+    return True
 
 
 def load_toml_patches(directory: Path, names: list[str]) -> list[tuple[str, bytes, bytes]]:
@@ -130,12 +187,14 @@ def main(argv: list[str]) -> int:
 
     base = bytearray(base_path.read_bytes())
     # Same base patches as the Windows setup (AstroHybrid.App/Services/GameSetup.cs): 16 MiB worker
-    # command buffers, NULL-memcpy guards (#47, #50, #6, #159) and the Garlic pool +256 MiB (#166).
+    # command buffers, NULL-memcpy guards (#47, #50, #6, #159), the Garlic pool +256 MiB (#166) and the bone
+    # palettes without their unused bones (#619, #622).
     base_changed = False
     for name, original, patched in BASE_PATCHES:
         count = apply_all(base, name, bytes.fromhex(original), bytes.fromhex(patched))
         base_changed |= count > 0
         log(f"==   {name}: {count} match(es)")
+    base_changed |= apply_bone_palette_trim(base)
     if base_changed:
         base_path.write_bytes(base)
     # The toml patterns are the bare 6-byte JE (17 matches in 01.019.000: patching all of them breaks

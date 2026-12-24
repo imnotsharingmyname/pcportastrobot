@@ -125,6 +125,34 @@ namespace AstroHybrid.App.Tests
             Assert.Equal(patched, File.ReadAllBytes(path));
         }
 
+        // Tests/test_linux_bone_palette.py checks the same file: on Linux, patch_game.py has to write these bytes too.
+        [Fact]
+        public void PaletteUploadPatchWritesTheSameCodeAsOnLinux()
+        {
+            var directory = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+            while (directory != null && !File.Exists(Path.Combine(directory.FullName, "Tests", "Fixtures", "bone-palette-trim.txt")))
+                directory = directory.Parent;
+            Assert.NotNull(directory);
+            string[] lines = File.ReadAllLines(Path.Combine(directory!.FullName, "Tests", "Fixtures", "bone-palette-trim.txt"));
+            byte[] Part(string name) => lines.SkipWhile(line => line != name + ":").Skip(1).TakeWhile(line => line.Length > 0)
+                .SelectMany(line => Enumerable.Range(0, line.Length / 2).Select(i => Convert.ToByte(line.Substring(i * 2, 2), 16))).ToArray();
+            byte[] before = Part("before"), after = Part("after");
+            byte[] exe = new byte[0x200 + before.Length + 0x200];
+            BitConverter.GetBytes(0x80).CopyTo(exe, 0x3C);
+            exe[0x80 + 6] = 1;
+            BitConverter.GetBytes(0x10000).CopyTo(exe, 0x98 + 12);
+            BitConverter.GetBytes(before.Length).CopyTo(exe, 0x98 + 16);
+            BitConverter.GetBytes(0x200).CopyTo(exe, 0x98 + 20);
+            byte[] expected = (byte[])exe.Clone();
+            before.CopyTo(exe, 0x200);
+            after.CopyTo(expected, 0x200);
+            string path = Path.Combine(_runHybrid, "AstroBot.exe");
+            File.WriteAllBytes(path, exe);
+
+            Assert.True(new GameSetup(_root).UpgradeBonePaletteTrim("AstroBot.exe"));
+            Assert.Equal(expected, File.ReadAllBytes(path));
+        }
+
         [Theory]
         [InlineData(6, 0, 1)] // not the code this patch was written for
         [InlineData(7, 0, 0)]
