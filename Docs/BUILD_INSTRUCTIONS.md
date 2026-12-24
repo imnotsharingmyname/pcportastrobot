@@ -34,3 +34,22 @@ The harness saves stdout/stderr, periodic window screenshots and the exit code u
 game window has focus).
 
 Antivirus note (from AnyPS5 docs): exclude `Build/` if tests or the relinked exe get quarantined.
+
+## Measure FPS and CPU in a stage
+
+`Tests/stage_bench.py` starts an installed copy straight in a stage (`-lvl aerial_garden` is Sky Garden), waits
+until Astro stands at the start, and measures FPS, CPU cores and CPU time per frame the same way every run. Use a
+separate copy of the install, with a real `app0` folder rather than a link. Only one game can run at a time.
+
+```
+python Tests/stage_bench.py profile Logs/my-profile.json      (while a game started by the launcher runs)
+python Tests/stage_bench.py run --install <copy> --profile Logs/my-profile.json --stage aerial_garden ^
+    --exe AstroBot-NonRT-SoftAssert.exe --relaunch --rounds 2 --variant base --variant test:NAME=VALUE
+```
+
+A stage can also be a `<File>` name from the game's `data/prein/product_levels.xml`, such as
+`booster_construction`. To compare builds, give a variant `dll=<kyty_gpu.dll>` or
+`file@libs/libkernel.prx=<file>` with `--relaunch`; the install's own files are put back afterwards.
+
+Switches the game can change while it runs need no `--relaunch`, which is much faster. `--hold` keeps the game open
+and takes commands; the top of the script lists them. Results and screenshots go to `Logs/stage-<time>/`.
