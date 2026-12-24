@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(present): cap guest GPU timestamp loading stalls and
+ default to area/Catmull-Rom scaling to prevent loading DRS drops and blur
+
+---
+ src/graphics/guest_gpu/gpuTimestampScale.h    | 47 +++++++++++++++++--
+ src/graphics/guest_gpu/graphicsRun.cpp        | 26 ++++++----
+ .../shaders/gpu_video_out_downscale.frag      | 16 ++++++-
+ .../presentation/window/presentFilterPolicy.h | 46 +++++++++++++-----
+ .../presentation/window/swapchain.cpp         |  2 +-
+ tests/EopTimestampTests.cpp                   | 22 +++++++++
+ tests/PresentFilterPolicyTests.cpp            | 29 ++++++++++--
+ 7 files changed, 157 insertions(+), 31 deletions(-)
+
+diff --git a/src/graphics/guest_gpu/gpuTimestampScale.h b/src/graphics/guest_gpu/gpuTimestampScale.h
+index 6f2d414..7174293 100644
+--- a/src/graphics/guest_gpu/gpuTimestampScale.h
++++ b/src/graphics/guest_gpu/gpuTimestampScale.h
+@@ -20,9 +20,12 @@
+ // not stretched.
+ namespace Libs::Graphics::GpuTimestampScale {
+ 
+-inline constexpr int64_t Off        = 100;
+-inline constexpr int64_t MinPercent = 25;
+-inline constexpr int64_t MaxPercent = 200;
++inline constexpr int64_t  Off               = 100;
++inline constexpr int64_t  MinPercent        = 25;
++inline constexpr int64_t  MaxPercent        = 200;
++inline constexpr int64_t  DefaultStallCapMs = 10;
++inline constexpr int64_t  MaxStallCapMs     = 1000;
++inline constexpr uint64_t TicksPerMs        = 100000ull; // 100 MHz guest reference clock
+ 
+ // Live::Switch parser: the percentage, Off for unset, empty, "0" or anything outside 25-200.
+ [[nodiscard]] inline int64_t ParsePercent(const char* value) noexcept {
+@@ -37,6 +40,44 @@ inline constexpr int64_t MaxPercent = 200;
+ 	return parsed;
+ }
+ 
++// Live::Switch parser for KYTY_GPU_TIMESTAMP_STALL_CAP_MS: default 10 ms; "0"/"off"/"false" disables.
++[[nodiscard]] inline int64_t ParseStallCapMs(const char* value) noexcept {
++	if (value == nullptr || value[0] == '\0') {
++		return DefaultStallCapMs;
++	}
++	if ((value[0] == '0' && value[1] == '\0') ||
++	    (value[0] == 'o' && value[1] == 'f' && value[2] == 'f' && value[3] == '\0') ||
++	    (value[0] == 'O' && value[1] == 'F' && value[2] == 'F' && value[3] == '\0') ||
++	    (value[0] == 'f' && value[1] == 'a' && value[2] == 'l' && value[3] == 's' && value[4] == 'e' &&
++	     value[5] == '\0')) {
++		return 0;
++	}
++	char*      end    = nullptr;
++	const auto parsed = std::strtoll(value, &end, 10);
++	if (end == value || *end != '\0' || parsed < 0 || parsed > MaxStallCapMs) {
++		return DefaultStallCapMs;
++	}
++	return parsed;
++}
++
++// Caps loading / CP recording stalls above `cap_ms` in guest GPU timestamps so dynamic-resolution
++// controllers do not collapse render resolution to minimum during loading screens or arrival stalls.
++// Normal frames (elapsed <= cap_ms) return `now` unchanged; excess stall time is compressed
++// monotonically with a bounded 2 ms tail so per-pass ordering is preserved without tripping DRS.
++[[nodiscard]] constexpr uint64_t CapStall(uint64_t now, uint64_t anchor, int64_t cap_ms) noexcept {
++	if (cap_ms <= 0 || anchor == 0 || now <= anchor) {
++		return now;
++	}
++	const uint64_t cap_ticks = static_cast<uint64_t>(cap_ms) * TicksPerMs;
++	const uint64_t elapsed   = now - anchor;
++	if (elapsed <= cap_ticks) {
++		return now;
++	}
++	const uint64_t compressed = (elapsed - cap_ticks) / 64ull;
++	const uint64_t max_tail   = 2ull * TicksPerMs;
++	return anchor + cap_ticks + (compressed < max_tail ? compressed : max_tail);
++}
++
+ // The stretched clock: `anchor` is the reference clock at the last guest flip (0: none yet).
+ [[nodiscard]] constexpr uint64_t Stretch(uint64_t now, uint64_t anchor, int64_t percent) noexcept {
+ 	if (percent == Off || percent < MinPercent || percent > MaxPercent || anchor == 0 ||
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 57c4f12..dbdcaed 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -908,24 +908,32 @@ static Live::Switch g_eop_flush_packets("KYTY_EOP_FLUSH_PACKETS", [](const char*
+ 
+ // KYTY_GPU_TIMESTAMP_SCALE (gpuTimestampScale.h): guest GPU clock values stretched since the last
+ // guest flip. The anchor is the reference clock when the CP executed the last flip op.
++// KYTY_GPU_TIMESTAMP_STALL_CAP_MS: caps CP/loading stall spikes in guest GPU timestamps (default
++// 10 ms, 0 to disable) so dynamic resolution stays sharp across loading screens and transitions.
+ static Live::Switch          g_gpu_timestamp_scale("KYTY_GPU_TIMESTAMP_SCALE",
+                                                    GpuTimestampScale::ParsePercent);
++static Live::Switch          g_gpu_timestamp_stall_cap("KYTY_GPU_TIMESTAMP_STALL_CAP_MS",
++                                                       GpuTimestampScale::ParseStallCapMs);
+ static std::atomic<uint64_t> g_gpu_timestamp_anchor {0};
+ 
+ static uint64_t GuestGpuTimestamp() {
+ 	const auto now     = Sync::ReadReferenceClock();
++	const auto anchor  = g_gpu_timestamp_anchor.load(std::memory_order_relaxed);
+ 	const auto percent = g_gpu_timestamp_scale.Get();
+-	if (percent == GpuTimestampScale::Off) {
+-		return now;
++	if (percent != GpuTimestampScale::Off) {
++		static std::atomic_bool reported {false};
++		if (!reported.exchange(true, std::memory_order_relaxed)) {
++			std::printf("Kyty GPU timestamps: stretched to %lld%% since each flip "
++			            "(KYTY_GPU_TIMESTAMP_SCALE)\n",
++			            static_cast<long long>(percent));
++		}
++		return GpuTimestampScale::Stretch(now, anchor, percent);
+ 	}
+-	static std::atomic_bool reported {false};
+-	if (!reported.exchange(true, std::memory_order_relaxed)) {
+-		std::printf("Kyty GPU timestamps: stretched to %lld%% since each flip "
+-		            "(KYTY_GPU_TIMESTAMP_SCALE)\n",
+-		            static_cast<long long>(percent));
++	const auto cap_ms = g_gpu_timestamp_stall_cap.Get();
++	if (cap_ms <= 0) {
++		return now;
+ 	}
+-	return GpuTimestampScale::Stretch(now, g_gpu_timestamp_anchor.load(std::memory_order_relaxed),
+-	                                  percent);
++	return GpuTimestampScale::CapStall(now, anchor, cap_ms);
+ }
+ 
+ static Live::Switch g_eop_flush_batch("KYTY_EOP_FLUSH_BATCH", [](const char* value) -> int64_t {
+diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_downscale.frag b/src/graphics/host_gpu/shaders/gpu_video_out_downscale.frag
+index 170c0c6..bfecd07 100644
+--- a/src/graphics/host_gpu/shaders/gpu_video_out_downscale.frag
++++ b/src/graphics/host_gpu/shaders/gpu_video_out_downscale.frag
+@@ -27,6 +27,20 @@ int Taps(float c, float s, int extent, out int first, out float weights[MAX_TAPS
+ 	for (int i = 0; i < MAX_TAPS; i++) {
+ 		weights[i] = 0.0;
+ 	}
++	if (s < 1.0 && mode == 0) {
++		// 4-tap Catmull-Rom bicubic (a = -0.5) for sharp upscaling of lower-res frames and 16:9 videos.
++		const float p  = c - 0.5;
++		const int   i0 = int(floor(p));
++		const float t  = p - float(i0);
++		const float t2 = t * t;
++		const float t3 = t2 * t;
++		first          = i0 - 1;
++		weights[0]     = -0.5 * t + t2 - 0.5 * t3;
++		weights[1]     = 1.0 - 2.5 * t2 + 1.5 * t3;
++		weights[2]     = 0.5 * t + 2.0 * t2 - 1.5 * t3;
++		weights[3]     = -0.5 * t2 + 0.5 * t3;
++		return 4;
++	}
+ 	if (s <= 1.0) {
+ 		// Linear interpolation between the two nearest texel centres, as a linear blit.
+ 		const float p = c - 0.5;
+@@ -70,5 +84,5 @@ void main() {
+ 		}
+ 		sum += row * wy[j];
+ 	}
+-	color = sum;
++	color = max(sum, vec4(0.0));
+ }
+diff --git a/src/graphics/presentation/window/presentFilterPolicy.h b/src/graphics/presentation/window/presentFilterPolicy.h
+index 0e5fbe8..e614186 100644
+--- a/src/graphics/presentation/window/presentFilterPolicy.h
++++ b/src/graphics/presentation/window/presentFilterPolicy.h
+@@ -8,24 +8,24 @@
+ 
+ // How the guest frame is scaled into the swapchain image (swapchain.cpp, PresentFilter).
+ //
+-// ASTROHYBRID_PRESENT_FILTER=area|box|bilinear (default bilinear). KYTY_PRESENT_BOX_DOWNSCALE=1, the
++// ASTROHYBRID_PRESENT_FILTER=area|box|bilinear (default area). KYTY_PRESENT_BOX_DOWNSCALE=1, the
+ // earlier switch, selects box when ASTROHYBRID_PRESENT_FILTER is unset.
+ // - bilinear: a linear vkCmdBlitImage. Shrinking by a non-integer ratio (3840x2160 into 2560x1440 or
+ //   3440x1440) or by more than 2x reads only some source texels: the skipped ones alias (shimmer,
+-//   a static diagonal beat on dithered surfaces).
+-// - area: each target pixel averages the source texels it covers, weighted by coverage, so every
+-//   texel contributes once at any ratio.
++//   a static diagonal beat on dithered surfaces), and upscaling softens 16:9 videos/loading screens.
++// - area: each target pixel averages the source texels it covers on downscaled axes, weighted by
++//   coverage, so every texel contributes once at any ratio; on upscaled axes it uses a 4-tap
++//   Catmull-Rom bicubic kernel for sharp scaling of lower-resolution frames and 16:9 videos.
+ // - box: like area with a footprint of at least two texels, which also cancels one-texel dither
+ //   patterns at any phase (BryanKAdams/KytyPS5 6b00e83), at the cost of some sharpness.
+-// 1:1, an exact 2:1 on both axes (where a linear blit already is the 2x2 box) and upscales keep
+-// the blit in every mode.
++// 1:1 and an exact 2:1 downscale on both axes keep the blit in every mode.
+ namespace Libs::Graphics::PresentFilterPolicy {
+ 
+ enum class Mode : uint8_t { Bilinear, Area, Box };
+ 
+ struct Setting {
+-	Mode mode  = Mode::Bilinear;
+-	bool valid = true; // false: unrecognised ASTROHYBRID_PRESENT_FILTER text (bilinear is used)
++	Mode mode  = Mode::Area;
++	bool valid = true; // false: unrecognised ASTROHYBRID_PRESENT_FILTER text (area is used)
+ };
+ 
+ [[nodiscard]] inline bool EqualsLower(const char* a, const char* b) noexcept {
+@@ -41,7 +41,7 @@ struct Setting {
+ [[nodiscard]] inline Setting Parse(const char* value, const char* legacy_box) noexcept {
+ 	if (value == nullptr || *value == '\0') {
+ 		const bool box = legacy_box != nullptr && legacy_box[0] == '1' && legacy_box[1] == '\0';
+-		return {box ? Mode::Box : Mode::Bilinear, true};
++		return {box ? Mode::Box : Mode::Area, true};
+ 	}
+ 	if (EqualsLower(value, "area")) {
+ 		return {Mode::Area, true};
+@@ -52,7 +52,7 @@ struct Setting {
+ 	if (EqualsLower(value, "bilinear") || EqualsLower(value, "linear") || EqualsLower(value, "blit")) {
+ 		return {Mode::Bilinear, true};
+ 	}
+-	return {Mode::Bilinear, false};
++	return {Mode::Area, false};
+ }
+ 
+ [[nodiscard]] inline const char* Name(Mode mode) noexcept {
+@@ -70,9 +70,16 @@ struct Setting {
+ 	if (mode == Mode::Bilinear || dst_w == 0 || dst_h == 0) {
+ 		return false;
+ 	}
++	const bool same   = src_w == dst_w && src_h == dst_h;
++	const bool halves = src_w == 2ull * dst_w && src_h == 2ull * dst_h;
++	if (same || halves) {
++		return false;
++	}
++	if (mode == Mode::Area) {
++		return true;
++	}
+ 	const bool shrinks = src_w > dst_w || src_h > dst_h;
+-	const bool halves  = src_w == 2ull * dst_w && src_h == 2ull * dst_h;
+-	return shrinks && !halves;
++	return shrinks;
+ }
+ 
+ // CPU model of gpu_video_out_downscale.frag's per-axis taps (tests): the first texel and the
+@@ -86,6 +93,21 @@ struct Taps {
+ 
+ [[nodiscard]] inline Taps AxisTaps(Mode mode, float c, float s) noexcept {
+ 	Taps taps;
++	if (s < 1.0f && mode == Mode::Area) {
++		// 4-tap Catmull-Rom bicubic (a = -0.5) for sharp upscaling.
++		const float p   = c - 0.5f;
++		const int   i0  = static_cast<int>(std::floor(p));
++		const float t   = p - static_cast<float>(i0);
++		const float t2  = t * t;
++		const float t3  = t2 * t;
++		taps.first      = i0 - 1;
++		taps.count      = 4;
++		taps.weights[0] = -0.5f * t + t2 - 0.5f * t3;
++		taps.weights[1] = 1.0f - 2.5f * t2 + 1.5f * t3;
++		taps.weights[2] = 0.5f * t + 2.0f * t2 - 1.5f * t3;
++		taps.weights[3] = -0.5f * t2 + 0.5f * t3;
++		return taps;
++	}
+ 	if (s <= 1.0f) {
+ 		const float p    = c - 0.5f;
+ 		taps.first       = static_cast<int>(std::floor(p));
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index 38637f8..4269e9a 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -814,7 +814,7 @@ static PresentFilterPolicy::Mode PresentFilterMode() {
+ 		const auto* value   = std::getenv("ASTROHYBRID_PRESENT_FILTER");
+ 		const auto  setting = PresentFilterPolicy::Parse(value, std::getenv("KYTY_PRESENT_BOX_DOWNSCALE"));
+ 		if (!setting.valid) {
+-			std::printf("ASTROHYBRID_PRESENT_FILTER must be area, box or bilinear (got '%s'): bilinear\n", value);
++			std::printf("ASTROHYBRID_PRESENT_FILTER must be area, box or bilinear (got '%s'): area\n", value);
+ 		}
+ 		std::printf("Present: scaling filter %s (ASTROHYBRID_PRESENT_FILTER)\n", PresentFilterPolicy::Name(setting.mode));
+ 		std::fflush(stdout);
+diff --git a/tests/EopTimestampTests.cpp b/tests/EopTimestampTests.cpp
+index 868d2bd..ab7372d 100644
+--- a/tests/EopTimestampTests.cpp
++++ b/tests/EopTimestampTests.cpp
+@@ -269,6 +269,28 @@ void TestGpuTimestampScale() {
+ 	// No overflow for a long time without a flip (one hour).
+ 	const uint64_t hour = 360'000'000'000ull;
+ 	Check(S::Stretch(anchor + hour, anchor, 200) == anchor + 2 * hour, "scale: one hour without a flip");
++
++	// Stall cap: default 10 ms, opt-out 0/off, preserves normal frames, caps loading stalls.
++	Check(S::ParseStallCapMs(nullptr) == S::DefaultStallCapMs, "stall cap: unset uses default");
++	Check(S::ParseStallCapMs("") == S::DefaultStallCapMs, "stall cap: empty uses default");
++	Check(S::ParseStallCapMs("0") == 0, "stall cap: 0 disables");
++	Check(S::ParseStallCapMs("off") == 0, "stall cap: off disables");
++	Check(S::ParseStallCapMs("12") == 12, "stall cap: custom 12 ms");
++	Check(S::CapStall(anchor + 800'000, anchor, 10) == anchor + 800'000, "stall cap: 8 ms frame unchanged");
++	Check(S::CapStall(anchor + 1'000'000, anchor, 10) == anchor + 1'000'000, "stall cap: 10 ms boundary unchanged");
++	Check(S::CapStall(anchor + 3'000'000, anchor, 0) == anchor + 3'000'000, "stall cap: disabled passes raw clock");
++	const auto cp_stall   = S::CapStall(anchor + 3'000'000, anchor, 10) - anchor; // 30 ms CP frame
++	const auto load_stall = S::CapStall(anchor + 260'000'000, anchor, 10) - anchor; // 2.6 s load stall
++	Check(cp_stall > 1'000'000 && cp_stall < 1'100'000, "stall cap: 30 ms CP stall compressed near 10.3 ms");
++	Check(load_stall == 1'200'000, "stall cap: 2.6 s load stall bounded at cap + 2 ms (12 ms)");
++	uint64_t cap_prev = 0;
++	bool     cap_mono = true;
++	for (uint64_t dt = 0; dt <= 5'000'000; dt += 13'333) {
++		const auto v = S::CapStall(anchor + dt, anchor, 10);
++		cap_mono     = cap_mono && v >= cap_prev;
++		cap_prev     = v;
++	}
++	Check(cap_mono, "stall cap: monotonic within a frame");
+ }
+ 
+ int main() {
+diff --git a/tests/PresentFilterPolicyTests.cpp b/tests/PresentFilterPolicyTests.cpp
+index bcfa399..71ee4e4 100644
+--- a/tests/PresentFilterPolicyTests.cpp
++++ b/tests/PresentFilterPolicyTests.cpp
+@@ -17,15 +17,15 @@ void Check(bool value, const char* message) {
+ }
+ 
+ void TestParse() {
+-	Check(P::Parse(nullptr, nullptr).mode == P::Mode::Bilinear, "default is bilinear");
+-	Check(P::Parse("", nullptr).mode == P::Mode::Bilinear, "empty is bilinear");
++	Check(P::Parse(nullptr, nullptr).mode == P::Mode::Area, "default is area");
++	Check(P::Parse("", nullptr).mode == P::Mode::Area, "empty is area");
+ 	Check(P::Parse(nullptr, "1").mode == P::Mode::Box, "legacy KYTY_PRESENT_BOX_DOWNSCALE=1 is box");
+-	Check(P::Parse(nullptr, "0").mode == P::Mode::Bilinear, "legacy 0 keeps the default");
++	Check(P::Parse(nullptr, "0").mode == P::Mode::Area, "legacy 0 keeps the default");
+ 	Check(P::Parse("bilinear", "1").mode == P::Mode::Bilinear, "the new switch wins over the legacy one");
+ 	Check(P::Parse("BLIT", nullptr).mode == P::Mode::Bilinear, "blit alias, case-insensitive");
+ 	Check(P::Parse("Box", nullptr).mode == P::Mode::Box, "box");
+ 	const auto bad = P::Parse("lanczos", nullptr);
+-	Check(!bad.valid && bad.mode == P::Mode::Bilinear, "unknown text is reported and falls back to bilinear");
++	Check(!bad.valid && bad.mode == P::Mode::Area, "unknown text is reported and falls back to area");
+ }
+ 
+ void TestUsesFilter() {
+@@ -36,11 +36,29 @@ void TestUsesFilter() {
+ 	Check(!P::UsesFilter(P::Mode::Area, 3840, 2160, 3840, 2160), "1:1 keeps the blit");
+ 	Check(P::UsesFilter(P::Mode::Area, 3840, 2160, 1280, 720), "3x is filtered (the old filter stopped at 2x)");
+ 	Check(P::UsesFilter(P::Mode::Box, 3840, 2160, 1280, 720), "box covers more than 2x as well");
+-	Check(!P::UsesFilter(P::Mode::Area, 3840, 2160, 5120, 2160), "upscales keep the blit");
++	Check(P::UsesFilter(P::Mode::Area, 1920, 1080, 3440, 1440), "area filters upscales with Catmull-Rom");
++	Check(P::UsesFilter(P::Mode::Area, 3840, 2160, 5120, 2160), "area filters horizontal upscales");
++	Check(!P::UsesFilter(P::Mode::Box, 3840, 2160, 5120, 2160), "box keeps upscales on the blit");
+ 	Check(!P::UsesFilter(P::Mode::Bilinear, 3840, 2160, 2560, 1440), "bilinear never filters");
+ 	Check(!P::UsesFilter(P::Mode::Area, 3840, 2160, 0, 0), "a minimized swapchain is not filtered");
+ }
+ 
++void TestBicubicUpscaleTaps() {
++	for (int step = 0; step <= 8; step++) {
++		const float c    = 10.5f + static_cast<float>(step) * 0.125f;
++		const auto  taps = P::AxisTaps(P::Mode::Area, c, 0.75f);
++		Check(taps.count == 4, "bicubic upscale uses 4 Catmull-Rom taps");
++		double sum = 0.0;
++		for (int i = 0; i < 4; i++) {
++			sum += taps.weights[i];
++		}
++		Check(std::fabs(sum - 1.0) < 1e-5, "Catmull-Rom weights sum to one");
++	}
++	// Exact texel centre reproduces the centre texel with weight 1.
++	const auto exact = P::AxisTaps(P::Mode::Area, 10.5f, 0.5f);
++	Check(std::fabs(exact.weights[1] - 1.0f) < 1e-5f, "Catmull-Rom is interpolatory at texel centres");
++}
++
+ // Every weight set sums to one, and in area mode the coverage of each source texel, summed over
+ // all target pixels, is the same: no texel is skipped or counted twice at any ratio.
+ void TestAreaCoverage(uint32_t src, uint32_t dst) {
+@@ -125,6 +143,7 @@ int main() {
+ 	TestAreaCoverage(3840, 1600); // 2.4x
+ 	TestBilinearDefects();
+ 	TestBoxFootprint();
++	TestBicubicUpscaleTaps();
+ 	std::printf("PresentFilterPolicyTests: passed\n");
+ 	return 0;
+ }
+-- 
+2.56.1.windows.2
+
