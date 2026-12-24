@@ -76,6 +76,41 @@ string(REPLACE "void ConvertUTF8ToUTF16(const char* inputName, wchar_t* outputBu
 string(REPLACE "void ConvertUTF16ToUTF8(const wchar_t* inputName, char* outputBuffer, size_t outputLen)\n{\n    memset(outputBuffer, 0, outputLen * sizeof(char));"
                "void ConvertUTF16ToUTF8(const wchar_t* inputName, char* outputBuffer, size_t outputLen)\n{\n    if (outputBuffer == nullptr || outputLen == 0 || inputName == nullptr) return;\n    memset(outputBuffer, 0, outputLen * sizeof(char));"
                VK_BACKEND "${VK_BACKEND}")
+# findMemoryTypeIndex refuses host-visible memory for device-local resources, so that
+# discrete GPUs keep their small visible heap free. Drivers whose device-local types are
+# all host-visible (Mesa llvmpipe, Intel GPUs without LLC on i915) then have none left and
+# ffxCreateContext fails with FFX_API_RETURN_ERROR_RUNTIME_ERROR. Accept them when there is
+# no other; GPUs that have an invisible type still get the same one.
+set(MEMORY_TYPE_ANCHOR [=[
+                return bestCandidate;
+        }
+    }
+
+    return bestCandidate;
+}
+]=])
+set(MEMORY_TYPE_FALLBACK [=[
+                return bestCandidate;
+        }
+    }
+
+    if (bestCandidate == UINT32_MAX && requestedProperties == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+        for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
+            if ((memRequirements.memoryTypeBits & (1u << i)) && (memProperties.memoryTypes[i].propertyFlags & requestedProperties)) {
+                outProperties = memProperties.memoryTypes[i].propertyFlags;
+                return i;
+            }
+        }
+    }
+
+    return bestCandidate;
+}
+]=])
+string(REPLACE "${MEMORY_TYPE_ANCHOR}" "${MEMORY_TYPE_FALLBACK}" VK_BACKEND "${VK_BACKEND}")
+string(FIND "${VK_BACKEND}" "${MEMORY_TYPE_FALLBACK}" MEMORY_TYPE_POS)
+if(MEMORY_TYPE_POS EQUAL -1)
+  message(FATAL_ERROR "ffx_vk.cpp no longer contains the memory type selection")
+endif()
 file(WRITE ${SDK_COPY}/backend/vk/ffx_vk.cpp "${VK_BACKEND}")
 
 # FG swapchain provider: same MSVC literal problem.
