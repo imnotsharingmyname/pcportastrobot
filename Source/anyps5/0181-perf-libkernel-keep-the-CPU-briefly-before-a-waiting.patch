@@ -1,0 +1,130 @@
+From 0732e6f2c23bf062b2fe97ed76e9f0cc3cf53e13 Mon Sep 17 00:00:00 2001
+From: XxJSONDeruloxX <XxJSONDeruloxX@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:30:32 -0500
+Subject: [PATCH 51/51] perf(libkernel): keep the CPU briefly before a waiting
+ thread yields it
+
+---
+ core/libs/prx/libkernel/CMakeLists.txt        | 12 +++++
+ .../libs/prx/libkernel/Pthread/src/Thread.cpp | 21 ++++++++
+ core/libs/tests/GuestYieldProgress.cpp        | 48 +++++++++++++++++++
+ 3 files changed, 81 insertions(+)
+ create mode 100644 core/libs/tests/GuestYieldProgress.cpp
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index 9d1be37fbd..aa7441a536 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -1063,6 +1063,18 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_targeted_wake PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
++    if(WIN32)
++        add_test_executable(guest_yield_progress_tests ${LIBS_INCLUDE_DIR}/tests/GuestYieldProgress.cpp)
++        target_include_directories(guest_yield_progress_tests PRIVATE ${LIBS_INCLUDE_DIR})
++        target_link_libraries(guest_yield_progress_tests PRIVATE libkernel libc)
++        configure_windows_unwind(guest_yield_progress_tests)
++        add_test(NAME guest_yield_progress COMMAND guest_yield_progress_tests)
++        set_tests_properties(guest_yield_progress PROPERTIES TIMEOUT 60)
++        if(WIN32)
++            set_tests_properties(guest_yield_progress PROPERTIES ENVIRONMENT_MODIFICATION
++                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
++        endif()
++    endif()
+     add_test_executable(guest_semaphore_tests ${LIBS_INCLUDE_DIR}/tests/GuestSemaphore.cpp)
+     target_include_directories(guest_semaphore_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(guest_semaphore_tests PRIVATE libkernel libc)
+diff --git a/core/libs/prx/libkernel/Pthread/src/Thread.cpp b/core/libs/prx/libkernel/Pthread/src/Thread.cpp
+index 26ad941255..7c65413a60 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Thread.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Thread.cpp
+@@ -1214,11 +1214,32 @@ Pthread APS5_VABI scePthreadSelf() {
+     return CurrentGuestState().current;
+ }
+ 
++#ifdef _WIN32
++static constexpr std::uint64_t YIELD_NEW_WAIT_CYCLES = 10000;
++static constexpr std::uint64_t YIELD_HOLD_CYCLES = 200000;
++static constexpr std::uint64_t YIELD_MAX_HELD_CYCLES = 1000000;
++
++static bool HoldsCpuInYield(std::uint64_t now) {
++    thread_local std::uint64_t waitStart = 0;
++    thread_local std::uint64_t lastCall = 0;
++    thread_local std::uint64_t lastYield = 0;
++    if (now - lastCall > YIELD_NEW_WAIT_CYCLES) waitStart = now;
++    lastCall = now;
++    if (now - waitStart >= YIELD_HOLD_CYCLES || now - lastYield >= YIELD_MAX_HELD_CYCLES) {
++        lastYield = now;
++        return false;
++    }
++    for (int i = 0; i < 8; ++i) _mm_pause();
++    return true;
++}
++#endif
++
+ void APS5_VABI scePthreadYield() {
+ #ifdef _WIN32
+     thread_local unsigned int spins = 0;
+     thread_local std::uint64_t lastTsc = 0;
+     const auto now = __rdtsc();
++    if (HoldsCpuInYield(now)) return;
+     if (now - lastTsc > 10000) {
+         spins = 0;
+     }
+diff --git a/core/libs/tests/GuestYieldProgress.cpp b/core/libs/tests/GuestYieldProgress.cpp
+new file mode 100644
+index 0000000000..ce79dfb410
+--- /dev/null
++++ b/core/libs/tests/GuestYieldProgress.cpp
+@@ -0,0 +1,48 @@
++#include "prx/libkernel/include/Api.hpp"
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include <windows.h>
++
++static constexpr int SCE_OK = 0;
++static constexpr int Turns = 2000;
++
++static void Require(bool value) { if (!value) std::abort(); }
++
++struct Shared {
++    std::atomic<int> turn{0};
++    std::atomic<int> next{0};
++    unsigned pauses = 0;
++};
++
++static void* APS5_VABI TakeTurns(void* arg) {
++    auto& shared = *static_cast<Shared*>(arg);
++    const int id = shared.next.fetch_add(1);
++    Require(SetThreadAffinityMask(GetCurrentThread(), 1) != 0);
++    for (int i = 0; i < Turns; ++i) {
++        while (shared.turn.load(std::memory_order_acquire) % 2 != id) {
++            for (unsigned p = 0; p < shared.pauses; ++p) YieldProcessor();
++            scePthreadYield();
++        }
++        shared.turn.fetch_add(1, std::memory_order_release);
++    }
++    return nullptr;
++}
++
++static double SecondsOnOneCpu(unsigned pauses) {
++    Shared shared;
++    shared.pauses = pauses;
++    Pthread threads[2]{};
++    const auto start = std::chrono::steady_clock::now();
++    for (auto& thread : threads) Require(scePthreadCreate(&thread, nullptr, TakeTurns, &shared, nullptr) == SCE_OK);
++    for (auto& thread : threads) Require(scePthreadJoin(thread, nullptr) == SCE_OK);
++    Require(shared.turn == Turns * 2);
++    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++}
++
++int main() {
++    Require(SecondsOnOneCpu(0) < 5.0);
++    Require(SecondsOnOneCpu(80) < 5.0);
++    Require(SecondsOnOneCpu(4000) < 20.0);
++    return 0;
++}
+-- 
+2.50.0.windows.1
+
