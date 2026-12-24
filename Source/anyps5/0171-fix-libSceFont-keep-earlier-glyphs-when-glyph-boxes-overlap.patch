@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(libSceFont): keep earlier glyphs when glyph boxes overlap
+
+RenderGlyphIndexToSurface copied the whole glyph box over the surface, so
+the empty part of a box erased the glyphs drawn before it. Thai U+0E33
+reaches back over the previous consonant and cut it in half. Keep the
+higher coverage of each pixel instead.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/libs/prx/libSceFont/src/Layout.cpp |  4 +++-
+ core/libs/tests/GuestFontScissor.cpp    | 25 +++++++++++++++++++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libSceFont/src/Layout.cpp b/core/libs/prx/libSceFont/src/Layout.cpp
+index 2ff46a582e..71b9a0dcf8 100644
+--- a/core/libs/prx/libSceFont/src/Layout.cpp
++++ b/core/libs/prx/libSceFont/src/Layout.cpp
+@@ -163,7 +163,9 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, FontRender
+             std::uint8_t* targetRow = targetBase + static_cast<std::size_t>(row) * static_cast<std::size_t>(surface->widthByte);
+             for (int column = startColumn; column < endColumn; ++column) {
+                 const std::uint8_t coverage = sourceRow[column - destX];
+-                std::memset(targetRow + static_cast<std::size_t>(column) * static_cast<std::size_t>(bytesPerPixel), coverage, static_cast<std::size_t>(bytesPerPixel));
++                // Glyph boxes can overlap (Thai U+0E33 reaches back over the previous consonant), so empty coverage must not erase earlier glyphs.
++                std::uint8_t* targetPixel = targetRow + static_cast<std::size_t>(column) * static_cast<std::size_t>(bytesPerPixel);
++                for (int byte = 0; byte < bytesPerPixel; ++byte) targetPixel[byte] = std::max(targetPixel[byte], coverage);
+             }
+         }
+     }
+diff --git a/core/libs/tests/GuestFontScissor.cpp b/core/libs/tests/GuestFontScissor.cpp
+index 60b5c09c3e..fe37f218f2 100644
+--- a/core/libs/tests/GuestFontScissor.cpp
++++ b/core/libs/tests/GuestFontScissor.cpp
+@@ -198,6 +198,29 @@ static void CheckRenderedClipping(FontHandle font) {
+     Require(outside.metrics.width > 0.0f && outside.metrics.Horizontal.advance > 0.0f);
+ }
+ 
++static void RenderOnto(FontHandle font, std::vector<std::uint8_t>& pixels, int bytesPerPixel, float x, float y) {
++    FontRenderSurface surface{};
++    FontGlyphMetrics metrics{};
++    FontRenderOutput output{};
++    sceFontRenderSurfaceInit(&surface, pixels.data(), 128 * bytesPerPixel, bytesPerPixel, 128, 128);
++    Require(sceFontRenderCharGlyphImageHorizontal(font, 'A', &surface, x, y, &metrics, &output) == SCE_FONT_OK);
++}
++
++static void CheckOverlappingGlyphs(FontHandle font, int bytesPerPixel) {
++    const std::size_t size = static_cast<std::size_t>(128 * 128 * bytesPerPixel);
++    std::vector<std::uint8_t> first(size), second(size), both(size);
++    RenderOnto(font, first, bytesPerPixel, 5.0f, 100.0f);
++    RenderOnto(font, second, bytesPerPixel, 30.5f, 90.5f);
++    RenderOnto(font, both, bytesPerPixel, 5.0f, 100.0f);
++    RenderOnto(font, both, bytesPerPixel, 30.5f, 90.5f);
++    int kept = 0;
++    for (std::size_t index = 0; index < size; ++index) {
++        Require(both[index] == std::max(first[index], second[index]));
++        if (second[index] != 0 && first[index] > second[index]) ++kept;
++    }
++    Require(kept > 0);
++}
++
+ int main() {
+     CheckScissorArithmetic();
+ 
+@@ -216,6 +239,8 @@ int main() {
+     Require(sceFontBindRenderer(font, renderer) == SCE_FONT_OK);
+     Require(sceFontSetupRenderScalePixel(font, 100.0f, 100.0f) == SCE_FONT_OK);
+     CheckRenderedClipping(font);
++    CheckOverlappingGlyphs(font, 1);
++    CheckOverlappingGlyphs(font, 4);
+     Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
+     Require(sceFontDestroyRenderer(&renderer) == SCE_FONT_OK);
+     Require(sceFontCloseFont(font) == SCE_FONT_OK);
+-- 
+2.56.1.windows.2
+
