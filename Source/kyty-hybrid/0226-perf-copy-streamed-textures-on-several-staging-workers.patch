@@ -27,9 +27,7 @@ index 2ef5dae..7d70f81 100644
  add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
  	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
  	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
-@@ -1294,6 +1297,7 @@ if(BUILD_TESTING)
- 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-box-downscale-only)
- 	add_test(NAME swapchain_acquire COMMAND $<TARGET_FILE:swapchain_acquire_tests>)
+@@ -1296,4 +1299,5 @@ if(BUILD_TESTING)
  	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
 +	add_test(NAME ordered_completion COMMAND $<TARGET_FILE:ordered_completion_tests>)
  	add_test(NAME image_gpu_keep_device
