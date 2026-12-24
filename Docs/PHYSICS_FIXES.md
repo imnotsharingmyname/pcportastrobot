@@ -52,8 +52,15 @@ which is not. Holding Havok at 1/60 s did not help, which ruled it out.
 splits `dt` into `SubStep` substeps (from the cloth's parameters, 7 by default). At 30 FPS each substep is twice as
 long, which is too long.
 
-**Fix:** a hook on the function entry (new code 0x12002600) calls the original function `m` times with `dt/m`. All lanes
-of `xmm0` are kept, and a small trampoline runs the replaced prologue. Compatible with the port's own ApCloth clamp.
+**Fix:** a hook on the function entry (new code 0x12002600) runs the original function once with `m` times as many substeps
+(`SubStep` is the first field of the cloth) and puts the number back. A small trampoline runs the replaced prologue.
+Compatible with the port's own ApCloth clamp.
+
+The first version of this fix ran the whole step `m` times with `dt/m`. The step clears the outside forces when it ends, so
+the weight of whatever stands on the cloth only counted in the first run: at 30 FPS the jelly floors of Going Loco no longer
+gave way, and the ball rose 0.6 instead of 2.4, too low to reach the red bot. With the substeps inside, it rises 2.2 to 2.6
+at 30 FPS, as at 60, and the floor keeps its shape at 15. The squid was not played again with this version; its substeps are
+as short as in the first one.
 
 ## Astro jumps lower
 
@@ -110,6 +117,31 @@ the position on every step of the flight (the game keeps its own copy of the spe
 that comes from state 338 starts from the height the bumper left him at. Nothing changes at 57 FPS and above.
 
 Measured on 01.019.000 at 30 FPS: shot 7.09, bumper 1.18.
+
+## The rolling ball's launches depend on the frame rate
+
+**Seen in:** Going Loco. The jump board to the goal sends the ball four times higher at 30 FPS and a third lower at 120. Bumpers and
+slingshots push with the same error.
+
+**Cause:** the ball's states turn a force of the level into a speed with the length of the frame: speed = force · dt
+(`ForceY` 950: 15.8 at 60 FPS, 31.7 at 30, 7.9 at 120, where the board falls back on the least speed that reaches the goal). A push lasts one frame, so this is only right at 60 FPS.
+
+**Where (01.019.000):** the eight places that read the frame time for a push: pieces joining 0x50fa288, bumper 0x5103ff7,
+slingshot 0x5104636 and 0x510485b, jump board 0x510527e and 0x51053de, pieces of the ball 0x5110793, ball splitting
+0x510aed3.
+
+**Fix:** each of them reads 1/60 s instead (section 0x12009360), an instruction of the same length. At 60 FPS the value is the
+same. Not from the 01.018.000 patch set; the anchors are optional.
+
+Measured on 01.019.000, the jump board to the goal (up / forward speed, height gained):
+
+| Step | Without the fix | With the fix |
+|---|---|---|
+| 1/30 s | 31.4 / 6.1, 49.1 | 15.5 / 13.5, 12.0 |
+| 1/60 s | 15.6 / 13.7, 12.3 | 15.7 / 13.6, 12.3 |
+| 1/120 s | 11.5 / 28.0, 8.2 | 15.8 / 13.6, 12.4 |
+
+The board aims at the goal, so the ball lands there in every case; the arc is what changes.
 
 ## Jack-in-the-box pads launch twice as high
 

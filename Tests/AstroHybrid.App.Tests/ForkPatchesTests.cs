@@ -253,18 +253,56 @@ namespace AstroHybrid.App.Tests
         [Fact]
         public void AGameWithoutAnOptionalAnchorKeepsTheOtherFixes()
         {
-            var game = FakeGame.Create();
             var data = ForkPatches.Load();
-            var optional = data.Anchors.Values.Single(a => a.Optional);
-            long at = FakeGame.CodeOffset((ulong)game.PatternAt[optional.Id]);
-            game.Exe[at] ^= 0xff;
-            var state = ForkPatches.Resolve(game.Exe, "01.018.000", _log.Add);
-            Assert.NotNull(state);
-            Assert.Equal(data.Anchors.Count - 1, state!.Anchors.Count);
-            var patched = ForkPatches.ApplyFixes(game.Exe, state, _log.Add);
-            Assert.NotNull(patched);
-            Assert.Equal(game.Exe.Skip((int)at).Take(optional.Pattern.Length), patched!.Skip((int)at).Take(optional.Pattern.Length));
-            Assert.Equal(game.Exe, ForkPatches.RemoveFixes(patched!, _log.Add));
+            var optionals = data.Anchors.Values.Where(a => a.Optional).ToList();
+            Assert.Equal(9, optionals.Count);   // jumps above 85 FPS, and the ball's eight pushes
+            foreach (var optional in optionals)
+            {
+                var game = FakeGame.Create();
+                long at = FakeGame.CodeOffset((ulong)game.PatternAt[optional.Id]);
+                game.Exe[at] ^= 0xff;
+                var state = ForkPatches.Resolve(game.Exe, "01.018.000", _log.Add);
+                Assert.NotNull(state);
+                Assert.Equal(data.Anchors.Count - 1, state!.Anchors.Count);
+                var patched = ForkPatches.ApplyFixes(game.Exe, state, _log.Add);
+                Assert.NotNull(patched);
+                Assert.Equal(game.Exe.Skip((int)at).Take(optional.Pattern.Length), patched!.Skip((int)at).Take(optional.Pattern.Length));
+                Assert.Equal(game.Exe, ForkPatches.RemoveFixes(patched!, _log.Add));
+            }
+        }
+
+        [Fact]
+        public void TheClothStepRunsOnceWithMoreSubsteps()
+        {
+            byte[] section = ForkPatches.Load().Fixes.On.Single(c => c.Anchor == null).Bytes;
+            byte[] Bytes(int at, int n) => section.Skip(at).Take(n).ToArray();
+            // mov r12d, [rdi]; imul eax, r12d; mov [rdi], eax: the cloth's own substep count, times m
+            Assert.Equal(new byte[] { 0x44, 0x8B, 0x27, 0x41, 0x0F, 0xAF, 0xC4, 0x89, 0x07 }, Bytes(0x2635, 9));
+            // one call of the game's step (its prologue is at 0x2665), then the count goes back: mov [rbx], r12d
+            Assert.Equal(0xE8, section[0x263E]);
+            Assert.Equal(0x2665, 0x2643 + BitConverter.ToInt32(section, 0x263F));
+            Assert.Equal(new byte[] { 0x44, 0x89, 0x23, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3 }, Bytes(0x2643, 9));
+        }
+
+        [Fact]
+        public void TheBallsPushesReadASixtiethOfASecond()
+        {
+            var data = ForkPatches.Load();
+            byte[] section = data.Fixes.On.Single(c => c.Anchor == null).Bytes;
+            var pushes = Enumerable.Range(1, 8).Select(i => data.Fixes.On.Single(c => c.Anchor == "g" + i)).ToList();
+            foreach (var push in pushes)
+            {
+                Assert.Equal(push.Expect!.Length, push.Bytes.Length);
+                var (_, _, target) = Assert.Single(push.Fixups);
+                int at = Convert.ToInt32(target.Substring(2), 16);
+                if (push.Bytes[0] == 0xE8)      // the shortest site calls: vmovss xmm0, [rip+disp]; ret
+                {
+                    Assert.Equal(new byte[] { 0xC5, 0xFA, 0x10, 0x05 }, section.Skip(at).Take(4));
+                    Assert.Equal(0xC3, section[at + 8]);
+                    at += 8 + BitConverter.ToInt32(section, at + 4);
+                }
+                Assert.Equal(1f / 60f, BitConverter.ToSingle(section, at));
+            }
         }
 
         [Theory]

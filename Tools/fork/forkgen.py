@@ -245,7 +245,7 @@ def gen():
     data = {'format': 1, 'source': 'Astro Bot 1.018 AstroHybrid patches (forkgen.py)',
             'section': {'guest': '%#x' % SEC_GUEST, 'vsize': '%#x' % SEC_VSIZE},
             'anchors': anchors, 'mods': mods}
-    add_ground_release(data); add_ball_launch(data)
+    add_ground_release(data); fix_cloth_steps(data); add_ball_launch(data); add_ball_pushes(data)
     json.dump(data, open(OUT, 'w'), indent=1)
     print('anchors', len(anchors), 'mods', len(mods), '->', OUT)
     for k, v in anchors.items(): print(' ', k, v['kind'], v.get('guest_1018', ''), len(v['pat']) // 2, 'bytes')
@@ -296,6 +296,64 @@ def add_ball_launch(data):
     # cmp eax, 0x24; je +9; cmp eax, 0x27; jne skip -> call f; jne skip; nop
     call(0x315B, '83F824' '7409' '83F827' '0F85CD000000', BALL_AT, '0F85D0000000' '0F1F00')
     c['hex'] = (bytes(b) + bytes.fromhex(BALL_LAUNCH)).hex().upper()
+
+# ---------------------------------------------------------------- the rolling ball's launches (Going Loco)
+# Not one of the 01.018.000 patches: found and written on 01.019.000. The ball's states turn a force of the level into a
+# speed with the length of the frame: speed = force * frame time. A push lasts one frame, so the speed is only right at
+# 60 FPS (twice at 30, half at 120). Each place that reads the frame time for a push reads 1/60 s instead.
+BALL_60 = 0x9360                            # float 1/60; +0x10: vmovss xmm0, [1/60]; ret
+BALL_PUSHES = (                             # anchor (01.019.000), site - anchor, the game's read, ours, what it is
+    ('0x50fa288', 0, 'C5FA108784000000C4E279180D????????', 'C5FA108784000000', 'C5FA1005', 'pieces joining'),
+    ('0x5103ff7', 50, 'C5F8114DC0C5F8104DC0C4C178105620C5F059DAC5FA16E3C5E258E4C5E1C6DB01C5E258DCC5E258DBC4E27918DBC5E859D3'
+     'C4E279189884000000C5F05CCAC5F859C3C5F858C1C5F81145C0488B700880BE600A000000741C4881C6500A0000488D7DC0E8????????'
+     'C5F81145C0498B07', 'C4E279189884000000', 'C4E279181D', 'bumper'),
+    ('0x5104636', 50, 'C5F8114DC0C5F8104DC0C4C178105620C5F059DAC5FA16E3C5E258E4C5E1C6DB01C5E258DCC5E258DBC4E27918DBC5E859D3'
+     'C4E279189884000000C5F05CCAC5F859C3C5F858C1C5F81145C0488B700880BE600A000000741C4881C6500A0000488D7DC0E8????????'
+     'C5F81145C0488B03', 'C4E279189884000000', 'C4E279181D', 'slingshot'),
+    ('0x510485b', 4, '488B7008C4E2791888840000004C89F3', 'C4E279188884000000', 'C4E279180D', 'slingshot, aimed'),
+    ('0x510527e', 40, '488B03C5CA58D6C5FA102D????????C4E3610CC002C5FA16DB488B4008C5FA1088A0060000498B07C5F2598884000000'
+     'C5F259E1C4E269B9E3C5F82EEC7625C5CA590D????????C5E259C9C5F251C9C5F2580D????????', 'C5F2598884000000', 'C5F2590D',
+     'jump board, aimed'),
+    ('0x51053de', 10, 'C5F0C6E1D2C5F0C6F1C9C4E279188884000000C4E261B8C4C4E251BCC6C5F8584580', 'C4E279188884000000',
+     'C4E279180D', 'jump board'),
+    ('0x5110793', 0, 'C5FA1080840000004C8DA510FFFFFF', 'C5FA108084000000', 'C5FA1005', 'pieces of the ball'),
+    ('0x510aed3', 9, 'C4E279180D????????C4C17A104678488B8568FFFFFF', 'C4C17A104678', None, 'ball splitting'))
+def add_ball_pushes(data):
+    on = data['mods'][0]['on']; c = on[0]; assert c['at'] == {'s': '0'}; b = bytes.fromhex(c['hex'])
+    assert len(b) == BALL_60, hex(len(b))
+    rel = 0x10
+    b += struct.pack('<f', 1 / 60) + bytes(12) + bytes.fromhex('C5FA1005') + struct.pack('<i', -rel - 8) + b'\xc3'
+    c['hex'] = (b + bytes(-len(b) % 16)).hex().upper()
+    for k, (at, delta, pat, old, new, _) in enumerate(BALL_PUSHES, 1):
+        data['anchors']['g%d' % k] = {'kind': 'code', 'pat': pat, 'delta': delta, 'optional': True,
+                                      'guest_1019': at}
+        if new: x, fix = new + '00000000', [[len(new) // 2, len(new) // 2 + 4, 's:%x' % BALL_60]]
+        else: x, fix = 'E80000000090', [[1, 5, 's:%x' % (BALL_60 + rel)]]
+        assert len(x) == len(old)
+        on.append({'at': {'a': 'g%d' % k}, 'hex': x, 'fix': fix, 'expect': old})
+
+# ---------------------------------------------------------------- cloth: one step with more sub-steps
+# The 01.018.000 patch ran ApCloth::Step m times with dt/m. The step clears the outside forces when it ends, so gravity
+# aside, a push or the weight of something on the cloth only counted in the first of them: at 30 FPS the jelly floors of
+# Going Loco stopped giving way and the ball jumped a quarter of the height. The step already splits dt into SubStep parts
+# ([rdi]) and keeps the forces in all of them, so it now runs once with SubStep * m.
+CLOTH_AT, CLOTH_PROLOGUE = 0x262D, 0x2665
+CLOTH_OLD = ('53' '4154' '4155' '4883EC10' '4889FB' '4189C4' 'C5F22AC8' 'C5FA5EC1' 'C5F8110424' '4889DF' 'C5F8100424'
+             'E80F000000' '41FFCC' '75EE' '4883C410' '415D' '415C' '5B' 'C3')
+CLOTH_NEW = ('53' '4154' '4155'             # push rbx; push r12; push r13
+             '4889FB'                       # mov  rbx, rdi
+             '448B27'                       # mov  r12d, [rdi]          SubStep
+             '410FAFC4'                     # imul eax, r12d
+             '8907'                         # mov  [rdi], eax
+             'E8%s'                         # call the game's step
+             '448923'                       # mov  [rbx], r12d
+             '415D' '415C' '5B' 'C3')       # pop r13; pop r12; pop rbx; ret
+def fix_cloth_steps(data):
+    c = data['mods'][0]['on'][0]; assert c['at'] == {'s': '0'}; b = bytearray.fromhex(c['hex']); n = len(CLOTH_OLD) // 2
+    assert CLOTH_AT + n == CLOTH_PROLOGUE and b[CLOTH_AT:CLOTH_PROLOGUE] == bytes.fromhex(CLOTH_OLD)
+    after_call = CLOTH_AT + CLOTH_NEW.index('%s') // 2 + 4
+    x = bytes.fromhex(CLOTH_NEW % struct.pack('<i', CLOTH_PROLOGUE - after_call).hex())
+    b[CLOTH_AT:CLOTH_PROLOGUE] = x + b'\xcc' * (n - len(x)); c['hex'] = bytes(b).hex().upper()
 
 # ---------------------------------------------------------------- reference applier (what the launcher does)
 def resolve(code, data):

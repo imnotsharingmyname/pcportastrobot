@@ -978,22 +978,16 @@ New code at `0x12002600`:
     1200262d  53                             push rbx
     1200262e  4154                           push r12
     12002630  4155                           push r13
-    12002632  4883ec10                       sub rsp, 0x10
-    12002636  4889fb                         mov rbx, rdi
-    12002639  4189c4                         mov r12d, eax
-    1200263c  c5f22ac8                       vcvtsi2ss xmm1, xmm1, eax
-    12002640  c5fa5ec1                       vdivss xmm0, xmm0, xmm1
-    12002644  c5f8110424                     vmovups xmmword ptr [rsp], xmm0
-    12002649  4889df                         mov rdi, rbx
-    1200264c  c5f8100424                     vmovups xmm0, xmmword ptr [rsp]
-    12002651  e80f000000                     call 0x12002665
-    12002656  41ffcc                         dec r12d
-    12002659  75ee                           jne 0x12002649
-    1200265b  4883c410                       add rsp, 0x10
-    1200265f  415d                           pop r13
-    12002661  415c                           pop r12
-    12002663  5b                             pop rbx
-    12002664  c3                             ret
+    12002632  4889fb                         mov rbx, rdi
+    12002635  448b27                         mov r12d, dword ptr [rdi]
+    12002638  410fafc4                       imul eax, r12d
+    1200263c  8907                           mov dword ptr [rdi], eax
+    1200263e  e822000000                     call 0x12002665
+    12002643  448923                         mov dword ptr [rbx], r12d
+    12002646  415d                           pop r13
+    12002648  415c                           pop r12
+    1200264a  5b                             pop rbx
+    1200264b  c3                             ret
     12002665  55                             push rbp
     12002666  4889e5                         mov rbp, rsp
     12002669  4157                           push r15

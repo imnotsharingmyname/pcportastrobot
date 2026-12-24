@@ -23,11 +23,12 @@ brackets where they differ.
 | Jack-in-the-box pads launch twice as high | the pad reads the real frame time |
 | Astro jumps lower at low FPS | the jump arc keeps its 60 FPS height (semi-implicit Euler correction in the jump/fall states) |
 | Volcano shots fall short and ball bumpers throw Astro lower (#553) | the shot and the bumper launch keep their 60 FPS arc |
+| The ball of Going Loco is launched too high at low FPS and too low above 60 | jump boards, bumpers and slingshots push as at 60 FPS |
 | Water and paint come out in clumps, half the amount | the fluid GPU task runs 2–4 substeps, emitters pour per game-second instead of per frame |
 | Punched objects fly too far | punched objects get the push they would get at 60 FPS |
 | Bot rescue soft-lock | the rescue sequence runs with 60 FPS timing |
 
-The volcano and bumper fix was made and measured on 01.019.000. The others were tested in play on 01.018.000; on
+The volcano, bumper and Going Loco fixes were made and measured on 01.019.000. The others were tested in play on 01.018.000; on
 01.019.000 the bridges, jumps, pads and punches were checked in play and the rest are the same patches at the spots found by
 pattern.
 
@@ -87,3 +88,30 @@ that makes the octopus and other cloth stable does not cover this character clot
 **Next step if someone picks it up:** the cloth takes its time from the frame-time getter 0x3520 (about 2,400
 callers in the game). Making callers return 1/60 s one group at a time, chosen by return address, while holding the
 net would find the one that breaks it.
+
+### 3. Machine Learning: Astro falls off the turtle before the boss (#566)
+
+**Where:** Machine Learning, the arrival of Blunderjaw. Astro stands on the blue turtle that looked like an island.
+
+**What happens:** at 30 FPS Astro loses his footing on the shell during the intro, falls and dies. If the last checkpoint is
+the one before the boss, he comes back there while the boss is already awake in the next area, so the level cannot go on.
+At 60 FPS he rides through the intro. With the port's F6 (fixed 60 Hz step) he also does at 30 FPS, in slow motion.
+
+**Why:** several small per-frame errors add up on a floor that accelerates, bobs and tilts.
+
+- Astro moves with the speed the floor had one frame earlier, so the gap to the shell grows with the square of the frame
+  time: 0.02 at 60 FPS, 0.07 at 30.
+- The tilting shell also pushes his body. A push that stops one frame of his descent leaves him 0.16 above the shell at 30 FPS.
+- He stands only while that gap is under `CastThreshExtra` (0.02) plus the floor's last descent (0x302da2f), and the ray that
+  looks for the floor covers 0.1 above to 0.1 below his feet (`CastStartOffsetY`, `CastEndOffsetY`).
+
+**What was ruled out (logged in game, 01.019.000):**
+
+- `MaxGroundFollowAccel`: the acceleration is 4 to 13 when he is lost, the limit is 100.
+- The second contact test (`SecondCast*`): it still finds the shell.
+- Scaling the gap, the ray, or both with the frame time: he still falls, at the same moment or a little later.
+- A gap six times larger at 30 FPS while he stands, with jumps released by speed alone: he slides off the shell sooner,
+  1.7 s into the intro instead of 10 s.
+
+**Next step if someone picks it up:** run Astro's whole movement (follow the floor, move, look for the floor) twice with half
+the frame time while he stands on a floor that moves, as in issue 1. Both are the same loop, 0x3031030.
