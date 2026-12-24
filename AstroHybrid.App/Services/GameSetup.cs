@@ -219,7 +219,8 @@ namespace AstroHybrid.App.Services
             bool havokPatched = ApplyHavokContactShapeNullGuard(baseBytes, Log);
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
-            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched)
+            bool palettePatched = ApplyBonePaletteTrim(baseBytes, Log);
+            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || palettePatched)
                 File.WriteAllBytes(basePath, baseBytes);
             ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
@@ -1028,6 +1029,94 @@ namespace AstroHybrid.App.Services
                     "4531FFEB134A8D04A5000000004929C74983E7FC4D897E18488B7320",
                     "4531FFEB634A8D04A5000000004929C74983E7FC4D897E18488B7320"),
             }, log);
+        }
+
+        private const string BonePaletteUpgradeMarker = "astrohybrid-upgrades-bone-palette.txt";
+
+        // A skinned mesh normally draws from vertices skinned beforehand. In the frame after a hitch the game can
+        // draw all of them the other way instead: every draw binds its own bone matrices as constants. The shader
+        // declares room for 512 (24 KiB). The game copies in the ones the mesh has, about 117, but uploads all 512
+        // into the command buffer; the rest is whatever was in that memory. A thousand such draws need over 24 MiB
+        // per stream, the 16 MiB run out and the game crashes (#619, #622). Now the copy notes how far it wrote, in
+        // two unused bytes of the constant slot (+0x16), and the seven copies of the upload code send only that much.
+        private static bool ApplyBonePaletteTrim(byte[] data, Action<string> log)
+        {
+            // sub r12d, r13d; cmp r12d, r15d; mov rsi, r12; cmovb r15d, r12d; mov r12, rdx; mov rdx, rcx;
+            // mov rcx, r15; call memcpy_s   (r12: the slots, r13: offset in the slot, rcx: bytes to copy)
+            byte[] copy = Hex("4529EC4539FC4C89E6450F42FC4989D44889CA4C89F9E8");
+            int copyAt = FindUnique(data, copy, out int copies);
+            // cmp byte [r14+0x14], 0; jne; mov ecx, [r14+0x10]; test rcx, rcx; je; mov r13, [rbx+0x18]
+            var (site, any) = HexPattern("41807E14000F85????????418B4E104885C90F84????????4C8B6B18");
+            var sites = new List<int>();
+            for (int at = 0; at <= data.Length - site.Length; at++)
+            {
+                at = Array.IndexOf(data, site[0], at, data.Length - site.Length + 1 - at);
+                if (at < 0) break;
+                int j = 1;
+                while (j < site.Length && (any[j] || data[at + j] == site[j])) j++;
+                if (j == site.Length) sites.Add(at + 11);
+            }
+            // mov rax, [rbp-0x48]; lea r8d, [r13+rcx]; mov [r12+rax*8+0x16], r8w; jmp memcpy_s
+            byte[] note = Hex("488B45B8458D440D0066458944C416E900000000");
+            // mov ecx, [r14+0x10]; cmp ecx, 0x6000; jne T; movzx edx, word [r14+0x16]; lea eax, [rdx-1];
+            // cmp eax, ecx; cmovb ecx, edx; T: test ecx, ecx; ret
+            // (rax, rdx and the flags are free at the seven places: the code there sets them again)
+            byte[] size = Hex("418B4E1081F900600000750D410FB756168D42FF39C80F42CA85C9C3");
+            int noteAt = copyAt >= 0 && sites.Count == 7 ? FindFreeCodeSpace(data, copyAt, note.Length + size.Length) : -1;
+            if (noteAt < 0 || !InSameSection(data, sites.Append(copyAt).Append(noteAt).ToArray()))
+            {
+                log($"bone palette trim skipped (copy matches={copies}, upload matches={sites.Count}, free space=0x{noteAt:x})");
+                return false;
+            }
+            int sizeAt = noteAt + note.Length, call = copyAt + copy.Length - 1;
+            int memcpy = call + 5 + BitConverter.ToInt32(data, call + 1);
+            Array.Copy(note, 0, data, noteAt, note.Length);
+            Array.Copy(size, 0, data, sizeAt, size.Length);
+            Array.Copy(BitConverter.GetBytes(memcpy - sizeAt), 0, data, sizeAt - 4, 4);
+            Array.Copy(BitConverter.GetBytes(noteAt - (call + 5)), 0, data, call + 1, 4);
+            foreach (int at in sites)
+            {
+                data[at] = 0xE8;
+                Array.Copy(BitConverter.GetBytes(sizeAt - (at + 5)), 0, data, at + 1, 4);
+                data[at + 5] = 0x66; data[at + 6] = 0x90;
+            }
+            log($"bone palette trim applied (copy=0x{call:x}, stubs=0x{noteAt:x})");
+            return true;
+        }
+
+        // `size` unused zero bytes (with 4 more before them) in the last 256 of the section holding `inside`, as
+        // near to its end as possible: another patch may have put its code there.
+        private static int FindFreeCodeSpace(byte[] exe, int inside, int size)
+        {
+            int pe = BitConverter.ToInt32(exe, 0x3C);
+            int sections = BitConverter.ToUInt16(exe, pe + 6), optional = BitConverter.ToUInt16(exe, pe + 20);
+            for (int s = 0; s < sections; s++)
+            {
+                int header = pe + 24 + optional + s * 40;
+                int start = BitConverter.ToInt32(exe, header + 20), end = start + BitConverter.ToInt32(exe, header + 16);
+                if (inside < start || inside >= end) continue;
+                for (int at = end - 1, free = 0; at >= end - 256 - 4 && at > inside; at--)
+                {
+                    free = exe[at] == 0 ? free + 1 : 0;
+                    if (free == size + 4) return at + 4;
+                }
+                return -1;
+            }
+            return -1;
+        }
+
+        public bool UpgradeBonePaletteTrim(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var marker = Path.Combine(_runHybrid, BonePaletteUpgradeMarker);
+            if (File.Exists(marker) && File.ReadAllLines(marker).Contains(exeName, StringComparer.OrdinalIgnoreCase)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var bytes = File.ReadAllBytes(path);
+            bool patched = ApplyBonePaletteTrim(bytes, log);
+            if (patched) File.WriteAllBytes(path, bytes);
+            File.AppendAllLines(marker, new[] { exeName });
+            return patched;
         }
 
         private static int FindUniqueCallTo(byte[] data, byte[] prefix, byte[] suffix, int targetOffset, int startOff, int endOff, out int count)
