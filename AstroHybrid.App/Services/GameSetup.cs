@@ -217,9 +217,10 @@ namespace AstroHybrid.App.Services
             var baseBytes = File.ReadAllBytes(basePath);
             bool clothPatched = ApplyClothPhysicsPatches(baseBytes, Log);
             bool havokPatched = ApplyHavokContactShapeNullGuard(baseBytes, Log);
+            bool havokLockPatched = ApplyHavokLockBackoff(baseBytes, Log);
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
-            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched)
+            if (clothPatched || havokPatched || havokLockPatched || cmdbufPatched || garlicPatched)
                 File.WriteAllBytes(basePath, baseBytes);
             ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
@@ -910,6 +911,154 @@ namespace AstroHybrid.App.Services
             if (patched) File.WriteAllBytes(path, bytes);
             File.AppendAllLines(marker, new[] { exeName });
             return patched;
+        }
+
+        private const string HavokLockUpgradeMarker = "astrohybrid-upgrades-havok-lock.txt";
+
+        // Havok's worker threads take the job queue's lock again after every semaphore wait, in two loops that
+        // only PAUSE: lock cmpxchg [rbx+8], ecx; je; xor eax, eax; pause; retry. The console gives them cores of
+        // their own. With fewer hardware threads than game threads the holder is often not running, so up to 18
+        // workers burnt about two cores on it (Sky Garden, 8 threads: 28 -> 36 fps with this patch). Each loop now
+        // goes through a stub in the unused end of the code section: read the lock (without writing to it) between
+        // up to 1024 PAUSEs, then sceKernelUsleep(50), then try again. The registers used are free there: both
+        // loops follow a call and hold nothing in caller-saved registers but eax and ecx, which the stub restores.
+        private static bool ApplyHavokLockBackoff(byte[] data, Action<string> log)
+        {
+            var (first, firstAny) = HexPattern("31C0B901000000" + string.Concat(Enumerable.Repeat("??", 15)) + "F00FB14B0874A931C0F390EBF3");
+            var (second, secondAny) = HexPattern("31C0B901000000F00FB14B08748E" + string.Concat(Enumerable.Repeat("??", 14)) + "31C0F390F00FB14B0875F5E970FFFFFF");
+            int firstAt = FindUnique(data, first, out int firstCount, firstAny);
+            int secondAt = FindUnique(data, second, out int secondCount, secondAny);
+            if (firstAt < 0 || secondAt < 0)
+            {
+                log($"havok lock back-off skipped (site matches={firstCount}, {secondCount})");
+                return false;
+            }
+            int sleep = FindImportStub(data, "1jfXLRVzisc"); // sceKernelUsleep
+            int tail = FindSectionTail(data, firstAt, 2 * HavokBackoffStubSize);
+            if (sleep < 0 || tail < 0 || !InSameSection(data, firstAt, secondAt, sleep, tail))
+            {
+                log($"havok lock back-off skipped (sleep=0x{sleep:x}, free space=0x{tail:x})");
+                return false;
+            }
+
+            int firstTry = firstAt + 22, firstWait = firstTry + 7;
+            int secondTry = secondAt + 7, secondWait = secondTry + 21;
+            WriteHavokBackoffStub(data, tail, firstTry, sleep);
+            WriteHavokBackoffStub(data, tail + HavokBackoffStubSize, secondTry, sleep);
+            WriteJump(data, firstWait, tail, 6);
+            WriteJump(data, secondWait, tail + HavokBackoffStubSize, 11);
+            log($"havok lock back-off applied (sites=0x{firstWait:x}, 0x{secondWait:x}, stubs=0x{tail:x}, sleep=0x{sleep:x})");
+            return true;
+        }
+
+        private const int HavokBackoffStubSize = 40;
+
+        private static void WriteHavokBackoffStub(byte[] data, int at, int retry, int sleep)
+        {
+            // mov edx, 1024; L: pause; cmp dword [rbx+8], 0; je T; dec edx; jnz L; mov edi, 50; call sleep;
+            // T: xor eax, eax; mov ecx, 1; jmp retry
+            byte[] code = Hex("BA00040000F390837B0800740EFFCA75F4BF32000000E80000000031C0B901000000E900000000");
+            Array.Copy(BitConverter.GetBytes(sleep - (at + 27)), 0, code, 23, 4);
+            Array.Copy(BitConverter.GetBytes(retry - (at + 39)), 0, code, 35, 4);
+            Array.Copy(code, 0, data, at, code.Length);
+        }
+
+        private static void WriteJump(byte[] data, int at, int target, int size)
+        {
+            data[at] = 0xE9;
+            Array.Copy(BitConverter.GetBytes(target - (at + 5)), 0, data, at + 1, 4);
+            for (int i = 5; i < size; i++) data[at + i] = 0x90;
+        }
+
+        public bool UpgradeHavokLockBackoff(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var marker = Path.Combine(_runHybrid, HavokLockUpgradeMarker);
+            if (File.Exists(marker) && File.ReadAllLines(marker).Contains(exeName, StringComparer.OrdinalIgnoreCase)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var bytes = File.ReadAllBytes(path);
+            bool patched = ApplyHavokLockBackoff(bytes, log);
+            if (patched) File.WriteAllBytes(path, bytes);
+            File.AppendAllLines(marker, new[] { exeName });
+            return patched;
+        }
+
+        private static IEnumerable<(uint Rva, uint RawSize, uint RawPtr)> Sections(byte[] exe)
+        {
+            int pe = BitConverter.ToInt32(exe, 0x3C);
+            int count = BitConverter.ToUInt16(exe, pe + 6), optional = BitConverter.ToUInt16(exe, pe + 20);
+            for (int s = 0; s < count; s++)
+            {
+                int o = pe + 24 + optional + s * 40;
+                yield return (BitConverter.ToUInt32(exe, o + 12), BitConverter.ToUInt32(exe, o + 16), BitConverter.ToUInt32(exe, o + 20));
+            }
+        }
+
+        // The last `size` bytes in the final 256 of the section holding `inside` that are unused zeros, with 4 more
+        // before them. Not always the very end: another patch may have put its code there.
+        private static int FindSectionTail(byte[] exe, int inside, int size)
+        {
+            foreach (var (_, rawSize, rawPtr) in Sections(exe))
+            {
+                if (inside < rawPtr || inside >= rawPtr + rawSize) continue;
+                int end = (int)(rawPtr + rawSize);
+                for (int at = end - 1, free = 0; at >= end - 256 - 4 && at > inside; at--)
+                {
+                    free = exe[at] == 0 ? free + 1 : 0;
+                    if (free == size + 4) return at + 4;
+                }
+                return -1;
+            }
+            return -1;
+        }
+
+        // The file offset of the call stub (jmp [slot]) of a system function the game imports, by its NID. The
+        // relinked executable keeps the game's own dynamic tables: DT_PLTREL (0x14) is always 7 (RELA), which
+        // finds them; the string, symbol and jump relocation tables then name the function's slot.
+        private static int FindImportStub(byte[] exe, string nid)
+        {
+            const uint imageShift = 0x10000; // the relinker places the game's address 0 there
+            var sections = Sections(exe).ToArray();
+            long Offset(ulong address)
+            {
+                ulong rva = address + imageShift;
+                foreach (var (start, rawSize, rawPtr) in sections)
+                    if (rva >= start && rva < (ulong)start + rawSize) return (long)(rva - start) + rawPtr;
+                return -1;
+            }
+
+            int pltRel = FindUnique(exe, Hex("14000000000000000700000000000000"), out _);
+            if (pltRel < 0) return -1;
+            var table = new Dictionary<ulong, ulong>();
+            foreach (int step in new[] { 16, -16 })
+                for (int at = pltRel, i = 0; i < 64 && at >= 0 && at + 16 <= exe.Length; i++, at += step)
+                {
+                    ulong tag = BitConverter.ToUInt64(exe, at);
+                    if (tag == 0 || tag >= 0x80000000) break;
+                    if (!table.ContainsKey(tag)) table[tag] = BitConverter.ToUInt64(exe, at + 8);
+                }
+            if (!table.TryGetValue(5, out ulong strings) || !table.TryGetValue(6, out ulong symbols) ||
+                !table.TryGetValue(0x17, out ulong jumps) || !table.TryGetValue(2, out ulong jumpBytes)) return -1;
+            long stringsAt = Offset(strings), symbolsAt = Offset(symbols), jumpsAt = Offset(jumps);
+            if (stringsAt < 0 || symbolsAt < 0 || jumpsAt < 0 || jumpBytes > 0x1000000 || jumpsAt + (long)jumpBytes > exe.Length) return -1;
+
+            var name = System.Text.Encoding.ASCII.GetBytes(nid + "#");
+            for (long entry = jumpsAt; entry + 24 <= jumpsAt + (long)jumpBytes; entry += 24)
+            {
+                long symbol = symbolsAt + (long)(BitConverter.ToUInt64(exe, (int)entry + 8) >> 32) * 24;
+                if (symbol < 0 || symbol + 24 > exe.Length) return -1;
+                long text = stringsAt + BitConverter.ToUInt32(exe, (int)symbol);
+                if (text + name.Length > exe.Length || !name.Select((b, i) => exe[text + i] == b).All(same => same)) continue;
+
+                ulong slot = BitConverter.ToUInt64(exe, (int)entry) + imageShift;
+                foreach (var (start, rawSize, rawPtr) in sections.Take(1))
+                    for (long at = (long)rawPtr + rawSize - 6; at >= rawPtr; at--)
+                        if (exe[at] == 0xFF && exe[at + 1] == 0x25 &&
+                            (ulong)(at - rawPtr + start + 6 + BitConverter.ToInt32(exe, (int)at + 2)) == slot) return (int)at;
+                return -1;
+            }
+            return -1;
         }
 
         // Reversible fixed_1080p patch (Source/game-patches/fixed_1080p.toml, #114):
