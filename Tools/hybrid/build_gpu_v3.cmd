@@ -23,7 +23,7 @@ cmake -S "%SRC%" -B "%OUT%" -G Ninja ^
   -DKYTY_BUILD_LAUNCHER=OFF -DKYTY_EMULATOR_IPO=ON -DKYTY_CP_DIAGNOSTICS=OFF ^
   -DKYTY_NGX_SDK_DIR=E:/AstroHybrid-Work/sdk/streamline-v2.14.16/external/ngx-sdk ^
   -DKYTY_STREAMLINE_DIR=E:/AstroHybrid-Work/sdk/streamline-v2.14.16 ^
-  -DKYTY_PGO_USE=C:/kyty-src19/tools/pgo/u59-int21-1.profdata ^
+  -DKYTY_PGO_USE=C:/kyty-src19/tools/pgo/u59-hybrid139-1.profdata ^
   -DKYTY_MARCH=x86-64-v3 -DKYTY_BUILD_ORIGIN=Source ^
   -DFETCHCONTENT_FULLY_DISCONNECTED=ON ^
   -DFETCHCONTENT_SOURCE_DIR_OPUS="%DEPS%\opus-src" ^
