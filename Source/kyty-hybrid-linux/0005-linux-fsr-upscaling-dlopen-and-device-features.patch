@@ -4,8 +4,8 @@ Subject: [PATCH] linux: enable FSR 3.1/4.1.2 upscaling via dlopen and safe
  device features
 
 ---
- CMakeLists.txt                                |  15 +
- src/fsr_linux/include/api/include/ffx_api.h   | 213 ++++++++++++
+ CMakeLists.txt                                |  14 +
+ src/fsr_linux/include/api/include/ffx_api.h   | 217 ++++++++++++
  .../include/api/include/ffx_api_loader.h      |   8 +
  .../include/api/include/ffx_api_types.h       | 257 +++++++++++++++
  .../include/api/include/vk/ffx_api_vk.h       | 308 ++++++++++++++++++
@@ -16,7 +16,7 @@ Subject: [PATCH] linux: enable FSR 3.1/4.1.2 upscaling via dlopen and safe
  .../host_gpu/renderer/fsrLinuxPolicy.h        | 206 ++++++++++++
  .../presentation/window/vulkanWindow.cpp      |  70 ++++
  tests/LinuxFsrPolicyTests.cpp                 | 120 +++++++
- 12 files changed, 1585 insertions(+), 27 deletions(-)
+ 12 files changed, 1588 insertions(+), 27 deletions(-)
  create mode 100644 src/fsr_linux/include/api/include/ffx_api.h
  create mode 100644 src/fsr_linux/include/api/include/ffx_api_loader.h
  create mode 100644 src/fsr_linux/include/api/include/ffx_api_types.h
@@ -26,10 +26,10 @@ Subject: [PATCH] linux: enable FSR 3.1/4.1.2 upscaling via dlopen and safe
  create mode 100644 tests/LinuxFsrPolicyTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 6b431be..5c18361 100644
+index 6b431be..e10682c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -2685,6 +2685,14 @@ if(KYTY_FFX_SDK_DIR)
+@@ -2685,6 +2685,13 @@ if(KYTY_FFX_SDK_DIR)
  	target_compile_definitions(kyty_emulator PRIVATE KYTY_FFX=1)
  	target_include_directories(kyty_emulator PRIVATE "${KYTY_FFX_SDK_DIR}/api/include" "${KYTY_FFX_SDK_DIR}/upscalers/include"
  	                           "${KYTY_FFX_SDK_DIR}/framegeneration/include")
@@ -37,14 +37,13 @@ index 6b431be..5c18361 100644
 +	# Linux FSR upscaling (renderer/fsr.inc) uses the MIT FidelityFX C API headers only;
 +	# providers (libamd_fidelityfx_fsr3_vk.so / libamd_fidelityfx_loader_vk.so) load via dlopen.
 +	target_compile_definitions(kyty_emulator PRIVATE KYTY_FFX=1 KYTY_FFX_LINUX=1)
-+	set_source_files_properties(src/graphics/host_gpu/renderer/dlss.cpp PROPERTIES COMPILE_DEFINITIONS "__declspec(x)=")
 +	target_include_directories(kyty_emulator PRIVATE
 +		"${CMAKE_CURRENT_SOURCE_DIR}/src/fsr_linux/include/api/include"
 +		"${CMAKE_CURRENT_SOURCE_DIR}/src/fsr_linux/include/upscalers/include")
  endif()
  # AstroHybrid: DLSS Frame Generation through Streamline (renderer/frameGen.cpp), headers only;
  # sl.interposer.dll is loaded at run time. Empty: not built in.
-@@ -2771,6 +2779,13 @@ if(BUILD_TESTING)
+@@ -2771,6 +2778,13 @@ if(BUILD_TESTING)
    add_dependencies(kyty_tests upscaler_paths_tests)
  endif()
  
@@ -60,10 +59,10 @@ index 6b431be..5c18361 100644
  if(BUILD_TESTING)
 diff --git a/src/fsr_linux/include/api/include/ffx_api.h b/src/fsr_linux/include/api/include/ffx_api.h
 new file mode 100644
-index 0000000..d351c16
+index 0000000..17b0db6
 --- /dev/null
 +++ b/src/fsr_linux/include/api/include/ffx_api.h
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,217 @@
 +// This file is part of the FidelityFX SDK.
 +//
 +// Copyright (C) 2026 Advanced Micro Devices, Inc.
@@ -92,7 +91,11 @@ index 0000000..d351c16
 +extern "C" {
 +#endif  // #if defined(__cplusplus)
 +
++#if defined(_WIN32)
 +#define FFX_API_ENTRY __declspec(dllexport)
++#else
++#define FFX_API_ENTRY // AstroHybrid: the providers load with dlopen, only the types and Pfn* are used
++#endif
 +
 +#include <stdint.h>
 +

@@ -243,6 +243,7 @@ add_executable(fsr3_context_smoke tests/context_smoke.cpp)
 target_include_directories(fsr3_context_smoke PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${KIT}/api/include
+  ${KIT}/api/internal
   ${KIT}/upscalers/include
 )
 target_compile_options(fsr3_context_smoke PRIVATE

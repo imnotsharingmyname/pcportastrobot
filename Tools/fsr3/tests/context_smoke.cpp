@@ -19,6 +19,18 @@
 #include "vk/ffx_api_vk.h"
 #include "ffx_upscale.h"
 
+// Ubuntu 24.04 ships Vulkan 1.3.275 headers. They only have the NV name of compute shader
+// derivatives (same structure and sType) and predate VK_EXT_shader_float8.
+#ifndef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
+#define VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME "VK_KHR_compute_shader_derivatives"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR \
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV
+using VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR = VkPhysicalDeviceComputeShaderDerivativesFeaturesNV;
+#endif
+#ifndef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
+#define VK_EXT_SHADER_FLOAT8_EXTENSION_NAME "VK_EXT_shader_float8"
+#endif
+
 namespace {
 
 bool HasLayer(const char* name) {
