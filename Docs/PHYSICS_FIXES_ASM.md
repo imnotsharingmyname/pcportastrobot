@@ -1129,8 +1129,8 @@ No game code of its own: it changes two spots of the new code above. The code at
 01.019.000 address. The code at `0x12009380` is `Tools/fork/ground_sweep.s`.
 
 ```
-    060e41e4  e89751f20b                     call 0x12009380          was vmovss xmm0, dword ptr [r15 + 0x28]
-    060e41e9  90                             nop
+    060e4f7a  e80144f20b                     call 0x12009380          was lea rdi, [r14 + 0xda0]
+    060e4f7f  6690                           nop
 ```
 
 ## The prize box at the end of a level

@@ -334,22 +334,23 @@ def add_ball_pushes(data):
         on.append({'at': {'a': 'g%d' % k}, 'hex': x, 'fix': fix, 'expect': old})
 
 # ---------------------------------------------------------------- landing on thin floors below 57 FPS
-# Not one of the 01.018.000 patches: ground_sweep.s, called where the hero reads how far above his feet the ground ray
-# starts. The game's 0.1 is more than he falls in a 60 FPS frame, but not in a longer one.
+# Not one of the 01.018.000 patches: ground_sweep.s, called where the hero hands over the settings of the ground ray, filled in
+# by then in every mode (the big sponge has its own height). The game's 0.1 is more than he falls in a 60 FPS frame, but not
+# in a longer one.
 SWEEP_AT = 0x9380
 GROUND_SWEEP = (
-    'C4C17A104728C5FA100D00000000C5F82E0D5E0000007659C4C17A1096B00C0000C5EA59D2C4C17A108EB80C0000C4E271B9'
-    'D1C5EA51D2C5F057C9C4C1725C8EB40C0000C5EA5FD1C5FA100D28000000C5F25D0D00000000C4E271B9151B000000C5F259'
-    'CAC5F2580D13000000C5FA5FC1C30000295C8F3CCDCC4C3E9A9901410AD7A33B000000000000000000000000')
-SWEEP_FRAME_TIME = (0x0A, 0x54)             # its reads of the game's frame time
-SWEEP_OLD = 'C4C17A104728'                  # vmovss xmm0, [r15 + 0x28]
+    '498DBEA00D0000C5FA100D79000000C5F82E0D61000000765DC4C17A1096B00C0000C5EA59D2C4C17A1086B80C0000C4E279'
+    'B9D0C5EA51D2C5F857C0C4C17A5C86B40C0000C5EA5FD0C5F25D0D2B000000C4E271B91526000000C5F259CAC5F2580D1E00'
+    '0000C5F25F8D90FDFFFFC5FA118D90FDFFFFC300295C8F3CCDCC4C3E9A9901410AD7A33B')
+SWEEP_FRAME_TIME = 0x0B                     # its read of the game's frame time
+SWEEP_OLD = '498DBEA00D0000'                # lea rdi, [r14 + 0xda0]
 def add_ground_sweep(data):
     frame_time = next(k for k, v in data['anchors'].items() if v.get('guest_1018') == FRAME_TIME_1018)
     on = data['mods'][0]['on']; c = on[0]; assert c['at'] == {'s': '0'} and len(c['hex']) == 2 * SWEEP_AT
-    c['hex'] += GROUND_SWEEP; c['fix'] += [[SWEEP_AT + i, SWEEP_AT + i + 4, frame_time] for i in SWEEP_FRAME_TIME]
-    data['anchors']['r1'] = {'kind': 'code', 'pat': SWEEP_OLD + 'C5FA118590FDFFFF', 'delta': 0, 'optional': True,
-                             'guest_1019': '0x60e41e4'}
-    on.append({'at': {'a': 'r1'}, 'hex': 'E80000000090', 'fix': [[1, 5, 's:%x' % SWEEP_AT]], 'expect': SWEEP_OLD})
+    c['hex'] += GROUND_SWEEP; c['fix'] += [[SWEEP_AT + SWEEP_FRAME_TIME, SWEEP_AT + SWEEP_FRAME_TIME + 4, frame_time]]
+    data['anchors']['r1'] = {'kind': 'code', 'pat': SWEEP_OLD + '488DB590FDFFFFE8', 'delta': 0, 'optional': True,
+                             'guest_1019': '0x60e4f7a'}
+    on.append({'at': {'a': 'r1'}, 'hex': 'E8000000006690', 'fix': [[1, 5, 's:%x' % SWEEP_AT]], 'expect': SWEEP_OLD})
 
 # ---------------------------------------------------------------- the prize box of the exit flight below 57 FPS
 # Not one of the 01.018.000 patches: goal_flight.s. While the ship flies out of a level, the triggers on its way are as much

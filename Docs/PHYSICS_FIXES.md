@@ -146,16 +146,19 @@ The board aims at the goal, so the ball lands there in every case; the arc is wh
 ## Landing on thin floors
 
 **Seen in:** Winter Wonder. The green rail at the back throws Astro onto a red one. At 30 FPS he goes through it and is thrown off
-the level.
+the level. Bathhouse has the same fault: the yellow trampoline near the start throws him left into the frozen pool, and at 30 FPS he
+goes through the ice and the pool's floor and off the map (reported by Hakirus on #661).
 
 **Cause:** the ground ray starts 0.1 above Astro's feet. He falls at 5 units/s, 0.08 in a 60 FPS frame but 0.17 in a 30 FPS one,
 so in the frame where he crosses the rail the ray already starts below its top and finds nothing. The rail's collision then
-pushes him out: his vertical speed goes from -5.1 to +8.4.
+pushes him out: his vertical speed goes from -5.1 to +8.4. In Bathhouse he falls at 9 units/s, 0.3 per frame, and at 13 with the
+ice broken: the sponge fills with water, Astro is twice as big and jumps higher. The game then uses 0.2 instead of 0.1.
 
-**Where (01.019.000):** the read of the ray's height, 0x60e41e4, calls new code at 0x12009380 (`Tools/fork/ground_sweep.s`).
+**Where (01.019.000):** 0x60e4f7a, where the ray's settings are ready in every mode, calls new code at 0x12009380
+(`Tools/fork/ground_sweep.s`). Correcting the read of the 0.1 itself, 0x60e41e4, is not enough: the big sponge replaces it later.
 
 **Fix:** below 57 FPS the ray starts as high as the frame took him down: his fall, or his horizontal step (the game lowers him
-by it to keep him on slopes), plus this step's gravity. Never less than the game's 0.1. The anchor is optional.
+by it to keep him on slopes), plus this step's gravity. Never less than the game's own height. The anchor is optional.
 
 ## The prize box at the end of a level
 

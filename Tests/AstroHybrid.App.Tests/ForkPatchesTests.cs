@@ -306,21 +306,24 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
-        public void TheGroundRayStartIsReadThroughTheSweep()
+        public void TheGroundRayStartsHigherInEveryMode()
         {
-            // Tools/fork/ground_sweep.s: the call replaces the read of the ray's height, and the code starts with that same read
+            // Tools/fork/ground_sweep.s: the call replaces the instruction after the last place that fills in the ray's height (the
+            // big sponge has its own), and the code starts with that same instruction
             var data = ForkPatches.Load();
             var main = data.Fixes.On.Single(c => c.Anchor == null);
             var site = data.Fixes.On.Single(c => c.Anchor == "r1");
-            Assert.Equal(new byte[] { 0xC4, 0xC1, 0x7A, 0x10, 0x47, 0x28 }, site.Expect!);
-            Assert.Equal(new byte[] { 0xE8, 0, 0, 0, 0, 0x90 }, site.Bytes);
+            var game = new byte[] { 0x49, 0x8D, 0xBE, 0xA0, 0x0D, 0, 0 };                  // lea rdi, [r14 + 0xda0]
+            Assert.Equal(game, site.Expect!);
+            Assert.Equal(new byte[] { 0xE8, 0, 0, 0, 0, 0x66, 0x90 }, site.Bytes);
             var (_, _, target) = Assert.Single(site.Fixups);
             int at = Convert.ToInt32(target.Substring(2), 16);
-            Assert.Equal(new byte[] { 0xC4, 0xC1, 0x7A, 0x10, 0x47, 0x28 }, main.Bytes.Skip(at).Take(6));
-            var frameTime = main.Fixups.Where(f => f.Item1 > at && f.Item1 < at + 0x90).ToList();
-            Assert.Equal(2, frameTime.Count);
-            Assert.Single(frameTime.Select(f => f.Item3).Distinct());
-            Assert.Equal(0.0175f, BitConverter.ToSingle(main.Bytes, at + 0x74));      // nothing changes at 57 FPS and above
+            Assert.Equal(game, main.Bytes.Skip(at).Take(game.Length));
+            Assert.Single(main.Fixups.Where(f => f.Item1 > at && f.Item1 < at + 0x90));  // the game's frame time
+            // it reads and writes [rbp - 0x270], the height, and never lowers it
+            Assert.Equal(new byte[] { 0xC5, 0xF2, 0x5F, 0x8D, 0x90, 0xFD, 0xFF, 0xFF, 0xC5, 0xFA, 0x11, 0x8D, 0x90, 0xFD, 0xFF, 0xFF, 0xC3 },
+                main.Bytes.Skip(at + 0x66).Take(17));
+            Assert.Equal(0.0175f, BitConverter.ToSingle(main.Bytes, at + 0x78));      // nothing changes at 57 FPS and above
         }
 
         [Fact]
