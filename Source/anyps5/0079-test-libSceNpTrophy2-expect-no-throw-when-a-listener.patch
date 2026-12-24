@@ -1,0 +1,29 @@
+From d3b35c7c967f620af4f23706bebf3846061d456c Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Mon, 2 Nov 2026 10:09:10 +0000
+Subject: [PATCH 079/129] test(libSceNpTrophy2): expect no throw when a
+ listener is removed twice
+
+The listener test pinned the throw for an unknown listener id. It now checks that the second removal returns without throwing across the C ABI.
+
+(cherry picked from commit 81de9243d25f5cc1576f8bde50803e4d389b5bbc)
+---
+ core/libs/prx/libSceNpTrophy2/tests/TrophyStore.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libSceNpTrophy2/tests/TrophyStore.cpp b/core/libs/prx/libSceNpTrophy2/tests/TrophyStore.cpp
+index 5a70852cc0..9049e44d60 100644
+--- a/core/libs/prx/libSceNpTrophy2/tests/TrophyStore.cpp
++++ b/core/libs/prx/libSceNpTrophy2/tests/TrophyStore.cpp
+@@ -235,7 +235,7 @@ void testQueries() {
+     check(!trophyData(other, 12).unlocked && unlockedTrophies(other) == 0, "another user sees the unlocks");
+     check(read("_trophy/268435456_0.txt").find("12 ") != std::string::npos, "the unlock was not stored in the title folder");
+     check(throws([] { NpTrophy2AddUnlockListener_nid_no_patch(nullptr, nullptr); }), "a null listener was added");
+-    check(throws([listener] { NpTrophy2RemoveUnlockListener_nid_no_patch(listener); }), "a removed listener was removed again");
++    check(!throws([listener] { NpTrophy2RemoveUnlockListener_nid_no_patch(listener); }), "removing a listener twice threw across the C ABI");
+     check(sceNpTrophy2DestroyContext(context) == 0 && sceNpTrophy2DestroyContext(other) == 0, "contexts were not destroyed");
+ }
+ 
+-- 
+2.56.1.windows.2
+

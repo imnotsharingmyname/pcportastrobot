@@ -1,0 +1,79 @@
+From 98af57a43d3520aed3fbd7c0731f82fdb04ce512 Mon Sep 17 00:00:00 2001
+From: amazedturnip <amazedturnip766@gmail.com>
+Date: Sun, 8 Nov 2026 11:16:25 -0600
+Subject: [PATCH 086/129] fix(libkernel): wait on absolute condition deadlines
+ beyond 71 minutes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4cee988c8675e50f9efafca7ffd79bb14bbf6583)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: AbsoluteDeadlineNanos is used with the series' resolveCond state; the upstream monotonic and distant-deadline tests depend on later condattr code and were not carried.
+---
+ .../prx/libkernel/Pthread/Posix/Common.hpp    | 21 +++++++++++++++++++
+ core/libs/prx/libkernel/Pthread/src/Cond.cpp  |  6 +++---
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Pthread/Posix/Common.hpp b/core/libs/prx/libkernel/Pthread/Posix/Common.hpp
+index e16aa453c6..0a0619122c 100644
+--- a/core/libs/prx/libkernel/Pthread/Posix/Common.hpp
++++ b/core/libs/prx/libkernel/Pthread/Posix/Common.hpp
+@@ -6,6 +6,7 @@
+ #include <chrono>
+ #include <limits>
+ #include "SceTypes.hpp"
++#include "prx/libkernel/Time/include/TimedWait.hpp"
+ 
+ namespace PosixThread {
+ 
+@@ -44,6 +45,26 @@ inline bool RelativeMicroseconds(int clockId, const KernelTimespec* abstime, Ker
+     return true;
+ }
+ 
++inline bool AbsoluteDeadlineNanos(int clockId, const KernelTimespec* abstime, std::uint64_t* deadline) {
++    if (!abstime || abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000) return false;
++    KernelTimespec now{};
++    clock_gettime_nid_postfix(clockId, &now);
++
++    constexpr std::int64_t horizonSeconds = 365LL * 24 * 3600;
++    if (abstime->tv_sec < now.tv_sec - 1) {
++        *deadline = TimedWait::DeadlineNanos(0);
++        return true;
++    }
++    const std::int64_t seconds = abstime->tv_sec - now.tv_sec;
++    if (seconds > horizonSeconds) {
++        *deadline = TimedWait::DeadlineNanos(static_cast<std::uint64_t>(horizonSeconds) * 1000000ULL);
++        return true;
++    }
++    const std::int64_t remaining = seconds * 1000000000 + abstime->tv_nsec - now.tv_nsec;
++    *deadline = TimedWait::DeadlineNanos(remaining <= 0 ? 0 : static_cast<std::uint64_t>(remaining / 1000));
++    return true;
++}
++
+ }
+ 
+ #endif
+diff --git a/core/libs/prx/libkernel/Pthread/src/Cond.cpp b/core/libs/prx/libkernel/Pthread/src/Cond.cpp
+index 3d20de74f8..9dd5ecee7b 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Cond.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Cond.cpp
+@@ -207,14 +207,14 @@ int waitUntil(std::shared_ptr<PthreadCondState> state, PthreadMutex* mutex, std:
+ }
+ 
+ int CondOperations::AbsoluteTimedwait(PthreadCond* cond, PthreadMutex* mutex, const KernelTimespec* abstime) {
+-    KernelUseconds usec = 0;
++    std::uint64_t deadlineNanos = 0;
+     int clockId = 0;
+     auto state = resolveCond(cond, &clockId);
+     if (!state)
+         return SCE_KERNEL_ERROR_EINVAL;
+-    if (!PosixThread::RelativeMicroseconds(clockId, abstime, &usec))
++    if (!PosixThread::AbsoluteDeadlineNanos(clockId, abstime, &deadlineNanos))
+         throw std::invalid_argument("Invalid absolute condition variable timeout");
+-    return waitUntil(std::move(state), mutex, TimedWait::DeadlineNanos(usec), __builtin_return_address(0));
++    return waitUntil(std::move(state), mutex, deadlineNanos, __builtin_return_address(0));
+ }
+ 
+ int CondOperations::SetName(PthreadCond* cond, const char* name) {
+-- 
+2.56.1.windows.2
+

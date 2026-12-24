@@ -1,0 +1,79 @@
+From 1d76bb572c229b61253b9d84e3971e68505f06f5 Mon Sep 17 00:00:00 2001
+From: cocoa55 <284489448+cocoa55@users.noreply.github.com>
+Date: Fri, 30 Oct 2026 15:30:54 -0400
+Subject: [PATCH 067/129] fix(libkernel): try a mutex once before its spin and
+ yield budget
+
+FreeBSD's mutex_lock_common tries the lock before mutex_lock_sleep
+spins or yields, so a free mutex with yield loops and no spins was
+yielding before its first try here.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 32abcb15a000587a164a1652a941ab5b68b81ec2)
+---
+ .../prx/libkernel/Pthread/include/Mutex.hpp   |  2 ++
+ core/libs/tests/GuestPthreadMutexSpin.cpp     | 20 +++++++++++++------
+ 2 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Pthread/include/Mutex.hpp b/core/libs/prx/libkernel/Pthread/include/Mutex.hpp
+index 22e6134dd6..06dac17098 100644
+--- a/core/libs/prx/libkernel/Pthread/include/Mutex.hpp
++++ b/core/libs/prx/libkernel/Pthread/include/Mutex.hpp
+@@ -10,6 +10,8 @@ public:
+ 
+     template<typename TTry, typename TPause, typename TYield>
+     static bool SpinAcquire(int spins, int yields, TTry tryAcquire, TPause pause, TYield yield) {
++        if (tryAcquire())
++            return true;
+         for (int spin = 0; spin < spins; ++spin) {
+             if (tryAcquire())
+                 return true;
+diff --git a/core/libs/tests/GuestPthreadMutexSpin.cpp b/core/libs/tests/GuestPthreadMutexSpin.cpp
+index 1d57af305e..bb81944815 100644
+--- a/core/libs/tests/GuestPthreadMutexSpin.cpp
++++ b/core/libs/tests/GuestPthreadMutexSpin.cpp
+@@ -27,27 +27,35 @@ static bool Spin(int spins, int yields, int freeOnTry, Counts& counts) {
+ static void CheckSpinAcquire() {
+     Counts counts;
+     Require(!Spin(5, 3, 0, counts));
+-    Require(counts.tries == 8 && counts.pauses == 5 && counts.yields == 3);
++    Require(counts.tries == 9 && counts.pauses == 5 && counts.yields == 3);
+ 
+     counts = {};
+     Require(Spin(5, 3, 1, counts));
+     Require(counts.tries == 1 && counts.pauses == 0 && counts.yields == 0);
+ 
++    counts = {};
++    Require(Spin(0, 4, 1, counts));
++    Require(counts.tries == 1 && counts.pauses == 0 && counts.yields == 0);
++
+     counts = {};
+     Require(Spin(5, 3, 4, counts));
+-    Require(counts.tries == 4 && counts.pauses == 3 && counts.yields == 0);
++    Require(counts.tries == 4 && counts.pauses == 2 && counts.yields == 0);
+ 
+     counts = {};
+-    Require(Spin(5, 3, 7, counts));
+-    Require(counts.tries == 7 && counts.pauses == 5 && counts.yields == 2);
++    Require(Spin(5, 3, 8, counts));
++    Require(counts.tries == 8 && counts.pauses == 5 && counts.yields == 2);
+ 
+     counts = {};
+     Require(Spin(0, 2, 2, counts));
+-    Require(counts.tries == 2 && counts.pauses == 0 && counts.yields == 2);
++    Require(counts.tries == 2 && counts.pauses == 0 && counts.yields == 1);
++
++    counts = {};
++    Require(!Spin(0, 2, 0, counts));
++    Require(counts.tries == 3 && counts.pauses == 0 && counts.yields == 2);
+ 
+     counts = {};
+     Require(!Spin(-3, -1, 0, counts));
+-    Require(counts.tries == 0 && counts.pauses == 0 && counts.yields == 0);
++    Require(counts.tries == 1 && counts.pauses == 0 && counts.yields == 0);
+ }
+ 
+ struct Shared {
+-- 
+2.56.1.windows.2
+

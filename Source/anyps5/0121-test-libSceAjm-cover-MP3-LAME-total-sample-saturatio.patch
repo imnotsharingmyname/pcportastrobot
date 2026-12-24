@@ -1,0 +1,34 @@
+From 9bbbb66c1c763fcb2153fb332a7329e8a00cef33 Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 03:08:53 +0000
+Subject: [PATCH 121/129] test(libSceAjm): cover MP3 LAME total sample
+ saturation
+
+Add a header whose frame count is smaller than the delay plus padding
+(expects 0) and one with a 0xFFFFFFFF frame count (expects UINT32_MAX).
+
+(cherry picked from commit ebbba5c6e42fd0f9d86e592601c0daab3f42088b)
+---
+ core/libs/tests/GuestAjm.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/core/libs/tests/GuestAjm.cpp b/core/libs/tests/GuestAjm.cpp
+index db284c0321..2754c8a98e 100644
+--- a/core/libs/tests/GuestAjm.cpp
++++ b/core/libs/tests/GuestAjm.cpp
+@@ -465,6 +465,12 @@ void TestMp3ParseOfl() {
+     Require(ParsesTo(stereo.data(), 417, 417, 2, 1152, 128000, 44100));
+     Require(OflParsesTo(stereo, 48, 10, 0, 0, 0));
+     Require(OflParsesTo(stereo, 46, 0, 0, 0, 0));
++    auto fewFrames = stereo;
++    fewFrames[47] = 1;
++    Require(OflParsesTo(fewFrames, 417, 1, 1152 + 576 + 529, 0, 1));
++    auto manyFrames = stereo;
++    manyFrames[44] = manyFrames[45] = manyFrames[46] = manyFrames[47] = 0xFF;
++    Require(OflParsesTo(manyFrames, 417, 0xFFFFFFFFu, 1152 + 576 + 529, 0xFFFFFFFFu, 1));
+     const auto mono = Mp3Frame(LAME_MPEG1_MONO_CBR, sizeof(LAME_MPEG1_MONO_CBR), 576);
+     Require(OflParsesTo(mono, 576, 10, 1152 + 576 + 529, 10000, 1));
+     const auto mpeg2 = Mp3Frame(LAME_MPEG2_MONO_CBR, sizeof(LAME_MPEG2_MONO_CBR), 208);
+-- 
+2.56.1.windows.2
+

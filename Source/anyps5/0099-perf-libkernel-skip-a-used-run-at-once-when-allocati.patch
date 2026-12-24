@@ -1,0 +1,63 @@
+From 47bc80158ce698dd2ede2a1d1e585c75bd504bb4 Mon Sep 17 00:00:00 2001
+From: Marius <53195616+mariushub@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 20:41:00 +0100
+Subject: [PATCH 099/129] perf(libkernel): skip a used run at once when
+ allocating direct memory
+
+The pool's first-fit search stepped through allocated memory by at most
+the requested length and checked the release claims, under the global
+direct-memory lock, at every step. A title that allocates small blocks
+above a large allocated prefix walked the whole prefix on every call:
+SuperTuxKart (PPSA69421) allocates about 1000 64 KiB blocks per second
+above 1.4 GiB, at about 22,000 steps and lock acquisitions each.
+
+The search now checks the page map first and moves past the whole used
+run in one step, never past the search end, and checks the release
+claims only for a window whose pages are free. Both checks still have to
+pass, and only windows that overlap a used page or a claim are skipped,
+so the first fitting address is unchanged.
+
+(cherry picked from commit 1a5c95da66ea2e265fdf4e8ee26ae6ff6858941d)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: the pin has no DirectMemoryReleaseClaimed step; the used-run skip is applied to the pin's search loop.
+---
+ .../prx/libkernel/DirectMemory/MemoryPool.cpp     | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/DirectMemory/MemoryPool.cpp b/core/libs/prx/libkernel/DirectMemory/MemoryPool.cpp
+index 44a02c7f12..6def698cca 100644
+--- a/core/libs/prx/libkernel/DirectMemory/MemoryPool.cpp
++++ b/core/libs/prx/libkernel/DirectMemory/MemoryPool.cpp
+@@ -74,12 +74,13 @@ struct PhysicalMemoryPool {
+ 
+         while (cur <= end && alignedLen <= end - cur) {
+             size_t lastUsed;
+-            if (!_lastUsedPage(static_cast<size_t>(cur / kPage), pageCount, lastUsed)) {
+-                _commit(cur, alignedLen, memoryType);
+-                *physOut = static_cast<int64_t>(cur);
+-                return 0;
++            if (_lastUsedPage(static_cast<size_t>(cur / kPage), pageCount, lastUsed)) {
++                if (!RoundUp(static_cast<uint64_t>(_nextFreePage(lastUsed + 1, static_cast<size_t>(end / kPage))) * kPage, align, cur)) break;
++                continue;
+             }
+-            if (!RoundUp((static_cast<uint64_t>(lastUsed) + 1) * kPage, align, cur)) break;
++            _commit(cur, alignedLen, memoryType);
++            *physOut = static_cast<int64_t>(cur);
++            return 0;
+         }
+         return SCE_KERNEL_ERROR_EAGAIN;
+     }
+@@ -219,6 +220,10 @@ private:
+         return false;
+     }
+ 
++    size_t _nextFreePage(size_t first, size_t limit) const {
++        return static_cast<size_t>(std::find(_used + first, _used + limit, false) - _used);
++    }
++
+     bool _allUsed(size_t first, size_t count) const {
+         for (size_t i = 0; i < count; ++i) {
+             if (!_used[first + i]) return false;
+-- 
+2.56.1.windows.2
+

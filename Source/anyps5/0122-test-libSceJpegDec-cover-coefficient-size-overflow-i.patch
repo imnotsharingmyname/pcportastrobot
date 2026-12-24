@@ -1,0 +1,39 @@
+From 6306cabef308f48162c8888a97e9465d58429147 Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 03:09:29 +0000
+Subject: [PATCH 122/129] test(libSceJpegDec): cover coefficient size overflow
+ in ParseHeader
+
+A progressive header patched to 65535x65535 must make
+sceJpegDecParseHeader return 0x80650005 instead of a wrapped size.
+
+(cherry picked from commit f3dc88236bc2b6a6891a78d5b5e2c2985fd396f4)
+---
+ core/libs/tests/GuestJpegDec.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/core/libs/tests/GuestJpegDec.cpp b/core/libs/tests/GuestJpegDec.cpp
+index 6c6183b175..33de485016 100644
+--- a/core/libs/tests/GuestJpegDec.cpp
++++ b/core/libs/tests/GuestJpegDec.cpp
+@@ -115,6 +115,17 @@ int main() {
+     const JpegDecParseParam progressiveParse{progressiveHeader.data(), static_cast<std::uint32_t>(progressiveHeader.size()), 0, 1};
+     Require(sceJpegDecParseHeader(&progressiveParse, &info) == 0);
+     Require(info.coefficient_mem_size == 448);
++    std::vector<std::uint8_t> hugeProgressive = progressiveHeader;
++    for (std::size_t offset = 2; offset + 8 < hugeProgressive.size();) {
++        if (hugeProgressive[offset + 1] == 0xC2) {
++            hugeProgressive[offset + 5] = hugeProgressive[offset + 6] = hugeProgressive[offset + 7] = hugeProgressive[offset + 8] = 0xFF;
++            break;
++        }
++        offset += 2 + ((static_cast<std::size_t>(hugeProgressive[offset + 2]) << 8) | hugeProgressive[offset + 3]);
++    }
++    const JpegDecParseParam hugeParse{hugeProgressive.data(), static_cast<std::uint32_t>(hugeProgressive.size()), 0, 1};
++    info = {};
++    Require(sceJpegDecParseHeader(&hugeParse, &info) == static_cast<std::int32_t>(0x80650005));
+     Require(sceJpegDecParseHeader(&parseParam, &info) == 0);
+ 
+     const JpegDecCreateParam param{sizeof(JpegDecCreateParam), info.suitable_csc_attribute, info.image_width};
+-- 
+2.56.1.windows.2
+

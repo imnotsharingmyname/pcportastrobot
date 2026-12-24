@@ -1,0 +1,286 @@
+From 8d9bbff42dced33007f9ddfad10708e559ce75ae Mon Sep 17 00:00:00 2001
+From: RTGG <103034489+gurtgg@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 07:57:19 +0100
+Subject: [PATCH 107/129] fix(libSceAudioOut,libc): suspend foreign
+ AudioOutCall guards while waiting on concurrent shutdown
+
+(cherry picked from commit 0711196e7d21768222fe8eeed760572c23b408ce)
+---
+ core/libs/prx/libSceAudioOut/CMakeLists.txt   |  4 +
+ .../libSceAudioOut/src/AudioOutShutdown.cpp   | 30 +++++++-
+ .../libSceAudioOut/src/AudioOutShutdown.hpp   |  4 +
+ .../prx/libSceAudioOut/tests/AudioOutEx.cpp   | 73 ++++++++++++++++++-
+ core/libs/prx/libc/include/Shutdown.hpp       |  1 +
+ core/libs/prx/libc/src/Process.cpp            | 38 +++++++++-
+ 6 files changed, 146 insertions(+), 4 deletions(-)
+
+diff --git a/core/libs/prx/libSceAudioOut/CMakeLists.txt b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+index 6a211496f7..2c04f53b47 100644
+--- a/core/libs/prx/libSceAudioOut/CMakeLists.txt
++++ b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+@@ -166,9 +166,13 @@ if(BUILD_TESTING)
+     target_link_libraries(audio_out_ex_tests PRIVATE libSceAudioOut libc)
+     configure_windows_unwind(audio_out_ex_tests)
+     add_test(NAME audio_out_ex COMMAND audio_out_ex_tests)
++    add_test(NAME audio_out_ex_foreign_shutdown COMMAND audio_out_ex_tests --foreign-shutdown)
++    set_tests_properties(audio_out_ex_foreign_shutdown PROPERTIES TIMEOUT 10)
+     if(WIN32)
+         set_tests_properties(audio_out_ex PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
++        set_tests_properties(audio_out_ex_foreign_shutdown PROPERTIES ENVIRONMENT_MODIFICATION
++            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
+     endif()
+ 
+     add_test_executable(audio_out_sys_tests tests/AudioOutSys.cpp)
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.cpp b/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.cpp
+index 4231cdc682..62b6524ead 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.cpp
+@@ -8,11 +8,27 @@ namespace {
+ std::atomic<std::uint32_t> inside{0};
+ std::atomic<bool> stopping{false};
+ thread_local std::uint32_t threadDepth{0};
++thread_local std::uint32_t suspendedDepth{0};
+ 
+ void Leave() {
+     if (inside.fetch_sub(1) == 1 || stopping.load()) inside.notify_all();
+ }
+ 
++void SuspendForShutdown() {
++    const auto depth = threadDepth;
++    if (depth == 0) return;
++    suspendedDepth = depth;
++    inside.fetch_sub(depth);
++    inside.notify_all();
++}
++
++void ResumeAfterShutdown() {
++    const auto depth = suspendedDepth;
++    if (depth == 0) return;
++    suspendedDepth = 0;
++    inside.fetch_add(depth);
++}
++
+ void Stop() {
+     stopping.store(true);
+     for (auto count = inside.load(); count > threadDepth; count = inside.load()) inside.wait(count);
+@@ -21,7 +37,11 @@ void Stop() {
+ }
+ 
+ AudioOutCall::AudioOutCall() {
+-    static const bool registered = (LibcRegisterShutdown_nid_postfix(Stop), true);
++    static const bool registered = [] {
++        LibcRegisterShutdownWaitHook_nid_no_patch(SuspendForShutdown, ResumeAfterShutdown);
++        LibcRegisterShutdown_nid_postfix(Stop);
++        return true;
++    }();
+     static_cast<void>(registered);
+     ++threadDepth;
+     inside.fetch_add(1);
+@@ -36,3 +56,11 @@ AudioOutCall::~AudioOutCall() {
+     --threadDepth;
+     Leave();
+ }
++
++std::uint32_t AudioOutCall::ActiveCount() {
++    return inside.load();
++}
++
++std::uint32_t AudioOutCall::ThreadDepth() {
++    return threadDepth;
++}
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.hpp b/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.hpp
+index 39af8943ab..5ce70b540b 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.hpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.hpp
+@@ -1,12 +1,16 @@
+ #ifndef CORE_LIBS_PRX_LIBSCEAUDIOOUT_SRC_AUDIOOUTSHUTDOWN_HPP
+ #define CORE_LIBS_PRX_LIBSCEAUDIOOUT_SRC_AUDIOOUTSHUTDOWN_HPP
+ 
++#include <cstdint>
++
+ class AudioOutCall final {
+ public:
+     AudioOutCall();
+     ~AudioOutCall();
+     AudioOutCall(const AudioOutCall&) = delete;
+     AudioOutCall& operator=(const AudioOutCall&) = delete;
++    static std::uint32_t ActiveCount();
++    static std::uint32_t ThreadDepth();
+ };
+ 
+ #endif
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp
+index 23f40571c7..952f09c2ff 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp
+@@ -7,6 +7,7 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstring>
+ #include <stdexcept>
+ #include <thread>
+ #include <vector>
+@@ -34,7 +35,76 @@ static bool Throws(Call call) {
+     return false;
+ }
+ 
+-int main() {
++namespace {
++
++std::atomic<bool> g_allowForeignShutdown{false};
++
++void ReleaseForeignShutdownCaller() {
++    g_allowForeignShutdown.store(true);
++}
++
++int RunForeignShutdownRegression() {
++    std::atomic<bool> foreignEntered{false};
++    std::atomic<bool> foreignShutdownReturned{false};
++    std::atomic<bool> workerEntered{false};
++    std::atomic<bool> workerDone{false};
++
++    std::thread foreignCaller([&] {
++        {
++            const AudioOutCall outerForeignCall;
++            const AudioOutCall innerForeignCall;
++            Require(AudioOutCall::ThreadDepth() == 2, "foreign caller expected depth 2 inside nested AudioOutCall");
++            foreignEntered.store(true);
++            while (!g_allowForeignShutdown.load()) std::this_thread::yield();
++            LibcRunShutdown_nid_postfix();
++            foreignShutdownReturned.store(true);
++            Require(AudioOutCall::ThreadDepth() == 2, "foreign caller depth changed across shutdown wait");
++            Require(AudioOutCall::ActiveCount() >= 2, "foreign caller active count was not restored after shutdown wait");
++        }
++        Require(AudioOutCall::ThreadDepth() == 0, "foreign caller depth leaked after AudioOutCall exit");
++    });
++
++    while (!foreignEntered.load()) std::this_thread::yield();
++
++    std::thread worker([&] {
++        const AudioOutCall workerCall;
++        workerEntered.store(true);
++        while (!g_allowForeignShutdown.load()) std::this_thread::yield();
++        std::this_thread::sleep_for(std::chrono::milliseconds(40));
++        workerDone.store(true);
++    });
++
++    while (!workerEntered.load()) std::this_thread::yield();
++    Require(AudioOutCall::ThreadDepth() == 0, "primary shutdown caller must be outside AudioOutCall");
++    Require(AudioOutCall::ActiveCount() == 3, "expected 3 active AudioOutCall guards before shutdown");
++
++    LibcRegisterShutdown_nid_postfix(ReleaseForeignShutdownCaller);
++    LibcRunShutdown_nid_postfix();
++    Require(workerDone.load(), "shutdown returned before non-shutdown worker AudioOutCall exited");
++
++    foreignCaller.join();
++    worker.join();
++    Require(foreignShutdownReturned.load(), "foreign shutdown caller did not complete");
++    Require(AudioOutCall::ActiveCount() == 0, "foreign AudioOutCall guard leaked after shutdown");
++    Require(AudioOutCall::ThreadDepth() == 0, "primary caller depth non-zero after shutdown");
++
++    bool shutdownThrown = false;
++    try {
++        const AudioOutCall afterShutdown;
++    } catch (const ProcessShutdown&) {
++        shutdownThrown = true;
++    }
++    Require(shutdownThrown, "AudioOutCall after foreign shutdown throws ProcessShutdown");
++    Require(AudioOutCall::ActiveCount() == 0, "failed AudioOutCall after shutdown leaked active count");
++    return failed ? 1 : 0;
++}
++
++}
++
++int main(int argc, char** argv) {
++    if (argc == 2 && std::strcmp(argv[1], "--foreign-shutdown") == 0) {
++        return RunForeignShutdownRegression();
++    }
+     Require(sceAudioOutExOpen(SYSTEM_USER, 5) == ERROR_EX_INVALID_MODE, "mode 5 (Linear PCM) is refused");
+     Require(sceAudioOutExOpen(SYSTEM_USER, 7) == ERROR_EX_INVALID_MODE, "mode 7 is outside mask 0x61F");
+     Require(sceAudioOutExOpen(SYSTEM_USER, 11) == ERROR_EX_INVALID_MODE, "mode 11 is above 10");
+@@ -85,6 +155,7 @@ int main() {
+         shutdownThrown = true;
+     }
+     Require(shutdownThrown, "AudioOutCall after shutdown throws ProcessShutdown");
++    Require(AudioOutCall::ActiveCount() == 0, "AudioOutCall active count leaked after same-thread shutdown");
+ 
+     return failed ? 1 : 0;
+ }
+diff --git a/core/libs/prx/libc/include/Shutdown.hpp b/core/libs/prx/libc/include/Shutdown.hpp
+index a59aa05ced..999ef163a9 100644
+--- a/core/libs/prx/libc/include/Shutdown.hpp
++++ b/core/libs/prx/libc/include/Shutdown.hpp
+@@ -6,6 +6,7 @@
+ class ProcessShutdown final {};
+ 
+ extern "C" void LibcRegisterShutdown_nid_postfix(void (*callback)());
++extern "C" void LibcRegisterShutdownWaitHook_nid_no_patch(void (*beforeWait)(), void (*afterWait)());
+ extern "C" void LibcRunShutdown_nid_postfix();
+ extern "C" std::stop_token LibcShutdownToken_nid_postfix();
+ extern "C" void LibcRequestShutdown_nid_postfix();
+diff --git a/core/libs/prx/libc/src/Process.cpp b/core/libs/prx/libc/src/Process.cpp
+index 8d7c88c0d9..d478a45254 100644
+--- a/core/libs/prx/libc/src/Process.cpp
++++ b/core/libs/prx/libc/src/Process.cpp
+@@ -27,7 +27,12 @@ namespace {
+ 
+ std::mutex shutdownMutex;
+ std::condition_variable shutdownChanged;
++struct ShutdownWaitHook {
++    void (*beforeWait)();
++    void (*afterWait)();
++};
+ std::vector<void (*)()> shutdownCallbacks;
++std::vector<ShutdownWaitHook> shutdownWaitHooks;
+ std::thread::id shutdownThread;
+ bool shutdownStarted = false;
+ bool shutdownFinished = false;
+@@ -73,12 +78,41 @@ extern "C" void LibcRegisterShutdown_nid_postfix(void (*callback)()) {
+     shutdownCallbacks.push_back(callback);
+ }
+ 
++extern "C" void LibcRegisterShutdownWaitHook_nid_no_patch(void (*beforeWait)(), void (*afterWait)()) {
++    std::lock_guard lock(shutdownMutex);
++    if (beforeWait == nullptr || afterWait == nullptr) throw std::runtime_error("libc: invalid shutdown wait hook");
++    shutdownWaitHooks.push_back({beforeWait, afterWait});
++}
++
+ extern "C" void LibcRunShutdown_nid_postfix() {
+     std::unique_lock lock(shutdownMutex);
+     if (shutdownStarted) {
+         if (!shutdownFinished && shutdownThread == std::this_thread::get_id()) throw std::runtime_error("libc: recursive shutdown");
+-        shutdownChanged.wait(lock, [] { return shutdownFinished; });
+-        if (shutdownFailure) std::rethrow_exception(shutdownFailure);
++        if (!shutdownFinished) {
++            const auto hooks = shutdownWaitHooks;
++            lock.unlock();
++            std::size_t entered = 0;
++            struct RestoreHooks {
++                const std::vector<ShutdownWaitHook>& hooks;
++                std::size_t& entered;
++                ~RestoreHooks() {
++                    while (entered > 0) {
++                        --entered;
++                        hooks[entered].afterWait();
++                    }
++                }
++            } restore{hooks, entered};
++            for (; entered < hooks.size(); ++entered) hooks[entered].beforeWait();
++            lock.lock();
++            shutdownChanged.wait(lock, [] { return shutdownFinished; });
++            const auto failure = shutdownFailure;
++            lock.unlock();
++            if (failure) std::rethrow_exception(failure);
++            return;
++        }
++        const auto failure = shutdownFailure;
++        lock.unlock();
++        if (failure) std::rethrow_exception(failure);
+         return;
+     }
+     shutdownStarted = true;
+-- 
+2.56.1.windows.2
+

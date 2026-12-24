@@ -1,0 +1,56 @@
+From 85f20a0c984c130f3f863acc3782c62c1bd5421f Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 06:03:49 +0000
+Subject: [PATCH 125/129] test(libc): shrink a heap block well below its class
+ and granule
+
+A 900 byte block shrinking to 40 bytes and a 1 MiB block shrinking to 4 KiB have
+to move and keep their data, while a 1 MiB block resized by 100 bytes stays put.
+
+(cherry picked from commit 6ab5d277e77b653c7f28c7c1c90cc000edd702ae)
+---
+ core/libs/tests/GuestMemory.cpp | 25 +++++++++++++++++--------
+ 1 file changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/core/libs/tests/GuestMemory.cpp b/core/libs/tests/GuestMemory.cpp
+index 5d8bdb8197..1a8fefbf48 100644
+--- a/core/libs/tests/GuestMemory.cpp
++++ b/core/libs/tests/GuestMemory.cpp
+@@ -1877,17 +1877,26 @@ static void CheckHeapAlignment() {
+ static void CheckHeapReallocWithinTheBlock() {
+     auto* pointer = static_cast<unsigned char*>(GuestHeap::GuestHeapAllocate_nid_postfix(1000));
+     std::memset(pointer, 0x6b, 1000);
+-    auto* shrunk = static_cast<unsigned char*>(GuestHeap::GuestHeapReallocate_nid_postfix(pointer, 900));
+-    Require(shrunk == pointer && GuestHeap::GuestHeapUsableSize_nid_postfix(shrunk) == 900);
+-    for (std::size_t at = 0; at < 900; ++at) Require(shrunk[at] == 0x6b);
++    auto* shrunk = static_cast<unsigned char*>(GuestHeap::GuestHeapReallocate_nid_postfix(pointer, 920));
++    Require(shrunk == pointer && GuestHeap::GuestHeapUsableSize_nid_postfix(shrunk) == 920);
++    for (std::size_t at = 0; at < 920; ++at) Require(shrunk[at] == 0x6b);
+     auto* regrown = static_cast<unsigned char*>(GuestHeap::GuestHeapReallocate_nid_postfix(shrunk, 1000));
+     Require(regrown == pointer && GuestHeap::GuestHeapUsableSize_nid_postfix(regrown) == 1000);
+-    auto* aligned = static_cast<unsigned char*>(GuestHeap::GuestHeapRealign_nid_postfix(regrown, 800, 16));
+-    Require(aligned == pointer && GuestHeap::GuestHeapUsableSize_nid_postfix(aligned) == 800);
+-    auto* moved = static_cast<unsigned char*>(GuestHeap::GuestHeapReallocate_nid_postfix(aligned, std::size_t{1} << 20u));
++    auto* aligned = static_cast<unsigned char*>(GuestHeap::GuestHeapRealign_nid_postfix(regrown, 920, 16));
++    Require(aligned == pointer && GuestHeap::GuestHeapUsableSize_nid_postfix(aligned) == 920);
++    auto* smaller = static_cast<unsigned char*>(GuestHeap::GuestHeapReallocate_nid_postfix(aligned, 40));
++    Require(smaller != pointer && GuestHeap::GuestHeapUsableSize_nid_postfix(smaller) == 40);
++    for (std::size_t at = 0; at < 40; ++at) Require(smaller[at] == 0x6b);
++    auto* moved = static_cast<unsigned char*>(GuestHeap::GuestHeapReallocate_nid_postfix(smaller, std::size_t{1} << 20u));
+     Require(moved != nullptr && GuestHeap::GuestHeapUsableSize_nid_postfix(moved) == std::size_t{1} << 20u);
+-    for (std::size_t at = 0; at < 800; ++at) Require(moved[at] == 0x6b);
+-    GuestHeap::GuestHeapFree_nid_postfix(moved);
++    for (std::size_t at = 0; at < 40; ++at) Require(moved[at] == 0x6b);
++    std::memset(moved, 0x2c, std::size_t{1} << 20u);
++    auto* big = static_cast<unsigned char*>(GuestHeap::GuestHeapReallocate_nid_postfix(moved, (std::size_t{1} << 20u) + 1000));
++    Require(big == moved && GuestHeap::GuestHeapUsableSize_nid_postfix(big) == (std::size_t{1} << 20u) + 1000);
++    auto* shrunk4k = static_cast<unsigned char*>(GuestHeap::GuestHeapReallocate_nid_postfix(big, 4096));
++    Require(shrunk4k != big && GuestHeap::GuestHeapUsableSize_nid_postfix(shrunk4k) == 4096);
++    for (std::size_t at = 0; at < 4096; ++at) Require(shrunk4k[at] == 0x2c);
++    GuestHeap::GuestHeapFree_nid_postfix(shrunk4k);
+ }
+ 
+ static void CheckHeapAfterMappingReuse() {
+-- 
+2.56.1.windows.2
+

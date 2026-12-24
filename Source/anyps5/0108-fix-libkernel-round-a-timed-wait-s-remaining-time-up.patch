@@ -1,0 +1,72 @@
+From 145117ee98843eae645fd9808ff8f1b560ea7b78 Mon Sep 17 00:00:00 2001
+From: Dean <158058829+oneandonlydean@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 03:26:56 +1300
+Subject: [PATCH 108/129] fix(libkernel): round a timed wait's remaining time
+ up to whole microseconds
+
+A coarse condition wait and a timed lock took the time left until the
+deadline rounded down to microseconds, so each could end up to 1 us before
+its deadline. guest_usbd's 20 waits of 1000 us then summed to under 20 ms
+in about 1 run in 15 on Linux ('event waiter without a context returned
+early'). WaitMicros rounds up; RemainingMicros still rounds down for the
+remaining time reported to the guest.
+
+(cherry picked from commit cc402d37fcc33b9c5a71040bcda3eb18ff3d3d0f)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: the pin's coarse wait has no errno save; only the rounding is applied.
+---
+ core/libs/prx/libkernel/Time/TimedWait.cpp         | 7 +++++++
+ core/libs/prx/libkernel/Time/include/TimedWait.hpp | 5 +++--
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Time/TimedWait.cpp b/core/libs/prx/libkernel/Time/TimedWait.cpp
+index c0c77f8543..f7643400cf 100644
+--- a/core/libs/prx/libkernel/Time/TimedWait.cpp
++++ b/core/libs/prx/libkernel/Time/TimedWait.cpp
+@@ -609,6 +609,13 @@ std::uint64_t RemainingMicros(std::uint64_t deadlineNanos) {
+     return deadlineNanos > now ? (deadlineNanos - now) / 1000ULL : 0;
+ }
+ 
++std::uint64_t WaitMicros(std::uint64_t deadlineNanos) {
++    const std::uint64_t now = NowNanos();
++    if (deadlineNanos <= now) return 0;
++    const std::uint64_t nanos = deadlineNanos - now;
++    return nanos / 1000ULL + (nanos % 1000ULL != 0 ? 1ULL : 0ULL);
++}
++
+ void SleepUntil(std::uint64_t deadlineNanos) {
+ #ifdef _WIN32
+     std::uint64_t now = NowNanos();
+diff --git a/core/libs/prx/libkernel/Time/include/TimedWait.hpp b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+index 83f83b310d..e37e97d85e 100644
+--- a/core/libs/prx/libkernel/Time/include/TimedWait.hpp
++++ b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+@@ -21,6 +21,7 @@ void BindThreadWaitState(std::atomic<int>* state);
+ std::uint64_t NowNanos();
+ std::uint64_t DeadlineNanos(std::uint64_t microseconds);
+ std::uint64_t RemainingMicros(std::uint64_t deadlineNanos);
++std::uint64_t WaitMicros(std::uint64_t deadlineNanos);
+ void SleepNanos(std::uint64_t nanos);
+ void SleepUntil(std::uint64_t deadlineNanos);
+ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_t>& counter, std::uint64_t observed);
+@@ -72,7 +73,7 @@ bool AcquireUntil(const void* key, std::uint64_t deadlineNanos, TTryLock tryLock
+ #endif
+     static_cast<void>(key);
+     static_cast<void>(tryLock);
+-    return tryLockFor(RemainingMicros(deadlineNanos));
++    return tryLockFor(WaitMicros(deadlineNanos));
+ }
+ 
+ class Condition {
+@@ -112,7 +113,7 @@ public:
+         }
+ #endif
+         CoarseWaiter registered{coarseWaiters};
+-        return coarse.wait_for(lock, std::chrono::microseconds(RemainingMicros(deadlineNanos))) == std::cv_status::no_timeout;
++        return coarse.wait_for(lock, std::chrono::microseconds(WaitMicros(deadlineNanos))) == std::cv_status::no_timeout;
+     }
+ 
+     template <class TLock, class TPredicate>
+-- 
+2.56.1.windows.2
+

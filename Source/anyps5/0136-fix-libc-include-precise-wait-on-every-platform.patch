@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(libc): include PreciseWait.hpp in Threads.cpp on every
+ platform
+
+0127 (upstream a99bdd7) calls PreciseSleepUntil from _Mtx_timedlock on every
+platform, but the pinned Threads.cpp only includes its header on Windows, so
+libc did not compile on Linux. Upstream includes it unconditionally too.
+---
+ core/libs/prx/libc/src/Threads.cpp | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/core/libs/prx/libc/src/Threads.cpp b/core/libs/prx/libc/src/Threads.cpp
+index 99f45522ec54dfe69ee912d9258eceb508a20a76..6343e10b0677d0cc03a09758c2414ccdfa67d0e5 100644
+--- a/core/libs/prx/libc/src/Threads.cpp
++++ b/core/libs/prx/libc/src/Threads.cpp
+@@ -1,9 +1,7 @@
+ #include "prx/libc/include/Api.hpp"
+ #include "prx/libc/include/general/VabiMacros.hpp"
+ #include "prx/libc/include/General.hpp"
+-#ifdef _WIN32
+ #include "prx/libc/include/PreciseWait.hpp"
+-#endif
+ #include <algorithm>
+ #include <atomic>
+ #include <cerrno>
+-- 
+2.56.1.windows.2
+
