@@ -117,18 +117,22 @@ for finding frame-rate drops in a long run.
 
 ## FSR upscaling (optional, off by default)
 
-Two upscalers are available, both opt-in. They are alternatives: pick one.
+Two upscalers are available, both opt-in and independent of Frame Generation. Pick one under **Graphics → Lighting, Upscaling & Frame Generation → Upscaling**:
 
-| Option | Switch | State |
+| Option | Switch | Packaging / Requirements |
 |---|---|---|
-| FSR 4.1.2 | `ASTROHYBRID_FSR=fsr4` (or legacy `ASTROHYBRID_FSR4=1`) | works; verified in game |
-| FSR 3.1 | `ASTROHYBRID_FSR=fsr3` | works; verified in game |
+| FSR 3.1 | `ASTROHYBRID_FSR=fsr3` | **Bundled** in Linux releases (`Build/fsr3/libamd_fidelityfx_fsr3_vk.so`, MIT FidelityFX SDK v2.4.0); runs on any Vulkan 1.3+ compute GPU (AMD RADV, NVIDIA, Intel ANV) |
+| FSR 4.1.2 | `ASTROHYBRID_FSR=fsr4` (or legacy `ASTROHYBRID_FSR4=1`) | Optional user-built provider (`Build/fsr4/{libamd_fidelityfx_loader_vk.so,libamd_fidelityfx_upscaler_vk.so,assets/}`); requires `VK_KHR_cooperative_matrix` and `VK_EXT_shader_float8` |
 
-FSR 3.1 is the lighter option: plain fp32 compute, no cooperative-matrix or
-float8 requirements, so it runs on devices FSR 4.1.2 excludes. Build it with
-`FSR3_SDK_DIR=... DXC=... Tools/fsr3/build.sh`, which compiles all 64 shader
-permutations per pass and stages `Build/fsr3/libamd_fidelityfx_fsr3_vk.so`.
-The launcher exposes both under **Graphics -> Upscaling** when they are staged.
+Linux FSR upscaling is compiled into `kyty_gpu.so` by `Source/kyty-hybrid-linux/0005-linux-fsr-upscaling-dlopen-and-device-features.patch` (reusing Kyty's `fsr.inc` via `dlopen`). The launcher inspects `kyty_gpu.so`, probes Vulkan device extensions, validates the provider `.so` (`dlopen` + `ffxCreateContext`/`ffxDestroyContext`/`ffxDispatch`), and falls back cleanly to the game's own temporal upscaler with a diagnostic message if a provider is absent, corrupt, incomplete, or unsupported by the selected GPU.
+
+To rebuild the MIT FSR 3.1 provider yourself from the official FidelityFX SDK v2.4.0 release (`https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/archive/refs/tags/v2.4.0.tar.gz`):
+
+```sh
+FSR3_SDK_DIR=/path/to/FidelityFX-SDK-2.4.0 DXC=/path/to/dxc Tools/fsr3/build.sh
+```
+
+This compiles all 64 shader permutations per pass and stages `Build/fsr3/libamd_fidelityfx_fsr3_vk.so` plus the headless Vulkan smoke test `Build/fsr3/build/fsr3_context_smoke`.
 
 ### FSR 3.1 frame generation (not working)
 

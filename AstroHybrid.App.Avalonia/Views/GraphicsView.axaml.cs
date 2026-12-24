@@ -65,8 +65,37 @@ public partial class GraphicsView : UserControl, IPageRefresh
         Loaded += (_, _) => RefreshPage();
     }
 
-    private const string Fsr3Label = "FSR 3.1 - FidelityFX (experimental)";
-    private const string Fsr4Label = "FSR 4.1.2 - FidelityFX (experimental)";
+    private const string Fsr3Label = FsrSupport.Fsr3Label;
+    private const string Fsr4Label = FsrSupport.Fsr4Label;
+
+    private void RefreshUpscaling()
+    {
+        var wasLoading = _loading;
+        _loading = true;
+        var inspection = _backend.InspectFsr(_settings.GpuIndex);
+        var options = new List<string> { "Game's own temporal upscale (default)" };
+        if (inspection.Fsr3.Ready) options.Add(Fsr3Label);
+        if (inspection.Fsr4.Ready) options.Add(Fsr4Label);
+        UpscaleBox.ItemsSource = options;
+        UpscaleBox.SelectedIndex = _settings.Fsr switch
+        {
+            "fsr3" when inspection.Fsr3.Ready => options.IndexOf(Fsr3Label),
+            "fsr4" when inspection.Fsr4.Ready => options.IndexOf(Fsr4Label),
+            _ => 0,
+        };
+        UpscaleBox.IsEnabled = inspection.AnyUpscalerReady;
+        var effectiveMode = (UpscaleBox.SelectedItem as string) switch
+        {
+            Fsr3Label => "fsr3",
+            Fsr4Label => "fsr4",
+            _ => "",
+        };
+        UpscaleNote.Text = inspection.BuildUpscaleNote(effectiveMode);
+        FrameGenBox.IsEnabled = false;
+        FrameGenBox.SelectedIndex = 0;
+        FrameGenNote.Text = inspection.FrameGenerationNote;
+        _loading = wasLoading;
+    }
 
     public void RefreshPage()
     {
@@ -97,22 +126,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
             ? "Renders at the 21:9 aspect; 16:9 users keep the original framing."
             : "The 21:9 patch is not in this runtime; re-run setup to build it.";
 
-        var fsr4Ready = _backend.Fsr4ProviderReady;
-        var fsr3Ready = _backend.Fsr3ProviderReady;
-        var options = new List<string> { "Game's own temporal upscale (default)" };
-        if (fsr3Ready) options.Add(Fsr3Label);
-        if (fsr4Ready) options.Add(Fsr4Label);
-        UpscaleBox.ItemsSource = options;
-        UpscaleBox.SelectedIndex = _settings.Fsr switch
-        {
-            "fsr3" when fsr3Ready => options.IndexOf(Fsr3Label),
-            "fsr4" when fsr4Ready => options.IndexOf(Fsr4Label),
-            _ => 0,
-        };
-        UpscaleBox.IsEnabled = fsr3Ready || fsr4Ready;
-        UpscaleNote.Text = UpscaleBox.IsEnabled
-            ? "FSR uses the game's dynamic render resolution. A compatible Kyty build and GPU are required."
-            : "The game uses its own temporal upscaler. See Docs/LINUX.md for the optional FSR providers and build requirements.";
+        RefreshUpscaling();
 
         // Ray Tracing is the lighting build: 0 is the patched Non-RT executable,
         // 1 is the base executable with Kyty's software ray tracing.
@@ -285,6 +299,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
                 _ => "",
             };
         }
+        RefreshUpscaling();
         _settings.OverlayMode = OverlayBox.SelectedIndex >= 0 ? OverlayValues[OverlayBox.SelectedIndex] : "";
         _settings.PresentFilter = PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilterBox.SelectedIndex)];
 

@@ -25,19 +25,28 @@ Build/fsr4/assets/                 (models, SPIR-V, selector tables)
 
 ## Enable
 
-The Kyty hook is `Source/kyty-hybrid-linux/0004-feat-linux-opt-in-FSR-4-1-2-upscale.patch`,
-applied by `prepare-kyty.sh patched`:
+Linux FSR upscaling (both bundled MIT FSR 3.1 and optional user-built FSR 4.1.2)
+is compiled into `kyty_gpu.so` by
+`Source/kyty-hybrid-linux/0005-linux-fsr-upscaling-dlopen-and-device-features.patch`,
+applied automatically by `Tools/linux/prepare-kyty.sh patched`:
 
 ```sh
 Tools/linux/prepare-kyty.sh patched
 Tools/linux/build-kyty.sh
 Tools/linux/run.sh setup --hybrid --game Game/PPSA21567-app
-ASTROHYBRID_FSR4=1 ASTROHYBRID_FSR4_TARGET=1 Tools/linux/run.sh run --hybrid
+ASTROHYBRID_FSR=fsr4 Tools/linux/run.sh run --hybrid
 ```
 
-The launcher's **Graphics → FSR 4 (experimental)** checkbox sets both variables.
-`make-run-hybrid.py` links `Build/fsr4` into `Build/RunHybrid/fsr4`; the hook
-loads it from the game working directory.
+The launcher exposes FSR 4.1.2 under **Graphics → Lighting, Upscaling & Frame
+Generation → Upscaling** once `libamd_fidelityfx_loader_vk.so`,
+`libamd_fidelityfx_upscaler_vk.so`, and `assets/` are staged under
+`Build/fsr4/` or `Build/RunHybrid/fsr4/` and the selected GPU exposes
+`VK_KHR_cooperative_matrix` and `VK_EXT_shader_float8`. If your GPU does not
+expose those extensions (for example RDNA 2 / RDNA 3), use the bundled MIT
+**FSR 3.1** option (`ASTROHYBRID_FSR=fsr3`) instead.
+
+`make-run-hybrid.py` links `Build/fsr4` into `Build/RunHybrid/fsr4`; both the
+launcher and `kyty_gpu.so` also detect providers staged directly in `Build/fsr4`.
 
 ## Status
 
