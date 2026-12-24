@@ -43,6 +43,10 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("realspeed")]
         public bool RealSpeed { get; set; } = true;
 
+        // The physics fixes for frame rates below 60 FPS (Services/ForkPatches.cs). false takes them out of the game.
+        [JsonPropertyName("physicsFixes")]
+        public bool PhysicsFixes { get; set; } = true;
+
         [JsonPropertyName("speed")]
         public int Speed { get; set; } = 0;
 

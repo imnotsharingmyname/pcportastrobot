@@ -27,6 +27,9 @@ namespace AstroHybrid.App.Services
         public bool Ultrawide { get; set; }
         // 32:9 render-space patch, used by the 5120x1440 preset.
         public bool SuperUltrawide { get; set; }
+        // The delta-time physics fixes (Services/ForkPatches.cs) are in the executables; the game step may then run down
+        // to 7 FPS instead of 30 (ASTROHYBRID_MIN_GAME_STEP_HZ).
+        public bool PhysicsFixes { get; set; }
         // Guest address of the game's frame-rate block (f64 60.0, f32 1/60, u64 16666 microseconds), found by
         // those values in AstroBot.exe; 0 = not found. Passed to the engine as ASTROHYBRID_GAME_STEP_ADDR.
         public ulong GameStepAddress { get; set; }
@@ -219,7 +222,12 @@ namespace AstroHybrid.App.Services
             bool havokPatched = ApplyHavokContactShapeNullGuard(baseBytes, Log);
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
-            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched)
+            bool progressPatched = ApplyProgressGuards(baseBytes, Log);
+            // Physics fixes: found by pattern in this game version, before the variants are made, so every executable
+            // gets them.
+            Report(82, "Applying the physics fixes...");
+            features.PhysicsFixes = ApplyPhysicsFixes(ref baseBytes, version, Log);
+            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || progressPatched || features.PhysicsFixes)
                 File.WriteAllBytes(basePath, baseBytes);
             ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
@@ -262,6 +270,70 @@ namespace AstroHybrid.App.Services
             {
                 // Non-fatal if metadata write fails right before launch.
             }
+        }
+
+        private static bool ApplyPhysicsFixes(ref byte[] exe, string version, Action<string> log)
+        {
+            var state = ForkPatches.Resolve(exe, version, log);
+            var withFixes = state == null ? null : ForkPatches.ApplyFixes(exe, state, log);
+            if (withFixes == null) return false;
+            exe = withFixes;
+            return true;
+        }
+
+        private const string PhysicsMarker = "astrohybrid-upgrades-physics.txt";
+
+        // Puts the physics fixes in one executable, or takes them out again byte for byte. Each executable is changed by
+        // itself, never made again from AstroBot.exe: the upgrades below are recorded per executable and would be lost.
+        // The marker lists the executables the patterns do not fit, so a launch does not search them again. Returns
+        // whether the executable has the fixes now.
+        public bool SetPhysicsFixes(string exeName, bool enable, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            bool has = ForkPatches.FileHasFixes(path);
+            if (has == enable) return has;
+            var marker = Path.Combine(_runHybrid, PhysicsMarker);
+            if (enable && File.Exists(marker) && File.ReadAllLines(marker).Contains(exeName, StringComparer.OrdinalIgnoreCase))
+                return false;
+            var bytes = File.ReadAllBytes(path);
+            if (enable)
+            {
+                if (!ApplyPhysicsFixes(ref bytes, GameFeatures.Load(_runHybrid)?.Version ?? "", log))
+                {
+                    File.AppendAllLines(marker, new[] { exeName });
+                    return false;
+                }
+            }
+            else
+            {
+                var without = ForkPatches.RemoveFixes(bytes, log);
+                if (without == null) return true;
+                bytes = without;
+            }
+            // A new file, then a swap: a launch that is cut short never leaves half an executable.
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(temporary, bytes);
+                File.Replace(temporary, path, null);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
+            return enable;
+        }
+
+        // What Run-AstroHybrid-Linux.sh reads, since it starts the game without the launcher.
+        public void RecordPhysicsFixes(bool present)
+        {
+            var features = GameFeatures.Load(_runHybrid);
+            if (features == null || features.PhysicsFixes == present) return;
+            features.PhysicsFixes = present;
+            File.WriteAllText(Path.Combine(_runHybrid, GameFeatures.FileName),
+                JsonSerializer.Serialize(features, new JsonSerializerOptions { WriteIndented = true }));
         }
 
         private void ApplyVariantPatches(byte[] baseBytes, GameFeatures features, bool overwriteExisting, Action<string> log)
@@ -822,6 +894,34 @@ namespace AstroHybrid.App.Services
         // 0x97C00000 (2428 MiB), below the 2564 MiB the same routine picks on its other path.
         private const string GarlicPool = "B80000C08748C785";
         private const string GarlicPoolRaised = "B80000C09748C785";
+        // An animated level object restarts its animation when Astro respawns and reads the current entry of its
+        // animation list ([r13+0xC18] + index * 0xA0) without checking the list. A section that is being unloaded
+        // has already emptied it: the read at address 0x57 kills the game's RoomLoad thread and the reload screen
+        // spins forever. Seen in the final level, on dying in the ship section while the boss loads (#561).
+        //   movsxd rax, [r13+0xC30]; mov rcx, [r13+0xC18]; lea rax, [rax+rax*4]; shl rax, 5; cmp byte [rcx+rax+0x57], 0; ...
+        //   mov rcx, [r13+0xC18]; jrcxz +0x2F; imul eax, [r13+0xC30], 0xA0; nop; cmp byte [rcx+rax+0x57], 0; ...
+        // The jump goes to the instruction the game itself jumps to when the object has no animation player.
+        private const string RespawnAnimation = "496385300C0000498B8D180C0000488D048048C1E005807C015700488B840190000000";
+        private const string RespawnAnimationGuarded = "498B8D180C0000E32F416985300C0000A00000006690807C015700488B840190000000";
+        // The final boss section loads while Astro flies its last stretch. The stage manager waits for the boss objects
+        // before it listens to the trigger that brings the boss out, and that trigger lasts about 1.5 s: when the ship
+        // got there first, the boss never came out and Astro was left floating in space (#644).
+        //   "waiting for the boss" step: boss objects missing -> return
+        //   boss objects missing and FinalBossResumeTrigger fired -> raise the resume flag, as the next step does
+        // The section's own locator then does the game's "Blocking load" (the game holds until the section is ready),
+        // and the manager goes on with the boss. The code after the ret is the function's padding.
+        private const string BossResumeWait = "488B7F08488B87100600004885C0740E4883780800740766837802007401C3488B87401C0000483B87381C000074EF488B87701B0000483B87681B000074DF4881C7D0060000BE02000000E91020FFFF31C0C3CCCCCCCCCCCCCCCCCCCCCCCCCC";
+        private const string BossResumeWaitLoads = "488B7F08488B87100600004885C07442488B4808E33C66837802007535488D97D01B0000488B4270483B42687419488B42A0483B4298740F4881C7D00600006A025EE91920FFFF83B9A019000000750331C0C34881C7C0130000E9812F8403CC";
+        // The rolling ball of Going Loco is a soft body: particles tied by springs, moved with explicit steps. The game
+        // splits every frame into a fixed number of sub-steps ([rbx+0x24]) chosen for 60 FPS. With frames of 1/30 s the
+        // springs are past their stability limit: on the long jump to the goal the ball's speed swings, grows to
+        // millions of m/s and takes the camera with it ("!cam.m_View.IsNan()"), and the game closes (#646).
+        //   sub-steps = [rbx+0x24]; for (i = 0; i < sub-steps; i++) step(dt / sub-steps)
+        //   sub-steps = [rbx+0x24] * ((int)(dt * 58) + 1); the loop counts down
+        // The factor is 1 up to 1/58 s, so nothing changes at 60 FPS and above, and 2 at 30 FPS.
+        private const string SoftBodySteps = "8B432485C00F8E35090000C5F8288D80FDFFFFC4413057C9C5B22AC0C462791835B9BE2307C46279183D04BD23074531F6C5F25EC0C4E279180DC4C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFFEB0E9041FFC6443B73240F8DC5080000";
+        private const string SoftBodyStepsByTime = "C5F8288D80FDFFFFC5F25905A2B92307C5FA2CC8FFC10FAF4B244189CEC5FA2AC1C462791835B4BE2307C46279183DFFBC2307C5F25EC0C4E279180DC2C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFF9041FFCE0F88C90800000F1F4000";
+        private const string ProgressMarker = "astrohybrid-upgrades-progress.txt";
         // Upgrades of installs made by older versions, one marker file each: an executable listed there was
         // already checked for that upgrade.
         private const string UpgradeMarker = "astrohybrid-upgrades-1.2.7.txt";
@@ -1005,6 +1105,33 @@ namespace AstroHybrid.App.Services
         // New setups: the larger Garlic pool, with the 16 MiB command buffers (see GarlicPool).
         private static bool ApplyGarlicPoolPatch(byte[] data, Action<string> log) =>
             ApplyAll(data, new[] { ("garlic_pool_plus_256mib", GarlicPool, GarlicPoolRaised) }, log);
+
+        // The game bugs that block progress (see RespawnAnimation, BossResumeWait and SoftBodySteps).
+        private static bool ApplyProgressGuards(byte[] data, Action<string> log) =>
+            ApplyAll(data, new[]
+            {
+                ("respawn_animation_empty_list_guard", RespawnAnimation, RespawnAnimationGuarded),
+                ("final_boss_resume_while_loading", BossResumeWait, BossResumeWaitLoads),
+                ("soft_body_steps_follow_frame_time", SoftBodySteps, SoftBodyStepsByTime),
+            }, log);
+
+        // The same for an install set up by an older version, once per executable, as UpgradeCommandBufferTable.
+        public bool UpgradeProgressGuards(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var marker = Path.Combine(_runHybrid, ProgressMarker);
+            var done = File.Exists(marker)
+                ? new HashSet<string>(File.ReadAllLines(marker), StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (done.Contains(exeName)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var bytes = File.ReadAllBytes(path);
+            bool patched = ApplyProgressGuards(bytes, log);
+            if (patched) File.WriteAllBytes(path, bytes);
+            File.AppendAllLines(marker, new[] { exeName });
+            return patched;
+        }
 
         // Prevent worker command buffer exhaustion and NULL memcpy crashes in heavy scenes (#47, #50, #6, #159).
         // Raises the 5-worker command buffer MiB table (7,7,4,4,6 -> 16 each) and skips memcpy when dst is NULL.

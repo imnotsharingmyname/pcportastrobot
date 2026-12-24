@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import mmap
 import sys
 from pathlib import Path
 
@@ -58,7 +59,19 @@ BASE_PATCHES = [
     ("cmdbuf_null_memcpy_guard2", "4531FFEB0F49C1E4024D29E74983E7FC4D897E18488B7328", "4531FFEB5849C1E4024D29E74983E7FC4D897E18488B7328"),
     ("cmdbuf_null_memcpy_guard3", "4531FFEB134A8D04A5000000004929C74983E7FC4D897E18488B7320", "4531FFEB634A8D04A5000000004929C74983E7FC4D897E18488B7320"),
     ("garlic_pool_plus_256mib", "B80000C08748C785", "B80000C09748C785"),
+    # A respawn that restarts the animation of an object whose section is unloading read an empty list
+    # and left the reload screen spinning (#561).
+    ("respawn_animation_empty_list_guard", "496385300C0000498B8D180C0000488D048048C1E005807C015700488B840190000000", "498B8D180C0000E32F416985300C0000A00000006690807C015700488B840190000000"),
+    # The ship reached the final boss before its section had loaded: the trigger that brings the boss out
+    # was missed and Astro was left floating in space. Raise the resume flag then; the game waits for the load (#644).
+    ("final_boss_resume_while_loading", "488B7F08488B87100600004885C0740E4883780800740766837802007401C3488B87401C0000483B87381C000074EF488B87701B0000483B87681B000074DF4881C7D0060000BE02000000E91020FFFF31C0C3CCCCCCCCCCCCCCCCCCCCCCCCCC", "488B7F08488B87100600004885C07442488B4808E33C66837802007535488D97D01B0000488B4270483B42687419488B42A0483B4298740F4881C7D00600006A025EE91920FFFF83B9A019000000750331C0C34881C7C0130000E9812F8403CC"),
+    # Going Loco's ball is a soft body stepped a fixed number of times per frame, for 60 FPS. At 30 FPS its
+    # springs blew up on the last jump and the game closed; the number of steps now follows the frame time (#646).
+    ("soft_body_steps_follow_frame_time", "8B432485C00F8E35090000C5F8288D80FDFFFFC4413057C9C5B22AC0C462791835B9BE2307C46279183D04BD23074531F6C5F25EC0C4E279180DC4C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFFEB0E9041FFC6443B73240F8DC5080000", "C5F8288D80FDFFFFC5F25905A2B92307C5FA2CC8FFC10FAF4B244189CEC5FA2AC1C462791835B4BE2307C46279183DFFBC2307C5F25EC0C4E279180DC2C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFF9041FFCE0F88C90800000F1F4000"),
 ]
+PROGRESS_PATCHES = ("respawn_animation_empty_list_guard", "final_boss_resume_while_loading",
+                    "soft_body_steps_follow_frame_time")
+PROGRESS_MARKER = "astrohybrid-upgrades-progress.txt"
 
 
 def log(message: str) -> None:
@@ -79,6 +92,33 @@ def apply_all(buffer: bytearray, name: str, original: bytes, patched: bytes) -> 
         count += 1
         start = index + len(patched)
     return count
+
+
+def upgrade_progress(binary: Path) -> bool:
+    """Add the fixes for bugs that block progress to an executable made by an older setup, once; True when it changed.
+
+    Setup patches the base before it writes the variants; an install from before these patches keeps
+    the old code until its next setup. Only a unique match is changed, in place.
+    """
+    marker = binary.parent / PROGRESS_MARKER
+    done = marker.read_text(encoding="utf-8").splitlines() if marker.is_file() else []
+    if binary.name in done:
+        return False
+    changed = False
+    with binary.open("r+b") as handle, mmap.mmap(handle.fileno(), 0) as data:
+        for name, original, patched in BASE_PATCHES:
+            if name not in PROGRESS_PATCHES:
+                continue
+            old, new = bytes.fromhex(original), bytes.fromhex(patched)
+            index = data.find(old)
+            if index >= 0 and data.find(old, index + 1) < 0:
+                data[index:index + len(new)] = new
+                data.flush()
+                changed = True
+                log(f"==   {binary.name}: {name}")
+    with marker.open("a", encoding="utf-8") as handle:
+        handle.write(binary.name + "\n")
+    return changed
 
 
 def load_toml_patches(directory: Path, names: list[str]) -> list[tuple[str, bytes, bytes]]:
@@ -130,7 +170,8 @@ def main(argv: list[str]) -> int:
 
     base = bytearray(base_path.read_bytes())
     # Same base patches as the Windows setup (AstroHybrid.App/Services/GameSetup.cs): 16 MiB worker
-    # command buffers, NULL-memcpy guards (#47, #50, #6, #159) and the Garlic pool +256 MiB (#166).
+    # command buffers, NULL-memcpy guards (#47, #50, #6, #159), the Garlic pool +256 MiB (#166) and the
+    # fixes for bugs that block progress (#561, #644, #646).
     base_changed = False
     for name, original, patched in BASE_PATCHES:
         count = apply_all(base, name, bytes.fromhex(original), bytes.fromhex(patched))
