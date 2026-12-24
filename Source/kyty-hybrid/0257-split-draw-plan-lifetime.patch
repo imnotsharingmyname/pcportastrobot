@@ -38,8 +38,7 @@ diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_g
 index 42941587e015711a9be168af33cd1ff312dd8d7f..0d5c5028b8b01fc3da77a50be32e94dd534587b1 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
-@@ -4248,8 +4248,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
- 	}
+@@ -4249,7 +4249,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// CommitStats: image transitions recorded while this draw is committed.
  	const auto stats_transitions = CommitStats::Enabled() ? Image::RecordedTransitions() : uint64_t {0};
 +	// A split MRT's serial second pass has fresh inputs. The commit still owns the
