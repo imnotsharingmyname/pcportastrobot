@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] trace: time sparse images per frame
+
+streaming_frames.csv gets the sparse residency images handed out in a frame, the calling thread's
+time in creating them, their vkQueueBindSparse calls and time (also when a texture grows), and the
+time spent destroying them. Nothing is measured without KYTY_HANG_TRACE's streaming frames.
+---
+ src/common/hangTrace.cpp      |  3 ++-
+ src/common/hangTrace.h        |  5 +++++
+ src/graphics/host_gpu/vma.cpp | 23 ++++++++++++++++++++++-
+ 3 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/src/common/hangTrace.cpp b/src/common/hangTrace.cpp
+index 423e974d5d3986f0cd5590628cbab596ab6126a5..57358b7a688e322276d8db89e41451e32c9709a9 100644
+--- a/src/common/hangTrace.cpp
++++ b/src/common/hangTrace.cpp
+@@ -438,7 +438,8 @@ constexpr std::array kStreamingNames {
+     "buffers_created", "images_created", "render_targets_created", "descriptor_allocation_calls",
+     "descriptors_allocated", "descriptor_pools_created", "upload_ring_waits", "upload_ring_wait_ns",
+     "upload_dma_ring_full", "dlssg_missing_inputs", "dlssg_presents", "dlssg_reported_frames",
+-    "textures_held", "held_textures_completed", "held_texture_bytes",
++    "textures_held", "held_textures_completed", "held_texture_bytes", "sparse_images", "sparse_image_ns",
++    "sparse_binds", "sparse_bind_ns", "sparse_destroy_ns",
+ };
+ static_assert(kStreamingNames.size() == static_cast<size_t>(StreamingCounter::Count));
+ 
+diff --git a/src/common/hangTrace.h b/src/common/hangTrace.h
+index 931216d48418f18ebc2f9db743a78438d4e16904..73425822f84c2d77507b9ef6008616f9b86672bc 100644
+--- a/src/common/hangTrace.h
++++ b/src/common/hangTrace.h
+@@ -386,6 +386,11 @@ enum class StreamingCounter : uint8_t {
+ 	TexturesHeld,          // KYTY_TEXTURE_BURST_MB: new textures that started one level coarser
+ 	HeldTexturesCompleted, // and the ones whose held level was uploaded in this frame
+ 	HeldTextureBytes,
++	SparseImages,          // KYTY_TEXTURE_SPARSE_RESIDENCY: sparse images handed out, and the time it took
++	SparseImageNs,
++	SparseBinds,           // vkQueueBindSparse for them (new images and grown ones)
++	SparseBindNs,
++	SparseDestroyNs,
+ 	Count,
+ };
+ [[nodiscard]] bool StreamingFramesEnabled();
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index 1c7f1ca900840967e8154e6a2ad9cb8f35f48d8e..f80212932dd52858a7da998b8e49d79a35eaddd2 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -308,6 +308,22 @@ void VKAPI_PTR CachedMemoryProperties2(VkPhysicalDevice                   physic
+ 		budget->heapBudget[heap] = cache.budget[heap];
+ 	}
+ }
++// KYTY_HANG_TRACE streaming_frames.csv: the calling thread's time in one step of sparse images.
++class SparseImageTime {
++public:
++	explicit SparseImageTime(HangTrace::StreamingCounter time)
++	    : m_time(time), m_start(HangTrace::StreamingFramesEnabled() ? HangTrace::NowNs() : 0) {}
++	~SparseImageTime() {
++		if (m_start != 0) {
++			HangTrace::CountStreaming(m_time, HangTrace::NowNs() - m_start);
++		}
++	}
++	KYTY_CLASS_NO_COPY(SparseImageTime);
++
++private:
++	HangTrace::StreamingCounter m_time;
++	uint64_t                    m_start;
++};
+ } // namespace
+ 
+ bool GraphicContext::CreateAllocator() {
+@@ -462,6 +478,8 @@ bool GraphicContext::CreateSparseImage(const vk::ImageCreateInfo& info, uint32_t
+ 	if (!SparseImageSupported(sparse_info)) {
+ 		return false;
+ 	}
++	const SparseImageTime time(HangTrace::StreamingCounter::SparseImageNs);
++	HangTrace::CountStreaming(HangTrace::StreamingCounter::SparseImages);
+ 	vk::Image native = nullptr;
+ 	if (device.createImage(&sparse_info, nullptr, &native) != vk::Result::eSuccess) {
+ 		return false;
+@@ -723,7 +741,9 @@ bool GraphicContext::BindSparseImageLevels(VulkanImage& image, uint32_t first_le
+ 		bind_info.pWaitSemaphores          = &wait_semaphore;
+ 		bind_info.signalSemaphoreCount     = 1;
+ 		bind_info.pSignalSemaphores        = &m_sparse_timeline;
+-		vk::Result result {};
++		vk::Result            result {};
++		const SparseImageTime time(HangTrace::StreamingCounter::SparseBindNs);
++		HangTrace::CountStreaming(HangTrace::StreamingCounter::SparseBinds);
+ 		if (side_queue != nullptr) {
+ 			Common::LockGuard queue_lock(side_queue_mutex);
+ 			result = side_queue.bindSparse(1, &bind_info, nullptr);
+@@ -1169,6 +1189,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
+ 		VramStats::Note(VramStats::Kind::Image, true, -static_cast<int64_t>(image.sparse->bytes));
+ 		{
+ 			Profiler::ScopedFrameWait timing(Profiler::FrameWait::NativeImageDestroy);
++			const SparseImageTime     time(HangTrace::StreamingCounter::SparseDestroyNs);
+ 			device.destroyImage(image.image, nullptr);
+ 			for (const auto allocation: image.sparse->allocations) {
+ 				vmaFreeMemory(allocator, allocation);
+-- 
+2.56.1.windows.2
+
