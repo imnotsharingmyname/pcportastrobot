@@ -1,0 +1,8 @@
+# CPU reference harness
+This is an executable, bounded reference interpreter for synthetic x86-64 code, compiled as portable C++17. It is **not** an AOT recompiler, PS5 emulator or a game boot implementation. The point is to validate instruction semantics and memory handling on the NX host before introducing an optimized AArch64 backend.
+
+Implemented subset: MOV immediate and register-to-register, ADD/SUB/XOR/CMP/TEST register-register, ADD/SUB/CMP imm8, short/near JMP, JZ/JNZ, relative CALL, RET, NOP; 32/64-bit operands and selected REX fields. Arithmetic flags including carry/overflow/zero/sign/parity/auxiliary carry, bounded step count, checked executable fetch and stack. Unsupported encodings fail instead of silently acting like NOPs. No guest OS, ELF loading, SIMD, memory ModRM/SIB, dynamic imports, indirect branches or game code. The guest address-zero RET sentinel is specific to the synthetic harness.
+
+Next: add independently generated instruction differential tests against actual x86-64 execution; extend decoder for memory operands and SIMD, add relocatable module loader and PS5 ABI; then implement AArch64 block generation from shared decoded IR. Do not use the reference interpreter as the production performance backend. Synthetic test fixtures are original and contain no game code.
+
+Host checks performed on Linux with GCC/C++17: core tests passed; guest tests passed with ASan and UBSan; two Python preflight tests passed. Switch SDK, real game dump and Switch hardware were unavailable. A cross-compile, hardware run and independent CPU differential tests remain required.

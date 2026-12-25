@@ -19,10 +19,10 @@ export DEVKITPRO=/opt/devkitpro
 cmake -S SwitchNX -B /tmp/astro-nx-switch -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" -DASTRO_NX=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/astro-nx-switch
 ```
-The diagnostic NRO is intended to be `/tmp/astro-nx-switch/AstroHybrid-NX.nro`. Copy it to the SD card switch folder and launch through hbmenu on a modded console. It checks the synthetic guest-memory and budget logic, displays status, and exits with Plus. It does NOT start Astro Bot. Build and actual hardware remain to be validated. No clock changes.
+The diagnostic NRO is intended to be `/tmp/astro-nx-switch/AstroHybrid-NX.nro`. Copy it to the SD card switch folder and launch through hbmenu on a modded console. It checks the synthetic guest-memory, budget and reference x86-64 interpreter logic, displays status, and exits with Plus. It does NOT start Astro Bot. Build and actual hardware remain to be validated. No clock changes.
 
 ## FPKG input
 Existing upstream Docs/PKG.md supports user-owned fake packages on Windows, not native Linux/Horizon. Reuse its existing local extraction route for legally accessible content; don't implement a new key system or upload packages. Native NX archive backend is pending. On Mac, use an already-extracted app0 with an accessible ELF, or use the established upstream host setup where supported. Preflight rejects a package file rather than pretending it has been unpacked. See HANDOFF.md for the integration seam.
 
 ## Architecture
-Host validation -> future guest-code AOT/DBT -> NX guest ABI & virtual memory -> native graphics/audio/input -> streaming assets. The portable guest-region mapper and budget tracker are implemented. The actual CPU translator, PS5 ABI, renderer, package reader, streaming, upscaler and gameplay are not implemented. First milestone is executing synthetic ARM64-hosted guest tests; next is validated translated code, before rendering or FPS claims.
+Host validation -> future guest-code AOT/DBT -> NX guest ABI & virtual memory -> native graphics/audio/input -> streaming assets. The portable guest-region mapper and budget tracker are implemented. A limited reference x86-64 interpreter for synthetic functions is also implemented (see [CPU.md](CPU.md)). The actual AOT CPU translator, PS5 ABI, renderer, package reader, streaming, upscaler and gameplay are not implemented. First milestone is executing synthetic ARM64-hosted guest tests; next is validated translated code, before rendering or FPS claims.
