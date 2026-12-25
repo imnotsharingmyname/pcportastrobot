@@ -23,6 +23,17 @@
 
     <!-- Home is deliberately minimal: the key art, the title and a few facts. Everything else lives on its own page. -->
     <Grid>
+        <Border HorizontalAlignment="Left" VerticalAlignment="Top" Padding="14,12" Background="#DD291E0B" BorderBrush="#FFD99B26" BorderThickness="1" CornerRadius="10" MaxWidth="460"
+                Visibility="{Binding HasExternalStutterAdvisory, Converter={StaticResource BooleanToVisibilityConverter}}">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,6">
+                    <Button DockPanel.Dock="Right" Content="Dismiss" Style="{StaticResource TextButtonStyle}" FontSize="11"
+                            Command="{Binding DismissExternalStutterAdvisoryCommand}"/>
+                    <TextBlock Text="Frame pacing tip (background apps)" Foreground="#FFF6C96E" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                </DockPanel>
+                <TextBlock Text="{Binding ExternalStutterAdvisorySummary}" Foreground="#FFE8DFD0" FontSize="11.5" TextWrapping="Wrap"/>
+            </StackPanel>
+        </Border>
         <Border HorizontalAlignment="Right" VerticalAlignment="Top" Padding="16" Background="#DD101827" CornerRadius="12" MaxWidth="350">
             <StackPanel>
                 <TextBlock Text="Previous builds" Foreground="White" FontSize="16" Margin="0,0,0,8"/>

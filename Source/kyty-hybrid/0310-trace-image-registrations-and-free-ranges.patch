@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] trace: record image registrations and free allocator ranges
+
+images.csv named the guest address of a freed image but not of a created one, so nobody could tell whether the images a respawn creates are the ones freed before it. It now has a "register" row per image entering the texture cache. The collection by age (KYTY_VRAM_IDLE_FRAMES) is "idle-gc", apart from the collection for room ("gc"). streaming_frames.csv has vram_reusable_bytes: free bytes inside allocator blocks, which the reported usage includes.
+---
+ src/common/hangTrace.cpp                      | 46 +++++++++++++++++--
+ src/common/hangTrace.h                        |  8 +++-
+ src/graphics/host_gpu/graphicContext.h        |  3 +-
+ .../host_gpu/renderer/cache/textureCache.cpp  | 14 +++++-
+ src/graphics/host_gpu/vma.cpp                 | 13 +++++-
+ 5 files changed, 73 insertions(+), 11 deletions(-)
+
+diff --git a/src/common/hangTrace.cpp b/src/common/hangTrace.cpp
+index 5f809b5b48b0e01a38ded1c7814d1c2c535c14fc..2cf5dee2dd9a06bc1396d2d619617f3fe0b8f1f6 100644
+--- a/src/common/hangTrace.cpp
++++ b/src/common/hangTrace.cpp
+@@ -195,7 +195,8 @@ static_assert(std::size(kReadbackKindNames) ==
+ constexpr const char* kImageFreeReasonNames[] = {
+     "other",           "depth-association", "depth-recreate", "overlap-layout",
+     "overlap-mip-merge", "overlap-stale",   "expand",         "smaller-resources",
+-    "unmap",           "gc",                "pressure-gc",    "resident-idle"};
++    "unmap",           "gc",                "pressure-gc",    "resident-idle",
++    "idle-gc"};
+ static_assert(std::size(kImageFreeReasonNames) == static_cast<size_t>(ImageFreeReason::Count));
+ 
+ struct NativeImageKey {
+@@ -222,6 +223,17 @@ struct NativeImageTotals {
+ };
+ std::mutex               g_image_mutex;
+ std::vector<std::string> g_pending_image_rows;
++struct ImageRegisterRow {
++	uint64_t t_ms = 0;
++	uint64_t address = 0;
++	uint64_t bytes = 0;
++	uint32_t width = 0;
++	uint32_t height = 0;
++	uint32_t levels = 0;
++	uint32_t layers = 0;
++	uint32_t format = 0;
++};
++std::vector<ImageRegisterRow> g_pending_image_registers; // guarded by g_image_mutex
+ uint64_t                 g_image_rows_total = 0;
+ 
+ constexpr const char* kTransferKindNames[] = {"image-upload", "buffer-upload", "image-copy",
+@@ -439,6 +451,7 @@ StreamingCounters g_streaming;
+ std::atomic<uint64_t> g_streaming_readback_max_ns {};
+ std::atomic<uint64_t> g_streaming_vram_usage {};
+ std::atomic<uint64_t> g_streaming_vram_budget {};
++std::atomic<uint64_t> g_streaming_vram_reusable {};
+ struct StreamingCamera {
+ 	uint64_t t_us = 0;
+ 	std::array<float, 3> forward {};
+@@ -735,7 +748,7 @@ void WriteRows(std::FILE* file, std::vector<std::string>& rows) {
+ }
+ 
+ std::string StreamingHeader() {
+-	std::string header = "t_us,steady_clock_us,vram_usage_bytes,vram_budget_bytes,"
++	std::string header = "t_us,steady_clock_us,vram_usage_bytes,vram_budget_bytes,vram_reusable_bytes,"
+ 	                     "camera_t_us,camera_forward_x,camera_forward_y,camera_forward_z,readback_max_ns";
+ 	for (const auto* name: kStreamingNames) {
+ 		fmt::format_to(std::back_inserter(header), ",{}", name);
+@@ -753,9 +766,10 @@ std::string CaptureStreamingFrame(uint64_t now_ns) {
+ 	const auto origin = std::chrono::duration_cast<std::chrono::microseconds>(
+ 	    g_start.time_since_epoch()).count();
+ 	const auto now_us = now_ns / 1000u;
+-	std::string row = fmt::format("{},{},{},{}", now_us, origin + static_cast<int64_t>(now_us),
++	std::string row = fmt::format("{},{},{},{},{}", now_us, origin + static_cast<int64_t>(now_us),
+ 	                              g_streaming_vram_usage.load(std::memory_order_relaxed),
+-	                              g_streaming_vram_budget.load(std::memory_order_relaxed));
++	                              g_streaming_vram_budget.load(std::memory_order_relaxed),
++	                              g_streaming_vram_reusable.load(std::memory_order_relaxed));
+ 	{
+ 		std::scoped_lock lock(g_streaming_camera_mutex);
+ 		const auto& camera = g_streaming_camera;
+@@ -886,9 +900,11 @@ void Publish() {
+ 		WriteRows(g_files.cp, rows);
+ 	}
+ 
++	std::vector<ImageRegisterRow> registers;
+ 	{
+ 		std::scoped_lock lock(g_image_mutex);
+ 		rows.swap(g_pending_image_rows);
++		registers.swap(g_pending_image_registers);
+ 		for (const auto& [key, totals]: g_native_images) {
+ 			rows.push_back(fmt::format("{},{},,,{},{},{},{},,{},0x{:x},{},{}", t_ms,
+ 			                           key.create ? (key.hit ? "native-create-pooled" : "native-create")
+@@ -898,6 +914,11 @@ void Publish() {
+ 		}
+ 		g_native_images.clear();
+ 	}
++	for (const auto& entry: registers) {
++		rows.push_back(fmt::format("{},register,0x{:x},,{},{},{},{},,{},,1,{}", entry.t_ms, entry.address,
++		                           entry.width, entry.height, entry.levels, entry.layers, entry.format,
++		                           entry.bytes));
++	}
+ 	WriteRows(g_files.images, rows);
+ 
+ 	{
+@@ -1894,6 +1915,20 @@ void RecordImageFree(uint64_t address, uint32_t width, uint32_t height, uint32_t
+ 	g_pending_image_rows.push_back(std::move(row));
+ }
+ 
++void RecordImageRegister(uint64_t address, uint32_t width, uint32_t height, uint32_t levels,
++                         uint32_t layers, uint32_t format, uint64_t bytes) {
++	if (!Enabled()) {
++		return;
++	}
++	const auto       t_ms = NowMs();
++	std::scoped_lock lock(g_image_mutex);
++	if (g_image_rows_total >= kImageRowLimit) {
++		return;
++	}
++	g_image_rows_total++;
++	g_pending_image_registers.push_back({t_ms, address, bytes, width, height, levels, layers, format});
++}
++
+ void RecordNativeImage(bool create, bool pool_hit, uint32_t format, uint32_t width, uint32_t height,
+                        uint32_t levels, uint32_t usage, uint64_t bytes) {
+ 	if (!Enabled()) {
+@@ -2006,9 +2041,10 @@ void CountStreaming(StreamingCounter counter, uint64_t amount) {
+ 	}
+ }
+ 
+-void NoteStreamingVram(uint64_t usage, uint64_t budget) {
++void NoteStreamingVram(uint64_t usage, uint64_t budget, uint64_t reusable) {
+ 	g_streaming_vram_usage.store(usage, std::memory_order_relaxed);
+ 	g_streaming_vram_budget.store(budget, std::memory_order_relaxed);
++	g_streaming_vram_reusable.store(reusable, std::memory_order_relaxed);
+ }
+ 
+ void NoteStreamingCamera(const float forward[3]) {
+diff --git a/src/common/hangTrace.h b/src/common/hangTrace.h
+index b25538e32d55b750774a286092e242b24c779fca..b7a931e9079f40090d0f6b44aa9a6ae48fbc66fd 100644
+--- a/src/common/hangTrace.h
++++ b/src/common/hangTrace.h
+@@ -318,11 +318,16 @@ enum class ImageFreeReason : uint8_t {
+ 	GarbageCollect,
+ 	PressureCollect,
+ 	ResidentIdle,
++	IdleCollect, // KYTY_VRAM_IDLE_FRAMES; GarbageCollect is the collection for room
+ 	Count
+ };
+ void SetImageFreeReason(ImageFreeReason reason);
+ void RecordImageFree(uint64_t address, uint32_t width, uint32_t height, uint32_t levels,
+                      uint32_t layers, uint32_t format, uint64_t bytes, uint64_t age_ticks);
++// An image entered the texture cache (images.csv "register"): with the frees, it tells whether an
++// image comes back at the guest address it was freed at. The row is formatted by the writer thread.
++void RecordImageRegister(uint64_t address, uint32_t width, uint32_t height, uint32_t levels,
++                         uint32_t layers, uint32_t format, uint64_t bytes);
+ void RecordNativeImage(bool create, bool pool_hit, uint32_t format, uint32_t width, uint32_t height,
+                        uint32_t levels, uint32_t usage, uint64_t bytes);
+ 
+@@ -382,7 +387,8 @@ enum class StreamingCounter : uint8_t {
+ };
+ [[nodiscard]] bool StreamingFramesEnabled();
+ void CountStreaming(StreamingCounter counter, uint64_t amount = 1);
+-void NoteStreamingVram(uint64_t usage, uint64_t budget);
++// reusable: free bytes inside the allocator's blocks, which the usage includes.
++void NoteStreamingVram(uint64_t usage, uint64_t budget, uint64_t reusable);
+ void NoteStreamingCamera(const float forward[3]);
+ 
+ // GPU execution timing for one guest flip (see graphics/host_gpu/renderer/gpuTiming.h).
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index 9ec58c25a4a3884a4fec262401365e1652e38370..2e207931771343e42df63e8a37c00494abca324a 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -229,7 +229,8 @@ struct GraphicContext {
+ 	void               DestroyAllocator();
+ 	void               LogMemoryBudget() const;
+ 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
+-	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
++	// Optionally return the free bytes inside the allocator's blocks, which the usage includes.
++	[[nodiscard]] uint64_t GetDeviceMemoryUsage(uint64_t* reusable_out = nullptr) const;
+ 	// Optionally return usage from the same heap-budget snapshot.
+ 	[[nodiscard]] uint64_t GetTotalMemoryBudget(uint64_t* usage_out = nullptr) const;
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 02ab3f6b29d3aca0ad37ab480b8db18ecc62a09e..ed8a9e6f7882d7ddc6c54a31a1d737cfd137460e 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1061,6 +1061,13 @@ void TextureCache::RegisterImage(ImageId id) {
+ 		m_image_page_table[page].push_back(id);
+ 	});
+ 	image.registered = true;
++	if (HangTrace::Enabled()) {
++		HangTrace::RecordImageRegister(image.info.data.address, image.info.extent.width,
++		                               image.info.extent.height, image.info.resources.levels,
++		                               image.info.resources.layers,
++		                               static_cast<uint32_t>(image.backing.format),
++		                               image.info.data.size);
++	}
+ 	NoteImageStateChange();
+ 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
+ 	image.lru_tick   = m_lru_cache.TickOf(image.lru_id);
+@@ -1205,6 +1212,7 @@ void TextureCache::FreeImage(ImageId id, HangTrace::ImageFreeReason reason) {
+ 	// The garbage collectors free a GPU-modified image that is safe to download only after
+ 	// downloading it into guest memory.
+ 	const bool collected = (reason == HangTrace::ImageFreeReason::GarbageCollect ||
++	                        reason == HangTrace::ImageFreeReason::IdleCollect ||
+ 	                        reason == HangTrace::ImageFreeReason::PressureCollect) &&
+ 	                       SafeToDownload(image);
+ 	if (image.IsGpuModified() && AliasBytesEnabled() && !collected &&
+@@ -6728,7 +6736,8 @@ uint64_t TextureCache::RetireUnusedImages(uint64_t frame, uint64_t min_age, size
+ 				            image->info.resources.levels, image->info.data.address);
+ 			}
+ 		}
+-		FreeImage(id, HangTrace::ImageFreeReason::GarbageCollect);
++		FreeImage(id, idle_pass ? HangTrace::ImageFreeReason::IdleCollect
++		                        : HangTrace::ImageFreeReason::GarbageCollect);
+ 		++m_idle_freed;
+ 	}
+ 	return freed;
+@@ -7109,7 +7118,8 @@ void TextureCache::ReportVram() {
+ 		static constexpr std::array<const char*, static_cast<size_t>(HangTrace::ImageFreeReason::Count)>
+ 		            reason_names {"other",        "depth-association", "depth-recreate", "overlap-layout",
+ 		                          "overlap-mip-merge", "overlap-stale", "expand", "smaller-resources",
+-		                          "unmap",        "gc",                "pressure-gc",    "resident-idle"};
++		                          "unmap",        "gc",                "pressure-gc",    "resident-idle",
++		                          "idle-gc"};
+ 		std::string frees;
+ 		for (size_t reason = 0; reason < m_vram_frees.size(); ++reason) {
+ 			if (m_vram_frees[reason].first == 0) {
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index 39fd362d46f106aa8de32157a6a63d6c010f3c82..1c7f1ca900840967e8154e6a2ad9cb8f35f48d8e 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -891,7 +891,10 @@ void GraphicContext::ReportVramStats() {
+ 	                function_storage.created < function_storage.declared ? "shrank them" : "off or no effect");
+ }
+ 
+-uint64_t GraphicContext::GetDeviceMemoryUsage() const {
++uint64_t GraphicContext::GetDeviceMemoryUsage(uint64_t* reusable_out) const {
++	if (reusable_out != nullptr) {
++		*reusable_out = 0;
++	}
+ 	if (!CanReportMemoryUsage() || allocator == nullptr) {
+ 		return 0;
+ 	}
+@@ -902,19 +905,25 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
+ 	const bool trace = HangTrace::StreamingFramesEnabled();
+ 	uint64_t usage = 0;
+ 	uint64_t budget = 0;
++	uint64_t reusable = 0;
+ 	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+ 		const bool device_local =
+ 		    static_cast<bool>(physical_device_memory_properties.memoryHeaps[heap].flags &
+ 		                      vk::MemoryHeapFlagBits::eDeviceLocal);
+ 		if (!discrete || device_local) {
+ 			usage += budgets[heap].usage;
++			const auto& statistics = budgets[heap].statistics;
++			reusable += statistics.blockBytes - std::min(statistics.blockBytes, statistics.allocationBytes);
+ 			if (trace) {
+ 				budget += budgets[heap].budget;
+ 			}
+ 		}
+ 	}
+ 	if (trace) {
+-		HangTrace::NoteStreamingVram(usage, budget);
++		HangTrace::NoteStreamingVram(usage, budget, reusable);
++	}
++	if (reusable_out != nullptr) {
++		*reusable_out = reusable;
+ 	}
+ 	return usage;
+ }
+-- 
+2.56.1.windows.2
+

@@ -1,0 +1,617 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf: keep small sparse textures for the next one of their
+ shape
+
+On cards under 16 GB, partially resident textures are sparse residency images. Creating one costs
+the command processor's thread about 0.3 ms on NVIDIA (vkCreateImage and vkQueueBindSparse, half
+each; an ordinary image takes a tenth), and destroying it 0.15 ms more. A checkpoint's return in
+Astro Bot creates 400-700 of them in the one frame that shows it again, of shapes the cache dropped
+10-40 s before. The native image pool never kept sparse images.
+
+KYTY_SPARSE_IMAGE_POOL_MB=N (default 256, at most a 32nd of the VRAM budget; 0: off; live switch)
+keeps the image together with its memory for up to a minute, for a texture of the same size, levels,
+format and usage. One with memory behind every level asked for needs no Vulkan call at all; one with
+less binds only the missing levels. Only images up to 1.5 MiB are kept, and none while the VRAM is
+under pressure, as in the native image pool.
+
+Joining the binds of a frame in one vkQueueBindSparse was measured first and is slower: 160-230 ms
+against 87-130 ms for 673 images (RTX 5070 Ti, plain Vulkan).
+---
+ CMakeLists.txt                          |   4 +-
+ docs/EXPERIMENTAL.md                    |   3 +
+ src/graphics/host_gpu/graphicContext.h  |  57 +++++---
+ src/graphics/host_gpu/sparseImagePool.h |  56 ++++++++
+ src/graphics/host_gpu/vma.cpp           | 180 ++++++++++++++++++++++--
+ tests/SparseResidencyStressTests.cpp    |  15 +-
+ tests/VramBudgetTests.cpp               |  20 +++
+ 7 files changed, 302 insertions(+), 33 deletions(-)
+ create mode 100644 src/graphics/host_gpu/sparseImagePool.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index cfbd72ee93889d6a62ab05b524c65d413c9cad95..be67cd0554f2a609eecb3d622de0aa929678082c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1271,7 +1271,9 @@ if(BUILD_TESTING)
+ 	set_tests_properties(shader_cfg_cb_shader_mask_exports PROPERTIES ENVIRONMENT "KYTY_CB_SHADER_MASK_EXPORTS=1")
+ 	add_test(NAME null_texture_desc COMMAND $<TARGET_FILE:null_texture_desc_tests>)
+ 	# Bug A: sparse residency textures grown, retired and created while dispatches sample them.
+-	add_test(NAME sparse_residency_stress COMMAND $<TARGET_FILE:sparse_residency_stress_tests> --iterations 400)
++	add_test(NAME sparse_residency_stress COMMAND $<TARGET_FILE:sparse_residency_stress_tests> --iterations 400 --reuse some)
++	add_test(NAME sparse_residency_stress_no_pool COMMAND $<TARGET_FILE:sparse_residency_stress_tests> --iterations 400 --reuse none)
++	set_tests_properties(sparse_residency_stress_no_pool PROPERTIES ENVIRONMENT "KYTY_SPARSE_IMAGE_POOL_MB=0")
+ 	add_test(NAME unused_pixel_inputs COMMAND $<TARGET_FILE:shader_cfg_tests> --unused-pixel-inputs-only)
+ 	add_test(NAME pixel_interface COMMAND $<TARGET_FILE:shader_cfg_tests> --pixel-interface-only)
+ 	add_test(NAME registered_shader_code_on COMMAND $<TARGET_FILE:shader_cfg_tests> --registered-shader-code-only)
+diff --git a/docs/EXPERIMENTAL.md b/docs/EXPERIMENTAL.md
+index 83ed1f4c95fc3393bc2d3220a6e9766a349f2134..63d35cbfde8224eff1f60ff20a51fb58fb99a248 100644
+--- a/docs/EXPERIMENTAL.md
++++ b/docs/EXPERIMENTAL.md
+@@ -246,6 +246,9 @@ From int5 (`u59-windows-20261003-int5`):
+   again, which took that frame 60-130 ms. Past the budget, new block-compressed textures start one mip level coarser and
+   their finest level follows in the next frames, before the first draw of each. Until then (about 0.2-0.5 s) those
+   textures look slightly softer up close; nothing is drawn black or left out, and the video memory does not change.
++- Small sparse residency textures (cards under 16 GB) are kept for the next texture of the same shape
++  (`KYTY_SPARSE_IMAGE_POOL_MB`, default 256 MiB, at most a 32nd of the VRAM budget; `0` destroys them as before). Creating
++  one costs about 0.3 ms on NVIDIA, and showing a checkpoint again in Astro Bot needs 400-700 in one frame.
+ - Release builds compile from the PGO profile's source path (`C:\kyty-src19`). clang-cl names functions in anonymous
+   namespaces after a hash of the source path, so earlier GitHub builds missed the profile for all of them.
+ - Draw-run batching (`KYTY_DRAW_RUN`, `KYTY_DRAW_RUN_ACQUIRE` and `KYTY_DRAW_RUN_PUSH`, on in the preset): a draw that
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index 2e207931771343e42df63e8a37c00494abca324a..03b3c41da29571a2463b148603674883b34ca106 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -24,6 +24,23 @@ namespace Libs::Graphics {
+ 
+ struct VulkanImage;
+ 
++// KYTY_TEXTURE_SPARSE_RESIDENCY: the memory of a sparse residency image (VulkanImage::sparse).
++struct SparseImageState {
++	uint32_t                   first_bound      = UINT32_MAX; // levels >= this have memory
++	uint32_t                   tail_first       = UINT32_MAX; // imageMipTailFirstLod
++	uint64_t                   tail_offset      = 0;
++	uint64_t                   tail_size        = 0;
++	bool                       tail_bound       = false;
++	vk::Extent3D               granularity      = {1, 1, 1};
++	uint64_t                   block_size       = 0;
++	uint32_t                   memory_type_bits = 0;
++	uint64_t                   bytes            = 0;
++	// No memory could be found for a later bind (video and system memory full): the image keeps
++	// the levels it has and no further bind is tried for it.
++	bool                       bind_failed      = false;
++	std::vector<VmaAllocation> allocations;
++};
++
+ inline constexpr uint32_t VULKAN_TARGET_API_VERSION = VK_API_VERSION_1_3;
+ 
+ struct DiagnosticCheckpoint {
+@@ -245,7 +262,8 @@ struct GraphicContext {
+ 	void                   DeleteImage(VulkanImage& image);
+ 	// KYTY_VRAM_STATS report lines (vramStats.h): VMA heaps, allocation kinds, native image pool.
+ 	void                   ReportVramStats();
+-	// KYTY_NATIVE_IMAGE_POOL_IDLE_MS (vma.cpp): destroys retained native images unused that long
++	// KYTY_NATIVE_IMAGE_POOL_IDLE_MS (vma.cpp): destroys retained native images unused that long,
++	// and retained sparse ones unused for a minute (KYTY_SPARSE_IMAGE_POOL_MB, sparseImagePool.h)
+ 	// (GPU thread, from the garbage collector; rate-limited).
+ 	void                   TrimRetiredImages();
+ 	// An allocation failed for lack of device memory: destroys what is only retained for reuse
+@@ -260,7 +278,9 @@ struct GraphicContext {
+ 	// single-sample 2D image whose format, usage and flags support sparse residency; false and
+ 	// nothing created otherwise). BindSparseImageLevels binds memory behind levels >= first_level
+ 	// that have none yet: unbound levels read as zero (residencyNonResidentStrict) and writes to them
+-	// are discarded, so only levels a view can sample need memory. DeleteImage frees the memory.
++	// are discarded, so only levels a view can sample need memory. DeleteImage frees the memory, or
++	// keeps image and memory for a later CreateSparseImage of the same `info` (KYTY_SPARSE_IMAGE_POOL_MB):
++	// that one may then have memory, and old contents, behind more levels than it asked for.
+ 	//
+ 	// Ordering (Bug A): the binds run on the side queue and are ordered on the GPU, never waited for
+ 	// on the host. A bind waits for `wait_semaphore` >= `wait_value` (the master timeline at the last
+@@ -281,6 +301,10 @@ struct GraphicContext {
+ 	// not have completed (0: none pending). Null semaphore until the first bind.
+ 	[[nodiscard]] vk::Semaphore SparseBindSemaphore() const noexcept { return m_sparse_timeline; }
+ 	[[nodiscard]] uint64_t      SparseBindPendingValue();
++	// Sparse images handed out so far that were kept from an earlier texture.
++	[[nodiscard]] uint64_t      SparseImagesReused() const noexcept {
++		return m_sparse_reused.load(std::memory_order_relaxed);
++	}
+ 	// Host wait for every image bind submitted so far (teardown, tests).
+ 	void                        WaitSparseBinds();
+ 	// The device memory behind an image: its allocation's size, or the bound bytes of a sparse one.
+@@ -306,9 +330,22 @@ private:
+ 		std::chrono::steady_clock::time_point retired;
+ 	};
+ 	void ClearRetiredImages();
++	struct RetiredSparseImage {
++		vk::ImageCreateInfo                   create; // as given to CreateSparseImage
++		vk::Image                             image;
++		std::unique_ptr<SparseImageState>     state;
++		std::chrono::steady_clock::time_point retired;
++	};
++	// Takes the best retained image for `info` (SparseImagePool::Better); false: none.
++	bool TakeRetiredSparseImage(const vk::ImageCreateInfo& info, uint32_t first_level, VulkanImage& image);
++	bool RetainSparseImage(VulkanImage& image);
++	void DestroySparseImage(vk::Image image, const SparseImageState& state);
+ 	std::mutex m_retired_image_mutex;
+ 	std::vector<RetiredNativeImage> m_retired_images;
+ 	uint64_t m_retired_image_bytes = 0;
++	std::vector<RetiredSparseImage> m_retired_sparse; // oldest first; m_retired_image_mutex
++	uint64_t                        m_retired_sparse_bytes = 0;
++	std::atomic<uint64_t>           m_sparse_reused {0};
+ 	std::chrono::steady_clock::time_point m_retired_trim_next {};
+ 	mutable std::mutex                                 m_format_properties_mutex;
+ 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
+@@ -348,21 +385,7 @@ struct VulkanImage {
+ 	bool                         pool_eligible = false;
+ 	vk::ImageCreateInfo          pool_create_info {};
+ 	// KYTY_TEXTURE_SPARSE_RESIDENCY: a sparse residency image (allocation is null) and its memory.
+-	struct SparseState {
+-		uint32_t                   first_bound      = UINT32_MAX; // levels >= this have memory
+-		uint32_t                   tail_first       = UINT32_MAX; // imageMipTailFirstLod
+-		uint64_t                   tail_offset      = 0;
+-		uint64_t                   tail_size        = 0;
+-		bool                       tail_bound       = false;
+-		vk::Extent3D               granularity      = {1, 1, 1};
+-		uint64_t                   block_size       = 0;
+-		uint32_t                   memory_type_bits = 0;
+-		uint64_t                   bytes            = 0;
+-		// No memory could be found for a later bind (video and system memory full): the image keeps
+-		// the levels it has and no further bind is tried for it.
+-		bool                       bind_failed      = false;
+-		std::vector<VmaAllocation> allocations;
+-	};
++	using SparseState = SparseImageState;
+ 	std::unique_ptr<SparseState> sparse;
+ };
+ 
+diff --git a/src/graphics/host_gpu/sparseImagePool.h b/src/graphics/host_gpu/sparseImagePool.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..802097eeb48b8d22b12a61b80d2548b4a6a2536e
+--- /dev/null
++++ b/src/graphics/host_gpu/sparseImagePool.h
+@@ -0,0 +1,56 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_SPARSEIMAGEPOOL_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_SPARSEIMAGEPOOL_H_
++
++#include <algorithm>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++
++// KYTY_SPARSE_IMAGE_POOL_MB=N (default 256; 0: off; live switch): sparse residency textures
++// (KYTY_TEXTURE_SPARSE_RESIDENCY, cards under 16 GB) that the texture cache drops keep their native
++// image and memory for the next texture of the same size, levels and format, up to N MiB in all.
++//
++// Creating one is slow on NVIDIA: about 0.15 ms in vkCreateImage and as much in vkQueueBindSparse,
++// ten times an ordinary image (RTX 5070 Ti; joining the binds of many images in one call is slower
++// still). A checkpoint's return needs 400-700 of them in one frame, and the same shapes were dropped
++// 10-40 s before, while the camera was elsewhere. The native image pool (vma.cpp) leaves them out,
++// and its few seconds of idle time would be too short.
++//
++// The cost is per image, not per byte, so only small ones are kept: up to a 2048x2048 texture without
++// its finest level (1.375 MiB for one byte per texel). The few larger ones hold most of the memory.
++namespace Libs::Graphics::SparseImagePool {
++
++constexpr uint64_t             DefaultMiB    = 256;
++constexpr uint64_t             MaxImageBytes = 3ull << 19u; // 1.5 MiB
++constexpr size_t               MaxImages     = 1024;
++constexpr std::chrono::seconds IdleLimit {60};
++
++// At most a 32nd of the device budget (0: unknown).
++[[nodiscard]] constexpr uint64_t LimitBytes(uint64_t configured, uint64_t planning_budget) noexcept {
++	return planning_budget == 0 ? configured : std::min(configured, planning_budget / 32);
++}
++
++[[nodiscard]] constexpr bool Keeps(uint64_t limit, uint64_t bytes) noexcept {
++	return bytes != 0 && bytes <= MaxImageBytes && bytes <= limit;
++}
++
++// Whether the oldest image has to go before one of `bytes` more is kept.
++[[nodiscard]] constexpr bool Evicts(uint64_t limit, uint64_t held, size_t images, uint64_t bytes) noexcept {
++	return images != 0 && (images >= MaxImages || held + bytes > limit);
++}
++
++// Whether an image with memory from level `candidate` on suits a texture that needs levels from
++// `needed` on better than one with memory from `best` on. One that has them all needs no bind, and
++// the fewer levels it has beyond them the better; the others need one bind for what is missing.
++[[nodiscard]] constexpr bool Better(uint32_t needed, uint32_t candidate, uint32_t best) noexcept {
++	const bool candidate_whole = candidate <= needed;
++	const bool best_whole      = best <= needed;
++	if (candidate_whole != best_whole) {
++		return candidate_whole;
++	}
++	return candidate_whole ? candidate > best : candidate < best;
++}
++
++} // namespace Libs::Graphics::SparseImagePool
++
++#endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_SPARSEIMAGEPOOL_H_ */
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index f80212932dd52858a7da998b8e49d79a35eaddd2..95cc3507f371ea2c92e82484080bc138f9faf903 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -17,6 +17,7 @@
+ #include "common/alignment.h"
+ #include "common/assert.h"
+ #include "common/hangTrace.h"
++#include "common/liveSwitch.h"
+ #include "common/logging/log.h"
+ #include "common/profiler.h"
+ #include "graphics/host_gpu/graphicContext.h"
+@@ -25,6 +26,7 @@
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/xess.h"
++#include "graphics/host_gpu/sparseImagePool.h"
+ #include "graphics/host_gpu/vramBudget.h"
+ #include "graphics/host_gpu/vramStats.h"
+ 
+@@ -43,6 +45,12 @@
+ namespace Libs::Graphics {
+ 
+ namespace {
++// KYTY_SPARSE_IMAGE_POOL_MB (sparseImagePool.h).
++Live::Switch g_sparse_pool("KYTY_SPARSE_IMAGE_POOL_MB", [](const char* value) -> int64_t {
++	return static_cast<int64_t>(value != nullptr ? std::min(std::strtoull(value, nullptr, 10), 65536ull)
++	                                             : SparseImagePool::DefaultMiB);
++});
++
+ // KYTY_VRAM_BUDGET_MB=N (default 0: off): the device memory budget the renderer plans with
+ // (GraphicContext::GetTotalMemoryBudget: the texture and buffer caches' garbage-collection
+ // thresholds, the image cache pressure policy, the native image pool's limit and its flush under
+@@ -480,6 +488,9 @@ bool GraphicContext::CreateSparseImage(const vk::ImageCreateInfo& info, uint32_t
+ 	}
+ 	const SparseImageTime time(HangTrace::StreamingCounter::SparseImageNs);
+ 	HangTrace::CountStreaming(HangTrace::StreamingCounter::SparseImages);
++	if (TakeRetiredSparseImage(info, first_level, image)) {
++		return true;
++	}
+ 	vk::Image native = nullptr;
+ 	if (device.createImage(&sparse_info, nullptr, &native) != vk::Result::eSuccess) {
+ 		return false;
+@@ -521,8 +532,8 @@ bool GraphicContext::CreateSparseImage(const vk::ImageCreateInfo& info, uint32_t
+ 	image.flags            = sparse_info.flags;
+ 	image.state            = {.layout = sparse_info.initialLayout};
+ 	image.subresource_states.clear();
+-	image.pool_eligible    = false;
+-	image.pool_create_info = vk::ImageCreateInfo {};
++	image.pool_eligible    = CanRecycleImage(info);
++	image.pool_create_info = image.pool_eligible ? info : vk::ImageCreateInfo {};
+ 	if (!BindSparseImageLevels(image, first_level)) {
+ 		// No memory at all for the resident levels: undo, so the caller makes an ordinary image
+ 		// (CreateImage has its own system-memory fallback) instead of a sparse one.
+@@ -540,6 +551,114 @@ bool GraphicContext::CreateSparseImage(const vk::ImageCreateInfo& info, uint32_t
+ 	return true;
+ }
+ 
++bool GraphicContext::TakeRetiredSparseImage(const vk::ImageCreateInfo& info, uint32_t first_level,
++                                            VulkanImage& image) {
++	if (g_sparse_pool.Get() == 0) {
++		return false; // switched off: TrimRetiredImages destroys what is left
++	}
++	RetiredSparseImage taken {};
++	{
++		std::scoped_lock lock(m_retired_image_mutex);
++		size_t           best = m_retired_sparse.size();
++		for (size_t i = m_retired_sparse.size(); i > 0; --i) {
++			const auto& retired = m_retired_sparse[i - 1];
++			if (retired.create.format != info.format || retired.create.extent != info.extent ||
++			    retired.create != info) {
++				continue;
++			}
++			if (best == m_retired_sparse.size() ||
++			    SparseImagePool::Better(first_level, retired.state->first_bound,
++			                            m_retired_sparse[best].state->first_bound)) {
++				best = i - 1;
++			}
++			if (m_retired_sparse[best].state->first_bound == first_level) {
++				break;
++			}
++		}
++		if (best == m_retired_sparse.size()) {
++			return false;
++		}
++		taken = std::move(m_retired_sparse[best]);
++		m_retired_sparse.erase(m_retired_sparse.begin() + static_cast<std::ptrdiff_t>(best));
++		m_retired_sparse_bytes -= taken.state->bytes;
++	}
++	VramStats::Note(VramStats::Kind::Image, true, static_cast<int64_t>(taken.state->bytes));
++	image.image            = taken.image;
++	image.allocation       = nullptr;
++	image.sparse           = std::move(taken.state);
++	image.format           = info.format;
++	image.image_type       = info.imageType;
++	image.extent           = info.extent;
++	image.layers           = info.arrayLayers;
++	image.mip_levels       = info.mipLevels;
++	image.samples          = static_cast<uint32_t>(info.samples);
++	image.usage            = info.usage;
++	image.flags            = info.flags | vk::ImageCreateFlagBits::eSparseBinding |
++	                         vk::ImageCreateFlagBits::eSparseResidency;
++	image.state            = {.layout = info.initialLayout};
++	image.subresource_states.clear();
++	image.pool_eligible    = true;
++	image.pool_create_info = info;
++	// Its last use has completed (RetainSparseImage), so a bind has nothing to wait for.
++	if (!BindSparseImageLevels(image, first_level)) {
++		VramStats::Note(VramStats::Kind::Image, true, -static_cast<int64_t>(image.sparse->bytes));
++		DestroySparseImage(image.image, *image.sparse);
++		image.sparse.reset();
++		image.image         = nullptr;
++		image.pool_eligible = false;
++		return false;
++	}
++	m_sparse_reused.fetch_add(1, std::memory_order_relaxed);
++	if (HangTrace::Enabled()) {
++		HangTrace::RecordNativeImage(true, true, static_cast<uint32_t>(info.format), info.extent.width,
++		                             info.extent.height, info.mipLevels,
++		                             static_cast<uint32_t>(info.usage), image.sparse->bytes);
++	}
++	return true;
++}
++
++// The texture cache deletes an image once its last use has completed on the GPU, and the batch of that
++// use waited for the image's binds: nothing is in flight for it any more.
++bool GraphicContext::RetainSparseImage(VulkanImage& image) {
++	const auto configured = static_cast<uint64_t>(g_sparse_pool.Get()) << 20u;
++	const auto bytes      = image.sparse->bytes;
++	if (!image.pool_eligible || image.sparse->bind_failed || !NativeImagePoolEnabled() ||
++	    !SparseImagePool::Keeps(configured, bytes)) {
++		return false;
++	}
++	uint64_t planning_budget = 0;
++	if (PoolPressure(*this, &planning_budget)) {
++		ClearRetiredImages();
++		return false;
++	}
++	const auto limit = SparseImagePool::LimitBytes(configured, planning_budget);
++	if (!SparseImagePool::Keeps(limit, bytes)) {
++		return false;
++	}
++	std::scoped_lock lock(m_retired_image_mutex);
++	size_t           evicted = 0;
++	while (SparseImagePool::Evicts(limit, m_retired_sparse_bytes, m_retired_sparse.size() - evicted, bytes)) {
++		const auto& oldest = m_retired_sparse[evicted++];
++		m_retired_sparse_bytes -= oldest.state->bytes;
++		DestroySparseImage(oldest.image, *oldest.state);
++	}
++	m_retired_sparse.erase(m_retired_sparse.begin(),
++	                       m_retired_sparse.begin() + static_cast<std::ptrdiff_t>(evicted));
++	m_retired_sparse.push_back({image.pool_create_info, image.image, std::move(image.sparse),
++	                            std::chrono::steady_clock::now()});
++	m_retired_sparse_bytes += bytes;
++	return true;
++}
++
++void GraphicContext::DestroySparseImage(vk::Image image, const SparseImageState& state) {
++	Profiler::ScopedFrameWait timing(Profiler::FrameWait::NativeImageDestroy);
++	const SparseImageTime     time(HangTrace::StreamingCounter::SparseDestroyNs);
++	device.destroyImage(image, nullptr);
++	for (const auto allocation: state.allocations) {
++		vmaFreeMemory(allocator, allocation);
++	}
++}
++
+ uint64_t GraphicContext::SparseBindPendingValue() {
+ 	const auto signalled = m_sparse_signalled.load(std::memory_order_acquire);
+ 	if (signalled == 0 || m_sparse_completed.load(std::memory_order_relaxed) >= signalled) {
+@@ -771,13 +890,18 @@ void GraphicContext::ClearRetiredImages() {
+ 	                          m_retired_image_bytes);
+ 	m_retired_images.clear();
+ 	m_retired_image_bytes = 0;
++	for (const auto& retired: m_retired_sparse) {
++		DestroySparseImage(retired.image, *retired.state);
++	}
++	m_retired_sparse.clear();
++	m_retired_sparse_bytes = 0;
+ }
+ 
+ uint64_t GraphicContext::ReleaseRetainedMemory() {
+ 	uint64_t bytes = 0;
+ 	{
+ 		std::scoped_lock lock(m_retired_image_mutex);
+-		bytes = m_retired_image_bytes;
++		bytes = m_retired_image_bytes + m_retired_sparse_bytes;
+ 	}
+ 	ClearRetiredImages();
+ 	return bytes;
+@@ -785,7 +909,7 @@ uint64_t GraphicContext::ReleaseRetainedMemory() {
+ 
+ void GraphicContext::TrimRetiredImages() {
+ 	const auto idle = RetiredImageIdleLimit();
+-	if (idle.count() == 0 || allocator == nullptr) {
++	if (allocator == nullptr) {
+ 		return;
+ 	}
+ 	// Called per garbage collection (every completed submission): look at most every 100 ms,
+@@ -796,12 +920,13 @@ void GraphicContext::TrimRetiredImages() {
+ 	}
+ 	constexpr size_t MaxDestroyPerPass = 8;
+ 	std::vector<RetiredNativeImage> expired;
++	std::vector<RetiredSparseImage> expired_sparse;
+ 	bool                            more_expired = false;
+ 	{
+ 		std::scoped_lock lock(m_retired_image_mutex);
+ 		// Retired in order: the oldest entries are at the front.
+ 		size_t count = 0;
+-		while (count < m_retired_images.size() && count < MaxDestroyPerPass &&
++		while (idle.count() != 0 && count < m_retired_images.size() && count < MaxDestroyPerPass &&
+ 		       now - m_retired_images[count].retired >= idle) {
+ 			const auto& retired = m_retired_images[count];
+ 			EXIT_IF(retired.bytes > m_retired_image_bytes);
+@@ -813,13 +938,32 @@ void GraphicContext::TrimRetiredImages() {
+ 			m_retired_images.erase(m_retired_images.begin(),
+ 			                       m_retired_images.begin() + static_cast<std::ptrdiff_t>(count));
+ 		}
+-		more_expired = !m_retired_images.empty() && now - m_retired_images.front().retired >= idle;
++		more_expired = idle.count() != 0 && !m_retired_images.empty() &&
++		               now - m_retired_images.front().retired >= idle;
++		const auto sparse_idle = g_sparse_pool.Get() != 0
++		                             ? std::chrono::steady_clock::duration(SparseImagePool::IdleLimit)
++		                             : std::chrono::steady_clock::duration::zero();
++		const auto sparse_expired = [&](size_t index) {
++			return index < m_retired_sparse.size() && now - m_retired_sparse[index].retired >= sparse_idle;
++		};
++		size_t sparse_count = 0;
++		while (count + sparse_count < MaxDestroyPerPass && sparse_expired(sparse_count)) {
++			m_retired_sparse_bytes -= m_retired_sparse[sparse_count].state->bytes;
++			expired_sparse.push_back(std::move(m_retired_sparse[sparse_count]));
++			++sparse_count;
++		}
++		m_retired_sparse.erase(m_retired_sparse.begin(),
++		                       m_retired_sparse.begin() + static_cast<std::ptrdiff_t>(sparse_count));
++		more_expired |= sparse_expired(0);
+ 	}
+ 	m_retired_trim_next = now + std::chrono::milliseconds(more_expired ? 16 : 100);
+ 	for (const auto& retired: expired) {
+ 		DestroyNativeImage(allocator, retired.image, retired.allocation);
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::NativeImagePoolRemovedBytes, retired.bytes);
+ 	}
++	for (const auto& retired: expired_sparse) {
++		DestroySparseImage(retired.image, *retired.state);
++	}
+ }
+ 
+ void GraphicContext::LogMemoryBudget() const {
+@@ -894,8 +1038,20 @@ void GraphicContext::ReportVramStats() {
+ 		pool_bytes = m_retired_image_bytes;
+ 		pool_count = m_retired_images.size();
+ 	}
++	uint64_t sparse_bytes = 0;
++	size_t   sparse_count = 0;
++	{
++		std::scoped_lock lock(m_retired_image_mutex);
++		sparse_bytes = m_retired_sparse_bytes;
++		sparse_count = m_retired_sparse.size();
++	}
+ 	uint64_t pool_usage = 0;
+ 	const auto pool_budget = GetTotalMemoryBudget(&pool_usage);
++	if (sparse_residency_image_enabled) {
++		VramStats::Line("sparse image pool: %.1f MiB in %zu images (KYTY_SPARSE_IMAGE_POOL_MB=%lld), %llu reused",
++		                ToMiB(sparse_bytes), sparse_count, static_cast<long long>(g_sparse_pool.Get()),
++		                static_cast<unsigned long long>(SparseImagesReused()));
++	}
+ 	VramStats::Line("native image pool: %.1f MiB in %zu images (limit %.1f MiB / %zu, %s); "
+ 	                "device usage %.1f of budget %.1f MiB (GetTotalMemoryBudget)",
+ 	                ToMiB(pool_bytes), pool_count, ToMiB(RetiredImageByteLimit(pool_budget)),
+@@ -1179,7 +1335,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
+ void GraphicContext::DeleteImage(VulkanImage& image) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	if (image.sparse) {
+-		// KYTY_TEXTURE_SPARSE_RESIDENCY: the image, then the memory bound to it (never pooled).
++		// KYTY_TEXTURE_SPARSE_RESIDENCY: kept for reuse (KYTY_SPARSE_IMAGE_POOL_MB), or the image and
++		// then the memory bound to it.
+ 		EXIT_IF(allocator == nullptr || image.image == nullptr);
+ 		if (HangTrace::Enabled()) {
+ 			HangTrace::RecordNativeImage(false, false, static_cast<uint32_t>(image.format),
+@@ -1187,13 +1344,8 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
+ 			                             static_cast<uint32_t>(image.usage), image.sparse->bytes);
+ 		}
+ 		VramStats::Note(VramStats::Kind::Image, true, -static_cast<int64_t>(image.sparse->bytes));
+-		{
+-			Profiler::ScopedFrameWait timing(Profiler::FrameWait::NativeImageDestroy);
+-			const SparseImageTime     time(HangTrace::StreamingCounter::SparseDestroyNs);
+-			device.destroyImage(image.image, nullptr);
+-			for (const auto allocation: image.sparse->allocations) {
+-				vmaFreeMemory(allocator, allocation);
+-			}
++		if (!RetainSparseImage(image)) {
++			DestroySparseImage(image.image, *image.sparse);
+ 		}
+ 		image.sparse.reset();
+ 		image.image         = nullptr;
+diff --git a/tests/SparseResidencyStressTests.cpp b/tests/SparseResidencyStressTests.cpp
+index a2489a56b17af911b3fa840109d2cf463e169de0..9404fdf26599095a4378abe0d13047014891080f 100644
+--- a/tests/SparseResidencyStressTests.cpp
++++ b/tests/SparseResidencyStressTests.cpp
+@@ -13,7 +13,11 @@
+ //
+ // --views clamped (default) samples each texture through a view of the whole chain whose minimum LOD
+ // is its first resident level (VK_EXT_image_view_min_lod, as TextureCache's views). --views all
+-// samples every level, non-resident ones included (they read zero).
++// samples every level, non-resident ones included (they read zero, or with KYTY_SPARSE_IMAGE_POOL_MB
++// what an earlier texture left there).
++//
++// Deleted images come back for later textures (KYTY_SPARSE_IMAGE_POOL_MB, on by default): --reuse some
++// fails the run if none did, --reuse none if any did.
+ //
+ // --barriers whole (default) transitions the whole mip chain, non-resident levels included, as
+ // Image::GetBarriers does: the views span them, so they must be in the view's layout too. --barriers
+@@ -98,6 +102,7 @@ struct Options {
+ 	bool        bound_barriers = false;
+ 	uint32_t    work           = 1536; // texture samples per invocation and dispatch (GPU time in flight)
+ 	uint32_t    seed       = 1;
++	std::string reuse; // "some" or "none": what the run must have done
+ };
+ 
+ struct Texture {
+@@ -150,7 +155,12 @@ public:
+ 		            m_options.iterations, seconds, m_created, m_growths, m_retired_count,
+ 		            m_side_copies.load(), m_table_bound.load(), m_options.all_levels ? "all" : "clamped", m_options.bound_barriers ? "bound" : "whole",
+ 		            m_options.validation.c_str(), g_validation_errors.load());
++		const auto reused = m_graphics.SparseImagesReused();
++		std::printf("sparse_residency_stress: %" PRIu64 " of the created images were reused ones\n", reused);
+ 		Shutdown();
++		if ((m_options.reuse == "some" && reused == 0) || (m_options.reuse == "none" && reused != 0)) {
++			Fail("sparse image reuse");
++		}
+ 		if (g_validation_errors.load() != 0) {
+ 			Fail("validation errors");
+ 		}
+@@ -958,6 +968,9 @@ int main(int argc, char** argv) {
+ 		} else if (arg == "--barriers") {
+ 			options.bound_barriers = std::strcmp(next, "bound") == 0;
+ 			i++;
++		} else if (arg == "--reuse") {
++			options.reuse = next;
++			i++;
+ 		} else if (arg == "--seed") {
+ 			options.seed = static_cast<uint32_t>(std::strtoul(next, nullptr, 10));
+ 			i++;
+diff --git a/tests/VramBudgetTests.cpp b/tests/VramBudgetTests.cpp
+index 0a3589e187104a29f19e89358169b88b8b18b89e..fde406c58d54540420a6bb06e2e4216b525a4b6b 100644
+--- a/tests/VramBudgetTests.cpp
++++ b/tests/VramBudgetTests.cpp
+@@ -1,6 +1,7 @@
+ // KYTY_VRAM_GC_BUDGET marks and plans (graphics/host_gpu/vramBudget.h) for a 24 GB, a 12 GB and an
+ // 8 GB card's planning budgets.
+ #include "graphics/host_gpu/renderer/cache/textureBurst.h"
++#include "graphics/host_gpu/sparseImagePool.h"
+ #include "graphics/host_gpu/vramBudget.h"
+ 
+ #include <cstdint>
+@@ -149,6 +150,24 @@ void TestBufferRecoveryOrder() {
+ 	       "KYTY_BUFFER_RETRY_DEVICE_LOCAL tries over-budget device-local before image eviction");
+ }
+ 
++// KYTY_SPARSE_IMAGE_POOL_MB: which images are kept, for how much memory, and which one is reused.
++void TestSparseImagePool() {
++	namespace Pool = Libs::Graphics::SparseImagePool;
++	Expect(Pool::LimitBytes(256 * MiB, 11 * GiB) == 256 * MiB, "sparse pool: a 12 GB card keeps the default");
++	Expect(Pool::LimitBytes(256 * MiB, 4 * GiB) == 128 * MiB, "sparse pool: at most a 32nd of the budget");
++	Expect(Pool::LimitBytes(256 * MiB, 0) == 256 * MiB, "sparse pool: an unknown budget does not limit it");
++	Expect(Pool::Keeps(256 * MiB, 1408 * 1024) && !Pool::Keeps(256 * MiB, 2 * MiB),
++	       "sparse pool: a 2048x2048 texture without its finest level, nothing much larger");
++	Expect(!Pool::Keeps(0, 65536) && !Pool::Keeps(256 * MiB, 0), "sparse pool: nothing when off, nothing empty");
++	Expect(Pool::Evicts(2 * MiB, 2 * MiB, 3, 65536) && !Pool::Evicts(2 * MiB, MiB, 3, MiB),
++	       "sparse pool: the oldest goes when the next does not fit");
++	Expect(!Pool::Evicts(MiB, 0, 0, MiB) && Pool::Evicts(GiB, 0, Pool::MaxImages, 65536),
++	       "sparse pool: nothing to evict from an empty pool; a full count evicts");
++	Expect(Pool::Better(2, 2, 1) && !Pool::Better(2, 1, 2), "sparse pool: the levels asked for, not more");
++	Expect(Pool::Better(2, 0, 3) && !Pool::Better(2, 3, 0), "sparse pool: too many levels before a missing one");
++	Expect(Pool::Better(2, 3, 5) && !Pool::Better(2, 5, 3), "sparse pool: else the fewest missing levels");
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -158,6 +177,7 @@ int main() {
+ 	TestTextureBurst();
+ 	TestExternalReserveAndPoolLimit();
+ 	TestBufferRecoveryOrder();
++	TestSparseImagePool();
+ 	if (g_failures != 0) {
+ 		std::printf("%d failure(s)\n", g_failures);
+ 		return 1;
+-- 
+2.56.1.windows.2
+

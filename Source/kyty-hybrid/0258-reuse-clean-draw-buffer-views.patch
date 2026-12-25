@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Reuse clean read-only draw buffer views across rebinds
+
+Retain canonical host views with an exact guest range, region serial and backing generation. Preserve the normal binding and hazard paths after any invalidation. Enable with KYTY_DRAW_BUFFER_VIEW_CACHE=1.
+---
+ src/graphics/host_gpu/memoryTracker.h         |  9 ++++
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 42 ++++++++++++++++---
+ .../host_gpu/renderer/cache/bufferCache.h     | 16 +++++--
+ .../renderer/cache/readBufferViewProof.h      | 25 +++++++++++
+ .../renderer/pipeline/descriptors.cpp         | 32 +++++++++++---
+ .../host_gpu/renderer/pipeline/descriptors.h  |  7 ++++
+ tests/BufferBindingTests.cpp                  | 16 +++++++
+ 7 files changed, 133 insertions(+), 14 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/cache/readBufferViewProof.h
+
+diff --git a/src/graphics/host_gpu/memoryTracker.h b/src/graphics/host_gpu/memoryTracker.h
+index 951df8db9e7e15f52af5ec7c563f5fde153804f6..bb3da7ae7908057e78507feb68b934eb819b9662 100644
+--- a/src/graphics/host_gpu/memoryTracker.h
++++ b/src/graphics/host_gpu/memoryTracker.h
+@@ -129,6 +129,15 @@ public:
+ 	[[nodiscard]] uint64_t RangeSignature(uint64_t vaddr, uint64_t size) const noexcept {
+ 		return SumRegions(vaddr, size, [](const RegionManager& manager) { return manager.Serial(); });
+ 	}
++	// Region objects remain allocated until the tracker is destroyed. A proof for a
++	// range inside one region can read its serial directly on later draws.
++	[[nodiscard]] const RegionManager* SingleRegion(uint64_t vaddr, uint64_t size) const noexcept {
++		if (size == 0 || vaddr >= TRACKER_ADDRESS_SIZE || size > TRACKER_ADDRESS_SIZE - vaddr ||
++		    vaddr / TRACKER_REGION_SIZE != (vaddr + size - 1) / TRACKER_REGION_SIZE) {
++			return nullptr;
++		}
++		return m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
++	}
+ 	// The same over the regions' dirtying serials (RegionManager::Dirtied): unchanged means no page
+ 	// of the range's regions turned CPU-dirty in between (verify modes). 0 as above.
+ 	[[nodiscard]] uint64_t RangeDirtiedSignature(uint64_t vaddr, uint64_t size) const noexcept {
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 75a718aa34399230c17cbae9080f7bf174e41205..4bb0715bc8d19eec94db82d9bd224c202e6d308b 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -3771,16 +3771,40 @@ bool BufferCache::VerifyRelaxedSnapshot(uint64_t vaddr, uint64_t size,
+ 	return false;
+ }
+ 
++bool BufferCache::CanReuseReadBufferViews() const noexcept {
++	return m_binding_memo != nullptr && m_binding_memo_cross && m_binding_memo_verify == 0 &&
++	       m_commit_epoch.reads == CommitEpochMode::Fast && GuestGpu::IsGpuThread();
++}
++
++bool BufferCache::TouchReadBufferView(ReadBufferViewProof& proof, uint64_t vaddr, uint64_t size) {
++	// The generation changes when canonical buffers are registered, moved or retired.
++	// The region serial also changes before pages become dirty or writable.
++	if (proof.region == nullptr || !proof.stamp.MatchesRange(vaddr, size) ||
++	    !proof.stamp.IsCurrent(proof.region->Serial(),
++	                          m_bda_structure_epoch.load(std::memory_order_acquire)) ||
++	    m_scheduler.Current().IsInvalid()) {
++		return false;
++	}
++	if (proof.touched != m_gc_tick || !g_binding_memo_touch.On()) {
++		TouchBuffer(*proof.buffer);
++		proof.touched = m_gc_tick;
++	}
++	return true;
++}
++
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
+                                                        bool is_written, bool is_texel_buffer,
+-                                                       BufferId id) {
++	                                                       BufferId id, ReadBufferViewProof* proof) {
++	if (proof != nullptr) {
++		*proof = {};
++	}
+ 	auto& command = m_scheduler.Current();
+ 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
+ 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
+ 	}
+ 	if (!is_written && !is_texel_buffer && m_binding_memo != nullptr && size < BindingMemoMaxSize &&
+ 	    GuestGpu::IsGpuThread()) {
+-		return ObtainReadBinding(vaddr, size, id);
++		return ObtainReadBinding(vaddr, size, id, proof);
+ 	}
+ 	if (is_written && !is_texel_buffer && m_written_epoch != nullptr && GuestGpu::IsGpuThread()) {
+ 		return ObtainWrittenEpoch(vaddr, size, {}, false, id);
+@@ -4068,13 +4092,13 @@ void PrintBindingMemoStats() {
+ 
+ // KYTY_CP_COMMIT_STATS=steps: the memo lookup's time by outcome (diagnostic only).
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint64_t size,
+-                                                            BufferId id) {
++	                                                            BufferId id, ReadBufferViewProof* proof) {
+ 	if (!CommitStats::StepsEnabled()) [[likely]] {
+-		return ObtainReadBindingMemo(vaddr, size, id);
++		return ObtainReadBindingMemo(vaddr, size, id, proof);
+ 	}
+ 	m_last_read_hit   = false;
+ 	const auto start  = CommitStats::Now();
+-	const auto result = ObtainReadBindingMemo(vaddr, size, id);
++	const auto result = ObtainReadBindingMemo(vaddr, size, id, proof);
+ 	const bool hit    = m_last_read_hit;
+ 	CommitStats::AddSub(hit ? CommitStats::Sub::ReadHit : CommitStats::Sub::ReadMiss,
+ 	                    CommitStats::Now() - start);
+@@ -4083,7 +4107,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint
+ }
+ 
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, uint64_t size,
+-                                                                BufferId id) {
++	                                                                BufferId id, ReadBufferViewProof* proof) {
+ 	// KYTY_BINDING_EPOCH_MEMO (bufferCache.h).
+ 	// KYTY_CP_BINDING_MEMO_PREFETCH (default off, live): issue the read hint before the tracker
+ 	// query, so its region/serial loads can overlap the random memo-line fetch. This is a CPU cache
+@@ -4263,6 +4287,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 				const auto copy = memo;
+ 				return VerifyBindingHit(copy, hit, id, cross);
+ 			}
++			if (proof != nullptr && !stream && memo.clean && before != 0 && memo.guard != UINT64_MAX) {
++				const auto* region = m_memory_tracker.SingleRegion(vaddr, size);
++				if (region != nullptr && region->Serial() == before) {
++					*proof = {{vaddr, size, before, memo.guard}, region, hit.first, m_gc_tick};
++				}
++			}
+ 			return hit;
+ 		}
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 0997e777126c3e1d1bc54bfe1bb3890c1553aa9a..de394f1fe5c8f0e161d03d78f5e99a129341892a 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -11,6 +11,7 @@
+ #include "graphics/host_gpu/renderer/cache/commitEpochPolicy.h"
+ #include "graphics/host_gpu/renderer/cache/faultManager.h"
+ #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
++#include "graphics/host_gpu/renderer/cache/readBufferViewProof.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+ #include "graphics/host_gpu/writeTickMap.h"
+ 
+@@ -158,10 +159,19 @@ public:
+ 	[[nodiscard]] bool TakeEagerFlushRequest(bool in_rendering);
+ 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
+ 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
++	struct ReadBufferViewProof {
++		ReadBufferViewStamp stamp;
++		const RegionManager* region = nullptr;
++		Buffer* buffer = nullptr;
++		uint64_t touched = UINT64_MAX;
++	};
++	[[nodiscard]] bool CanReuseReadBufferViews() const noexcept;
++	[[nodiscard]] bool TouchReadBufferView(ReadBufferViewProof& proof, uint64_t vaddr, uint64_t size);
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
+ 	                                                        bool     is_written,
+ 	                                                        bool     is_texel_buffer = false,
+-	                                                        BufferId id              = {});
++	                                                        BufferId id              = {},
++	                                                        ReadBufferViewProof* proof = nullptr);
+ 	// KYTY_CP_BINDING_BATCH_PREFETCH (default on, live): a CPU cache hint for the binding memo
+ 	// slot a later ObtainBuffer(vaddr, size, false, false) on the GPU thread looks up. A stage's
+ 	// bindings issue all hints first (RenderExecutor::RebindBuffers), so the slots' cache misses
+@@ -544,9 +554,9 @@ private:
+ 	uint64_t m_binding_hot_generation = 0;
+ 	bool     m_binding_hot_enabled = false;
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReadBinding(uint64_t vaddr, uint64_t size,
+-	                                                             BufferId id);
++	                                                             BufferId id, ReadBufferViewProof* proof);
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReadBindingMemo(uint64_t vaddr, uint64_t size,
+-	                                                                 BufferId id);
++	                                                                 BufferId id, ReadBufferViewProof* proof);
+ 	// KYTY_CP_COMMIT_STATS=steps: the last ObtainReadBindingMemo call was a memo hit.
+ 	bool m_last_read_hit = false;
+ 	// The binding without the memo; *obtained receives the cache buffer's id (unchanged for a
+diff --git a/src/graphics/host_gpu/renderer/cache/readBufferViewProof.h b/src/graphics/host_gpu/renderer/cache/readBufferViewProof.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef864dcbe50e865f61189a4671472ec02143681b
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/readBufferViewProof.h
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <cstdint>
++
++namespace Libs::Graphics {
++
++// The exact guest range, its region serial and the cache's backing generation.
++// The caller retains a view only after a clean canonical binding memo hit.
++struct ReadBufferViewStamp {
++	uint64_t address = 0;
++	uint64_t size = 0;
++	uint64_t serial = 0;
++	uint64_t generation = UINT64_MAX;
++
++	[[nodiscard]] constexpr bool MatchesRange(uint64_t addr, uint64_t bytes) const {
++		return address == addr && size == bytes && size != 0;
++	}
++
++	[[nodiscard]] constexpr bool IsCurrent(uint64_t current_serial, uint64_t current_generation) const {
++		return serial != 0 && serial == current_serial &&
++		       generation != UINT64_MAX && generation == current_generation;
++	}
++};
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 993c2dbea9ec056bf2b9c2b34479cf9da9ca9f9f..786dd474b1c94ba627d2dd6ad274511b18ee0d01 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -218,12 +218,15 @@ struct StorageBindingLimits {
+ 	bool object_names;
+ };
+ 
++// Keep the stage's resolved raw read views while both backing and coherence are proven.
++static Live::Switch g_draw_buffer_view_cache("KYTY_DRAW_BUFFER_VIEW_CACHE", Live::ParseDefaultOff);
++
+ static vk::DescriptorBufferInfo
+ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
+                     const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage,
+                     uint32_t slot, uint32_t& buffer_offset,
+                     const std::vector<GuestRange>* written_ranges, bool uniform_view,
+-                    const StorageBindingLimits& limits) {
++                    const StorageBindingLimits& limits, PreparedBindings::CachedBufferView* retained) {
+ 	buffer_offset = 0;
+ 
+ 	const auto& [address, size, id] = source;
+@@ -241,11 +244,20 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	// Raw reads synchronize GPU image aliases like formatted ones only with the opt-in setting
+ 	// (upstream 743fdc699 / 470669c67).
+ 	const bool sync_images = resource.formatted || (resource.read && limits.sync_raw_images);
++	auto& cache = context.GetBufferCache();
++	if (retained != nullptr && (resource.written || sync_images)) {
++		retained = nullptr;
++	}
++	if (retained != nullptr && retained->uniform == uniform_view &&
++	    cache.TouchReadBufferView(retained->proof, address, size)) {
++		buffer_offset = retained->adjustment;
++		return retained->view;
++	}
+ 	const auto lookup_start = BufferLookupStats::Now();
+ 	auto [buffer, offset] =
+-	    narrowed ? context.GetBufferCache().ObtainWrittenBuffer(address, size, *written_ranges, id)
+-	             : context.GetBufferCache().ObtainBuffer(address, size, resource.written,
+-	                                                     sync_images, id);
++	    narrowed ? cache.ObtainWrittenBuffer(address, size, *written_ranges, id)
++	             : cache.ObtainBuffer(address, size, resource.written, sync_images, id,
++	                                  retained != nullptr ? &retained->proof : nullptr);
+ 	if (lookup_start != 0) {
+ 		// KYTY_BUFFER_LOOKUP_STATS.
+ 		const auto outcome = BufferLookupStats::TakeOutcome();
+@@ -271,6 +283,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	                                     : size + adjustment,
+ 	             limits.range_cap);
+ 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, range};
++	if (retained != nullptr && retained->proof.region != nullptr) {
++		retained->view = result;
++		retained->adjustment = buffer_offset;
++		retained->uniform = uniform_view;
++	}
+ 	descriptor_scope.Stop();
+ 	const auto invalidate_start = resource.written ? BufferLookupStats::Now() : 0;
+ 	if (narrowed) {
+@@ -2270,6 +2287,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	// misses overlap (a hint only; the lookups below are unchanged).
+ 	BufferLookupStats::PartScope prefetch_scope(BufferLookupStats::Part::Prefetch);
+ 	auto& cache = m_context.GetBufferCache();
++	const bool retain_views = g_draw_buffer_view_cache.On() && program.stage != ShaderType::Compute &&
++	                          !storage.object_names && cache.CanReuseReadBufferViews();
++	if (retain_views && prepared.cached_buffer_views.size() < program.info.buffers.size()) {
++		prepared.cached_buffer_views.resize(program.info.buffers.size());
++	}
+ 	if (cache.CanPrefetchReadBinding()) {
+ 		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+ 			const auto& source   = prepared.buffer_sources[i];
+@@ -2303,7 +2325,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
+ 		                                               program.info.buffers[i], program.stage, i,
+ 		                                               buffer_offset, written, uniform_view,
+-		                                               storage));
++		                                               storage, retain_views ? &prepared.cached_buffer_views[i] : nullptr));
+ 		pack_memory_offset(i, buffer_offset);
+ 	}
+ 	CommitStats::StepMark(CommitStats::Step::RbBindings);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index 2d5db5ec265774b906fa1a66bfb6313534592bda..d4a281eaa80aabc15dff548cc769cd8a3c558e06 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -42,6 +42,12 @@ struct PreparedBindings {
+ 		uint64_t size    = 0;
+ 		BufferId id;
+ 	};
++	struct CachedBufferView {
++		BufferCache::ReadBufferViewProof proof;
++		vk::DescriptorBufferInfo view;
++		uint32_t adjustment = 0;
++		bool uniform = false;
++	};
+ 
+ 	// The draw owns the immutable compiled-program/runtime-snapshot association through commit.
+ 	const ShaderStageRuntime* runtime = nullptr;
+@@ -50,6 +56,7 @@ struct PreparedBindings {
+ 	// become stale and need resolving again when bindings are rebound.
+ 	std::vector<BufferSource>             buffer_sources;
+ 	std::vector<vk::DescriptorBufferInfo> buffers;
++	std::vector<CachedBufferView>          cached_buffer_views;
+ 	std::vector<TextureBinding>           images;
+ 	std::vector<vk::Sampler>              samplers;
+ 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
+diff --git a/tests/BufferBindingTests.cpp b/tests/BufferBindingTests.cpp
+index c0ba56924d77c8d69233499e2d3e674a05cb0b2c..a6a6308045477e4eae0b8d0aa1cb044eb83911e0 100644
+--- a/tests/BufferBindingTests.cpp
++++ b/tests/BufferBindingTests.cpp
+@@ -1,3 +1,4 @@
++#include "graphics/host_gpu/renderer/cache/readBufferViewProof.h"
+ #include "graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h"
+ #include "graphics/host_gpu/renderer/pipeline/partialPushRecipe.h"
+ 
+@@ -127,11 +128,26 @@ void CheckPartialPush() {
+ 	}
+ }
+ 
++void CheckReadBufferViewStamp() {
++	using Libs::Graphics::ReadBufferViewStamp;
++	const ReadBufferViewStamp clean {0x1000, 0x80, 4, 9};
++	Require(clean.MatchesRange(0x1000, 0x80) && clean.IsCurrent(4, 9), "clean range and backing");
++	Require(!clean.MatchesRange(0x1004, 0x7c), "overlap may have a different descriptor offset");
++	Require(!clean.MatchesRange(0x1000, 0x40), "smaller range needs its own proof");
++	Require(!clean.IsCurrent(5, 9), "CPU or GPU mutation invalidates the retained view");
++	Require(!clean.IsCurrent(4, 10), "replacing or retiring a buffer invalidates a retained view");
++	const ReadBufferViewStamp empty;
++	Require(!empty.MatchesRange(0, 0) && !empty.IsCurrent(0, UINT64_MAX), "an empty proof is invalid");
++	const ReadBufferViewStamp exhausted {0x1000, 0x80, 4, UINT64_MAX};
++	Require(!exhausted.IsCurrent(4, UINT64_MAX), "a saturated generation cannot retain views");
++}
++
+ } // namespace
+ 
+ int main() {
+ 	CheckBindings();
+ 	CheckOffsets();
+ 	CheckPartialPush();
++	CheckReadBufferViewStamp();
+ 	std::puts("Buffer binding tests passed");
+ }
+-- 
+2.56.1.windows.2
+

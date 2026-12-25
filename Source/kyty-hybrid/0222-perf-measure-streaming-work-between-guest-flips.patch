@@ -1,0 +1,710 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf: measure streaming work between guest flips
+
+Sample transfers, memory tracking, VMA allocations, descriptors and staging waits at each flip. Include camera direction, DLSS-G input and present counters and a common steady clock for guest waits. Preserve the per-second trace.
+---
+ src/common/hangTrace.cpp                      | 168 ++++++++++++++++--
+ src/common/hangTrace.h                        |  35 ++++
+ src/common/paceLog.cpp                        |   6 +-
+ .../host_gpu/renderer/cache/streamBuffer.cpp  |   9 +
+ .../host_gpu/renderer/cache/uploadDma.cpp     |   2 +
+ src/graphics/host_gpu/renderer/dlss.cpp       |  32 ++--
+ src/graphics/host_gpu/renderer/frameGen.cpp   |   6 +
+ .../renderer/pipeline/descriptorHeap.cpp      |  16 +-
+ src/graphics/host_gpu/vma.cpp                 |  44 +++++
+ src/hybrid/kytyGpuBridge.cpp                  |  13 +-
+ 10 files changed, 302 insertions(+), 29 deletions(-)
+
+diff --git a/src/common/hangTrace.cpp b/src/common/hangTrace.cpp
+index caf4afb..1d15345 100644
+--- a/src/common/hangTrace.cpp
++++ b/src/common/hangTrace.cpp
+@@ -15,6 +15,7 @@
+ #include <ctime>
+ #include <deque>
+ #include <filesystem>
++#include <iterator>
+ #include <fmt/format.h>
+ #include <memory>
+ #include <mutex>
+@@ -419,6 +420,33 @@ bool FrameTimesEnabled() {
+ 	return enabled;
+ }
+ 
++constexpr std::array kStreamingNames {
++    "apr_reads", "apr_bytes", "buffer_write_image_bytes", "image_frees", "readback_ns", "eager_readback_lifetime_ns",
++    "compile_stall_ns", "done_wait_ns", "device_allocation_calls", "device_allocation_ns",
++    "buffers_created", "images_created", "render_targets_created", "descriptor_allocation_calls",
++    "descriptors_allocated", "descriptor_pools_created", "upload_ring_waits", "upload_ring_wait_ns",
++    "upload_dma_ring_full", "dlssg_missing_inputs", "dlssg_presents", "dlssg_reported_frames",
++};
++static_assert(kStreamingNames.size() == static_cast<size_t>(StreamingCounter::Count));
++
++struct StreamingCounters {
++	std::array<std::atomic<uint64_t>, kStreamingNames.size()> counters {};
++	std::array<std::atomic<uint64_t>, static_cast<size_t>(MemoryCounter::Count)> memory {};
++	std::array<std::atomic<uint64_t>, static_cast<size_t>(TransferKind::Count)> transfer_count {};
++	std::array<std::atomic<uint64_t>, static_cast<size_t>(TransferKind::Count)> transfer_bytes {};
++};
++StreamingCounters g_streaming;
++std::atomic<uint64_t> g_streaming_readback_max_ns {};
++std::atomic<uint64_t> g_streaming_vram_usage {};
++std::atomic<uint64_t> g_streaming_vram_budget {};
++struct StreamingCamera {
++	uint64_t t_us = 0;
++	std::array<float, 3> forward {};
++};
++std::mutex g_streaming_camera_mutex;
++StreamingCamera g_streaming_camera;
++std::vector<std::string> g_pending_streaming_rows; // guarded by g_compile_mutex
++
+ struct MemoryCounterColumn {
+ 	const char* name;
+ 	uint64_t    divisor;
+@@ -484,6 +512,7 @@ struct Files {
+ 	std::FILE* transfers     = nullptr;
+ 	std::FILE* compiles      = nullptr;
+ 	std::FILE* frames        = nullptr;
++	std::FILE* streaming     = nullptr;
+ 	std::FILE* cp            = nullptr;
+ 	std::FILE* unclean       = nullptr;
+ 	std::FILE* timestamps    = nullptr;
+@@ -517,6 +546,12 @@ void UpdateMax(std::atomic<uint64_t>& target, uint64_t value) {
+ 	}
+ }
+ 
++bool StreamingCompact() {
++	static const bool enabled = StreamingFramesEnabled() &&
++	                            EnvFlag("KYTY_HANG_TRACE_STREAMING_COMPACT", false);
++	return enabled;
++}
++
+ uint64_t NowMs() {
+ 	return NowNs() / 1'000'000u;
+ }
+@@ -699,6 +734,52 @@ void WriteRows(std::FILE* file, std::vector<std::string>& rows) {
+ 	rows.clear();
+ }
+ 
++std::string StreamingHeader() {
++	std::string header = "t_us,steady_clock_us,vram_usage_bytes,vram_budget_bytes,"
++	                     "camera_t_us,camera_forward_x,camera_forward_y,camera_forward_z,readback_max_ns";
++	for (const auto* name: kStreamingNames) {
++		fmt::format_to(std::back_inserter(header), ",{}", name);
++	}
++	for (const auto* name: kTransferKindNames) {
++		fmt::format_to(std::back_inserter(header), ",{}_count,{}_bytes", name, name);
++	}
++	for (const auto& column: kMemoryCounterColumns) {
++		fmt::format_to(std::back_inserter(header), ",{}", column.name);
++	}
++	return header;
++}
++
++std::string CaptureStreamingFrame(uint64_t now_ns) {
++	const auto origin = std::chrono::duration_cast<std::chrono::microseconds>(
++	    g_start.time_since_epoch()).count();
++	const auto now_us = now_ns / 1000u;
++	std::string row = fmt::format("{},{},{},{}", now_us, origin + static_cast<int64_t>(now_us),
++	                              g_streaming_vram_usage.load(std::memory_order_relaxed),
++	                              g_streaming_vram_budget.load(std::memory_order_relaxed));
++	{
++		std::scoped_lock lock(g_streaming_camera_mutex);
++		const auto& camera = g_streaming_camera;
++		fmt::format_to(std::back_inserter(row), ",{},{},{},{}", camera.t_us,
++		               camera.forward[0], camera.forward[1], camera.forward[2]);
++	}
++	const auto take = [&row](std::atomic<uint64_t>& counter, uint64_t divisor = 1) {
++		fmt::format_to(std::back_inserter(row), ",{}",
++		               counter.exchange(0, std::memory_order_relaxed) / divisor);
++	};
++	take(g_streaming_readback_max_ns);
++	for (auto& counter: g_streaming.counters) {
++		take(counter);
++	}
++	for (size_t i = 0; i < g_streaming.transfer_count.size(); ++i) {
++		take(g_streaming.transfer_count[i]);
++		take(g_streaming.transfer_bytes[i]);
++	}
++	for (size_t i = 0; i < g_streaming.memory.size(); ++i) {
++		take(g_streaming.memory[i], kMemoryCounterColumns[i].divisor);
++	}
++	return row;
++}
++
+ void Publish() {
+ 	const auto t_ms = NowMs();
+ 
+@@ -866,6 +947,11 @@ void Publish() {
+ 		rows.swap(g_pending_frame_rows);
+ 	}
+ 	WriteRows(g_files.frames, rows);
++	{
++		std::scoped_lock lock(g_compile_mutex);
++		rows.swap(g_pending_streaming_rows);
++	}
++	WriteRows(g_files.streaming, rows);
+ 
+ 	if (g_files.tex != nullptr) {
+ 		for (uint32_t id = 0; id < 256; id++) {
+@@ -1029,7 +1115,7 @@ void Publish() {
+ 	for (auto* file: {g_files.summary, g_files.apr, g_files.imports, g_files.imports_index,
+ 	                  g_files.lod, g_files.tex, g_files.modules, g_files.queues, g_files.readbacks,
+ 	                  g_files.images, g_files.lodwatch, g_files.transfers, g_files.compiles, g_files.frames,
+-	                  g_files.unclean, g_files.timestamps, g_files.placement}) {
++	                  g_files.unclean, g_files.timestamps, g_files.placement, g_files.streaming}) {
+ 		if (file != nullptr) {
+ 			std::fflush(file);
+ 		}
+@@ -1164,6 +1250,9 @@ void Initialize() {
+ 	                            "validate_us,module_us,pipeline_us,total_us,spirv_words,host_tid,"
+ 	                            "detail,clone_us,load_us");
+ 	if (FrameTimesEnabled()) g_files.frames = OpenFile("frames.csv", "t_us,interval_us");
++	if (StreamingFramesEnabled()) {
++		g_files.streaming = OpenFile("streaming_frames.csv", StreamingHeader().c_str());
++	}
+ 	g_files.transfers = OpenFile("transfers.csv",
+ 	                             "t_ms,kind,reason,detail,address,format,width,height,count,bytes,"
+ 	                             "span_bytes");
+@@ -1348,6 +1437,8 @@ void RecordAprRead(uint32_t file_id, std::string_view host_path, uint64_t file_o
+ 	const auto t_ms = NowMs();
+ 	g_totals.apr_reads.fetch_add(1, std::memory_order_relaxed);
+ 	g_totals.apr_bytes.fetch_add(bytes_read, std::memory_order_relaxed);
++	CountStreaming(StreamingCounter::AprReads);
++	CountStreaming(StreamingCounter::AprBytes, bytes_read);
+ 	if (result != 0) {
+ 		g_totals.apr_errors.fetch_add(1, std::memory_order_relaxed);
+ 	}
+@@ -1624,7 +1715,18 @@ void RecordReadback(uint64_t vaddr, uint64_t size, uint64_t window_begin, uint64
+ 	if (downloaded) {
+ 		g_totals.readback_downloads.fetch_add(1, std::memory_order_relaxed);
+ 	}
+-	const auto kind   = g_readback_kind;
++	const auto kind = g_readback_kind;
++	if (StreamingFramesEnabled()) {
++		if (kind == ReadbackKind::EagerPublish) {
++			CountStreaming(StreamingCounter::EagerReadbackLifetimeNs, duration_ns);
++		} else {
++			CountStreaming(StreamingCounter::ReadbackNs, duration_ns);
++			UpdateMax(g_streaming_readback_max_ns, duration_ns);
++		}
++	}
++	if (StreamingCompact() && duration_ns < 1'000'000u) {
++		return;
++	}
+ 	const bool fault  = kind == ReadbackKind::FaultRead || kind == ReadbackKind::FaultWrite ||
+ 	                   kind == ReadbackKind::FaultReadSide || kind == ReadbackKind::FaultReadDuplicate ||
+ 	                   kind == ReadbackKind::FaultReadEager;
+@@ -1701,7 +1803,7 @@ ScopedGpuWriteKind::~ScopedGpuWriteKind() {
+ }
+ 
+ void NoteGpuWrite(uint64_t vaddr, uint64_t size) {
+-	if (!Enabled() || size == 0) {
++	if (!Enabled() || size == 0 || StreamingCompact()) {
+ 		return;
+ 	}
+ 	const PageWriter writer {NowMs(), size, g_gpu_write_kind};
+@@ -1760,7 +1862,7 @@ GpuPageWriter PageWriterForTest(uint64_t vaddr) {
+ }
+ 
+ const char* LastGpuWriteKind(uint64_t vaddr) {
+-	if (!Enabled()) {
++	if (!Enabled() || StreamingCompact()) {
+ 		return "unknown";
+ 	}
+ 	std::scoped_lock lock(g_page_writer_mutex);
+@@ -1779,6 +1881,7 @@ void RecordImageFree(uint64_t address, uint32_t width, uint32_t height, uint32_t
+ 		return;
+ 	}
+ 	g_totals.image_frees.fetch_add(1, std::memory_order_relaxed);
++	CountStreaming(StreamingCounter::ImageFrees);
+ 	const auto reason = g_image_free_reason;
+ 	auto row = fmt::format("{},free,0x{:x},{},{},{},{},{},{},{},,1,{}", NowMs(), address, age_ticks,
+ 	                       width, height, levels, layers,
+@@ -1814,6 +1917,19 @@ void RecordTransfer(TransferKind kind, const char* reason, const char* detail, u
+ 	}
+ 	g_totals.transfer_count[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+ 	g_totals.transfer_bytes[static_cast<size_t>(kind)].fetch_add(bytes, std::memory_order_relaxed);
++	if (StreamingFramesEnabled()) {
++		const auto index = static_cast<size_t>(kind);
++		g_streaming.transfer_count[index].fetch_add(1, std::memory_order_relaxed);
++		g_streaming.transfer_bytes[index].fetch_add(bytes, std::memory_order_relaxed);
++		if (kind == TransferKind::ImageUpload && reason != nullptr &&
++		    (std::strcmp(reason, "gpu-buffer-write") == 0 ||
++		     std::strcmp(reason, "first-use-gpu-buffer") == 0)) {
++			CountStreaming(StreamingCounter::BufferWriteImageBytes, bytes);
++		}
++	}
++	if (StreamingCompact()) {
++		return;
++	}
+ 	TransferKey key {kind,   reason != nullptr ? reason : "", detail != nullptr ? detail : "",
+ 	                 address, format, width, height};
+ 	std::scoped_lock lock(g_transfer_mutex);
+@@ -1875,9 +1991,31 @@ void RecordDoneWait(uint64_t wait_ns) {
+ 	}
+ 	g_totals.done_waits.fetch_add(1, std::memory_order_relaxed);
+ 	g_totals.done_ns.fetch_add(wait_ns, std::memory_order_relaxed);
++	CountStreaming(StreamingCounter::DoneWaitNs, wait_ns);
+ 	UpdateMax(g_totals.done_max_ns, wait_ns);
+ }
+ 
++bool StreamingFramesEnabled() {
++	static const bool enabled = Enabled() && EnvFlag("KYTY_HANG_TRACE_STREAMING_FRAMES", false);
++	return enabled;
++}
++
++void CountStreaming(StreamingCounter counter, uint64_t amount) {
++	if (StreamingFramesEnabled()) {
++		g_streaming.counters[static_cast<size_t>(counter)].fetch_add(amount, std::memory_order_relaxed);
++	}
++}
++
++void NoteStreamingVram(uint64_t usage, uint64_t budget) {
++	g_streaming_vram_usage.store(usage, std::memory_order_relaxed);
++	g_streaming_vram_budget.store(budget, std::memory_order_relaxed);
++}
++
++void NoteStreamingCamera(const float forward[3]) {
++	std::scoped_lock lock(g_streaming_camera_mutex);
++	g_streaming_camera = {NowNs() / 1000u, {forward[0], forward[1], forward[2]}};
++}
++
+ void RecordFlip() {
+ 	HangWatchdog::NoteFlip();
+ 	// KYTY_FRAME_TIMES_LOG=<file> (default off, independent of the hang trace): one line per guest
+@@ -1886,9 +2024,9 @@ void RecordFlip() {
+ 		const auto* path = std::getenv("KYTY_FRAME_TIMES_LOG");
+ 		return path != nullptr && path[0] != 0 ? std::fopen(path, "w") : nullptr;
+ 	}();
++	const auto now = (frame_log != nullptr || g_files.streaming != nullptr) ? NowNs() : 0;
+ 	if (frame_log != nullptr) {
+ 		static uint64_t previous = 0;
+-		const auto      now      = NowNs();
+ 		if (previous != 0) {
+ 			std::fprintf(frame_log, "%" PRIu64 ",%" PRIu64 "\n", now / 1000u, (now - previous) / 1000u);
+ 			static uint32_t lines = 0;
+@@ -1902,15 +2040,20 @@ void RecordFlip() {
+ 	g_totals.flips.fetch_add(1, std::memory_order_relaxed);
+ 	UpdateMax(g_totals.apr_shrink_max_per_flip,
+ 	          g_totals.apr_shrinks_since_flip.exchange(0, std::memory_order_relaxed));
++	if (g_files.streaming != nullptr) {
++		auto row = CaptureStreamingFrame(now);
++		std::scoped_lock lock(g_compile_mutex);
++		g_pending_streaming_rows.push_back(std::move(row));
++	}
+ 	if (FrameTimesEnabled()) {
+ 		std::scoped_lock lock(g_compile_mutex);
+-		const auto now = NowNs();
++		const auto frame_now = now != 0 ? now : NowNs();
+ 		if (g_previous_flip_ns != 0 && g_frame_rows_total < kCompileRowLimit) {
+-			g_pending_frame_rows.push_back(fmt::format("{},{}", now / 1000u,
+-			    (now - g_previous_flip_ns) / 1000u));
++			g_pending_frame_rows.push_back(fmt::format("{},{}", frame_now / 1000u,
++			    (frame_now - g_previous_flip_ns) / 1000u));
+ 			++g_frame_rows_total;
+ 		}
+-		g_previous_flip_ns = now;
++		g_previous_flip_ns = frame_now;
+ 	}
+ }
+ 
+@@ -2000,7 +2143,11 @@ void CountMemory(MemoryCounter counter, uint64_t amount) {
+ 	if (!Enabled() || counter >= MemoryCounter::Count) {
+ 		return;
+ 	}
+-	g_totals.memory[static_cast<size_t>(counter)].fetch_add(amount, std::memory_order_relaxed);
++	const auto index = static_cast<size_t>(counter);
++	g_totals.memory[index].fetch_add(amount, std::memory_order_relaxed);
++	if (StreamingFramesEnabled()) {
++		g_streaming.memory[index].fetch_add(amount, std::memory_order_relaxed);
++	}
+ }
+ 
+ void RecordGpuOpCounts(const GpuOpCounts& counts) {
+@@ -2081,6 +2228,7 @@ void RecordCompileStall(uint64_t stall_ns) {
+ 		return;
+ 	}
+ 	g_totals.compile_stall_ns.fetch_add(stall_ns, std::memory_order_relaxed);
++	CountStreaming(StreamingCounter::CompileStallNs, stall_ns);
+ 	UpdateMax(g_totals.compile_stall_max_ns, stall_ns);
+ }
+ 
+diff --git a/src/common/hangTrace.h b/src/common/hangTrace.h
+index 3efa2c9..df00b18 100644
+--- a/src/common/hangTrace.h
++++ b/src/common/hangTrace.h
+@@ -22,6 +22,11 @@
+ //   readbacks.csv      every GPU->CPU readback: cause, range, duration, guest thread and pc
+ //   images.csv         texture-cache image deletions with reason, and per-second native image
+ //                      create/destroy totals grouped by format, extent and usage
++//   streaming_frames.csv  KYTY_HANG_TRACE_STREAMING_FRAMES=1: observations between guest flips,
++//                     on the frames.csv clock. CPU events and bytes describe work recorded in
++//                     that wall interval. They may feed a different submitted GPU frame.
++//   KYTY_HANG_TRACE_STREAMING_COMPACT=1 keeps these counters and individual long readbacks,
++//   with detailed transfer grouping and GPU page-writer history disabled.
+ //   transfers.csv      per-second image uploads, buffer uploads, reinterpretation copies and
+ //                      alias synchronizations grouped by reason, address and shape (RecordTransfer)
+ //
+@@ -349,6 +354,36 @@ void RecordQueueBusy(uint32_t queue, uint64_t busy_ns, bool complete);
+ void RecordDoneWait(uint64_t wait_ns);
+ void RecordFlip();
+ 
++enum class StreamingCounter : uint8_t {
++	AprReads,
++	AprBytes,
++	BufferWriteImageBytes,
++	ImageFrees,
++	ReadbackNs,
++	EagerReadbackLifetimeNs,
++	CompileStallNs,
++	DoneWaitNs,
++	DeviceAllocations,
++	DeviceAllocationNs,
++	BuffersCreated,
++	ImagesCreated,
++	RenderTargetsCreated,
++	DescriptorAllocationCalls,
++	DescriptorsAllocated,
++	DescriptorPoolsCreated,
++	UploadRingWaits,
++	UploadRingWaitNs,
++	UploadDmaRingFull,
++	DlssgMissingInputs,
++	DlssgPresents,
++	DlssgReportedFrames,
++	Count,
++};
++[[nodiscard]] bool StreamingFramesEnabled();
++void CountStreaming(StreamingCounter counter, uint64_t amount = 1);
++void NoteStreamingVram(uint64_t usage, uint64_t budget);
++void NoteStreamingCamera(const float forward[3]);
++
+ // GPU execution timing for one guest flip (see graphics/host_gpu/renderer/gpuTiming.h).
+ struct GpuFrame {
+ 	uint64_t busy_ns             = 0;
+diff --git a/src/common/paceLog.cpp b/src/common/paceLog.cpp
+index 536d005..901f962 100644
+--- a/src/common/paceLog.cpp
++++ b/src/common/paceLog.cpp
+@@ -54,7 +54,7 @@ bool Enabled() {
+ 		}
+ 		std::fprintf(g_file, "present_us,vblank,reserve_us,ready_us,flipsub_us,framesub_us,cpstart_us,"
+ 		                     "done_us,donewait_us,present_cost_us,gpu_busy_us,gpu_idle_us,"
+-		                     "gpu_starved_us,gpu_cmdbufs,gpu_last_end_us\n");
++		                     "gpu_starved_us,gpu_cmdbufs,gpu_last_end_us,steady_clock_us,origin_steady_us\n");
+ 		g_waits = std::fopen((std::string(path) + ".waits.csv").c_str(), "w");
+ 		if (g_waits != nullptr) {
+ 			std::fprintf(g_waits, "begin_us,end_us,tid,filter,ident,events,name\n");
+@@ -157,12 +157,12 @@ void NotePresent(uint64_t request_id, uint64_t vblank, uint64_t tick_ns, uint64_
+ 	std::fprintf(g_file,
+ 	             "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+ 	             ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+-	             ",%" PRIu64 "\n",
++	             ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+ 	             Rel(tick_ns), vblank, match ? Rel(e.reserve_ns) : 0, match ? Rel(e.ready_ns) : 0,
+ 	             match ? Rel(e.flipsub_ns) : 0, match ? Rel(e.framesub_ns) : 0,
+ 	             match ? Rel(e.cpstart_ns) : 0, match ? Rel(e.done_ns) : 0, g_done_wait_ns / 1000u,
+ 	             present_ns / 1000u, g_gpu_busy / 1000u, g_gpu_idle / 1000u, g_gpu_starved / 1000u,
+-	             g_gpu_cmdbufs, Rel(g_gpu_last_end));
++	             g_gpu_cmdbufs, Rel(g_gpu_last_end), NowNs() / 1000u, g_origin_ns / 1000u);
+ 	g_done_wait_ns = 0;
+ 	static uint32_t lines = 0;
+ 	if ((++lines & 63u) == 0) {
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index e85a011..5cd9684 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "common/alignment.h"
+ #include "common/assert.h"
++#include "common/hangTrace.h"
+ #include "common/liveSwitch.h"
+ #include "graphics/host_gpu/renderer/cache/dmaBarrierBatch.h"
+ #include "common/logging/log.h"
+@@ -588,7 +589,15 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
+ 		}
+ 		{
+ 			Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitStreamWrap);
++			const bool trace = HangTrace::StreamingFramesEnabled() &&
++			                   Usage() != MemoryUsage::Download && !Scheduler().IsFree(watch.tick);
++			const auto start = trace ? HangTrace::NowNs() : 0;
+ 			Scheduler().Wait(watch.tick);
++			if (trace) {
++				HangTrace::CountStreaming(HangTrace::StreamingCounter::UploadRingWaits);
++				HangTrace::CountStreaming(HangTrace::StreamingCounter::UploadRingWaitNs,
++				                          HangTrace::NowNs() - start);
++			}
+ 		}
+ 		if (Usage() == MemoryUsage::Download) {
+ 			Scheduler().WaitPriorityOperations(watch.tick);
+diff --git a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+index 8340353..44c1d11 100644
+--- a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
++++ b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+@@ -5,6 +5,7 @@
+ #include "common/hangWatchdog.h"
+ #include "common/liveSwitch.h"
+ #include "common/logging/log.h"
++#include "common/hangTrace.h"
+ #include "common/profiler.h"
+ #include "graphics/host_gpu/gpuBreadcrumbs.h"
+ #include "graphics/host_gpu/graphicContext.h"
+@@ -221,6 +222,7 @@ std::optional<uint64_t> UploadDma::Stage(vk::Buffer source, uint64_t source_offs
+ 	const auto offset = Allocate(size);
+ 	if (!offset.has_value()) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::UploadDmaRingFull);
++		HangTrace::CountStreaming(HangTrace::StreamingCounter::UploadDmaRingFull);
+ 		return std::nullopt;
+ 	}
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::UploadDmaCopies);
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index 7f55b66..1ba090a 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -1,4 +1,6 @@
+ #include "graphics/host_gpu/renderer/dlss.h"
++
++#include "common/hangTrace.h"
+ #include "graphics/host_gpu/renderer/dlssStartup.h"
+ #include "graphics/host_gpu/renderer/upscalerViewCache.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+@@ -440,7 +442,8 @@ void RenderExecutor::NoteFrameGenCamera(const PreparedBindings& stage) {
+ 	auto&      s                = Get();
+ 	const bool want_for_fg      = FrameGen::CameraWanted();
+ 	const bool want_for_upscale = (Fsr::Requested() || s.cam_cut_reset) && !s.camera_captured_frame;
+-	if (!want_for_fg && !want_for_upscale) {
++	const bool want_for_trace = HangTrace::StreamingFramesEnabled() && !s.camera_captured_frame;
++	if (!want_for_fg && !want_for_upscale && !want_for_trace) {
+ 		return;
+ 	}
+ 	// The game's per-view constants: a perspective projection at offset 128 of a 576-byte buffer,
+@@ -480,20 +483,25 @@ void RenderExecutor::NoteFrameGenCamera(const PreparedBindings& stage) {
+ 		if (!shape || aspect < kMinCameraAspect || aspect > kMaxCameraAspect) {
+ 			continue;
+ 		}
+-		if (want_for_upscale) {
+-			const auto planes = UpscalerCamera::ExtractCameraPlanes(m);
+-			if (planes.valid) {
+-				s.camera = planes;
+-			}
++		if (want_for_upscale || want_for_trace) {
+ 			float pos[3] {}, fwd[3] {};
+ 			UpscalerCamera::ExtractCameraPose(m + 16, pos, fwd);
+-			if (s.cam_cut_reset && s.camera_pose_valid &&
+-			    UpscalerCamera::IsCameraCut(s.prev_camera_pos, s.prev_camera_fwd, pos, fwd)) {
+-				s.camera_cut_pending = true;
++			if (want_for_trace) {
++				HangTrace::NoteStreamingCamera(fwd);
++			}
++			if (want_for_upscale) {
++				const auto planes = UpscalerCamera::ExtractCameraPlanes(m);
++				if (planes.valid) {
++					s.camera = planes;
++				}
++				if (s.cam_cut_reset && s.camera_pose_valid &&
++				    UpscalerCamera::IsCameraCut(s.prev_camera_pos, s.prev_camera_fwd, pos, fwd)) {
++					s.camera_cut_pending = true;
++				}
++				std::memcpy(s.prev_camera_pos, pos, sizeof(pos));
++				std::memcpy(s.prev_camera_fwd, fwd, sizeof(fwd));
++				s.camera_pose_valid = true;
+ 			}
+-			std::memcpy(s.prev_camera_pos, pos, sizeof(pos));
+-			std::memcpy(s.prev_camera_fwd, fwd, sizeof(fwd));
+-			s.camera_pose_valid     = true;
+ 			s.camera_captured_frame = true;
+ 		}
+ 		if (want_for_fg) {
+diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
+index 9667e31..88d9232 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.cpp
++++ b/src/graphics/host_gpu/renderer/frameGen.cpp
+@@ -1,5 +1,7 @@
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ 
++#include "common/hangTrace.h"
++
+ #include "graphics/host_gpu/renderer/frameGenPolicy.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/upscalerPaths.h"
+@@ -738,6 +740,7 @@ void PresentStart(uint64_t frame, bool gpu_flip) {
+ 		}
+ 		if (!gate.enable) {
+ 			s.untagged_presents++;
++			HangTrace::CountStreaming(HangTrace::StreamingCounter::DlssgMissingInputs);
+ 		}
+ 	} else if (s.active.load(std::memory_order_acquire) &&
+ 	           s.options_dirty.exchange(false, std::memory_order_acq_rel)) {
+@@ -767,6 +770,9 @@ void PresentEnd(uint64_t frame) {
+ 		if (state_result == sl::Result::eOk) {
+ 			s.presents++;
+ 			s.presented_frames += state.numFramesActuallyPresented;
++			HangTrace::CountStreaming(HangTrace::StreamingCounter::DlssgPresents);
++			HangTrace::CountStreaming(HangTrace::StreamingCounter::DlssgReportedFrames,
++			                          state.numFramesActuallyPresented);
+ 			const double shown = std::max(1u, state.numFramesActuallyPresented);
+ 			const double old   = s.shown_ratio.load(std::memory_order_relaxed);
+ 			s.shown_ratio.store(old + (shown - old) * 0.1, std::memory_order_relaxed);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
+index 9b2e842..07dc639 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+ 
+ #include "common/assert.h"
++#include "common/hangTrace.h"
+ #include "common/profiler.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/masterSemaphore.h"
+@@ -71,7 +72,16 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
+ 	allocate.descriptorPool     = m_current_pool;
+ 	allocate.descriptorSetCount = DescriptorSetBatch;
+ 	allocate.pSetLayouts        = layouts.data();
+-	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, batch.sets.data());
++	const auto allocate_sets = [&](vk::DescriptorSet* sets) {
++		const auto result = m_graphics.device.allocateDescriptorSets(&allocate, sets);
++		HangTrace::CountStreaming(HangTrace::StreamingCounter::DescriptorAllocationCalls);
++		if (result == vk::Result::eSuccess) {
++			HangTrace::CountStreaming(HangTrace::StreamingCounter::DescriptorsAllocated,
++			                          allocate.descriptorSetCount);
++		}
++		return result;
++	};
++	const auto result = allocate_sets(batch.sets.data());
+ 	if (result == vk::Result::eSuccess) {
+ 		batch.size = DescriptorSetBatch;
+ 		return batch.sets[--batch.size];
+@@ -83,8 +93,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
+ 	// reset, so the rest of this pool and a fresh one are filled one set per call.
+ 	const auto fill = [&](Batch& target) {
+ 		while (target.size < DescriptorSetBatch &&
+-		       m_graphics.device.allocateDescriptorSets(&allocate, &target.sets[target.size]) ==
+-		           vk::Result::eSuccess) {
++		       allocate_sets(&target.sets[target.size]) == vk::Result::eSuccess) {
+ 			target.size++;
+ 		}
+ 		return target.size != 0;
+@@ -126,6 +135,7 @@ void DescriptorHeap::CreateDescriptorPool() {
+ 	create.pPoolSizes    = sizes.data();
+ 	EXIT_IF(m_graphics.device.createDescriptorPool(&create, nullptr, &m_current_pool) !=
+ 	        vk::Result::eSuccess);
++	HangTrace::CountStreaming(HangTrace::StreamingCounter::DescriptorPoolsCreated);
+ }
+ 
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index 9d80933..15cf091 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -222,6 +222,37 @@ struct BudgetCache {
+ 
+ BudgetCache g_budget_cache;
+ 
++VkResult VKAPI_CALL TraceAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info,
++                                         const VkAllocationCallbacks* callbacks,
++                                         VkDeviceMemory* memory) {
++	const auto start = HangTrace::NowNs();
++	const auto result = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, info, callbacks, memory);
++	HangTrace::CountStreaming(HangTrace::StreamingCounter::DeviceAllocations);
++	HangTrace::CountStreaming(HangTrace::StreamingCounter::DeviceAllocationNs, HangTrace::NowNs() - start);
++	return result;
++}
++
++VkResult VKAPI_CALL TraceCreateBuffer(VkDevice device, const VkBufferCreateInfo* info,
++                                       const VkAllocationCallbacks* callbacks, VkBuffer* buffer) {
++	const auto result = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer(device, info, callbacks, buffer);
++	if (result == VK_SUCCESS) {
++		HangTrace::CountStreaming(HangTrace::StreamingCounter::BuffersCreated);
++	}
++	return result;
++}
++
++VkResult VKAPI_CALL TraceCreateImage(VkDevice device, const VkImageCreateInfo* info,
++                                      const VkAllocationCallbacks* callbacks, VkImage* image) {
++	const auto result = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateImage(device, info, callbacks, image);
++	if (result == VK_SUCCESS) {
++		HangTrace::CountStreaming(HangTrace::StreamingCounter::ImagesCreated);
++		if (info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
++			HangTrace::CountStreaming(HangTrace::StreamingCounter::RenderTargetsCreated);
++		}
++	}
++	return result;
++}
++
+ uint32_t BudgetCacheIntervalMs() {
+ 	static const uint32_t ms = [] {
+ 		const auto* value = std::getenv("KYTY_VMA_BUDGET_CACHE_MS");
+@@ -291,6 +322,11 @@ bool GraphicContext::CreateAllocator() {
+ 	// the destruction of buffers and images; without the guard these are the driver's entries.
+ 	functions.vkDestroyBuffer = VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyBuffer;
+ 	functions.vkDestroyImage  = VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyImage;
++	if (HangTrace::StreamingFramesEnabled()) {
++		functions.vkAllocateMemory = TraceAllocateMemory;
++		functions.vkCreateBuffer   = TraceCreateBuffer;
++		functions.vkCreateImage    = TraceCreateImage;
++	}
+ 
+ 	VmaAllocatorCreateInfo info {};
+ 	info.instance         = instance;
+@@ -852,15 +888,23 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
+ 	vmaGetHeapBudgets(allocator, budgets);
+ 	const bool discrete =
+ 	    physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
++	const bool trace = HangTrace::StreamingFramesEnabled();
+ 	uint64_t usage = 0;
++	uint64_t budget = 0;
+ 	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+ 		const bool device_local =
+ 		    static_cast<bool>(physical_device_memory_properties.memoryHeaps[heap].flags &
+ 		                      vk::MemoryHeapFlagBits::eDeviceLocal);
+ 		if (!discrete || device_local) {
+ 			usage += budgets[heap].usage;
++			if (trace) {
++				budget += budgets[heap].budget;
++			}
+ 		}
+ 	}
++	if (trace) {
++		HangTrace::NoteStreamingVram(usage, budget);
++	}
+ 	return usage;
+ }
+ 
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 7f1706f..6334b35 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -20,6 +20,7 @@
+ #include "common/abi.h"
+ #include "common/emulatorConfig.h"
+ #include "common/guestLoad.h"
++#include "common/hangTrace.h"
+ #include "common/hostException.h"
+ #include "graphics/host_gpu/faultCost.h"
+ #include "graphics/host_gpu/pageManager.h"
+@@ -598,7 +599,17 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+ 		             module == game;
+ 	}
+ 	const GuestLoad::FaultScope guest_load(guest_code ? info.native_context : nullptr);
+-	return Libs::LibKernel::Memory::HandleGpuFault(access, info.access_violation_vaddr);
++	const bool trace_fault = HangTrace::StreamingFramesEnabled();
++	const auto previous = HangTrace::GetReadbackKind();
++	if (trace_fault) {
++		HangTrace::SetReadbackKind(access == GpuAccess::Write ? HangTrace::ReadbackKind::FaultWrite
++		                                                      : HangTrace::ReadbackKind::FaultRead);
++	}
++	const bool handled = Libs::LibKernel::Memory::HandleGpuFault(access, info.access_violation_vaddr);
++	if (trace_fault) {
++		HangTrace::SetReadbackKind(previous);
++	}
++	return handled;
+ }
+ 
+ uint32_t EnvironmentSize(const char* name, uint32_t fallback) {
+-- 
+2.56.1.windows.2
+

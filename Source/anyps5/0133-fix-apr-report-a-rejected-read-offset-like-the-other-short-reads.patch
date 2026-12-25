@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(apr): report a rejected read offset like the other short
+ reads
+
+0130 answers an offset past INT64_MAX before it opens the file, with a new
+message. Callers and CTest guest_ampr_markers look for the short read text
+(returned 0 of N bytes); the read is still rejected.
+---
+ core/libs/prx/libkernel/Apr/src/Apr.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libkernel/Apr/src/Apr.cpp b/core/libs/prx/libkernel/Apr/src/Apr.cpp
+index 08c2f31bf892c3747dfe2f50f1f9699f162529fa..03eab6bba1f84998e46a9ee0bb3512fb06393cde 100644
+--- a/core/libs/prx/libkernel/Apr/src/Apr.cpp
++++ b/core/libs/prx/libkernel/Apr/src/Apr.cpp
+@@ -502,7 +502,7 @@ void _readFile(const Apr::ReadFileCommand& command) {
+ #ifdef _WIN32
+     if (_aprFastEnabled()) {
+         if (static_cast<std::int64_t>(command.offset) < 0) {
+-            throw std::runtime_error("APR: invalid read offset for " + file.path.string());
++            throw std::runtime_error("APR: read of " + file.path.string() + " at offset " + std::to_string(command.offset) + " returned 0 of " + std::to_string(command.size) + " bytes");
+         }
+         auto lease = _winHandleCache().Checkout(command.fileId, file);
+         const GuestArena::HostWrite destination(reinterpret_cast<void*>(command.destination), command.size);
+-- 
+2.56.1.windows.2
+

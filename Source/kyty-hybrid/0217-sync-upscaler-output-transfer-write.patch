@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Synchronize eTransferWrite on upscaler output transition
+ before NGX clear
+
+---
+ src/graphics/host_gpu/renderer/dlss.cpp | 7 +++++--
+ src/graphics/host_gpu/renderer/fsr.inc  | 5 +++--
+ src/graphics/host_gpu/renderer/xess.cpp | 5 +++--
+ 3 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index 6737008..4754394 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -909,9 +909,12 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	              cmd);
+ 	depth.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {},
+ 	              cmd);
++	// NGX DLSS may clear the output image via vkCmdClearColorImage in eGeneral layout on reset or
++	// resize; include eTransferWrite so Image::Transit synchronizes the eTransfer/eClear stage.
+ 	out.Transit(vk::ImageLayout::eGeneral,
+-	            vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite, {},
+-	            cmd);
++	            vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite |
++	                vk::AccessFlagBits2::eTransferWrite,
++	            {}, cmd);
+ 
+ 	// Views for this evaluation (cached per ImageId when ASTROHYBRID_UPSCALER_VIEW_CACHE=1, else
+ 	// created per frame and destroyed once the command buffer completes).
+diff --git a/src/graphics/host_gpu/renderer/fsr.inc b/src/graphics/host_gpu/renderer/fsr.inc
+index fbee33a..6db7223 100644
+--- a/src/graphics/host_gpu/renderer/fsr.inc
++++ b/src/graphics/host_gpu/renderer/fsr.inc
+@@ -400,8 +400,9 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 	depth.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {},
+ 	              cmd);
+ 	out.Transit(vk::ImageLayout::eGeneral,
+-	            vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite, {},
+-	            cmd);
++	            vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite |
++	                vk::AccessFlagBits2::eTransferWrite,
++	            {}, cmd);
+ 
+ 	const auto now = NowNs();
+ 	ffxDispatchDescUpscale dispatch {};
+diff --git a/src/graphics/host_gpu/renderer/xess.cpp b/src/graphics/host_gpu/renderer/xess.cpp
+index 4dae35b..84c4af5 100644
+--- a/src/graphics/host_gpu/renderer/xess.cpp
++++ b/src/graphics/host_gpu/renderer/xess.cpp
+@@ -949,8 +949,9 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	depth.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {},
+ 	              cmd);
+ 	out.Transit(vk::ImageLayout::eGeneral,
+-	            vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite, {},
+-	            cmd);
++	            vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite |
++	                vk::AccessFlagBits2::eTransferWrite,
++	            {}, cmd);
+ 
+ 	// Views for this execution (cached per ImageId when ASTROHYBRID_UPSCALER_VIEW_CACHE=1).
+ 	const auto                   device = graphics.device;
+-- 
+2.56.1.windows.2
+

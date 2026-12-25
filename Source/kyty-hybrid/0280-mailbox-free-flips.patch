@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Present Mailbox flips between virtual vblanks
+
+With VSync on (Mailbox) a flip waited for the next virtual vblank, which runs at 60 Hz whatever the display does. A frame that needed 17 ms was shown after 33 ms and no limit above 60 FPS could be reached. KYTY_MAILBOX_FREE_FLIPS=1 presents a ready flip as it arrives, the path Immediate already uses, up to 120 FPS (the fastest step the game follows; 60 when its step is fixed). Default off.
+---
+ src/graphics/presentation/vblankFrameLimit.h | 20 +++++++++++
+ src/graphics/presentation/videoOut.cpp       | 35 ++++++++++++++------
+ tests/VblankFrameLimitTests.cpp              | 15 +++++++++
+ 3 files changed, 59 insertions(+), 11 deletions(-)
+
+diff --git a/src/graphics/presentation/vblankFrameLimit.h b/src/graphics/presentation/vblankFrameLimit.h
+index 9aa7bcbf1e55a4ce9405c8879f640e9ebb147654..73ca5e981029ba0b469e81cfcf6f023c2ae071d4 100644
+--- a/src/graphics/presentation/vblankFrameLimit.h
++++ b/src/graphics/presentation/vblankFrameLimit.h
+@@ -43,6 +43,26 @@ private:
+ 	uint64_t m_credit = 0;
+ };
+ 
++// Whether the present thread hands a ready flip to the swapchain as soon as it arrives (true) or only at the virtual
++// vblank (false). Immediate always could; Mailbox can when mailbox_free_flips is set (KYTY_MAILBOX_FREE_FLIPS), since
++// its swapchain replaces a waiting image instead of blocking or tearing. FIFO never: each image takes a refresh.
++[[nodiscard]] constexpr bool FlipsBetweenVblanks(bool immediate, bool mailbox, bool mailbox_free_flips) {
++	return immediate || (mailbox && mailbox_free_flips);
++}
++
++// The fastest rate the game's real-time step follows (videoOut.cpp UpdateGameStep). Above it the game runs too fast.
++inline constexpr uint32_t MAX_GAME_STEP_RATE = 120;
++
++// The rate of a game step that stays fixed at 1/60 s (real-time game speed off, or the fixed physics step).
++inline constexpr uint32_t FIXED_GAME_STEP_RATE = 60;
++
++// The limit used with free flips in Mailbox: "No limit" (0) and anything faster stop at the fastest rate the game's
++// step follows. The virtual vblank kept Mailbox at 60 before, so the game never reached a rate where it speeds up.
++[[nodiscard]] constexpr uint32_t FreeFlipLimit(uint32_t limit, bool mailbox_free_flips, bool real_time_step) {
++	const auto fastest = real_time_step ? MAX_GAME_STEP_RATE : FIXED_GAME_STEP_RATE;
++	return mailbox_free_flips && (limit == 0 || limit > fastest) ? fastest : limit;
++}
++
+ } // namespace Libs::VideoOut
+ 
+ #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_VBLANKFRAMELIMIT_H_
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 4b55ddf888dc66b058e35144400a95dcb00072a7..7c4c7adad402f3f342e3e2bba7bfbc48f8062cf5 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -891,6 +891,14 @@ static Live::Switch g_frame_limit_pacing("ASTROHYBRID_FPS_PACING", Live::ParseDe
+ // vblank meant to flip (50 ms frames at a 30 FPS limit, 35-55 FPS limits running at 30). Immediate
+ // presentation presents between vblanks and keeps the due-time cadence either way.
+ static Live::Switch g_frame_limit_vblank_pacing("ASTROHYBRID_FPS_VBLANK_PACING", Live::ParseDefaultOn);
++// KYTY_MAILBOX_FREE_FLIPS (live, default off): in Mailbox (VSync on) with ASTROHYBRID_FPS_LIMIT set, present a ready
++// flip between virtual vblanks, as Immediate does, instead of only at the next one. The virtual vblank runs at 60 Hz
++// (KYTY_GPU_VBLANK_HZ) whatever the display does, so a frame that needs 17 ms waited for the second vblank and took
++// 33 ms, and "No limit" could never pass 60 FPS. With the switch it reaches 120, the fastest step the game gets, or
++// stays at 60 when the game step is fixed (ASTROHYBRID_GAME_SPEED off): FreeFlipLimit.
++// Mailbox still never tears: the display takes the newest image at its own refresh. The guest's vblank events and
++// count keep their clock either way. FIFO is unchanged.
++static Live::Switch g_mailbox_free_flips("KYTY_MAILBOX_FREE_FLIPS", Live::ParseDefaultOff);
+ 
+ namespace {
+ 
+@@ -1010,7 +1018,7 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 	}
+ 	// Cap max physics/gameplay dt at 1/30 s (min rate 30 Hz) so heavy laptop/FG drops to 20-28 FPS
+ 	// do not break spawners, disappearing bridges/scarecrows (#188, #227), or collision triggers.
+-	rate = std::clamp(rate, 30.0, 120.0) / step.scale;
++	rate = std::clamp(rate, 30.0, double {MAX_GAME_STEP_RATE}) / step.scale;
+ 	if (std::abs(rate - *step.fps) < 0.75) {
+ 		return;
+ 	}
+@@ -1121,15 +1129,21 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 			vblank_limit.Reset();
+ 		}
+ 		const bool limit_enabled = choice != FRAME_LIMIT_DISABLED;
+-		const auto limit = limit_enabled ? (choice == FRAME_LIMIT_CUSTOM
+-		                                        ? g_custom_frame_limit.load(std::memory_order_relaxed)
+-		                                        : FRAME_LIMITS[choice])
+-		                                 : 0u;
+-		const bool immediate = Config::GetPresentMode() == Config::PresentMode::Immediate;
+-		const bool absolute  = g_present_abs_vblank.On() || (limit_enabled && immediate);
+-		// Immediate on the absolute timeline also presents between vblanks (below) and keeps the due-time
++		const auto chosen_limit = limit_enabled ? (choice == FRAME_LIMIT_CUSTOM
++		                                               ? g_custom_frame_limit.load(std::memory_order_relaxed)
++		                                               : FRAME_LIMITS[choice])
++		                                        : 0u;
++		const auto present_mode = Config::GetPresentMode();
++		const bool mailbox_free = present_mode == Config::PresentMode::Mailbox && limit_enabled &&
++		                          g_mailbox_free_flips.On();
++		const bool free_flips   = FlipsBetweenVblanks(present_mode == Config::PresentMode::Immediate,
++		                                              present_mode == Config::PresentMode::Mailbox, mailbox_free);
++		const bool real_time    = game_step.ready && !g_fixed_physics_step.load(std::memory_order_relaxed);
++		const auto limit        = FreeFlipLimit(chosen_limit, mailbox_free, real_time);
++		const bool absolute     = g_present_abs_vblank.On() || (limit_enabled && free_flips);
++		// Free flips on the absolute timeline also present between vblanks (below) and keep the due-time
+ 		// cadence; elsewhere a paced limit is a vblank pattern. A change of path restarts both.
+-		const bool by_vblank = limit != 0 && !(absolute && immediate) && g_frame_limit_pacing.On() &&
++		const bool by_vblank = limit != 0 && !(absolute && free_flips) && g_frame_limit_pacing.On() &&
+ 		                       g_frame_limit_vblank_pacing.On();
+ 		if (by_vblank != previous_by_vblank) {
+ 			previous_by_vblank = by_vblank;
+@@ -1163,8 +1177,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 					deadline = deadline_for(++abs_index);
+ 				}
+ 			}
+-			if (Config::GetPresentMode() == Config::PresentMode::Immediate &&
+-			    !m_presenter.IsGuestPaused()) {
++			if (free_flips && !m_presenter.IsGuestPaused()) {
+ 				// Present each ready flip as it arrives; the guest's vblank events keep their clock.
+ 				while (!token.stop_requested() &&
+ 				       Common::Timer::QueryPerformanceCounter() < deadline) {
+diff --git a/tests/VblankFrameLimitTests.cpp b/tests/VblankFrameLimitTests.cpp
+index 3b15c0343e1437e26198348f83c4c1d63d7af049..9b882f270c65acd1aa757aa68e8daf32bb1d8c96 100644
+--- a/tests/VblankFrameLimitTests.cpp
++++ b/tests/VblankFrameLimitTests.cpp
+@@ -121,9 +121,24 @@ void TestReset() {
+ 	Check(pattern.Advance(30, 60), "30 of 60: second vblank flips");
+ }
+ 
++void TestFlipsBetweenVblanks() {
++	using Libs::VideoOut::FlipsBetweenVblanks;
++	Check(FlipsBetweenVblanks(true, false, false), "Immediate presents between vblanks");
++	Check(!FlipsBetweenVblanks(false, true, false), "Mailbox waits for the vblank by default");
++	Check(FlipsBetweenVblanks(false, true, true), "Mailbox presents between vblanks with the switch");
++	Check(!FlipsBetweenVblanks(false, false, true), "FIFO never presents between vblanks");
++	using Libs::VideoOut::FreeFlipLimit;
++	Check(FreeFlipLimit(0, true, true) == 120, "free Mailbox flips without a limit stop at the game step's fastest rate");
++	Check(FreeFlipLimit(240, true, true) == 120, "and so does a faster limit");
++	Check(FreeFlipLimit(0, true, false) == 60 && FreeFlipLimit(120, true, false) == 60, "a fixed game step stays at 60");
++	Check(FreeFlipLimit(30, true, true) == 30 && FreeFlipLimit(60, true, false) == 60, "other limits stay");
++	Check(FreeFlipLimit(0, false, true) == 0 && FreeFlipLimit(144, false, false) == 144, "nothing changes without them");
++}
++
+ } // namespace
+ 
+ int main() {
++	TestFlipsBetweenVblanks();
+ 	TestDivisorLimitsAreEvenPatterns();
+ 	TestOtherLimitsKeepTheirRate();
+ 	TestLateFrameRestartsWithoutBurst();
+-- 
+2.56.1.windows.2
+

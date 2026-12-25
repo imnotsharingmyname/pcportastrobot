@@ -1,0 +1,720 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf: spread a burst of new textures over several frames
+
+A checkpoint's return binds hundreds of textures the cache does not hold in one guest frame: 0.7-1.8 GB in Astro Bot, copied, write-protected and detiled before that frame can be shown. Three quarters of those bytes are the finest level of each texture.
+
+KYTY_TEXTURE_BURST_MB=N (default 128; 0: off; live switch) lets at most N MiB of new textures into a guest frame with every level their views can sample. The rest start one level coarser, as partially resident images (KYTY_TEXTURE_RESIDENT_MIPS) whose views are clamped to the resident levels, so nothing undefined is sampled. The held levels are uploaded before the first draw of the next guest frames, oldest first and N MiB per frame. A finer level of a texture already resident at coarser ones waits under the same budget.
+
+Only block-compressed 2D textures read through a sampler are held. The native images have the memory they had before, also as sparse residency images, so the video memory does not change. Without VK_EXT_image_view_min_lod everything is uploaded at once as before.
+
+streaming_frames.csv has textures_held, held_textures_completed and held_texture_bytes.
+---
+ docs/EXPERIMENTAL.md                          |   5 +
+ src/common/hangTrace.cpp                      |   1 +
+ src/common/hangTrace.h                        |   3 +
+ src/graphics/guest_gpu/graphicsRun.cpp        |   6 +
+ .../host_gpu/renderer/cache/textureBurst.h    |  61 ++++++++
+ .../host_gpu/renderer/cache/textureCache.cpp  | 145 ++++++++++++++++--
+ .../host_gpu/renderer/cache/textureCache.h    |  25 ++-
+ .../host_gpu/renderer/colorRenderTarget.cpp   |   7 +-
+ src/graphics/host_gpu/renderer/image/image.h  |   8 +
+ .../renderer/pipeline/descriptors.cpp         |  34 +++-
+ src/graphics/host_gpu/renderer/render.h       |   7 +-
+ .../host_gpu/renderer/renderContext.h         |   2 +
+ src/graphics/host_gpu/renderer/renderDraw.cpp |   3 +-
+ tests/ShaderRecompilerComputeTests.cpp        |   2 +-
+ tests/VramBudgetTests.cpp                     |  26 ++++
+ 15 files changed, 307 insertions(+), 28 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/cache/textureBurst.h
+
+diff --git a/docs/EXPERIMENTAL.md b/docs/EXPERIMENTAL.md
+index 52bc779f651a6f852bd36fe2fad98bd964dbcd53..83ed1f4c95fc3393bc2d3220a6e9766a349f2134 100644
+--- a/docs/EXPERIMENTAL.md
++++ b/docs/EXPERIMENTAL.md
+@@ -241,6 +241,11 @@ From int5 (`u59-windows-20261003-int5`):
+     and a peak since the start of 7.5 GB instead of 12.4 GB, with no measurable change in frame rate. With another
+     process holding 12 GiB or 16 GiB of the card from boot, Astro Bot reaches the Sky Garden and runs at 32-33 fps
+     there. Tested on NVIDIA only.
++- A burst of new textures is spread over several frames (`KYTY_TEXTURE_BURST_MB`, default 128 MiB per guest frame; `0`
++  uploads everything at once as before). Astro Bot binds 0.7-1.8 GB of textures in the one frame that shows a checkpoint
++  again, which took that frame 60-130 ms. Past the budget, new block-compressed textures start one mip level coarser and
++  their finest level follows in the next frames, before the first draw of each. Until then (about 0.2-0.5 s) those
++  textures look slightly softer up close; nothing is drawn black or left out, and the video memory does not change.
+ - Release builds compile from the PGO profile's source path (`C:\kyty-src19`). clang-cl names functions in anonymous
+   namespaces after a hash of the source path, so earlier GitHub builds missed the profile for all of them.
+ - Draw-run batching (`KYTY_DRAW_RUN`, `KYTY_DRAW_RUN_ACQUIRE` and `KYTY_DRAW_RUN_PUSH`, on in the preset): a draw that
+diff --git a/src/common/hangTrace.cpp b/src/common/hangTrace.cpp
+index 2cf5dee2dd9a06bc1396d2d619617f3fe0b8f1f6..423e974d5d3986f0cd5590628cbab596ab6126a5 100644
+--- a/src/common/hangTrace.cpp
++++ b/src/common/hangTrace.cpp
+@@ -438,6 +438,7 @@ constexpr std::array kStreamingNames {
+     "buffers_created", "images_created", "render_targets_created", "descriptor_allocation_calls",
+     "descriptors_allocated", "descriptor_pools_created", "upload_ring_waits", "upload_ring_wait_ns",
+     "upload_dma_ring_full", "dlssg_missing_inputs", "dlssg_presents", "dlssg_reported_frames",
++    "textures_held", "held_textures_completed", "held_texture_bytes",
+ };
+ static_assert(kStreamingNames.size() == static_cast<size_t>(StreamingCounter::Count));
+ 
+diff --git a/src/common/hangTrace.h b/src/common/hangTrace.h
+index b7a931e9079f40090d0f6b44aa9a6ae48fbc66fd..931216d48418f18ebc2f9db743a78438d4e16904 100644
+--- a/src/common/hangTrace.h
++++ b/src/common/hangTrace.h
+@@ -383,6 +383,9 @@ enum class StreamingCounter : uint8_t {
+ 	DlssgMissingInputs,
+ 	DlssgPresents,
+ 	DlssgReportedFrames,
++	TexturesHeld,          // KYTY_TEXTURE_BURST_MB: new textures that started one level coarser
++	HeldTexturesCompleted, // and the ones whose held level was uploaded in this frame
++	HeldTextureBytes,
+ 	Count,
+ };
+ [[nodiscard]] bool StreamingFramesEnabled();
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index ec7c4016f8de208dab0d2f8fff38537e70bf77f6..32145297b752a35377bf62ef04083717b20bd914 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -1866,6 +1866,9 @@ bool GuestGpu::Process(Submission& submission) {
+ 	}
+ 
+ 	cp.BufferInit();
++	if (first_slice && submission.reset_processor && submission.type != SubmissionType::Compute) {
++		m_renderer.BeginGuestFrame();
++	}
+ 	bool complete = true;
+ 
+ 	switch (submission.type) {
+@@ -1970,6 +1973,9 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
+ 		}
+ 	}
+ 	cp.BufferInit();
++	if (first_slice && submission.reset_processor && submission.type != SubmissionType::Compute) {
++		m_renderer.BeginGuestFrame();
++	}
+ 	if (submission.handoff) {
+ 		const bool complete = ProcessGraphicsDirect(submission, cp);
+ 		if (complete) {
+diff --git a/src/graphics/host_gpu/renderer/cache/textureBurst.h b/src/graphics/host_gpu/renderer/cache/textureBurst.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1334914c2335953525521e6fc54b2151e206cfd
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/textureBurst.h
+@@ -0,0 +1,61 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXTUREBURST_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXTUREBURST_H_
++
++#include <algorithm>
++#include <cstdint>
++
++// KYTY_TEXTURE_BURST_MB=N (default 128; 0: off; live switch): at most N MiB of new textures enter a
++// guest frame with every level their views can sample.
++//
++// A checkpoint's return (or a level's first frame) binds hundreds of textures the cache does not hold,
++// all in one guest frame: 0.7-1.8 GB in Astro Bot, copied, protected and detiled before that frame can
++// be shown (60-130 ms at about 16 GB/s). Three quarters of those bytes are the finest level of each
++// texture. Past N MiB the frame's remaining new textures start one level coarser: they are created with
++// the same native image, but only the levels above the finest one are resident, exactly as if the game
++// had clamped them with the T# MIN_LOD, which its own texture streamer does all the time
++// (Image::resident_first, KYTY_TEXTURE_RESIDENT_MIPS). Their views are clamped to what is resident, so
++// nothing undefined is sampled. From the next guest frame on, before its first draw (so every pass of a
++// frame samples the same levels), the held levels are uploaded, oldest first and N MiB per frame.
++//
++// The same budget covers finer levels of a texture already resident at coarser ones: over it, the
++// texture stays for that frame at the levels the previous frame showed.
++//
++// Only block-compressed 2D textures a shader reads through a sampler are held: a texel fetch below a
++// view's minimum LOD is undefined instead of clamped. Devices without VK_EXT_image_view_min_lod keep
++// uploading everything at once. The native image has the memory it would have had without the switch,
++// also as a sparse residency image (KYTY_TEXTURE_SPARSE_RESIDENCY, cards under 16 GB).
++namespace Libs::Graphics::TextureBurst {
++
++constexpr int64_t  DefaultMiB    = 128;
++constexpr uint32_t NotHeld       = UINT32_MAX;
++constexpr uint64_t MinSavedBytes = 256ull << 10u; // a smaller finest level is not worth a second upload
++
++[[nodiscard]] uint64_t BudgetBytes() noexcept;
++
++// Whether `bytes` more go over what this guest frame may still upload whole.
++[[nodiscard]] constexpr bool OverBudget(uint64_t budget, uint64_t used, uint64_t bytes) noexcept {
++	return budget != 0 && used + bytes > budget;
++}
++
++// Whether the next held texture is uploaded in this guest frame: the first always is, so a texture
++// larger than the budget does not wait forever. Without a budget (switched off) everything is.
++[[nodiscard]] constexpr bool Completes(uint64_t budget, uint64_t used, uint64_t bytes) noexcept {
++	return used == 0 || !OverBudget(budget, used, bytes);
++}
++
++// Whether a view of levels [base_level, base_level + level_count) can sample an image whose finest
++// resident level is `resident_first`.
++[[nodiscard]] constexpr bool ViewReaches(uint32_t base_level, uint32_t level_count,
++                                         uint32_t resident_first) noexcept {
++	return resident_first >= base_level && resident_first - base_level < level_count;
++}
++
++// The view's minimum LOD (U4.8, relative to base_level) that keeps it on the resident levels.
++[[nodiscard]] constexpr uint32_t ClampMinLod(uint32_t min_lod, uint32_t base_level,
++                                             uint32_t resident_first) noexcept {
++	return resident_first > base_level ? std::max(min_lod, (resident_first - base_level) << 8u) : min_lod;
++}
++
++} // namespace Libs::Graphics::TextureBurst
++
++#endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXTUREBURST_H_ */
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index ed8a9e6f7882d7ddc6c54a31a1d737cfd137460e..08977e08a544f7c9b78767b36d0244eaf00c461b 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -18,6 +18,7 @@
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/renderer/cache/buttonPrompts.h"
+ #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
++#include "graphics/host_gpu/renderer/cache/textureBurst.h"
+ #include "graphics/host_gpu/renderer/cache/textureStagingPolicy.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+@@ -62,6 +63,12 @@ namespace Libs::Graphics {
+ namespace {
+ 
+ constexpr uint64_t NumFramesBeforeRemoval = 32;
++// KYTY_TEXTURE_BURST_MB (textureBurst.h).
++Live::Switch g_texture_burst("KYTY_TEXTURE_BURST_MB", [](const char* value) -> int64_t {
++	return value != nullptr ? static_cast<int64_t>(std::min(std::strtoull(value, nullptr, 10), 65536ull))
++	                        : TextureBurst::DefaultMiB;
++});
++
+ // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
+ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
+ 
+@@ -743,13 +750,14 @@ bool TextureCache::SafeToSyncIntoBuffer(const Image& image) {
+ }
+ 
+ ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t resident_first,
+-                                  uint64_t resident_prefix) {
++                                  uint64_t resident_prefix, uint32_t held_first) {
+ 	if (resident_first != 0 && resident_prefix == 0) {
+ 		resident_prefix = ResidentPrefixSize(info, resident_first);
+ 	}
+-	// KYTY_TEXTURE_SPARSE_RESIDENCY: memory behind the resident levels only.
++	// KYTY_TEXTURE_SPARSE_RESIDENCY: memory behind the resident levels only, and the ones about to be
++	// (KYTY_TEXTURE_BURST_MB), so that completing them binds nothing.
+ 	const uint32_t sparse_first = m_sparse_textures && resident_first != 0 && resident_prefix != 0
+-	                                  ? resident_first
++	                                  ? std::min(resident_first, held_first)
+ 	                                  : 0u;
+ 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, sparse_first);
+ 	if (VramStats::Enabled()) {
+@@ -877,7 +885,7 @@ void TextureCache::EnsureResidency(ImageId id, uint32_t first_level, bool sampli
+ 	NoteImageStateChange();
+ 	image.live = new_first != 0 ? GuestRange {image.info.data.address, prefix} : image.info.data;
+ 	NoteImageStateChange();
+-	if (image.backing.sparse) {
++	if (image.backing.sparse && new_first < image.backing.sparse->first_bound) {
+ 		// KYTY_TEXTURE_SPARSE_RESIDENCY: memory behind the newly resident levels; their refresh
+ 		// follows (MarkResidencyDirty). Submitted ticks may still access these levels: Image::
+ 		// GetBarriers transitions the whole chain, because sampled views span non-resident levels
+@@ -958,6 +966,105 @@ void TextureCache::RetireIdlePartialImages() {
+ 	m_partial_images.resize(kept);
+ }
+ 
++uint64_t TextureBurst::BudgetBytes() noexcept {
++	return static_cast<uint64_t>(g_texture_burst.Get()) << 20u;
++}
++
++bool TextureCache::CanHoldLevels(const ImageInfo& info, const ImageDesc& desc,
++                                 uint32_t resident_first) const {
++	return desc.type == BindingType::Texture && desc.filtered && info.IsBlock() &&
++	       m_residency != ResidencyMode::Off && m_graphics.image_view_min_lod_enabled &&
++	       TextureBurst::ViewReaches(desc.view_info.base_level, desc.view_info.level_count,
++	                                 resident_first);
++}
++
++uint32_t TextureCache::HoldNewTexture(const ImageDesc& desc, uint32_t& first_level, uint64_t& prefix) {
++	const auto budget = TextureBurst::BudgetBytes();
++	if (budget == 0 || desc.type != BindingType::Texture || m_guest_frame == 0) {
++		return TextureBurst::NotHeld; // before the first guest frame nothing would complete it
++	}
++	const auto whole = prefix != 0 ? prefix : desc.info.data.size;
++	if (TextureBurst::OverBudget(budget, m_burst_bytes, whole) &&
++	    CanHoldLevels(desc.info, desc, first_level + 1)) {
++		const auto coarser = ResidentPrefixSize(desc.info, first_level + 1);
++		if (coarser != 0 && whole >= coarser + TextureBurst::MinSavedBytes) {
++			m_burst_bytes += coarser;
++			prefix = coarser;
++			return first_level++;
++		}
++	}
++	m_burst_bytes += whole;
++	return TextureBurst::NotHeld;
++}
++
++void TextureCache::NoteHeldLevel(ImageId id, Image& image, uint32_t requested) {
++	// The finest level this guest frame's views ask for: what an earlier frame asked for may be
++	// memory the game has given to another texture since.
++	image.held_first = image.held_frame == m_guest_frame ? std::min(image.held_first, requested) : requested;
++	image.held_frame = m_guest_frame;
++	if (!image.held_queued) {
++		image.held_queued = true;
++		m_held_images.push_back(id);
++	}
++}
++
++bool TextureCache::HoldsLevels(ImageId id, const ImageDesc& desc, uint32_t requested) {
++	auto& image = m_slot_images[id];
++	if (requested >= image.resident_first) {
++		return false; // every level the view samples is resident
++	}
++	const auto budget = TextureBurst::BudgetBytes();
++	if (budget == 0 || m_guest_frame == 0 || !CanHoldLevels(image.info, desc, image.resident_first)) {
++		return false;
++	}
++	if (!image.Held()) {
++		// Finer levels of a texture the last frames showed at coarser ones.
++		const auto prefix = ResidentPrefixSize(image.info, requested);
++		const auto whole  = prefix != 0 ? prefix : image.info.data.size;
++		if (!TextureBurst::OverBudget(budget, m_burst_bytes, whole)) {
++			m_burst_bytes += whole;
++			return false;
++		}
++	}
++	NoteHeldLevel(id, image, requested);
++	return true;
++}
++
++void TextureCache::BeginGuestFrame() {
++	std::scoped_lock lock {m_lock};
++	++m_guest_frame;
++	m_burst_bytes = 0;
++	if (m_held_images.empty()) {
++		return;
++	}
++	const auto budget = TextureBurst::BudgetBytes();
++	size_t     next   = 0;
++	for (; next < m_held_images.size(); ++next) {
++		const auto id    = m_held_images[next];
++		auto*      image = m_slot_images.try_get(id);
++		if (image == nullptr) {
++			continue;
++		}
++		if (!image->registered || !image->Held() || image->held_frame + 1 != m_guest_frame) {
++			// Gone, already resident, or not used in the last frame: its next use queues it again.
++			image->held_queued = false;
++			continue;
++		}
++		const auto prefix = ResidentPrefixSize(image->info, image->held_first);
++		const auto bytes  = prefix != 0 ? prefix : image->info.data.size;
++		if (!TextureBurst::Completes(budget, m_burst_bytes, bytes)) {
++			break;
++		}
++		m_burst_bytes += bytes;
++		image->held_queued = false;
++		EnsureResidency(id, image->held_first, true);
++		RefreshImage(id);
++		HangTrace::CountStreaming(HangTrace::StreamingCounter::HeldTexturesCompleted);
++		HangTrace::CountStreaming(HangTrace::StreamingCounter::HeldTextureBytes, bytes);
++	}
++	m_held_images.erase(m_held_images.begin(), m_held_images.begin() + static_cast<ptrdiff_t>(next));
++}
++
+ void TextureCache::RequireFullResidency(ImageId id) {
+ 	if (m_slot_images[id].FullyResident()) {
+ 		return;
+@@ -4229,10 +4336,15 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup
+ 			first_page_answer = false;
+ 			// A prefix computed as not applicable (0) keeps the image fully resident; InsertImage
+ 			// computes it when this lookup did not.
+-			result = InsertImage(desc.info,
+-			                     prefix_computed && wanted_prefix == 0 ? 0u : wanted_first,
+-			                     wanted_prefix);
+-			auto& inserted = m_slot_images[result];
++			auto first_level = prefix_computed && wanted_prefix == 0 ? 0u : wanted_first;
++			const auto held  = prefix_computed ? HoldNewTexture(desc, first_level, wanted_prefix)
++			                                   : TextureBurst::NotHeld;
++			result           = InsertImage(desc.info, first_level, wanted_prefix, held);
++			auto& inserted   = m_slot_images[result];
++			if (held != TextureBurst::NotHeld) {
++				NoteHeldLevel(result, inserted, held);
++				HangTrace::CountStreaming(HangTrace::StreamingCounter::TexturesHeld);
++			}
+ 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.live.address, inserted.live.size) ||
+ 			    (AliasBytesEnabled() && OtherImagesOwnBytes(inserted.live, result))) {
+ 				inserted.MarkBufferModified();
+@@ -4247,8 +4359,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup
+ 		}
+ 		// Every level the (adjusted) view can sample must be resident: a finer MIN_LOD than
+ 		// before extends the image, any non-sampling binding makes the whole chain resident.
+-		EnsureResidency(result, RequestedFirstLevel(desc, image.info.resources.levels),
+-		                desc.type == BindingType::Texture);
++		if (const auto requested = RequestedFirstLevel(desc, image.info.resources.levels);
++		    !HoldsLevels(result, desc, requested)) {
++			EnsureResidency(result, requested, desc.type == BindingType::Texture);
++		}
+ 		SyncAliasFromOwner(result);
+ 		image.tick_accessed_last = m_scheduler.CurrentTick();
+ 		TouchImage(image);
+@@ -4609,8 +4723,10 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+ 		}
+ 		// The view's levels must be resident (a storage binding: the whole chain). FindImage
+ 		// already did this for the same description; binding caches may skip FindImage.
+-		EnsureResidency(id, RequestedFirstLevel(desc, image.info.resources.levels),
+-		                desc.type == BindingType::Texture);
++		if (const auto requested = RequestedFirstLevel(desc, image.info.resources.levels);
++		    !HoldsLevels(id, desc, requested)) {
++			EnsureResidency(id, requested, desc.type == BindingType::Texture);
++		}
+ 	}
+ 	if (desc.type == BindingType::Storage) {
+ 		MarkImageGpuModified(image);
+@@ -4642,6 +4758,11 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+ 			break;
+ 		default: EXIT("TextureCache: invalid texture binding\n");
+ 	}
++	if (image.Held()) {
++		auto view    = desc.view_info;
++		view.min_lod = TextureBurst::ClampMinLod(view.min_lod, view.base_level, image.resident_first);
++		return image.FindView(view);
++	}
+ 	return image.FindView(desc.view_info);
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index b0179b1b45022fc8256aaeb5d939feef2835147a..e0e1ae023c9a9b9ccc1166c9cd89d4e565f34410 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -62,6 +62,8 @@ public:
+ 		ImageViewInfo  view_info;
+ 		BindingType    type = BindingType::Texture;
+ 		ColorFastClear cmask;
++		// Read through a sampler, whose LOD a view's minimum LOD clamps (KYTY_TEXTURE_BURST_MB).
++		bool           filtered = false;
+ 	};
+ 
+ 	// KYTY_DRAW_SEQUENCE_FAST: why a metadata decision of FindImage (MaterializeDccClear,
+@@ -215,6 +217,9 @@ public:
+ 	// a frame spans hundreds of scheduler ticks, so tick age alone treats every alias used
+ 	// earlier in the same frame as stale.
+ 	void AdvanceFrame() noexcept { m_frame.fetch_add(1, std::memory_order_relaxed); }
++	// Before a guest frame's first command, with the command buffer open (GPU thread): uploads the
++	// levels KYTY_TEXTURE_BURST_MB held in earlier frames, up to the frame's budget (textureBurst.h).
++	void BeginGuestFrame();
+ 	[[nodiscard]] uint64_t Frame() const noexcept { return m_frame.load(std::memory_order_relaxed); }
+ 	// The image of a slot id, or nullptr when the slot is free (GPU thread).
+ 	[[nodiscard]] Image* TryGetImage(ImageId id) noexcept { return m_slot_images.try_get(id); }
+@@ -294,8 +299,10 @@ private:
+ 
+ 	// resident_first > 0: register only the prefix holding levels [resident_first, levels)
+ 	// (resident_prefix bytes, computed when 0); stays fully resident when not applicable.
++	// held_first: the level HoldNewTexture held, if any (its memory is part of the image's).
+ 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, uint32_t resident_first = 0,
+-	                                      uint64_t resident_prefix = 0);
++	                                      uint64_t resident_prefix = 0,
++	                                      uint32_t held_first      = UINT32_MAX);
+ 	// Resident mip levels (Image::live, KYTY_TEXTURE_RESIDENT_MIPS). Caller holds m_lock.
+ 	// The finest level a view of `desc` can read, for an image with `levels` levels.
+ 	[[nodiscard]] uint32_t    RequestedFirstLevel(const ImageDesc& desc, uint32_t levels) const;
+@@ -303,6 +310,17 @@ private:
+ 	// Makes levels >= first_level resident (re-registration; the next refresh uploads them).
+ 	// `sampling`: requested by a sampled view (counted as an extension, else a fallback).
+ 	void                      EnsureResidency(ImageId id, uint32_t first_level, bool sampling);
++	// KYTY_TEXTURE_BURST_MB (textureBurst.h). Caller holds m_lock.
++	// Whether views of `desc` may stay at levels >= resident_first for now.
++	[[nodiscard]] bool        CanHoldLevels(const ImageInfo& info, const ImageDesc& desc,
++	                                        uint32_t resident_first) const;
++	// A new image over the frame's budget starts one level coarser: raises first_level and shrinks
++	// prefix, and returns the level held (NotHeld: unchanged).
++	[[nodiscard]] uint32_t    HoldNewTexture(const ImageDesc& desc, uint32_t& first_level,
++	                                         uint64_t& prefix);
++	// Whether the image keeps its resident levels for this view instead of EnsureResidency.
++	[[nodiscard]] bool        HoldsLevels(ImageId id, const ImageDesc& desc, uint32_t requested);
++	void                      NoteHeldLevel(ImageId id, Image& image, uint32_t requested);
+ 	// KYTY_TEXTURE_SPARSE_RESIDENCY growth: the bind ordered after every submitted tick (Bug A).
+ 	void                      BindSparseLevelsAfterSubmitted(Image& image, uint32_t first_level);
+ 	// Whole chain resident and refreshed now, before a non-sampling use records anything.
+@@ -746,6 +764,11 @@ private:
+ 	std::vector<ImageId>                     m_partial_images;
+ 	uint64_t                                 m_partial_scan_frame   = 0;
+ 	uint64_t                                 m_resident_idle_frames = 30;
++	// KYTY_TEXTURE_BURST_MB: images with held levels, oldest first, and the guest frame's texture
++	// bytes that count against its budget.
++	std::vector<ImageId>                     m_held_images;
++	uint64_t                                 m_guest_frame          = 0;
++	uint64_t                                 m_burst_bytes          = 0;
+ 	// KYTY_TEXEL_SYNC_SKIP=0 downloads image contents for every texel-buffer read.
+ 	bool                                     m_texel_sync_skip = true;
+ 	[[nodiscard]] StreamBuffer& StagingRing();
+diff --git a/src/graphics/host_gpu/renderer/colorRenderTarget.cpp b/src/graphics/host_gpu/renderer/colorRenderTarget.cpp
+index b7af5ce160c63895c0ef8855860270fdd3345f40..665709ee016967928d76f9ded4252c94f7b6f4e7 100644
+--- a/src/graphics/host_gpu/renderer/colorRenderTarget.cpp
++++ b/src/graphics/host_gpu/renderer/colorRenderTarget.cpp
+@@ -154,8 +154,8 @@ void ReportRenderStateMismatch(const char* what) {
+ bool SameImageDesc(const TextureCache::ImageDesc& a, const TextureCache::ImageDesc& b) {
+ 	// The bindings name every field in declaration order: a new field stops this compiling until
+ 	// it is compared below.
+-	const auto& [a_info, a_view, a_type, a_cmask] = a;
+-	const auto& [b_info, b_view, b_type, b_cmask] = b;
++	const auto& [a_info, a_view, a_type, a_cmask, a_filtered] = a;
++	const auto& [b_info, b_view, b_type, b_cmask, b_filtered] = b;
+ 	const auto& [a_data, a_stencil, a_meta, a_htile_clear_mask, a_pixel_format, a_guest_format,
+ 	             a_image_type, a_extent, a_resources, a_pitch, a_bytes_per_block, a_samples,
+ 	             a_tile_mode, a_bgra16, a_mip_layout] = a_info;
+@@ -169,7 +169,8 @@ bool SameImageDesc(const TextureCache::ImageDesc& a, const TextureCache::ImageDe
+ 	const auto& [a_cmask_range, a_clear_word0, a_clear_word1, a_cmask_valid] = a_cmask;
+ 	const auto& [b_cmask_range, b_clear_word0, b_clear_word1, b_cmask_valid] = b_cmask;
+ 	// ImageViewInfo::operator== compares all of its fields.
+-	return a_data == b_data && a_stencil == b_stencil && a_range == b_range && a_kind == b_kind &&
++	return a_filtered == b_filtered &&
++	       a_data == b_data && a_stencil == b_stencil && a_range == b_range && a_kind == b_kind &&
+ 	       a_control == b_control && a_dcc_clear_word == b_dcc_clear_word &&
+ 	       a_dcc_clear_word1 == b_dcc_clear_word1 &&
+ 	       a_compression == b_compression && a_stencil_compressed == b_stencil_compressed &&
+diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
+index 5194b4bfed2a1c31a7c90d29284d12aa8e753865..c516ee21ef34909d4a0b5886d50efd813eab3fb9 100644
+--- a/src/graphics/host_gpu/renderer/image/image.h
++++ b/src/graphics/host_gpu/renderer/image/image.h
+@@ -165,6 +165,9 @@ public:
+ 	// sampled view clamps its minimum LOD at or above resident_first, see TextureCache::
+ 	// RequestedFirstLevel). Any other use makes the image fully resident first.
+ 	[[nodiscard]] bool FullyResident() const noexcept { return resident_first == 0; }
++	// Sampled below its views' minimum LOD for now (KYTY_TEXTURE_BURST_MB): the views FindTexture
++	// gives are clamped to the resident levels and must not outlive the frame.
++	[[nodiscard]] bool Held() const noexcept { return held_first < resident_first; }
+ 	// Every resident level must be refreshed from guest memory (newly resident levels).
+ 	void MarkResidencyDirty() noexcept {
+ 		m_cpu_dirty        = true;
+@@ -498,6 +501,11 @@ public:
+ 	// Changed only while the image is unregistered.
+ 	GuestRange       live;
+ 	uint32_t         resident_first = 0;
++	// KYTY_TEXTURE_BURST_MB (textureBurst.h): the finest level its views asked for in guest frame
++	// held_frame, while that level waits for its turn below resident_first; see Held().
++	uint32_t         held_first     = UINT32_MAX;
++	uint64_t         held_frame     = 0;
++	bool             held_queued    = false; // in TextureCache::m_held_images
+ 	// KYTY_TEXTURE_RESIDENT_MIPS=poison: non-resident levels were filled with a marker.
+ 	bool             residency_poisoned = false;
+ 	// The next refresh uploads levels made resident by a residency change (attribution only).
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 786dd474b1c94ba627d2dd6ad274511b18ee0d01..07b3b4b7d671d6db886115452ddab00846dfda74 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -28,6 +28,7 @@
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+ #include "graphics/host_gpu/renderer/passTrace.h"
+ #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
++#include "graphics/host_gpu/renderer/cache/textureBurst.h"
+ #include "graphics/host_gpu/renderer/cpCommit.h"
+ #include "graphics/host_gpu/renderer/debug.h"
+ #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+@@ -1026,7 +1027,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ void RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+                                     const ShaderRecompiler::IR::DescriptorValue& value,
+                                     TextureBinding& binding, const uint64_t* hash_hint,
+-                                    uint64_t tag_hint) {
++                                    uint64_t tag_hint, const ShaderRecompiler::IR::ShaderInfo* info) {
+ 	auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+ 	// The same state a freshly returned binding had: no view yet, no mip views (their capacity
+ 	// is kept), undefined layout.
+@@ -1069,7 +1070,7 @@ void RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&
+ 			// its DCC decision must also do nothing (it would clear what the hit did not).
+ 			const auto     effects = texture_cache.DccDecisionEffects();
+ 			TextureBinding full;
+-			ResolveTextureFull(resource, descriptor, memo_key, hash, false, full);
++			ResolveTextureFull(resource, descriptor, memo_key, hash, false, full, info);
+ 			const bool dcc_differs = dcc_hit && texture_cache.DccDecisionEffects() != effects;
+ 			if (full.image_id != binding.image_id || full.desc.type != binding.desc.type ||
+ 			    !(full.desc.view_info == binding.desc.view_info) ||
+@@ -1085,13 +1086,24 @@ void RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&
+ 		}
+ 		return;
+ 	}
+-	ResolveTextureFull(resource, descriptor, memo_key, hash, memo, binding);
++	ResolveTextureFull(resource, descriptor, memo_key, hash, memo, binding, info);
++}
++
++// Whether a shader reads the image through a sampler (`resource` is an element of info->images).
++static bool ReadThroughSampler(const ShaderRecompiler::IR::ShaderInfo*    info,
++                               const ShaderRecompiler::IR::ImageResource& resource) {
++	if (info == nullptr || resource.written) {
++		return false;
++	}
++	const auto index = static_cast<uint32_t>(&resource - info->images.data());
++	return std::ranges::any_of(info->sampled_pairs, [&](const auto& pair) { return pair.image == index; });
+ }
+ 
+ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResource& resource,
+                                         const ShaderTextureResource&               descriptor,
+                                         const TextureBindingMemo::Key& memo_key, uint64_t hash,
+-                                        bool memo, TextureBinding& binding) {
++                                        bool memo, TextureBinding& binding,
++                                        const ShaderRecompiler::IR::ShaderInfo* info) {
+ 	auto&      texture_cache     = m_context.GetTextureCache();
+ 	const bool storage           = resource.written;
+ 	const bool description_cache =
+@@ -1161,6 +1173,8 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
+ 		}
+ 		return;
+ 	}
++	desc.filtered = TextureBurst::BudgetBytes() != 0 && desc.info.IsBlock() &&
++	                ReadThroughSampler(info, resource);
+ 	// Only descriptor-derived geometry is retained. FindImage may alter the local
+ 	// description and must still resolve ownership, aliases, uploads and metadata.
+ 	const auto pixel_format = desc.info.pixel_format;
+@@ -1596,7 +1610,8 @@ bool RenderExecutor::RepeatStageTextures(const ShaderRecompiler::IR::CompiledSha
+ 			auto&      binding       = prepared.images[i];
+ 			const auto claimed_image = binding.image_id;
+ 			const auto claimed_tag   = binding.memo_tag;
+-			ResolveTexture(program.info.images[i], snapshot.images[i], binding);
++			ResolveTexture(program.info.images[i], snapshot.images[i], binding, nullptr, 0,
++			               &program.info);
+ 			if (xframe_verify) {
+ 				XFrameReuse::GetTotals().verify_checks.fetch_add(1, std::memory_order_relaxed);
+ 				if (binding.image_id != claimed_image || binding.memo_tag != claimed_tag) {
+@@ -1736,7 +1751,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
+ 			auto& binding = prepared.images[i];
+ 			ResolveTexture(program.info.images[i], snapshot.images[i], binding,
+ 			               hashes ? &plan->texture_hashes[i] : nullptr,
+-			               tags ? plan->texture_tags[i] : 0);
++			               tags ? plan->texture_tags[i] : 0, &program.info);
+ 			if (verify && i < run_end) {
+ 				// A predicted run hit is TryResolve's plain hit on the hinted entry.
+ 				DrawPrep::CountBindingVerifyCheck();
+@@ -2411,7 +2426,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 		    old_image != nullptr) {
+ 			old_image->binding = {};
+ 		}
+-		ResolveTexture(program.info.images[i], snapshot.images[i], images[i]);
++		ResolveTexture(program.info.images[i], snapshot.images[i], images[i], nullptr, 0, &program.info);
+ 		BindImage(images[i].image_id, images[i].desc.type == TextureCache::BindingType::Storage);
+ 	};
+ 	const auto acquire_view = [&](uint32_t i) {
+@@ -2433,7 +2448,10 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 			binding.image_view = binding.mip_views.front();
+ 		} else if (!m_texture_memo.TryAcquireView(texture_cache, binding)) {
+ 			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+-			m_texture_memo.RecordView(binding, binding.image_view);
++			// A view clamped to held levels (KYTY_TEXTURE_BURST_MB) is only this frame's.
++			if (!texture_cache.GetImage(binding.image_id).Held()) {
++				m_texture_memo.RecordView(binding, binding.image_view);
++			}
+ 		}
+ 		auto&      image   = texture_cache.GetImage(binding.image_id);
+ 		const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index d73421cb99275e9c5fc0acaa8ff7213413991544..35e0698e87d43e6178481b7d070f25cbffff46ad 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1185,16 +1185,19 @@ private:
+ 	// for RebindImages. Writing in place avoids copying the ~0.5 KB description twice.
+ 	// hash_hint: TextureBindingMemo::Hash of the binding's key, computed by a draw-prep worker;
+ 	// tag_hint: the memo entry tag it found for the key (TextureBindingMemo::FindHint, 0: none).
++	// info: the program's, whose `images` holds `resource` (KYTY_TEXTURE_BURST_MB asks whether a
++	// sampler reads it; without it no level is held).
+ 	void ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+ 	                    const ShaderRecompiler::IR::DescriptorValue& value, TextureBinding& binding,
+-	                    const uint64_t* hash_hint = nullptr, uint64_t tag_hint = 0);
++	                    const uint64_t* hash_hint = nullptr, uint64_t tag_hint = 0,
++	                    const ShaderRecompiler::IR::ShaderInfo* info = nullptr);
+ 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource& resource,
+ 	                                            const ShaderRecompiler::IR::DescriptorValue& value);
+ 	// ResolveTexture's full resolution (no memo lookup); `memo` records the answer.
+ 	void ResolveTextureFull(const ShaderRecompiler::IR::ImageResource& resource,
+ 	                        const ShaderTextureResource& descriptor,
+ 	                        const TextureBindingMemo::Key& memo_key, uint64_t hash, bool memo,
+-	                        TextureBinding& binding);
++	                        TextureBinding& binding, const ShaderRecompiler::IR::ShaderInfo* info);
+ 	// KYTY_DRAW_SEQUENCE_FAST (textures): PrepareBindings' texture resolution of a stage whose
+ 	// program and T# words are those its bindings were last resolved from, when
+ 	// TextureBindingMemo::TryRepeatResolve proves each ResolveTexture would give the same answer:
+diff --git a/src/graphics/host_gpu/renderer/renderContext.h b/src/graphics/host_gpu/renderer/renderContext.h
+index 8d87a367bdeb10ceac094a6410efa3b50508bf60..ba3a99fab8f5eb85106ed380caeb395e4f272d80 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.h
++++ b/src/graphics/host_gpu/renderer/renderContext.h
+@@ -156,6 +156,8 @@ public:
+ 	}
+ 	void               PrepareBda();
+ 	void               RunGarbageCollector();
++	// Before the first command of a guest frame, with the command buffer open (GPU thread).
++	void               BeginGuestFrame() { m_texture_cache.BeginGuestFrame(); }
+ 	// KYTY_VRAM_STATS (vramStats.h): one GPU memory report (GPU thread).
+ 	void               ReportVram();
+ 
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 5421cd0445c2378f8a6d4e2e6424c6a5321b095d..fbc4b25a38eea80deca093d6207f7259019380c8 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -2904,7 +2904,8 @@ static bool DrawRunTextureReady(const Image& image) {
+ 	if (image.info.data.Empty()) {
+ 		return true;
+ 	}
+-	if (image.depth_id || image.info.HasStencil() || !image.IsTracked()) {
++	// Held levels (KYTY_TEXTURE_BURST_MB): FindTexture notes every frame that still waits for them.
++	if (image.depth_id || image.info.HasStencil() || !image.IsTracked() || image.Held()) {
+ 		return false;
+ 	}
+ 	if (image.ChunkTracked()) {
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 6129e170ee04885f4f37dcb80447ff9538cbd8ff..89c484d3331306694e97ce76ba54f718a9bd5331 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -802,7 +802,7 @@ struct RenderExecutorTestAccess {
+     const auto key = TextureBindingMemo::MakeKey(resource, descriptor.fields);
+     TextureBinding binding;
+     executor.ResolveTextureFull(resource, descriptor, key, TextureBindingMemo::Hash(key), false,
+-                                binding);
++                                binding, nullptr);
+     return binding;
+   }
+ 
+diff --git a/tests/VramBudgetTests.cpp b/tests/VramBudgetTests.cpp
+index d214a51922984783bc62397643967dd2a2480fcf..0a3589e187104a29f19e89358169b88b8b18b89e 100644
+--- a/tests/VramBudgetTests.cpp
++++ b/tests/VramBudgetTests.cpp
+@@ -1,5 +1,6 @@
+ // KYTY_VRAM_GC_BUDGET marks and plans (graphics/host_gpu/vramBudget.h) for a 24 GB, a 12 GB and an
+ // 8 GB card's planning budgets.
++#include "graphics/host_gpu/renderer/cache/textureBurst.h"
+ #include "graphics/host_gpu/vramBudget.h"
+ 
+ #include <cstdint>
+@@ -69,6 +70,30 @@ void TestPendingRetirements() {
+ 	Expect(!PlanImagesWithRetirements(0, usage, 0, 0).retire, "no reported budget");
+ }
+ 
++// KYTY_TEXTURE_BURST_MB (cache/textureBurst.h).
++void TestTextureBurst() {
++	using namespace Libs::Graphics::TextureBurst;
++	constexpr uint64_t budget = 128 * MiB;
++	Expect(!OverBudget(0, 2 * GiB, 64 * MiB), "switched off: nothing is over the budget");
++	Expect(!OverBudget(budget, 0, budget) && !OverBudget(budget, 120 * MiB, 8 * MiB),
++	       "up to the budget textures are uploaded whole");
++	Expect(OverBudget(budget, budget, 1) && OverBudget(budget, 0, budget + 1), "past it they are not");
++	Expect(Completes(budget, 0, 300 * MiB), "a texture larger than the budget does not wait forever");
++	Expect(Completes(budget, 100 * MiB, 28 * MiB) && !Completes(budget, 100 * MiB, 29 * MiB),
++	       "held textures complete within the budget");
++	Expect(Completes(0, 2 * GiB, GiB), "switched off: whatever is still held completes at once");
++	Expect(ViewReaches(0, 12, 1) && ViewReaches(1, 11, 2) && ViewReaches(2, 1, 2),
++	       "a view that covers the finest resident level");
++	Expect(!ViewReaches(0, 1, 1) && !ViewReaches(1, 1, 2),
++	       "a view of the held level alone cannot be clamped to a coarser one");
++	Expect(!ViewReaches(3, 2, 2), "a view that starts below the resident levels needs no hold");
++	Expect(ClampMinLod(0, 0, 1) == 0x100 && ClampMinLod(0x180, 0, 1) == 0x180 &&
++	           ClampMinLod(0x080, 1, 3) == 0x200,
++	       "the clamp is relative to the view's base level and never makes it finer");
++	Expect(ClampMinLod(0x040, 2, 1) == 0x040 && ClampMinLod(0, 1, 1) == 0,
++	       "a view that starts at resident levels keeps its own minimum");
++}
++
+ void TestExternalReserveAndPoolLimit() {
+ 	// Default (account_external=false): preserves legacy behaviour (only FSR-FG adds a reserve).
+ 	Expect(DiscreteReserveBytes(8 * GiB, false, true, true, false) == GiB,
+@@ -130,6 +155,7 @@ int main() {
+ 	TestMarks();
+ 	TestPlans();
+ 	TestPendingRetirements();
++	TestTextureBurst();
+ 	TestExternalReserveAndPoolLimit();
+ 	TestBufferRecoveryOrder();
+ 	if (g_failures != 0) {
+-- 
+2.56.1.windows.2
+
