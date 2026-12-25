@@ -52,14 +52,14 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
-        public void FasterLightingMeasuresTheExposureFromThePicture()
+        public void FasterLightingMeasuresTheExposureFromThePictureAndKeepsIndirectLighting()
         {
             byte[] game = Program(FromIlluminance, Tiled, Probes);
             Exe("AstroBot.exe", game);
 
             new GameSetup(_root).EnsureVariantExecutables();
 
-            Assert.Equal(Program(FromPicture, NonTiled, ProbesOff), File.ReadAllBytes(Exe("AstroBot-NonRT.exe")));
+            Assert.Equal(Program(FromPicture, NonTiled, Probes), File.ReadAllBytes(Exe("AstroBot-NonRT.exe")));
             Assert.Equal(game, File.ReadAllBytes(Exe("AstroBot.exe"))); // ray-traced lighting keeps the game's own measure
         }
 
@@ -70,11 +70,11 @@ namespace AstroHybrid.App.Tests
 
             new GameSetup(_root).EnsureVariantExecutables();
 
-            Assert.Equal(Program("90", NonTiled, ProbesOff), File.ReadAllBytes(Exe("AstroBot-NonRT.exe")));
+            Assert.Equal(Program("90", NonTiled, Probes), File.ReadAllBytes(Exe("AstroBot-NonRT.exe")));
         }
 
         [Fact]
-        public void OlderFasterLightingExecutableGetsTheExposureChangeOnceAndKeepsItsTime()
+        public void OlderFasterLightingExecutableGetsRepairedOnceAndKeepsItsTime()
         {
             const string name = "AstroBot-NonRT-SoftAssert.exe";
             var time = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -83,7 +83,7 @@ namespace AstroHybrid.App.Tests
             var setup = new GameSetup(_root);
 
             Assert.True(setup.UpgradeLightingExposure(name));
-            Assert.Equal(Program(FromPicture, NonTiled, ProbesOff), File.ReadAllBytes(exe));
+            Assert.Equal(Program(FromPicture, NonTiled, Probes), File.ReadAllBytes(exe));
             Assert.Equal(time, File.GetLastWriteTimeUtc(exe)); // the prepared shaders stay valid
 
             using (File.Open(exe, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
@@ -93,14 +93,36 @@ namespace AstroHybrid.App.Tests
             Exe(name, Program(FromIlluminance, NonTiled, ProbesOff));
             File.SetLastWriteTimeUtc(exe, time.AddDays(1));
             Assert.True(setup.UpgradeLightingExposure(name));
+            Assert.Equal(Program(FromPicture, NonTiled, Probes), File.ReadAllBytes(exe));
+        }
+
+        [Fact]
+        public void UpgradeRestoresIndirectLightingEvenWithoutExposureChange()
+        {
+            var time = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc);
+            string withPicture = Exe("AstroBot-NonRT.exe", Program(FromPicture, NonTiled, ProbesOff));
+            string noExposure = Exe("AstroBot-NonRT-SoftAssert.exe", Program("90", NonTiled, ProbesOff));
+            File.SetLastWriteTimeUtc(withPicture, time);
+            File.SetLastWriteTimeUtc(noExposure, time);
+            var setup = new GameSetup(_root);
+
+            Assert.True(setup.UpgradeLightingExposure("AstroBot-NonRT.exe"));
+            Assert.Equal(Program(FromPicture, NonTiled, Probes), File.ReadAllBytes(withPicture));
+            Assert.Equal(time, File.GetLastWriteTimeUtc(withPicture));
+            Assert.False(setup.UpgradeLightingExposure("AstroBot-NonRT.exe"));
+
+            Assert.True(setup.UpgradeLightingExposure("AstroBot-NonRT-SoftAssert.exe"));
+            Assert.Equal(Program("90", NonTiled, Probes), File.ReadAllBytes(noExposure));
+            Assert.Equal(time, File.GetLastWriteTimeUtc(noExposure));
+            Assert.False(setup.UpgradeLightingExposure("AstroBot-NonRT-SoftAssert.exe"));
         }
 
         [Fact]
         public void ExposureUpgradeLeavesOtherExecutablesAlone()
         {
-            byte[] game = Program(FromIlluminance, Tiled, Probes);
-            byte[] current = Program(FromPicture, NonTiled, ProbesOff);
-            byte[] twice = Program(FromIlluminance, FromIlluminance);
+            byte[] game = Program(FromIlluminance, Tiled, ProbesOff);
+            byte[] current = Program(FromPicture, NonTiled, Probes);
+            byte[] twice = Program(FromIlluminance, FromIlluminance, ProbesOff, ProbesOff);
             Exe("AstroBot.exe", game);
             Exe("AstroBot-NonRT.exe", current);
             Exe("AstroBot-NonRT-Ultrawide.exe", twice);

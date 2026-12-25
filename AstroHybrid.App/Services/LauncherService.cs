@@ -511,7 +511,7 @@ namespace AstroHybrid.App.Services
                     setup.UpgradeHavokContactShapeGuard(candidate);
                     // Undo the old controller patch in run-time copies created by earlier releases.
                     setup.SetFixed1080pCap(candidate, false);
-                    // Faster lighting could burn out the picture up to 1.2.41 (#620).
+                    // Faster lighting up to 1.2.41 could burn out the picture (#620) and turned indirect lighting off.
                     setup.UpgradeLightingExposure(candidate, AppendDebugLog);
                 }
             }

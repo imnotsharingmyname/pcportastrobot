@@ -15,9 +15,8 @@ Build\\Run stays the working AnyPS5 build and is only read. RunHybrid gets:
   app0                                    junction/symlink to the selected game dump (read only)
   app0.zar                                sibling hard link/copy when the dump uses streamed data
   _sd_mem, _trophy                        copies of Build\\Run's, made once
-  AstroBot-NonRT.exe                      AstroBot-NonTiled.exe plus the second change of the Kyty
-                                          launcher's Candidate-NonRT game patch (GI probes and
-                                          lighting shaders off), checked byte for byte before writing
+  AstroBot-NonRT.exe                      AstroBot-NonTiled.exe with the exposure-from-picture fix
+                                          for non-tiled lighting (#620), checked byte for byte before writing
   u59-preset.json, u59-preset.cmd         the Kyty engine's environment preset (Jetsku int21)
   _PipelineCache                          copy of Kyty's warm pipeline cache, made once
 
@@ -67,11 +66,10 @@ SHIMS = ("libSceAgc.prx", "libSceAgcDriver.prx", "libSceVideoOut.prx")
 FRESH = ("libc.prx", "libkernel.prx", "libScePad.prx")
 KYTY_PRESET = pathlib.Path(r"E:\AstroBotPC\.engines\Jetsku-int21\u59-preset.json")
 KYTY_CACHE = KYTY / "runtime" / "astrohybrid" / "_PipelineCache"
-# Candidate-NonRT.json (Kyty launcher) patches the original eboot at 0x73B451F and 0x70CE313. The
-# relinked code sits 0x10000 further into AstroBot.exe; AstroBot-NonTiled.exe already has the first.
+# Non-tiled lighting (eboot 0x73B451F, +0x10000 in relinked AstroBot.exe; AstroBot-NonTiled.exe already has it)
+# and exposure from the picture (#620). Indirect lighting (GI probes) stays on so shaded dust and sand stay right.
 NON_RT = (
     (0x73C451F, "4584F60F84F10800004531F64C8D3D3EBBA90141B430", "4584F6E9F2080000904531F64C8D3D3EBBA90141B430"),
-    (0x70DE313, "0FB682A00700008887E4050000", "B80000000090908887E4050000"),
     # Exposure from the picture: non-tiled lighting never writes the illuminance it is measured from (#620).
     (0x73BC068, "41807E2C007408C5FA1005", "41807E2C00EB08C5FA1005"),
 )

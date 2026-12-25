@@ -243,7 +243,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not binary.is_file():
         fail(f"{binary} is missing; run 'astrohybrid.py setup' first")
     if args.hybrid:
-        # Faster lighting could burn out the picture up to 1.2.41 (#620): repaired without a new setup.
+        # Faster lighting up to 1.2.41 could burn out the picture (#620) and turned indirect lighting off: repaired without a new setup.
         try:
             from patch_game import upgrade_lighting_exposure
             upgrade_lighting_exposure(binary)

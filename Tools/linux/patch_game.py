@@ -48,7 +48,6 @@ ULTRAWIDE = ("ultrawide render aspect", "398ee33f", "8ee31840")
 
 LIGHTING = [
     ("non-tiled lighting", "4584f60f84f10800004531f64c8d3d", "4584f6e9f2080000904531f64c8d3d"),
-    ("lighting shaders off", "0fb682a00700008887e4050000", "b80000000090908887e4050000"),
 ]
 CMDBUF_TABLE_16 = "1000000010000000100000001000000010000000100020003000400008000000"
 BASE_PATCHES = [
@@ -138,10 +137,23 @@ def expose_from_picture(data) -> bool:
     return True
 
 
-def upgrade_lighting_exposure(binary: Path) -> bool:
-    """Apply LIGHTING_EXPOSURE to a faster-lighting executable that 1.2.41 or earlier set up. True when it changed.
+GI_PROBES_OFF = bytes.fromhex("b80000000090908887e4050000")
+GI_PROBES_ON = bytes.fromhex("0fb682a00700008887e4050000")
 
-    One byte changes and no shader does, so the file keeps its time.
+
+def restore_indirect_lighting(data) -> bool:
+    """Undo the old gi_probes_off patch in a bytearray or writable mapping; False unless it appears exactly once."""
+    at = data.find(GI_PROBES_OFF)
+    if at < 0 or data.find(GI_PROBES_OFF, at + 1) >= 0:
+        return False
+    data[at:at + len(GI_PROBES_ON)] = GI_PROBES_ON
+    return True
+
+
+def upgrade_lighting_exposure(binary: Path) -> bool:
+    """Repair a faster-lighting executable that 1.2.41 or earlier set up. True when it changed.
+
+    Applies LIGHTING_EXPOSURE and undoes the old gi_probes_off patch. Keeps the file's time.
     """
     import mmap
     import os
@@ -149,14 +161,20 @@ def upgrade_lighting_exposure(binary: Path) -> bool:
     if not binary.name.startswith("AstroBot-NonRT"):
         return False
     info = binary.stat()
+    if info.st_size == 0:
+        return False
     with binary.open("r+b") as handle, mmap.mmap(handle.fileno(), 0) as data:
-        changed = expose_from_picture(data)
-        if changed:
+        exposed = expose_from_picture(data)
+        restored = restore_indirect_lighting(data)
+        if exposed or restored:
             data.flush()
-    if changed:
+    if exposed or restored:
         os.utime(binary, ns=(info.st_atime_ns, info.st_mtime_ns))
-        log(f"==   {binary.name}: exposure from the picture")
-    return changed
+        if exposed:
+            log(f"==   {binary.name}: exposure from the picture")
+        if restored:
+            log(f"==   {binary.name}: indirect lighting restored")
+    return exposed or restored
 
 
 def main(argv: list[str]) -> int:
@@ -218,7 +236,7 @@ def main(argv: list[str]) -> int:
     if write_variant(run, base, ultra_patch, "Ultrawide", written) is not None:
         features["ultrawide"] = True
 
-    # Faster lighting (non-tiled renderer + GI probes off).
+    # Faster lighting (non-tiled renderer).
     if lighting:
         nonrt = base  # no later variant needs the unmodified base buffer
         ok = True

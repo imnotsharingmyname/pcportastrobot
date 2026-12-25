@@ -17,7 +17,7 @@ namespace AstroHybrid.App.Services
     {
         public string TitleId { get; set; } = "";
         public string Version { get; set; } = "";
-        // Faster lighting: AstroBot-NonRT.exe exists (both patches found exactly once).
+        // Faster lighting: AstroBot-NonRT.exe exists (non-tiled lighting patch found exactly once).
         public bool FasterLighting { get; set; }
         // Real-time game speed writes one global at a fixed address, known for 01.019.000 only.
         public bool RealTimeSpeed { get; set; }
@@ -99,7 +99,6 @@ namespace AstroHybrid.App.Services
         private static readonly (string Name, string Original, string Patched)[] FasterLightingPatches =
         {
             ("non-tiled lighting", "4584F60F84F10800004531F64C8D3D????????41B430", "4584F6E9F2080000904531F64C8D3D????????41B430"),
-            ("lighting shaders off", "0FB682A00700008887E4050000", "B80000000090908887E4050000"),
         };
 
         // Automatic exposure measures an illuminance texture that only the tile-based lighting writes. With non-tiled
@@ -967,11 +966,16 @@ namespace AstroHybrid.App.Services
         }
 
         private const string LightingExposureMarker = "astrohybrid-upgrades-lighting-exposure.txt";
+        // Old "lighting shaders off" (gi_probes_off, va 0x70ce313) turned indirect lighting off and made shaded dust
+        // dark brown and shaded sand purplish. Existing installs set up by 1.2.41 or earlier have it undone on launch.
+        private const string GiProbesOffPattern = "B80000000090908887E4050000";
+        private const string GiProbesOnPattern = "0FB682A00700008887E4050000";
 
-        // Gives LightingExposurePatches to a faster-lighting executable that 1.2.41 or earlier set up (#620). One byte
-        // changes and no shader does, so the file keeps its time and the prepared shaders stay valid (ShaderPrep.Key).
-        // The marker holds the name, length and time of each checked file: one that an older version writes again is
-        // checked again. Returns true when it changed the file.
+        // Repairs a faster-lighting executable that 1.2.41 or earlier set up: applies LightingExposurePatches (#620)
+        // and undoes the old gi_probes_off patch so indirect lighting returns. Both checks run independently, and the
+        // file keeps its size and time so prepared shaders stay valid (ShaderPrep.Key). The marker holds the name,
+        // length and time of each checked file: one that an older version writes again is checked again. Returns true
+        // when it changed the file.
         public bool UpgradeLightingExposure(string exeName, Action<string>? log = null)
         {
             log ??= _ => { };
@@ -987,22 +991,32 @@ namespace AstroHybrid.App.Services
             var (pattern, anyByte) = HexPattern(LightingExposurePatches[0].Original);
             var (patched, _) = HexPattern(LightingExposurePatches[0].Patched);
             int changed = Enumerable.Range(0, pattern.Length).Single(i => pattern[i] != patched[i]);
-            long at;
+            var giOff = Hex(GiProbesOffPattern);
+            var giOn = Hex(GiProbesOnPattern);
+            long exposureAt;
+            long giAt;
             using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
             {
-                at = FindUniqueInStream(stream, pattern, anyByte);
-                if (at >= 0)
+                exposureAt = FindUniqueInStream(stream, pattern, anyByte);
+                stream.Position = 0;
+                giAt = FindUniqueInStream(stream, giOff);
+                if (exposureAt >= 0)
                 {
-                    stream.Position = at + changed;
+                    stream.Position = exposureAt + changed;
                     stream.WriteByte(patched[changed]);
-                    stream.Flush();
                 }
+                if (giAt >= 0)
+                {
+                    stream.Position = giAt;
+                    stream.Write(giOn, 0, giOn.Length);
+                }
+                if (exposureAt >= 0 || giAt >= 0) stream.Flush();
             }
-            if (at >= 0) File.SetLastWriteTimeUtc(path, time);
+            if (exposureAt >= 0 || giAt >= 0) File.SetLastWriteTimeUtc(path, time);
             File.AppendAllLines(marker, new[] { stamp });
-            if (at < 0) return false; // made by this version, or another game version
-            log($"exposure from the picture in {exeName} at 0x{at:x}");
-            return true;
+            if (exposureAt >= 0) log($"exposure from the picture in {exeName} at 0x{exposureAt:x}");
+            if (giAt >= 0) log($"indirect lighting restored in {exeName} at 0x{giAt:x}");
+            return exposureAt >= 0 || giAt >= 0;
         }
 
         // Match the existing FindUnique semantics, including overlapping matches
