@@ -102,6 +102,15 @@ namespace AstroHybrid.App.Services
             ("lighting shaders off", "0FB682A00700008887E4050000", "B80000000090908887E4050000"),
         };
 
+        // Automatic exposure measures an illuminance texture that only the tile-based lighting writes. With non-tiled
+        // lighting nothing writes it, so the game adapted to whatever was in that memory and could burn out a whole
+        // level (#620, seen from the start of Djinny Of The Lamp). This takes the game's own other branch (va 0x73ac06d,
+        // je -> jmp), which measures the finished picture. Same shader, so nothing has to be prepared again.
+        private static readonly (string Name, string Original, string Patched)[] LightingExposurePatches =
+        {
+            ("exposure from the picture", "41807E2C007408C5FA1005????????C5FA1145A8C5FA1145A4", "41807E2C00EB08C5FA1005????????C5FA1145A8C5FA1145A4"),
+        };
+
         private static readonly (string Name, string Original, string Patched)[] SoftAssertPatches =
         {
             ("soft command-buffer assert",
@@ -306,6 +315,9 @@ namespace AstroHybrid.App.Services
                 }
                 if (features.FasterLighting)
                 {
+                    // Optional: a game version without this exact code keeps faster lighting as it was.
+                    ApplyAll(nonRt, LightingExposurePatches, log);
+
                     if (ShouldWrite("AstroBot-NonRT"))
                         WriteVariant(nonRt, "AstroBot-NonRT");
 
@@ -954,10 +966,50 @@ namespace AstroHybrid.App.Services
             return true;
         }
 
+        private const string LightingExposureMarker = "astrohybrid-upgrades-lighting-exposure.txt";
+
+        // Gives LightingExposurePatches to a faster-lighting executable that 1.2.41 or earlier set up (#620). One byte
+        // changes and no shader does, so the file keeps its time and the prepared shaders stay valid (ShaderPrep.Key).
+        // The marker holds the name, length and time of each checked file: one that an older version writes again is
+        // checked again. Returns true when it changed the file.
+        public bool UpgradeLightingExposure(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            if (!exeName.StartsWith("AstroBot-NonRT", StringComparison.OrdinalIgnoreCase)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var file = new FileInfo(path);
+            var time = file.LastWriteTimeUtc;
+            var stamp = $"{exeName}|{file.Length}|{time.Ticks}";
+            var marker = Path.Combine(_runHybrid, LightingExposureMarker);
+            if (File.Exists(marker) && File.ReadAllLines(marker).Contains(stamp, StringComparer.OrdinalIgnoreCase)) return false;
+
+            var (pattern, anyByte) = HexPattern(LightingExposurePatches[0].Original);
+            var (patched, _) = HexPattern(LightingExposurePatches[0].Patched);
+            int changed = Enumerable.Range(0, pattern.Length).Single(i => pattern[i] != patched[i]);
+            long at;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+            {
+                at = FindUniqueInStream(stream, pattern, anyByte);
+                if (at >= 0)
+                {
+                    stream.Position = at + changed;
+                    stream.WriteByte(patched[changed]);
+                    stream.Flush();
+                }
+            }
+            if (at >= 0) File.SetLastWriteTimeUtc(path, time);
+            File.AppendAllLines(marker, new[] { stamp });
+            if (at < 0) return false; // made by this version, or another game version
+            log($"exposure from the picture in {exeName} at 0x{at:x}");
+            return true;
+        }
+
         // Match the existing FindUnique semantics, including overlapping matches
         // and refusing to patch a non-unique signature. Retain enough bytes to
-        // catch a pattern spanning two reads.
-        private static long FindUniqueInStream(Stream stream, byte[] pattern)
+        // catch a pattern spanning two reads. anyByte marks positions that match
+        // any byte (never the first one).
+        private static long FindUniqueInStream(Stream stream, byte[] pattern, bool[]? anyByte = null)
         {
             var buffer = new byte[64 * 1024 + pattern.Length - 1];
             long found = -1;
@@ -973,7 +1025,7 @@ namespace AstroHybrid.App.Services
                     i = Array.IndexOf(buffer, pattern[0], i, limit - i + 1);
                     if (i < 0) break;
                     int j = 1;
-                    while (j < pattern.Length && buffer[i + j] == pattern[j]) j++;
+                    while (j < pattern.Length && (buffer[i + j] == pattern[j] || (anyByte != null && anyByte[j]))) j++;
                     if (j != pattern.Length) continue;
                     if (found >= 0) return -1;
                     found = start + i;

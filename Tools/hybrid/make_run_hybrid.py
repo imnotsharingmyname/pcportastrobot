@@ -72,6 +72,8 @@ KYTY_CACHE = KYTY / "runtime" / "astrohybrid" / "_PipelineCache"
 NON_RT = (
     (0x73C451F, "4584F60F84F10800004531F64C8D3D3EBBA90141B430", "4584F6E9F2080000904531F64C8D3D3EBBA90141B430"),
     (0x70DE313, "0FB682A00700008887E4050000", "B80000000090908887E4050000"),
+    # Exposure from the picture: non-tiled lighting never writes the illuminance it is measured from (#620).
+    (0x73BC068, "41807E2C007408C5FA1005", "41807E2C00EB08C5FA1005"),
 )
 
 # AstroBot-NonRT-SoftAssert.exe: the draw command writer's out-of-space callback (eboot 0x8A0C10 - 0x3F0000,

@@ -39,6 +39,7 @@
     <Reference Include="netstandard" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="LightingExposurePatchTests.cs" />
     <Compile Include="ZArchiveFixture.cs" />
     <Compile Include="ZArchiveReaderTests.cs" />
     <Compile Include="GameValidatorArchiveTests.cs" />
