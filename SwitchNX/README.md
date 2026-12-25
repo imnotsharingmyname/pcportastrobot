@@ -22,6 +22,14 @@ cmake --build /tmp/astro-nx-switch
 The diagnostic NRO is intended to be `/tmp/astro-nx-switch/AstroHybrid-NX.nro`. Copy it to the SD card switch folder and launch through hbmenu on a modded console. It checks the synthetic guest-memory, budget and reference x86-64 interpreter logic, displays status, and exits with Plus. It does NOT start Astro Bot. Build and actual hardware remain to be validated. No clock changes.
 
 ## FPKG input
+A host-side adapter now calls the existing trusted ps5pkgx command interface (list or optionally stage only startup files):
+
+```sh
+python3 SwitchNX/tools/package_input.py /path/to/game.pkg --reader /path/to/ps5pkgx
+python3 SwitchNX/tools/package_input.py /path/to/game.pkg --reader /path/to/ps5pkgx --stage /tmp/astro-startup-new
+```
+It validates file paths, startup sizes and extraction output. It does not implement decryption, include the external executable, unpack all assets or mount the game on NX. Use an already compatible reader; the upstream executable is Windows-only. Package adapter tests use a mock reader, not a real FPKG. See [VALIDATION.md](VALIDATION.md).
+
 Existing upstream Docs/PKG.md supports user-owned fake packages on Windows, not native Linux/Horizon. Reuse its existing local extraction route for legally accessible content; don't implement a new key system or upload packages. Native NX archive backend is pending. On Mac, use an already-extracted app0 with an accessible ELF, or use the established upstream host setup where supported. Preflight rejects a package file rather than pretending it has been unpacked. See HANDOFF.md for the integration seam.
 
 ## Architecture
