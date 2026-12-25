@@ -211,7 +211,7 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // Info texts
-        public string LightingNote => "Faster lighting uses the NonRT renderer (AstroBot-NonRT.exe) which disables GI probes and some lighting shaders for better performance.";
+        public string LightingNote => "Faster lighting uses the game's non-tiled renderer (AstroBot-NonRT.exe) for better performance while keeping indirect lighting.";
 
         public string SpeedNote => "The game runs in real-time regardless of FPS. Lower values slow down the game simulation.";
 

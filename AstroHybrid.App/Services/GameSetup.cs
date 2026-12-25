@@ -17,7 +17,7 @@ namespace AstroHybrid.App.Services
     {
         public string TitleId { get; set; } = "";
         public string Version { get; set; } = "";
-        // Faster lighting: AstroBot-NonRT.exe exists (both patches found exactly once).
+        // Faster lighting: AstroBot-NonRT.exe exists (non-tiled lighting patch found exactly once).
         public bool FasterLighting { get; set; }
         // Real-time game speed writes one global at a fixed address, known for 01.019.000 only.
         public bool RealTimeSpeed { get; set; }
@@ -99,7 +99,15 @@ namespace AstroHybrid.App.Services
         private static readonly (string Name, string Original, string Patched)[] FasterLightingPatches =
         {
             ("non-tiled lighting", "4584F60F84F10800004531F64C8D3D????????41B430", "4584F6E9F2080000904531F64C8D3D????????41B430"),
-            ("lighting shaders off", "0FB682A00700008887E4050000", "B80000000090908887E4050000"),
+        };
+
+        // Automatic exposure measures an illuminance texture that only the tile-based lighting writes. With non-tiled
+        // lighting nothing writes it, so the game adapted to whatever was in that memory and could burn out a whole
+        // level (#620, seen from the start of Djinny Of The Lamp). This takes the game's own other branch (va 0x73ac06d,
+        // je -> jmp), which measures the finished picture. Same shader, so nothing has to be prepared again.
+        private static readonly (string Name, string Original, string Patched)[] LightingExposurePatches =
+        {
+            ("exposure from the picture", "41807E2C007408C5FA1005????????C5FA1145A8C5FA1145A4", "41807E2C00EB08C5FA1005????????C5FA1145A8C5FA1145A4"),
         };
 
         private static readonly (string Name, string Original, string Patched)[] SoftAssertPatches =
@@ -306,6 +314,9 @@ namespace AstroHybrid.App.Services
                 }
                 if (features.FasterLighting)
                 {
+                    // Optional: a game version without this exact code keeps faster lighting as it was.
+                    ApplyAll(nonRt, LightingExposurePatches, log);
+
                     if (ShouldWrite("AstroBot-NonRT"))
                         WriteVariant(nonRt, "AstroBot-NonRT");
 
@@ -954,10 +965,65 @@ namespace AstroHybrid.App.Services
             return true;
         }
 
+        private const string LightingExposureMarker = "astrohybrid-upgrades-lighting-exposure.txt";
+        // Old "lighting shaders off" (gi_probes_off, va 0x70ce313) turned indirect lighting off and made shaded dust
+        // dark brown and shaded sand purplish. Existing installs set up by 1.2.41 or earlier have it undone on launch.
+        private const string GiProbesOffPattern = "B80000000090908887E4050000";
+        private const string GiProbesOnPattern = "0FB682A00700008887E4050000";
+
+        // Repairs a faster-lighting executable that 1.2.41 or earlier set up: applies LightingExposurePatches (#620)
+        // and undoes the old gi_probes_off patch so indirect lighting returns. Both checks run independently, and the
+        // file keeps its size and time so prepared shaders stay valid (ShaderPrep.Key). The marker holds the name,
+        // length and time of each checked file: one that an older version writes again is checked again. Returns true
+        // when it changed the file.
+        public bool UpgradeLightingExposure(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            if (!exeName.StartsWith("AstroBot-NonRT", StringComparison.OrdinalIgnoreCase)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var file = new FileInfo(path);
+            var time = file.LastWriteTimeUtc;
+            var stamp = $"{exeName}|{file.Length}|{time.Ticks}";
+            var marker = Path.Combine(_runHybrid, LightingExposureMarker);
+            if (File.Exists(marker) && File.ReadAllLines(marker).Contains(stamp, StringComparer.OrdinalIgnoreCase)) return false;
+
+            var (pattern, anyByte) = HexPattern(LightingExposurePatches[0].Original);
+            var (patched, _) = HexPattern(LightingExposurePatches[0].Patched);
+            int changed = Enumerable.Range(0, pattern.Length).Single(i => pattern[i] != patched[i]);
+            var giOff = Hex(GiProbesOffPattern);
+            var giOn = Hex(GiProbesOnPattern);
+            long exposureAt;
+            long giAt;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+            {
+                exposureAt = FindUniqueInStream(stream, pattern, anyByte);
+                stream.Position = 0;
+                giAt = FindUniqueInStream(stream, giOff);
+                if (exposureAt >= 0)
+                {
+                    stream.Position = exposureAt + changed;
+                    stream.WriteByte(patched[changed]);
+                }
+                if (giAt >= 0)
+                {
+                    stream.Position = giAt;
+                    stream.Write(giOn, 0, giOn.Length);
+                }
+                if (exposureAt >= 0 || giAt >= 0) stream.Flush();
+            }
+            if (exposureAt >= 0 || giAt >= 0) File.SetLastWriteTimeUtc(path, time);
+            File.AppendAllLines(marker, new[] { stamp });
+            if (exposureAt >= 0) log($"exposure from the picture in {exeName} at 0x{exposureAt:x}");
+            if (giAt >= 0) log($"indirect lighting restored in {exeName} at 0x{giAt:x}");
+            return exposureAt >= 0 || giAt >= 0;
+        }
+
         // Match the existing FindUnique semantics, including overlapping matches
         // and refusing to patch a non-unique signature. Retain enough bytes to
-        // catch a pattern spanning two reads.
-        private static long FindUniqueInStream(Stream stream, byte[] pattern)
+        // catch a pattern spanning two reads. anyByte marks positions that match
+        // any byte (never the first one).
+        private static long FindUniqueInStream(Stream stream, byte[] pattern, bool[]? anyByte = null)
         {
             var buffer = new byte[64 * 1024 + pattern.Length - 1];
             long found = -1;
@@ -973,7 +1039,7 @@ namespace AstroHybrid.App.Services
                     i = Array.IndexOf(buffer, pattern[0], i, limit - i + 1);
                     if (i < 0) break;
                     int j = 1;
-                    while (j < pattern.Length && buffer[i + j] == pattern[j]) j++;
+                    while (j < pattern.Length && (buffer[i + j] == pattern[j] || (anyByte != null && anyByte[j]))) j++;
                     if (j != pattern.Length) continue;
                     if (found >= 0) return -1;
                     found = start + i;

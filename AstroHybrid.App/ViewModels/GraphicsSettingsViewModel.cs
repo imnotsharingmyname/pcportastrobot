@@ -298,7 +298,7 @@ namespace AstroHybrid.App.ViewModels
         }
 
         public string RayTracingNote => _mainViewModel.Settings.Lighting == 1
-            ? "Ray Tracing ON: runs AstroBot.exe with full GI probes and ray-traced lighting shaders (higher GPU load)."
+            ? "Ray Tracing ON: runs AstroBot.exe with the original tiled and ray-traced lighting shaders (higher GPU load)."
             : "Ray Tracing OFF: runs AstroBot-NonRT-SoftAssert.exe for faster performance and steadier frame times.";
 
         // VSync sets the swapchain's present mode (FIFO), which frame generation presents through as well (#15).

@@ -3,6 +3,7 @@
 # The same sequence "45 84 F6 | 0F 84 F1 08 00 00 | 45 31 F6 4C 8D 3D ..." occurs once in 01.019.000 at
 # va 0x73b451f; the conditional near jump at +3 becomes an unconditional jump to the same target
 # (rel32 0x8F1 from a 6-byte JE equals rel32 0x8F2 from a 5-byte JMP) plus a NOP.
+# Use it together with lighting_exposure.toml: this renderer does not write the texture the exposure is measured from (#620).
 format = 1
 
 [[patch]]

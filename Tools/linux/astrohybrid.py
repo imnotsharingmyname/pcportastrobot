@@ -242,6 +242,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     binary = run / (args.exe or "AstroBot")
     if not binary.is_file():
         fail(f"{binary} is missing; run 'astrohybrid.py setup' first")
+    if args.hybrid:
+        # Faster lighting up to 1.2.41 could burn out the picture (#620) and turned indirect lighting off: repaired without a new setup.
+        try:
+            from patch_game import upgrade_lighting_exposure
+            upgrade_lighting_exposure(binary)
+        except (ImportError, OSError, ValueError) as error:
+            log(f"== lighting upgrade skipped: {error}")
     if args.direct_audio:
         helper = ROOT / "Tools" / "linux" / "route-audio.py"
         if helper.is_file():
