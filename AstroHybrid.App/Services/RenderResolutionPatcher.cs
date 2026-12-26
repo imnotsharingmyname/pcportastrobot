@@ -34,10 +34,9 @@ namespace AstroHybrid.App.Services
             // forward lighting shaders index them with the active tier's column count from this table.
             // Leaving stock 16:9 counts drops lights below render row ceil16(W * H / 3840) whenever a
             // higher tier runs at a narrower internal resolution (Scaled 4K < 99% and Fixed 1080p).
-            new Site("light tile count tables",
-                "4400000056000000560000007500000087000000780000009800000098000000D0000000F0000000",
-                1, (width + 15) / 16, (height + 15) / 16,
-                new[] { 20, 24, 28, 32, 36 }, new[] { 0, 4, 8, 12, 16 }, allowMissing: true)
+            LightTileSite(NativeUltrawidePatcher.Standard16By9Tiers,
+                new[] { (width, height), (width, height), (width, height), (width, height), (width, height) },
+                allowMissing: true)
         };
 
         private static Site LightTileSite((int Width, int Height)[] sourceTiers, (int Width, int Height)[] targetTiers,
@@ -257,11 +256,10 @@ namespace AstroHybrid.App.Services
             internal readonly bool AllowMissing;
 
             internal Site(string name, string hex, int count, int width, int height,
-                int[] widths, int[] heights, bool allowMissing = false)
+                int[] widths, int[] heights)
             {
                 Name = name;
                 Count = count;
-                AllowMissing = allowMissing;
                 Signature = Parse(hex);
                 Replacement = (byte[])Signature.Clone();
                 using var writer = new BinaryWriter(new MemoryStream(Replacement));
