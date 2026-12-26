@@ -16,7 +16,8 @@
   },
   "start": {
     "program": ["AstroHybrid.exe"],
-    "args": ["--play"]
+    "args": ["--play"],
+    "opens": "game"
   },
   "config": [
     {
@@ -365,6 +366,20 @@
     "3221225785": "A DLL entry point was not found (0xC0000139). Reinstall AstroHybrid cleanly from RecompLauncher and update the Microsoft Visual C++ 2015-2022 Redistributable (x64)."
   },
   "system": {
-    "windows": { "version": "10", "graphics": { "vulkan": "1.3" } }
+    "windows": { "version": "10", "graphics": { "vulkan": "1.3" } },
+    "linux": { "graphics": { "vulkan": "1.3" } },
+    "minimum": {
+      "os": "Windows 10 / 11 (64-bit) or Linux",
+      "cpu": "6-core / 12-thread modern processor with strong single-thread performance (e.g., Ryzen 5 5600 / Core i5-12400; older 6-core CPUs such as Core i5-11400F may dip below 30 FPS in heavy scenes unless using 720p/540p and Stability Mode)",
+      "gpu": "Vulkan 1.3 capable GPU with 8 GB+ VRAM (e.g., RTX 3060 / RX 6600 XT / Intel Arc; use Faster lighting and FSR / DLSS / XeSS or 720p/540p on mid-range cards)",
+      "ram": "16 GB (32 GB recommended for smoother shader caching)"
+    },
+    "recommended": {
+      "os": "Windows 10 / 11 (64-bit) or Linux",
+      "cpu": "6-core / 12-thread modern processor capable of holding 30+ native FPS (e.g., Ryzen 5 5600 / Core i5-12400 or better)",
+      "gpu": "NVIDIA RTX 40/50-series (DLSS Frame Generation) or Vulkan 1.3 GPU (AMD FSR Frame Generation, 8 GB+ VRAM)",
+      "ram": "16–32 GB"
+    },
+    "notes": "Astro Bot is heavily CPU-bound in dense levels because PS5 game logic and graphics command translation run on the CPU. Always let Shader Preparation complete on first launch, use Performance (faster lighting) on mid-range hardware, and lower output resolution (down to 720p or 540p) or enable DLSS / FSR / XeSS if GPU-limited.\nMinimum (30 FPS, 720p–1080p, Faster Lighting). Recommended: 60+ FPS with Frame Generation."
   }
 }
