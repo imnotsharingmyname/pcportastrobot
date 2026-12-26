@@ -11,6 +11,14 @@ game = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(game)
 
 
+def fake_ultrawide(buffer: bytearray, aspect_category: int) -> bool:
+    if aspect_category == 21:
+        return game.apply_all(buffer, "wide", b"CC", b"DD") > 0
+    if aspect_category == 32:
+        return game.apply_all(buffer, "superwide", b"GG", b"HH") > 0
+    return False
+
+
 class RuntimeVariantTests(unittest.TestCase):
     def ship_bullet_image(self, patched=False, skip=None):
         return b"--".join(bytes.fromhex(new if patched else old) for name, old, new in game.SHIP_BULLET if name != skip)
@@ -19,8 +27,8 @@ class RuntimeVariantTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with patch.multiple(game, BASE_PATCHES=[], LIGHTING=[("lighting", "4141", "4242")],
-                                ULTRAWIDE=("wide", "4343", "4444"), SOFT_ASSERT=("assert", "4545", "4646")):
-                (root / "AstroBot").write_bytes(b"AA-CC-EE-" + self.ship_bullet_image() + b"-end")
+                                apply_native_ultrawide=fake_ultrawide, SOFT_ASSERT=("assert", "4545", "4646")):
+                (root / "AstroBot").write_bytes(b"AA-CC-GG-EE-" + self.ship_bullet_image() + b"-end")
                 game.main(["--run", str(root), "--game", str(root)])
             for name in ("AstroBot", *game.GENERATED_VARIANTS):
                 self.assertTrue((root / name).read_bytes().endswith(b"-" + self.ship_bullet_image(True) + b"-end"), name)
@@ -47,14 +55,6 @@ class RuntimeVariantTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             base = root / "AstroBot"
-            # Artificial signatures; the test does not require a game dump.
-            def fake_ultrawide(buffer: bytearray, aspect_category: int) -> bool:
-                if aspect_category == 21:
-                    return game.apply_all(buffer, "wide", b"CC", b"DD") > 0
-                if aspect_category == 32:
-                    return game.apply_all(buffer, "superwide", b"GG", b"HH") > 0
-                return False
-
             with patch.multiple(game, BASE_PATCHES=[], LIGHTING=[("lighting", "4141", "4242")],
                                 apply_native_ultrawide=fake_ultrawide,
                                 SOFT_ASSERT=("assert", "4545", "4646")):
@@ -107,9 +107,9 @@ class RuntimeVariantTests(unittest.TestCase):
         guards = self.progress_guards()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with patch.multiple(game, LIGHTING=[("lighting", "4141", "4242")], ULTRAWIDE=("wide", "4343", "4444"),
+            with patch.multiple(game, LIGHTING=[("lighting", "4141", "4242")], apply_native_ultrawide=fake_ultrawide,
                                 SOFT_ASSERT=("assert", "4545", "4646")):
-                (root / "AstroBot").write_bytes(b"AA-CC-EE-" + b"--".join(old for old, _ in guards) + b"-end")
+                (root / "AstroBot").write_bytes(b"AA-CC-GG-EE-" + b"--".join(old for old, _ in guards) + b"-end")
                 game.main(["--run", str(root), "--game", str(root)])
             for name in ("AstroBot", *game.GENERATED_VARIANTS):
                 data = (root / name).read_bytes()
