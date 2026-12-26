@@ -35,6 +35,10 @@ namespace AstroHybrid.App.Services
             "KYTY_GPU_WIDTH", "KYTY_GPU_HEIGHT", "KYTY_GPU_FULLSCREEN", "KYTY_GPU_PRESENT_MODE", "KYTY_GPU_HOST_MODULE",
             "KYTY_MAILBOX_FREE_FLIPS", "KYTY_CP_PRIORITY", "KYTY_SUBMIT_WAIT_BEFORE_SIGNAL", "KYTY_HANG_WATCHDOG",
             "KYTY_PIPELINE_LIST", "KYTY_PIPELINE_LIST_CROSS", "KYTY_PIPELINE_LIST_PREPARE",
+            // Which thread looks up the buffers a draw reads (Kyty 0300).
+            "KYTY_DRAW_PREP_VIEWS",
+            // Whether the game waits for the GPU to read bytes the GPU did not write (Kyty 0302).
+            "KYTY_READ_FAULT_CPU_BYTES",
             // Whether a draw waits for its new pipeline or is skipped meanwhile: nothing it builds changes.
             SkipSwitch
         };
