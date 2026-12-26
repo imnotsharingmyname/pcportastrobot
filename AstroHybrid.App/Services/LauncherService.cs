@@ -654,6 +654,7 @@ namespace AstroHybrid.App.Services
                     setup.UpgradeShipBullets(candidate);
                     setup.UpgradeCommandBufferTable(candidate);
                     setup.UpgradeHavokContactShapeGuard(candidate);
+                    setup.UpgradeBonePaletteTrim(candidate, AppendDebugLog);
                     // The final level could freeze on a reload (#561) or never bring the boss out (#644), and Going Loco
                     // closed on the last jump below 60 FPS (#646).
                     setup.UpgradeProgressGuards(candidate);
