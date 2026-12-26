@@ -1,0 +1,137 @@
+From ea734fce2cd1fbf3e0622011fd9420d68380d897 Mon Sep 17 00:00:00 2001
+From: Gagan <gag21friendz@gmail.com>
+Date: Wed, 18 Nov 2026 03:09:11 +0530
+Subject: [PATCH 152/159] test(libSceAudioOut): cover opening and following the
+ default output by name
+
+The stubbed-SDL AudioOut tests provide SDL_GetDefaultAudioInfo and SDL_free,
+and the default-open test checks that a port opens the host's default by name
+and moves to a new default only after its once-a-second check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 4a36d762432a8514dcab06974c7fdf8dd33f006b)
+
+AstroHybrid backport: Keep the existing SDL harness and add a default switch case. The upstream volume test target is absent from this pin.
+---
+ core/libs/prx/libSceAudioOut/CMakeLists.txt   |  2 +-
+ .../tests/AudioOutBufferSize.cpp              |  2 ++
+ .../tests/AudioOutDefaultOpen.cpp             | 31 +++++++++++++++++--
+ .../tests/AudioOutVibrationDevice.cpp         |  2 ++
+ 4 files changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/core/libs/prx/libSceAudioOut/CMakeLists.txt b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+index 2c04f53b47..43538f2f68 100644
+--- a/core/libs/prx/libSceAudioOut/CMakeLists.txt
++++ b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+@@ -53,7 +53,7 @@ if(BUILD_TESTING)
+     target_include_directories(audio_out_default_open_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+     target_link_libraries(audio_out_default_open_tests PRIVATE libc libkernel libScePad)
+     configure_windows_unwind(audio_out_default_open_tests)
+-    foreach(defaultOpenMode IN ITEMS zero_default wasapi_zero_default no_endpoint positive unknown)
++    foreach(defaultOpenMode IN ITEMS zero_default wasapi_zero_default no_endpoint positive unknown default_switch)
+         set(defaultOpenTest "audio_out_default_open_${defaultOpenMode}")
+         add_test(NAME ${defaultOpenTest} COMMAND audio_out_default_open_tests ${defaultOpenMode})
+         set_tests_properties(${defaultOpenTest} PROPERTIES TIMEOUT 5)
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOutBufferSize.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOutBufferSize.cpp
+index db9b3df26e..ad2ca8ec98 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOutBufferSize.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOutBufferSize.cpp
+@@ -59,6 +59,8 @@ extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return 1; }
+ extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) { return "Main speakers"; }
+ extern "C" int SDLCALL SDL_GetAudioDeviceSpec(int, int, SDL_AudioSpec* spec) { *spec = {}; spec->channels = 2; return 0; }
+ extern "C" const char* SDLCALL SDL_GetCurrentAudioDriver() { return "dummy"; }
++extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char**, SDL_AudioSpec*, int) { return -1; }
++extern "C" void SDLCALL SDL_free(void*) {}
+ extern "C" const char* SDLCALL SDL_GetError() { return "test error"; }
+ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
+     Require(name == nullptr && capture == 0 && desired->callback == nullptr, "the main port did not open the default device");
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOutDefaultOpen.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOutDefaultOpen.cpp
+index 0b54f5b399..09bb0fd613 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOutDefaultOpen.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOutDefaultOpen.cpp
+@@ -2,7 +2,13 @@
+ #include "SDL.h"
+ #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
+ #include "prx/libc/include/general/VabiMacros.hpp"
++#include <array>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
+ #include <cstdio>
++#include <string>
++#include <thread>
+ #include <stdexcept>
+ #include <string_view>
+ 
+@@ -14,6 +20,8 @@ bool endpointAbsent = false;
+ int probes = 0;
+ int opened = 0;
+ int closed = 0;
++const char* defaultName = nullptr;
++std::string openedName;
+ 
+ void Require(bool value, const char* message) {
+     if (!value) throw std::runtime_error(message);
+@@ -30,9 +38,19 @@ extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return outputDevices; }
+ extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) { return "Main speakers"; }
+ extern "C" int SDLCALL SDL_GetAudioDeviceSpec(int, int, SDL_AudioSpec* spec) { *spec = {}; spec->channels = 2; return 0; }
+ extern "C" const char* SDLCALL SDL_GetCurrentAudioDriver() { return driver; }
++extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
++    Require(capture == 0 && spec != nullptr, "the default output was not queried as an output");
++    if (defaultName == nullptr) return -1;
++    const auto bytes = std::strlen(defaultName) + 1;
++    *name = static_cast<char*>(std::malloc(bytes));
++    std::memcpy(*name, defaultName, bytes);
++    return 0;
++}
++extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
+ extern "C" const char* SDLCALL SDL_GetError() { return "test error"; }
+ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
+-    Require(name == nullptr && capture == 0, "the main port did not open the default output");
++    openedName = name != nullptr ? name : "";
++    Require(capture == 0 && (defaultName == nullptr ? name == nullptr : openedName == defaultName), "the main port did not open the default output");
+     ++opened;
+     *obtained = *desired;
+     return device;
+@@ -59,7 +77,7 @@ int main(int argc, char** argv) {
+             outputDevices = 0;
+             endpointAbsent = true;
+             expectOpen = false;
+-        } else if (mode == "positive") {
++        } else if (mode == "positive" || mode == "default_switch") {
+             driver = "wasapi";
+             outputDevices = 2;
+         } else if (mode == "unknown") {
+@@ -68,9 +86,18 @@ int main(int argc, char** argv) {
+         } else {
+             Require(false, "invalid default open mode");
+         }
++        if (mode == "default_switch") defaultName = "Main speakers";
+         const int handle = sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 1);
+         Require(handle >= 1, "the main port did not open");
+         Require(opened == (expectOpen ? 1 : 0), expectOpen ? "the default output was not opened" : "the default output was opened with no WASAPI endpoint");
++        if (mode == "default_switch") {
++            Require(openedName == "Main speakers", "the main port did not open the default output by name");
++            defaultName = "Headset";
++            std::array<std::int16_t, 256 * 2> samples{};
++            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
++            Require(sceAudioOutOutput(handle, samples.data()) == 256, "output after the host changed its default failed");
++            Require(opened == 2 && closed == 1 && openedName == "Headset", "the port did not follow the new default output");
++        }
+         Require(sceAudioOutClose(handle) == 0, "the main port did not close");
+         Require(closed == opened, "the default output was not closed with its port");
+         Require(probes == (driver == std::string_view("wasapi") && outputDevices == 0 ? 1 : 0), "the default endpoint was probed outside an empty WASAPI list");
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOutVibrationDevice.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOutVibrationDevice.cpp
+index 505cbf878c..b195914a58 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOutVibrationDevice.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOutVibrationDevice.cpp
+@@ -200,6 +200,8 @@ extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return failEnumeration ? -1
+ extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int index, int) { return index == 0 ? "Main speakers" : "DualSense Wireless Controller"; }
+ extern "C" int SDLCALL SDL_GetAudioDeviceSpec(int index, int, SDL_AudioSpec* spec) { *spec = {}; spec->channels = index == 0 ? 2 : 4; return 0; }
+ extern "C" const char* SDLCALL SDL_GetCurrentAudioDriver() { return pulse ? "pulseaudio" : "dummy"; }
++extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char**, SDL_AudioSpec*, int) { return -1; }
++extern "C" void SDLCALL SDL_free(void*) {}
+ extern "C" const char* SDLCALL SDL_GetError() { return "test controller open failure"; }
+ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int flags) {
+     Require(name != nullptr && std::string_view(name) == "DualSense Wireless Controller", "vibration opened the default speakers");
