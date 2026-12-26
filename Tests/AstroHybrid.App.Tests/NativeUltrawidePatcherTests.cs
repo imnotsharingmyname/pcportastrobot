@@ -268,7 +268,8 @@ namespace AstroHybrid.App.Tests
             // Stock tiers and light-tile tables in a stock or legacy executable: the tile tables must follow the
             // render size, or the lighting reads tile rows the light culling never wrote (Bathhouse cut).
             var size = RenderResolutionPatcher.Scaled4KRenderSize(percent, aspectRatio);
-            var (original, _) = RenderResolutionFixture.Create(patchedWidth: size.Width, patchedHeight: size.Height);
+            var (original, _) = RenderResolutionFixture.Create(patchedWidth: size.Width, patchedHeight: size.Height,
+                lightTileTableCount: 0);
             byte[] stockTiles = NativeUltrawidePatcher.BuildLightTileTables(NativeUltrawidePatcher.Standard16By9Tiers);
             original = Combine(original,
                 ParseHex("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8"), stockTiles);
@@ -357,7 +358,7 @@ namespace AstroHybrid.App.Tests
             out int videoOutOffset, out int taaSharpenOffset, out int uiOffset,
             out int inv960Offset, out int orthoDispOffset, out int slotOffset, out int expectedDisp)
         {
-            var (tierStock, _) = RenderResolutionFixture.Create();
+            var (tierStock, _) = RenderResolutionFixture.Create(lightTileTableCount: 0);
 
             // Build minimal PE64 header with .elf0 (code) at raw 0x200 (VA 0x401000) and .elf2 (rodata) after it (VA 0x500000).
             const ulong imageBase = 0x400000UL;
