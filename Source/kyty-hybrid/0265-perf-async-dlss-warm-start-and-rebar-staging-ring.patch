@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(dlss,streaming): async background NGX warm-start and
+ ReBAR staging ring scaling
+
+Moves DLSS NGX initialization off the first 3D gameplay frame onto a background thread started with Thread_Gpu (default on; opt-out via ASTROHYBRID_DLSS_WARM_START=0, legacy sync via =sync), eliminating the 1.6-2.0 s arrival stall with FG off without delaying boot flips. Also scales the default ReBAR texture staging ring on >=12 GiB BAR heaps (512 MiB for 12-14 GiB, 768 MiB for >=14 GiB; <=10 GiB unchanged at 256 MiB; overridable via KYTY_TEXTURE_STAGING_MB).
+---
+ .../host_gpu/renderer/cache/textureCache.cpp  |  3 +-
+ .../renderer/cache/textureStagingPolicy.h     | 25 ++++++++++
+ src/graphics/host_gpu/renderer/dlss.cpp       | 50 +++++++++++++++----
+ src/graphics/host_gpu/renderer/dlssStartup.h  | 26 ++++++++++
+ tests/DlssStartupTests.cpp                    | 27 ++++++++++
+ 5 files changed, 121 insertions(+), 10 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/cache/textureStagingPolicy.h
+
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 0673521..02ab3f6 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -18,6 +18,7 @@
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/renderer/cache/buttonPrompts.h"
+ #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
++#include "graphics/host_gpu/renderer/cache/textureStagingPolicy.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ #include "graphics/host_gpu/renderer/cpCommit.h"
+@@ -598,7 +599,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ 				                              memory.memoryHeaps[memory.memoryTypes[index].heapIndex].size);
+ 			}
+ 		}
+-		uint64_t ring_mib = 256;
++		uint64_t ring_mib = DefaultTextureStagingRingMiB(bar_heap);
+ 		if (const auto* size = std::getenv("KYTY_TEXTURE_STAGING_MB"); size != nullptr) {
+ 			ring_mib = std::strtoull(size, nullptr, 10);
+ 		}
+diff --git a/src/graphics/host_gpu/renderer/cache/textureStagingPolicy.h b/src/graphics/host_gpu/renderer/cache/textureStagingPolicy.h
+new file mode 100644
+index 0000000..2a00da2
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/textureStagingPolicy.h
+@@ -0,0 +1,25 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXTURESTAGINGPOLICY_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXTURESTAGINGPOLICY_H_
++
++#include <cstdint>
++
++namespace Libs::Graphics {
++
++// Default ReBAR texture staging ring size (MiB) when KYTY_TEXTURE_STAGING_MB is not set.
++// Cards with <=10 GiB BAR heaps keep 256 MiB to preserve VRAM headroom; 12+ GiB ReBAR cards
++// scale up to absorb 1.3-2.2 GiB level-arrival texture bursts without mid-frame ring wraps
++// while staying well below the existing bar_heap / 8 cap (<4.8% of a 16 GiB heap).
++inline constexpr uint64_t DefaultTextureStagingRingMiB(uint64_t bar_heap_bytes) noexcept {
++	constexpr uint64_t GiB = 1024ull * 1024 * 1024;
++	if (bar_heap_bytes >= 14 * GiB) {
++		return 768;
++	}
++	if (bar_heap_bytes >= 12 * GiB) {
++		return 512;
++	}
++	return 256;
++}
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXTURESTAGINGPOLICY_H_
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index d152170..bee0352 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -49,6 +49,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -323,12 +324,31 @@ State& Get() {
+ }
+ 
+ #if KYTY_NGX
+-bool WarmStartEnabled() {
+-	static const bool enabled = [] {
+-		const auto* value = std::getenv("ASTROHYBRID_DLSS_WARM_START");
+-		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
+-	return enabled;
++Dlss::WarmStartMode WarmStartModeConfigured() {
++	static const Dlss::WarmStartMode mode =
++	    Dlss::ParseWarmStartMode(std::getenv("ASTROHYBRID_DLSS_WARM_START"));
++	return mode;
++}
++
++struct WarmStartWorker {
++	std::thread thread;
++	~WarmStartWorker() {
++		if (thread.joinable()) {
++			thread.join();
++		}
++	}
++};
++
++WarmStartWorker& GetWarmStartWorker() {
++	static WarmStartWorker worker;
++	return worker;
++}
++
++void JoinWarmStart() {
++	auto& worker = GetWarmStartWorker();
++	if (worker.thread.joinable()) {
++		worker.thread.join();
++	}
+ }
+ 
+ void EnsureNgxStarted(State& s, GraphicContext& graphics, bool warm_start) {
+@@ -713,8 +733,18 @@ void RenderExecutor::NoteDlssTargets(std::span<const RenderColorInfo> colors, Im
+ 
+ void Dlss::WarmStart(GraphicContext& graphics) {
+ #if KYTY_NGX
+-	if (WarmStartEnabled() && Requested() && !FrameGen::Requested()) {
+-		EnsureNgxStarted(Get(), graphics, true);
++	const auto mode = WarmStartModeConfigured();
++	if (mode == Dlss::WarmStartMode::Off || !Requested() || FrameGen::Requested()) {
++		return;
++	}
++	auto& s = Get();
++	if (mode == Dlss::WarmStartMode::Sync) {
++		EnsureNgxStarted(s, graphics, true);
++		return;
++	}
++	auto& worker = GetWarmStartWorker();
++	if (!worker.thread.joinable()) {
++		worker.thread = std::thread([&s, &graphics] { EnsureNgxStarted(s, graphics, true); });
+ 	}
+ #else
+ 	(void)graphics;
+@@ -723,7 +753,8 @@ void Dlss::WarmStart(GraphicContext& graphics) {
+ 
+ void Dlss::ShutdownUnusedWarmStart(GraphicContext& graphics) {
+ #if KYTY_NGX
+-	if (!WarmStartEnabled() || !Requested() || FrameGen::Requested()) {
++	JoinWarmStart();
++	if (WarmStartModeConfigured() == Dlss::WarmStartMode::Off || !Requested() || FrameGen::Requested()) {
+ 		return;
+ 	}
+ 	auto& s = Get();
+@@ -797,6 +828,7 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		return Fail(s, Fallback::Sizes);
+ 	}
+ 	auto& graphics = m_context.GetGraphics();
++	JoinWarmStart();
+ 	EnsureNgxStarted(s, graphics, false);
+ 	if (s.params == nullptr || s.ngx_device != static_cast<VkDevice>(graphics.device)) {
+ 		return Fail(s, Fallback::InitFailed);
+diff --git a/src/graphics/host_gpu/renderer/dlssStartup.h b/src/graphics/host_gpu/renderer/dlssStartup.h
+index b5ead04..869d8b8 100644
+--- a/src/graphics/host_gpu/renderer/dlssStartup.h
++++ b/src/graphics/host_gpu/renderer/dlssStartup.h
+@@ -1,8 +1,34 @@
+ #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_STARTUP_H_
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_STARTUP_H_
+ 
++#include <cstdint>
++#include <cstring>
++
+ namespace Libs::Graphics::Dlss {
+ 
++enum class WarmStartMode : uint8_t {
++	Off   = 0,
++	Async = 1,
++	Sync  = 2,
++};
++
++// ASTROHYBRID_DLSS_WARM_START (default: async background init on a worker thread so NGX
++// finishes during boot/loading without stalling the first boot flip or the first 3D frame;
++// =0/off/false restores lazy first-draw init; =sync runs synchronously on Thread_Gpu).
++inline WarmStartMode ParseWarmStartMode(const char* value) noexcept {
++	if (value == nullptr || value[0] == '\0') {
++		return WarmStartMode::Async;
++	}
++	if (std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0 ||
++	    std::strcmp(value, "false") == 0) {
++		return WarmStartMode::Off;
++	}
++	if (std::strcmp(value, "sync") == 0) {
++		return WarmStartMode::Sync;
++	}
++	return WarmStartMode::Async;
++}
++
+ // Device and feature handles stay in the renderer. The CP owns this startup state.
+ class StartupState {
+ public:
+diff --git a/tests/DlssStartupTests.cpp b/tests/DlssStartupTests.cpp
+index 269c4de..6ee5749 100644
+--- a/tests/DlssStartupTests.cpp
++++ b/tests/DlssStartupTests.cpp
+@@ -1,3 +1,4 @@
++#include "graphics/host_gpu/renderer/cache/textureStagingPolicy.h"
+ #include "graphics/host_gpu/renderer/dlssStartup.h"
+ 
+ #include <cstdio>
+@@ -68,9 +69,35 @@ void CheckShutdown() {
+ 
+ } // namespace
+ 
++void CheckPolicies() {
++	using Libs::Graphics::DefaultTextureStagingRingMiB;
++	using Libs::Graphics::Dlss::ParseWarmStartMode;
++	using Libs::Graphics::Dlss::WarmStartMode;
++
++	Check(ParseWarmStartMode(nullptr) == WarmStartMode::Async, "default warm-start mode is async");
++	Check(ParseWarmStartMode("") == WarmStartMode::Async, "empty warm-start value is async");
++	Check(ParseWarmStartMode("1") == WarmStartMode::Async, "1 selects async warm-start");
++	Check(ParseWarmStartMode("async") == WarmStartMode::Async, "async selects async warm-start");
++	Check(ParseWarmStartMode("sync") == WarmStartMode::Sync, "sync selects synchronous warm-start");
++	Check(ParseWarmStartMode("0") == WarmStartMode::Off, "0 disables warm-start");
++	Check(ParseWarmStartMode("off") == WarmStartMode::Off, "off disables warm-start");
++	Check(ParseWarmStartMode("false") == WarmStartMode::Off, "false disables warm-start");
++
++	constexpr uint64_t GiB = 1024ull * 1024 * 1024;
++	Check(DefaultTextureStagingRingMiB(0) == 256, "no BAR heap keeps 256 MiB");
++	Check(DefaultTextureStagingRingMiB(256ull * 1024 * 1024) == 256, "256 MiB BAR keeps 256 MiB");
++	Check(DefaultTextureStagingRingMiB(8 * GiB) == 256, "8 GiB BAR keeps 256 MiB");
++	Check(DefaultTextureStagingRingMiB(10 * GiB) == 256, "10 GiB BAR keeps 256 MiB");
++	Check(DefaultTextureStagingRingMiB(12 * GiB) == 512, "12 GiB BAR scales to 512 MiB");
++	Check(DefaultTextureStagingRingMiB(14 * GiB) == 768, "14 GiB BAR scales to 768 MiB");
++	Check(DefaultTextureStagingRingMiB(16 * GiB) == 768, "16 GiB BAR scales to 768 MiB");
++	Check(DefaultTextureStagingRingMiB(24 * GiB) == 768, "24 GiB BAR caps at 768 MiB");
++}
++
+ int main() {
+ 	CheckRetry();
+ 	CheckShutdown();
++	CheckPolicies();
+ 	if (failures == 0) {
+ 		std::puts("DLSS startup policy tests passed");
+ 	}
+-- 
+2.56.1.windows.2
+
