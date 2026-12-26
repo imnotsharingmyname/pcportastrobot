@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(controller): scale non-DualSense rumble once and use RMS
+ for haptic fallback (#584)
+
+Avoid double-applying ASTROHYBRID_RUMBLE_SCALE in HostRumble when hybrid mode already initializes controller_vibration_intensity, allow 100..200% overdrive in KytyGpuQueuePadAudio for non-DualSense pads, switch DualSenseHaptics non-DualSense fallback from peak to RMS so spiky waveforms scale distinctly instead of saturating, and honor ASTROHYBRID_RUMBLE_SWITCH_FLOOR on Switch pads.
+---
+ CMakeLists.txt                    |  5 +++
+ src/hybrid/kytyGpuBridge.cpp      | 14 +++++-
+ src/libs/controller.cpp           | 18 ++++++--
+ src/libs/dualSenseHaptics.cpp     | 27 +++++++++---
+ tests/ControllerSettingsTests.cpp | 36 ++++++++++++++++
+ tests/PadHapticsTests.cpp         | 71 ++++++++++++++++++++++++++++---
+ 6 files changed, 153 insertions(+), 18 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431be..d7f3355 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1433,11 +1433,16 @@ if(BUILD_TESTING)
+ 	add_test(NAME audio_propagation COMMAND $<TARGET_FILE:audio_propagation_tests>)
+ 	add_test(NAME unresolved_import_log COMMAND $<TARGET_FILE:unresolved_import_log_tests>)
+ 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
++	add_test(NAME pad_haptics_rumble COMMAND $<TARGET_FILE:pad_haptics_tests> --rumble-only)
+ 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
+     add_test(NAME controller_auto_switch COMMAND $<TARGET_FILE:controller_settings_tests> --auto)
+     set_tests_properties(controller_auto_switch PROPERTIES ENVIRONMENT "ASTROHYBRID_PAD_PREFER=auto" TIMEOUT 30)
+     add_test(NAME controller_prefer_family COMMAND $<TARGET_FILE:controller_settings_tests> --prefer)
+     set_tests_properties(controller_prefer_family PROPERTIES ENVIRONMENT "ASTROHYBRID_PAD_PREFER=ps5" TIMEOUT 30)
++    add_test(NAME controller_rumble_half COMMAND $<TARGET_FILE:controller_settings_tests> --rumble-half)
++    set_tests_properties(controller_rumble_half PROPERTIES ENVIRONMENT "ASTROHYBRID_RUMBLE_SCALE=50" TIMEOUT 30)
++    add_test(NAME controller_rumble_boost COMMAND $<TARGET_FILE:controller_settings_tests> --rumble-boost)
++    set_tests_properties(controller_rumble_boost PROPERTIES ENVIRONMENT "ASTROHYBRID_RUMBLE_SCALE=150" TIMEOUT 30)
+ 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
+ 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
+ 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 7f1706f..2f27ffb 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -1046,6 +1046,17 @@ extern "C" KYTY_GPU_EXPORT uint64_t KytyGpuQueuePadAudio(uint32_t freq, int is_s
+ 	const float setting_scale = Libs::Controller::GetSettingScale(
+ 	    is_speaker != 0 ? Libs::Controller::Setting::SpeakerVolume
+ 	                    : Libs::Controller::Setting::VibrationIntensity);
++	// Config::controller_vibration_intensity clamps at 100%, while ASTROHYBRID_RUMBLE_SCALE
++	// allows 0..200% on non-DualSense pads (#584).
++	static const float rumble_overdrive = [] {
++		const char* value = std::getenv("ASTROHYBRID_RUMBLE_SCALE");
++		if (value == nullptr || *value == '\0') return 1.0f;
++		const int pct = std::clamp(std::atoi(value), 0, 200);
++		return pct > 100 ? static_cast<float>(pct) / 100.0f : 1.0f;
++	}();
++	const bool is_non_ds_haptics =
++	    is_speaker == 0 &&
++	    SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(controller)) != SDL_GAMEPAD_TYPE_PS5;
+ 	static const float speaker_scale = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_DS_SPEAKER_VOLUME");
+ 		if (value == nullptr || *value == '\0') return 1.0f;
+@@ -1057,5 +1068,6 @@ extern "C" KYTY_GPU_EXPORT uint64_t KytyGpuQueuePadAudio(uint32_t freq, int is_s
+ 	static constexpr int kUnityVolume[8] = {32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768};
+ 	return Libs::Controller::DualSenseHaptics::Queue(
+ 	    stream_slot, controller, data, frames, channels, is_float != 0, kUnityVolume,
+-	    gain * setting_scale * (is_speaker != 0 ? speaker_scale : 1.0f), nullptr);
++	    gain * setting_scale * (is_speaker != 0 ? speaker_scale : (is_non_ds_haptics ? rumble_overdrive : 1.0f)),
++	    nullptr);
+ }
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index c889a49..c4cd45b 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -1021,9 +1021,9 @@ static void StopHostPad(SDL_Gamepad* pad) {
+ // DualSense. ASTROHYBRID_RUMBLE_SWITCH_FLOOR=n (default 0, 0..255): on Switch-type pads a motor that
+ // is on runs at least at n, for pads (third-party ones above all) that ignore weak rumble.
+ static uint16_t HostRumble(int id, uint8_t motor) {
+-	static const int scale = [] {
++	static const int env_scale = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_RUMBLE_SCALE");
+-		return value != nullptr ? std::clamp(std::atoi(value), 0, 200) : 100;
++		return value != nullptr ? std::clamp(std::atoi(value), 0, 200) : -1;
+ 	}();
+ 	static const int floor = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_RUMBLE_SWITCH_FLOOR");
+@@ -1032,9 +1032,19 @@ static uint16_t HostRumble(int id, uint8_t motor) {
+ 	if (motor == 0) {
+ 		return 0;
+ 	}
++	// PrepareVibration() already scaled motor by Config::GetControllerVibrationIntensity() / 100.
++	// In hybrid mode kytyGpuBridge sets that config option to clamp(ASTROHYBRID_RUMBLE_SCALE, 0, 100),
++	// so avoid applying 0..100% a second time and only apply any >100% boost here.
++	int scale = 100;
++	if (env_scale == 0) {
++		return 0;
++	}
++	if (env_scale > 0) {
++		const int config_pct = static_cast<int>(Config::GetControllerVibrationIntensity());
++		scale = (config_pct == std::min(env_scale, 100)) ? std::max(env_scale, 100) : env_scale;
++	}
+ 	int value = motor * scale / 100;
+-	if (floor > 0 && SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(id)) >= SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO &&
+-	    SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(id)) <= SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR) {
++	if (floor > 0 && IsSwitchGamepad(id)) {
+ 		value = std::max(value, floor);
+ 	}
+ 	return static_cast<uint16_t>(std::clamp(value, 0, 255) * 0x101);
+diff --git a/src/libs/dualSenseHaptics.cpp b/src/libs/dualSenseHaptics.cpp
+index a2e6a36..1339f75 100644
+--- a/src/libs/dualSenseHaptics.cpp
++++ b/src/libs/dualSenseHaptics.cpp
+@@ -385,7 +385,9 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
+ 		CloseDevice(stream);
+ 		stream->next_check = 0;
+ 		// Non-DualSense pads have no haptic audio path: approximate it with the rumble motors.
+-		float peak[2] = {0.0f, 0.0f};
++		// Use RMS rather than single-sample peak so spiky haptic waveforms scale cleanly with
++		// gain instead of saturating to 100% across medium/full vibration settings (#584).
++		double sum_sq[2] = {0.0, 0.0};
+ 		for (uint32_t frame = 0; frame < frames; frame++) {
+ 			for (uint32_t ch = 0; ch < 2; ch++) {
+ 				const auto src_ch = channels == 1 ? 0 : ch;
+@@ -393,14 +395,27 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
+ 				float      value  = is_float ? static_cast<const float*>(data)[index]
+ 				                             : static_cast<const int16_t*>(data)[index] / 32768.0f;
+ 				value *= volume[src_ch] / 32768.0f * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
+-				peak[ch] = std::max(peak[ch], std::fabs(value));
++				sum_sq[ch] += static_cast<double>(value) * static_cast<double>(value);
+ 			}
+ 		}
+-		const auto to_motor = [](float v) {
+-			return static_cast<uint16_t>(std::clamp(v * 2.0f, 0.0f, 1.0f) * 65535.0f);
++		const float rms[2] = {
++		    static_cast<float>(std::sqrt(sum_sq[0] / static_cast<double>(frames))),
++		    static_cast<float>(std::sqrt(sum_sq[1] / static_cast<double>(frames))),
+ 		};
+-		const uint16_t low  = to_motor(peak[0]);
+-		const uint16_t high = to_motor(peak[1]);
++		const auto pad_type = SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(controller));
++		const bool is_switch = pad_type >= SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO &&
++		                       pad_type <= SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
++		const char* floor_env = std::getenv("ASTROHYBRID_RUMBLE_SWITCH_FLOOR");
++		const int   floor     = is_switch && floor_env != nullptr ? std::clamp(std::atoi(floor_env), 0, 255) : 0;
++		const auto  to_motor  = [floor](float v) {
++			const auto raw = static_cast<uint16_t>(std::clamp(v * 2.0f, 0.0f, 1.0f) * 65535.0f);
++			if (raw == 0 || floor <= 0) {
++				return raw;
++			}
++			return std::max<uint16_t>(raw, static_cast<uint16_t>(floor * 0x101));
++		};
++		const uint16_t low  = to_motor(rms[0]);
++		const uint16_t high = to_motor(rms[1]);
+ 		const uint64_t now  = SDL_GetTicks();
+ 		const bool     active      = low != 0 || high != 0;
+ 		const bool     was_active  = stream->last_rumble_low != 0 || stream->last_rumble_high != 0;
+diff --git a/tests/ControllerSettingsTests.cpp b/tests/ControllerSettingsTests.cpp
+index 720f307..5bae6db 100644
+--- a/tests/ControllerSettingsTests.cpp
++++ b/tests/ControllerSettingsTests.cpp
+@@ -707,9 +707,45 @@ void TestTiltDeadzone() {
+     Check(read().right_stick_x == 141, "tilt deadzone altered ordinary camera input");
+ }
+ 
++void TestHybridRumbleSingleScaling(bool boost_case) {
++	Config::ConfigOptions options;
++	options.controller_vibration_intensity = boost_case ? 100 : 50;
++	Config::Load(options);
++	prefer_test = true; // Pad 2 is XboxOne.
++	{
++		Controller controller;
++		Connect(2);
++		rumble.clear();
++		const PadVibrationParam req {200, 100};
++		Check(PadSetVibration(1, &req) == OK, "hybrid rumble set failed");
++		Check(!rumble.empty(), "hybrid rumble did not reach SDL_RumbleGamepad");
++		if (boost_case) {
++			// ASTROHYBRID_RUMBLE_SCALE=150: 200*1.5 clamps to 255, 100*1.5 = 150.
++			Check(rumble.back().large == 255 * 257 && rumble.back().small == 150 * 257,
++			      "150% ASTROHYBRID_RUMBLE_SCALE did not overdrive non-DualSense rumble");
++		} else {
++			// ASTROHYBRID_RUMBLE_SCALE=50 + config=50 must scale once (100/50), not twice (50/25).
++			Check(rumble.back().large == 100 * 257 && rumble.back().small == 50 * 257,
++			      "50% ASTROHYBRID_RUMBLE_SCALE double-scaled non-DualSense rumble");
++		}
++	}
++	prefer_test = false;
++	Config::Load(Config::ConfigOptions {});
++}
++
+ int main(int argc, char** argv) {
+     if (argc > 1) {
+         Config::Initialize();
++        if (std::strcmp(argv[1], "--rumble-half") == 0) {
++            TestHybridRumbleSingleScaling(false);
++            Config::Shutdown();
++            return 0;
++        }
++        if (std::strcmp(argv[1], "--rumble-boost") == 0) {
++            TestHybridRumbleSingleScaling(true);
++            Config::Shutdown();
++            return 0;
++        }
+         prefer_test = std::strcmp(argv[1], "--prefer") == 0;
+         if (prefer_test) TestExplicitPreference(); else TestAutomaticSwitching();
+         Config::Shutdown();
+diff --git a/tests/PadHapticsTests.cpp b/tests/PadHapticsTests.cpp
+index dfa3818..adf556e 100644
+--- a/tests/PadHapticsTests.cpp
++++ b/tests/PadHapticsTests.cpp
+@@ -39,10 +39,10 @@ bool                                  fail_open = false, fail_resume = false;
+ int                                   actual_channels = 4;
+ SDL_AudioDeviceID                     opened_device   = 0;
+ SDL_AudioSpec                         opened_spec {};
+-std::array<Rumble, 4>                 pad_rumble {};
+-std::array<std::vector<uint8_t>, 4>   effects;
++std::array<Rumble, 5>                 pad_rumble {};
++std::array<std::vector<uint8_t>, 5>   effects;
+ std::vector<SDL_JoystickID>           connected_pads {1};
+-std::array<Rumble, 4>                 cached_rumble {};
++std::array<Rumble, 5>                 cached_rumble {};
+ bool                                  fail_effect = false, wireless = false, wireless_pad3 = false;
+ bool                                  hid_available = false, fail_hid_write = false;
+ bool                                  duplicate_hid  = false;
+@@ -143,12 +143,14 @@ void DestroyAudioStream(SDL_AudioStream* stream) {
+ SDL_AudioDeviceID GetAudioStreamDevice(SDL_AudioStream*) {
+ 	return 999;
+ }
+-// Pads 1 and 3 are DualSenses; pad 2 only supports rumble.
++// Pads 1 and 3 are DualSenses; pad 2 is an Xbox pad; pad 4 is a Switch Pro pad.
+ SDL_GamepadType GetGamepadTypeForID(SDL_JoystickID id) {
+-	return id == 1 || id == 3 ? SDL_GAMEPAD_TYPE_PS5 : SDL_GAMEPAD_TYPE_UNKNOWN;
++	if (id == 1 || id == 3) return SDL_GAMEPAD_TYPE_PS5;
++	if (id == 4) return SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO;
++	return SDL_GAMEPAD_TYPE_XBOXONE;
+ }
+ SDL_Gamepad* GetGamepadFromID(SDL_JoystickID id) {
+-	return id >= 1 && id <= 3 ? reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(id))
++	return id >= 1 && id <= 4 ? reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(id))
+ 	                         : nullptr;
+ }
+ SDL_GamepadType GetGamepadType(SDL_Gamepad* pad) {
+@@ -478,6 +480,53 @@ void TestRumbleFallbackGains() {
+ 	Check(streams.empty() && hid_opens == 0, "rumble fallback opened an audio device");
+ }
+ 
++void TestRumbleFallbackIntensityScaling() {
++	Fixture f;
++	auto    port = Open();
++	// Realistic transient haptic grain: peak 1.0f with modest RMS (~0.25f) so peak*2.0 would
++	// saturate at 50/70/100%, whereas RMS scales linearly across all intensities (#584).
++	std::vector<float> spiky(512, 0.0f);
++	for (size_t i = 0; i < 256; ++i) {
++		const float s = (i % 16 == 0) ? 1.0f : 0.0f;
++		spiky[i * 2 + 0] = s;
++		spiky[i * 2 + 1] = s;
++	}
++	auto measure = [&](int controller, float scale) {
++		now += 32;
++		Check(Haptics::Queue(port.get(), controller, spiky.data(), 256, 2, true, unity.data(),
++		                     scale, nullptr) > 0,
++		      "spiky haptic rumble fallback failed");
++		return pad_rumble[controller].large;
++	};
++	const auto r0   = measure(2, 0.0f);
++	const auto r10  = measure(2, 0.10f);
++	const auto r40  = measure(2, 0.40f);
++	const auto r70  = measure(2, 0.70f);
++	const auto r100 = measure(2, 1.00f);
++	const auto r150 = measure(2, 1.50f);
++	Check(r0 == 0, "0% rumble fallback did not mute motors");
++	Check(r10 > 0 && r10 < r40 && r40 < r70 && r70 < r100 && r100 < r150 && r100 < 65535,
++	      "spiky haptic rumble did not scale distinctly across 10%/40%/70%/100%/150%");
++
++	// Switch floor boosts Switch pads when active without altering Xbox pads or muting 0%.
++#ifdef _WIN32
++	_putenv_s("ASTROHYBRID_RUMBLE_SWITCH_FLOOR", "96");
++#else
++	setenv("ASTROHYBRID_RUMBLE_SWITCH_FLOOR", "96", 1);
++#endif
++	const auto xbox_low   = measure(2, 0.10f);
++	const auto switch_low = measure(4, 0.10f);
++	const auto switch_off = measure(4, 0.0f);
++#ifdef _WIN32
++	_putenv_s("ASTROHYBRID_RUMBLE_SWITCH_FLOOR", "0");
++#else
++	unsetenv("ASTROHYBRID_RUMBLE_SWITCH_FLOOR");
++#endif
++	Check(xbox_low == r10, "Switch rumble floor altered Xbox rumble");
++	Check(switch_low >= 96 * 0x101, "Switch rumble floor did not boost weak Switch rumble");
++	Check(switch_off == 0, "Switch rumble floor fired when vibration was 0%");
++}
++
+ void TestRumbleFallbackSwitch() {
+ 	for (bool bluetooth: {false, true}) {
+ 		Fixture f;
+@@ -1310,8 +1359,15 @@ void TestAudioDefaultResumeFailure() {
+ }
+ } // namespace
+ 
+-int main() {
++int main(int argc, char** argv) {
+ 	SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
++	if (argc > 1 && std::strcmp(argv[1], "--rumble-only") == 0) {
++		TestRumbleFallbackGains();
++		TestRumbleFallbackIntensityScaling();
++		TestRumbleFallbackSwitch();
++		std::printf("PadHapticsTests (--rumble-only): all cases passed\n");
++		return 0;
++	}
+ 	TestAudioSpeakerFallback();
+ 	TestAudioSpeakerRouting();
+ 	TestAudioFallbackGain();
+@@ -1321,6 +1377,7 @@ int main() {
+ 	TestFormatsAndVolume();
+ 	TestDiscoveryAndHotplug();
+ 	TestRumbleFallbackGains();
++	TestRumbleFallbackIntensityScaling();
+ 	TestRumbleFallbackSwitch();
+ 	TestSpeaker();
+ 	TestSpeakerUnplug();
+-- 
+2.56.1.windows.2
+
