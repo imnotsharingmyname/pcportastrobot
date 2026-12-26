@@ -28,7 +28,16 @@ namespace AstroHybrid.App.Services
             new Site("tier width tables", "800700008009000080090000000D0000000F0000",
                 3, width, height, new[] { 0, 4, 8, 12, 16 }, Array.Empty<int>()),
             new Site("tier height tables", "3804000058050000580500005007000070080000",
-                3, width, height, Array.Empty<int>(), new[] { 0, 4, 8, 12, 16 })
+                3, width, height, Array.Empty<int>(), new[] { 0, 4, 8, 12, 16 }),
+            // 16x16 light-tile counts per tier (VA 0x8BEDB8C: five uint32 tile rows, then five tile columns).
+            // Light culling strides its per-tile light lists by ceil(renderWidth / 16), while deferred and
+            // forward lighting shaders index them with the active tier's column count from this table.
+            // Leaving stock 16:9 counts drops lights below render row ceil16(W * H / 3840) whenever a
+            // higher tier runs at a narrower internal resolution (Scaled 4K < 99% and Fixed 1080p).
+            new Site("light tile count tables",
+                "4400000056000000560000007500000087000000780000009800000098000000D0000000F0000000",
+                1, (width + 15) / 16, (height + 15) / 16,
+                new[] { 20, 24, 28, 32, 36 }, new[] { 0, 4, 8, 12, 16 }, allowMissing: true)
         };
 
         private static Site LightTileSite((int Width, int Height)[] sourceTiers, (int Width, int Height)[] targetTiers,
@@ -248,10 +257,11 @@ namespace AstroHybrid.App.Services
             internal readonly bool AllowMissing;
 
             internal Site(string name, string hex, int count, int width, int height,
-                int[] widths, int[] heights)
+                int[] widths, int[] heights, bool allowMissing = false)
             {
                 Name = name;
                 Count = count;
+                AllowMissing = allowMissing;
                 Signature = Parse(hex);
                 Replacement = (byte[])Signature.Clone();
                 using var writer = new BinaryWriter(new MemoryStream(Replacement));
