@@ -1,0 +1,584 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(libSceFont): place Thai upper marks with the font's
+ anchors
+
+Writing steps put every glyph at the pen, so a Thai tone was drawn on top
+of an upper vowel or the SARA AM ring, and marks ran into the ascender of
+tall consonants. Offset Positioning with the GPOS mark-to-base and
+mark-to-mark anchors of the font. Other characters and fonts without
+these anchors keep the pen position.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/libs/prx/libSceFont/CMakeLists.txt       |   9 +
+ core/libs/prx/libSceFont/FontLibrary.cmake    |   1 +
+ .../prx/libSceFont/include/FontInternal.hpp   |   6 +
+ .../prx/libSceFont/src/MarkPositioning.cpp    | 218 ++++++++++++++++
+ core/libs/prx/libSceFont/src/Text.cpp         |  17 +-
+ core/libs/tests/GuestFontMarkPositioning.cpp  | 236 ++++++++++++++++++
+ 6 files changed, 482 insertions(+), 5 deletions(-)
+ create mode 100644 core/libs/prx/libSceFont/src/MarkPositioning.cpp
+ create mode 100644 core/libs/tests/GuestFontMarkPositioning.cpp
+
+diff --git a/core/libs/prx/libSceFont/CMakeLists.txt b/core/libs/prx/libSceFont/CMakeLists.txt
+index 5af35fd6b8..49fd6c9815 100644
+--- a/core/libs/prx/libSceFont/CMakeLists.txt
++++ b/core/libs/prx/libSceFont/CMakeLists.txt
+@@ -53,6 +53,15 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_font_outline_profile PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFont>")
+     endif()
++    add_test_executable(guest_font_mark_positioning_tests ${LIBS_INCLUDE_DIR}/tests/GuestFontMarkPositioning.cpp)
++    target_include_directories(guest_font_mark_positioning_tests PRIVATE ${LIBS_INCLUDE_DIR})
++    target_link_libraries(guest_font_mark_positioning_tests PRIVATE libSceFont libSceFontFt libc)
++    configure_windows_unwind(guest_font_mark_positioning_tests)
++    add_test(NAME guest_font_mark_positioning COMMAND guest_font_mark_positioning_tests)
++    if(WIN32)
++        set_tests_properties(guest_font_mark_positioning PROPERTIES ENVIRONMENT_MODIFICATION
++            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFont>")
++    endif()
+     add_test_executable(guest_font_writing_line_tests ${LIBS_INCLUDE_DIR}/tests/GuestFontWritingLine.cpp)
+     target_include_directories(guest_font_writing_line_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(guest_font_writing_line_tests PRIVATE libSceFont libc)
+diff --git a/core/libs/prx/libSceFont/FontLibrary.cmake b/core/libs/prx/libSceFont/FontLibrary.cmake
+index 0ae75346fe..1ff0809194 100644
+--- a/core/libs/prx/libSceFont/FontLibrary.cmake
++++ b/core/libs/prx/libSceFont/FontLibrary.cmake
+@@ -4,6 +4,7 @@ function(add_sce_font_library target)
+             ${fontDir}/src/Graphics.cpp
+             ${fontDir}/src/Layout.cpp
+             ${fontDir}/src/Library.cpp
++            ${fontDir}/src/MarkPositioning.cpp
+             ${fontDir}/src/Open.cpp
+             ${fontDir}/src/Render.cpp
+             ${fontDir}/src/State.cpp
+diff --git a/core/libs/prx/libSceFont/include/FontInternal.hpp b/core/libs/prx/libSceFont/include/FontInternal.hpp
+index 01f0c289aa..4f68a46729 100644
+--- a/core/libs/prx/libSceFont/include/FontInternal.hpp
++++ b/core/libs/prx/libSceFont/include/FontInternal.hpp
+@@ -65,6 +65,11 @@ struct SystemFontFile {
+     std::uint32_t subFontIndex = 0;
+ };
+ 
++struct MarkOffset {
++    float x = 0.0f;
++    float y = 0.0f;
++};
++
+ struct RenderSurfaceSystemUse {
+     FontStyleFrame* styleframe;
+     float catchedScale;
+@@ -138,6 +143,7 @@ void ClearRenderOutputs(FontGlyphMetrics* metrics, FontRenderOutput* result);
+ int ComputeHorizontalLayout(FontHandle handle, const StyleStateBlock* style, std::uint8_t* outWords);
+ int ComputeVerticalLayout(FontHandle handle, const StyleStateBlock* style, std::uint8_t* outWords);
+ int GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMetrics* metrics, bool useCachedStyle, float* usedScaleW = nullptr, float* usedScaleH = nullptr);
++MarkOffset ThaiMarkOffset(const FontTextCharacter& mark, float scaleW, float scaleH);
+ int RenderCharGlyphImageCore(FontHandle handle, std::uint32_t code, FontRenderSurface* surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result);
+ int ComputeFontMetrics(FontHandle handle, std::uint32_t form, FontMetrics* metrics);
+ int ComputeFontStyleInformation(FontHandle handle, FontStyleInformation* information);
+diff --git a/core/libs/prx/libSceFont/src/MarkPositioning.cpp b/core/libs/prx/libSceFont/src/MarkPositioning.cpp
+new file mode 100644
+index 0000000000..24d44dff96
+--- /dev/null
++++ b/core/libs/prx/libSceFont/src/MarkPositioning.cpp
+@@ -0,0 +1,218 @@
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include <ft2build.h>
++#include FT_FREETYPE_H
++#include FT_ADVANCES_H
++#include FT_TRUETYPE_TABLES_H
++
++#include "prx/libSceFont/include/FontInternal.hpp"
++
++namespace {
++
++using namespace Font;
++
++constexpr std::uint32_t THAI_SARA_AM = 0x0E33;
++constexpr std::uint32_t THAI_NIKHAHIT = 0x0E4D;
++constexpr FT_ULong GPOS_TAG = FT_MAKE_TAG('G', 'P', 'O', 'S');
++constexpr std::uint32_t MARK_FEATURE = FT_MAKE_TAG('m', 'a', 'r', 'k');
++constexpr std::uint32_t MARK_TO_MARK_FEATURE = FT_MAKE_TAG('m', 'k', 'm', 'k');
++constexpr std::uint32_t MARK_TO_BASE_LOOKUP = 4;
++constexpr std::uint32_t MARK_TO_MARK_LOOKUP = 6;
++constexpr std::uint32_t EXTENSION_LOOKUP = 9;
++constexpr std::size_t MAX_CLUSTER_MARKS = 8;
++
++struct Position {
++    std::int32_t x = 0;
++    std::int32_t y = 0;
++};
++
++bool IsThaiUpperMark(std::uint32_t code) {
++    return code == 0x0E31u || (code >= 0x0E34u && code <= 0x0E37u) || (code >= 0x0E47u && code <= 0x0E4Eu);
++}
++
++bool IsThaiMark(std::uint32_t code) {
++    return IsThaiUpperMark(code) || (code >= 0x0E38u && code <= 0x0E3Au);
++}
++
++// Reads the mark attachment lookups of a GPOS table. Anything out of bounds reads as 0, which the format uses for "absent".
++class MarkTable {
++public:
++    explicit MarkTable(FT_Face face) {
++        FT_ULong size = 0;
++        if (FT_Load_Sfnt_Table(face, GPOS_TAG, 0, nullptr, &size) != 0 || size == 0) return;
++        data.resize(size);
++        if (FT_Load_Sfnt_Table(face, GPOS_TAG, 0, data.data(), &size) != 0) data.clear();
++    }
++
++    bool Empty() const { return data.empty(); }
++
++    // Where the mark's origin goes, relative to the origin of the glyph it attaches to.
++    std::optional<Position> Attach(std::uint32_t feature, std::uint32_t lookupType, std::uint32_t target, std::uint32_t mark) const {
++        const std::size_t lookupList = U16(8);
++        if (lookupList == 0) return std::nullopt;
++        std::optional<Position> found;
++        for (const std::uint32_t index : Lookups(feature)) {
++            if (index >= U16(lookupList)) continue;
++            const std::size_t lookup = lookupList + U16(lookupList + 2 + 2 * index);
++            const std::uint32_t type = U16(lookup);
++            for (std::uint32_t i = 0; i < U16(lookup + 4); ++i) {
++                std::size_t subtable = lookup + U16(lookup + 6 + 2 * i);
++                std::uint32_t subtableType = type;
++                if (type == EXTENSION_LOOKUP) {
++                    subtableType = U16(subtable + 2);
++                    subtable += U32(subtable + 4);
++                }
++                if (subtableType != lookupType) continue;
++                const auto position = AttachInSubtable(subtable, target, mark);
++                if (!position) continue;
++                found = position;
++                break;
++            }
++        }
++        return found;
++    }
++
++private:
++    std::vector<FT_Byte> data;
++
++    std::uint32_t U16(std::size_t offset) const {
++        if (offset > data.size() || data.size() - offset < 2) return 0;
++        return static_cast<std::uint32_t>(data[offset]) << 8 | data[offset + 1];
++    }
++
++    std::uint32_t U32(std::size_t offset) const { return U16(offset) << 16 | U16(offset + 2); }
++    std::int32_t S16(std::size_t offset) const { return static_cast<std::int16_t>(U16(offset)); }
++
++    std::vector<std::uint32_t> Lookups(std::uint32_t tag) const {
++        std::vector<std::uint32_t> lookups;
++        const std::size_t featureList = U16(6);
++        if (featureList == 0) return lookups;
++        for (std::uint32_t i = 0; i < U16(featureList); ++i) {
++            const std::size_t record = featureList + 2 + 6 * i;
++            if (U32(record) != tag) continue;
++            const std::size_t feature = featureList + U16(record + 4);
++            for (std::uint32_t k = 0; k < U16(feature + 2); ++k) lookups.push_back(U16(feature + 4 + 2 * k));
++        }
++        std::sort(lookups.begin(), lookups.end());
++        lookups.erase(std::unique(lookups.begin(), lookups.end()), lookups.end());
++        return lookups;
++    }
++
++    std::optional<std::uint32_t> CoverageIndex(std::size_t coverage, std::uint32_t glyph) const {
++        const std::uint32_t format = U16(coverage);
++        const std::uint32_t count = U16(coverage + 2);
++        if (format == 1) {
++            for (std::uint32_t i = 0; i < count; ++i) {
++                if (U16(coverage + 4 + 2 * i) == glyph) return i;
++            }
++        } else if (format == 2) {
++            for (std::uint32_t i = 0; i < count; ++i) {
++                const std::size_t range = coverage + 4 + 6 * i;
++                if (glyph >= U16(range) && glyph <= U16(range + 2)) return U16(range + 4) + glyph - U16(range);
++            }
++        }
++        return std::nullopt;
++    }
++
++    // Mark-to-base and mark-to-mark subtables share this layout.
++    std::optional<Position> AttachInSubtable(std::size_t subtable, std::uint32_t target, std::uint32_t mark) const {
++        if (U16(subtable) != 1) return std::nullopt;
++        const auto markIndex = CoverageIndex(subtable + U16(subtable + 2), mark);
++        const auto targetIndex = CoverageIndex(subtable + U16(subtable + 4), target);
++        if (!markIndex || !targetIndex) return std::nullopt;
++        const std::uint32_t classCount = U16(subtable + 6);
++        const std::size_t marks = subtable + U16(subtable + 8);
++        const std::size_t targets = subtable + U16(subtable + 10);
++        if (*markIndex >= U16(marks) || *targetIndex >= U16(targets)) return std::nullopt;
++        const std::size_t markRecord = marks + 2 + 4 * static_cast<std::size_t>(*markIndex);
++        const std::uint32_t markClass = U16(markRecord);
++        const std::uint32_t markAnchor = U16(markRecord + 2);
++        if (markClass >= classCount || markAnchor == 0) return std::nullopt;
++        const std::uint32_t targetAnchor = U16(targets + 2 + 2 * (static_cast<std::size_t>(*targetIndex) * classCount + markClass));
++        if (targetAnchor == 0) return std::nullopt;
++        return Position{S16(targets + targetAnchor + 2) - S16(marks + markAnchor + 2), S16(targets + targetAnchor + 4) - S16(marks + markAnchor + 4)};
++    }
++};
++
++std::int32_t UnscaledAdvance(FT_Face face, FT_UInt glyph) {
++    FT_Fixed advance = 0;
++    return FT_Get_Advance(face, glyph, FT_LOAD_NO_SCALE, &advance) == 0 ? static_cast<std::int32_t>(advance) : 0;
++}
++
++// Font units, y up, relative to the mark's own pen position.
++Position UpperMarkPosition(const FontState& state, const FontTextCharacter& mark, FT_Face& face) {
++    FT_UInt glyph = 0;
++    face = FaceForCode(state, mark.characterCode, &glyph);
++    if (!face) return {};
++    std::array<std::uint32_t, MAX_CLUSTER_MARKS> earlier{};
++    std::size_t earlierCount = 0;
++    const FontTextCharacter* base = mark.prev;
++    while (base && base->font == mark.font && IsThaiMark(base->characterCode)) {
++        if (earlierCount == earlier.size()) return {};
++        earlier[earlierCount++] = base->characterCode;
++        base = base->prev;
++    }
++    if (!base || base->font != mark.font) return {};
++    const MarkTable table(face);
++    if (table.Empty()) return {};
++
++    struct PlacedMark {
++        FT_UInt glyph;
++        Position position;
++    };
++    std::array<PlacedMark, MAX_CLUSTER_MARKS + 1> placed{};
++    std::size_t placedCount = 0;
++    FT_UInt baseGlyph = 0;
++    const bool sameFace = FaceForCode(state, base->characterCode, &baseGlyph) == face;
++    const std::int32_t baseAdvance = sameFace ? UnscaledAdvance(face, baseGlyph) : 0;
++    // Positions below are relative to the pen after the base.
++    std::int32_t pen = 0;
++    const auto place = [&](FT_UInt markGlyph) {
++        for (std::size_t i = placedCount; i-- > 0;) {
++            const auto offset = table.Attach(MARK_TO_MARK_FEATURE, MARK_TO_MARK_LOOKUP, placed[i].glyph, markGlyph);
++            if (offset) return Position{placed[i].position.x + offset->x, placed[i].position.y + offset->y};
++        }
++        const auto offset = sameFace ? table.Attach(MARK_FEATURE, MARK_TO_BASE_LOOKUP, baseGlyph, markGlyph) : std::nullopt;
++        return offset ? Position{offset->x - baseAdvance, offset->y} : Position{pen, 0};
++    };
++    // SARA AM starts with a NIKHAHIT ring that goes under the tone typed before it.
++    if (mark.next && mark.next->font == mark.font && mark.next->characterCode == THAI_SARA_AM) {
++        FT_UInt ring = 0;
++        if (FaceForCode(state, THAI_NIKHAHIT, &ring) == face) placed[placedCount++] = {ring, {}};
++    }
++    while (earlierCount > 0) {
++        FT_UInt earlierGlyph = 0;
++        if (FaceForCode(state, earlier[--earlierCount], &earlierGlyph) != face) return {};
++        const Position position = place(earlierGlyph);
++        placed[placedCount++] = {earlierGlyph, position};
++        pen += UnscaledAdvance(face, earlierGlyph);
++    }
++    const Position position = place(glyph);
++    return {position.x - pen, position.y};
++}
++
++}
++
++Font::MarkOffset Font::ThaiMarkOffset(const FontTextCharacter& mark, float scaleW, float scaleH) {
++    if (!IsThaiUpperMark(mark.characterCode)) return {};
++    auto* font = GetNativeFont(mark.font);
++    std::uint32_t previousLock = 0;
++    if (!AcquireFontLock(font, previousLock)) return {};
++    MarkOffset offset{};
++    if (const FontState* state = TryGetState(mark.font)) {
++        FT_Face face = nullptr;
++        const Position position = UpperMarkPosition(*state, mark, face);
++        if (face && face->units_per_EM != 0) {
++            const auto unitsPerEm = static_cast<float>(face->units_per_EM);
++            offset.x = static_cast<float>(position.x) * scaleW / unitsPerEm;
++            offset.y = static_cast<float>(-position.y) * scaleH / unitsPerEm;
++        }
++    }
++    ReleaseFontLock(font, previousLock);
++    return offset;
++}
+diff --git a/core/libs/prx/libSceFont/src/Text.cpp b/core/libs/prx/libSceFont/src/Text.cpp
+index cb3244f518..644b530d3a 100644
+--- a/core/libs/prx/libSceFont/src/Text.cpp
++++ b/core/libs/prx/libSceFont/src/Text.cpp
+@@ -192,9 +192,16 @@ bool PopulateWritingStep(FontWritingData& writing, std::size_t index) {
+     if ((character.flags & CHARACTER_FLAG_FORMAT) != 0 && writing.maskFormatCharacters) writing.step.Profile.invisibleGlyph = 1;
+     if (font && character.characterCode != 0) {
+         FontGlyphMetrics glyphMetrics{};
+-        int rc = GetCharGlyphMetrics(font, character.characterCode, &glyphMetrics, true);
+-        if (rc != SCE_FONT_OK) rc = GetCharGlyphMetrics(font, character.characterCode, &glyphMetrics, false);
+-        if (rc == SCE_FONT_OK) FillWritingMetricsFromGlyph(writing, glyphMetrics);
++        float scaleW = 0.0f;
++        float scaleH = 0.0f;
++        int rc = GetCharGlyphMetrics(font, character.characterCode, &glyphMetrics, true, &scaleW, &scaleH);
++        if (rc != SCE_FONT_OK) rc = GetCharGlyphMetrics(font, character.characterCode, &glyphMetrics, false, &scaleW, &scaleH);
++        if (rc == SCE_FONT_OK) {
++            FillWritingMetricsFromGlyph(writing, glyphMetrics);
++            const MarkOffset offset = ThaiMarkOffset(character, scaleW, scaleH);
++            writing.step.Positioning.x += offset.x;
++            writing.step.Positioning.y += offset.y;
++        }
+     }
+     writing.penX += writing.step.advanceX;
+     writing.penY += writing.step.advanceY;
+@@ -204,9 +211,9 @@ bool PopulateWritingStep(FontWritingData& writing, std::size_t index) {
+ void AccumulateWritingMetrics(FontWritingData& writing) {
+     const FontWritingMetrics previous = writing.metrics;
+     const FontGlyphMetrics& glyphMetrics = writing.hasRawGlyphMetrics ? writing.rawGlyphMetrics : writing.step.GlyphMetrics;
+-    const float left = writing.step.x + glyphMetrics.Horizontal.bearingX;
++    const float left = (writing.hasRawGlyphMetrics ? writing.step.Positioning.x : writing.step.x) + glyphMetrics.Horizontal.bearingX;
+     const float right = left + glyphMetrics.width;
+-    const float top = writing.step.y - glyphMetrics.Horizontal.bearingY;
++    const float top = (writing.hasRawGlyphMetrics ? writing.step.Positioning.y : writing.step.y) - glyphMetrics.Horizontal.bearingY;
+     const float bottom = top + glyphMetrics.height;
+     writing.metrics.advanceX = writing.step.x + writing.step.advanceX;
+     writing.metrics.advanceY = writing.step.y + writing.step.advanceY;
+diff --git a/core/libs/tests/GuestFontMarkPositioning.cpp b/core/libs/tests/GuestFontMarkPositioning.cpp
+new file mode 100644
+index 0000000000..296f95e640
+--- /dev/null
++++ b/core/libs/tests/GuestFontMarkPositioning.cpp
+@@ -0,0 +1,236 @@
++#include "tests/FontFixture.hpp"
++#include "prx/libSceFontFt/include/Api.hpp"
++#include "prx/libSceFont/include/Api.hpp"
++#include "prx/libSceFont/include/FontTypes.hpp"
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++static void Check(bool value, int line) {
++    if (!value) {
++        std::fprintf(stderr, "Font mark positioning check failed at line %d\n", line);
++        std::abort();
++    }
++}
++#define Require(value) Check((value), __LINE__)
++
++using FontFixture::BuildFont;
++using FontFixture::Put16;
++using FontFixture::Words;
++using Bytes = std::vector<unsigned char>;
++
++static int allocations = 0;
++static void* APS5_VABI Allocate(void*, std::uint32_t size) {
++    ++allocations;
++    return std::malloc(size);
++}
++static void APS5_VABI Release(void*, void* pointer) {
++    if (pointer) --allocations;
++    std::free(pointer);
++}
++
++constexpr std::uint32_t KO_KAI = 0x0E01;
++constexpr std::uint32_t SARA_AM = 0x0E33;
++constexpr std::uint32_t SARA_II = 0x0E35;
++constexpr std::uint32_t SARA_U = 0x0E38;
++constexpr std::uint32_t MAI_EK = 0x0E48;
++constexpr std::uint32_t NIKHAHIT = 0x0E4D;
++constexpr int GLYPH_COUNT = 8;
++static const std::map<int, int> glyphs = {{'A', 1}, {KO_KAI, 2}, {SARA_AM, 3}, {SARA_II, 4}, {SARA_U, 5}, {MAI_EK, 6}, {NIKHAHIT, 7}};
++
++struct AnchorPoint {
++    std::uint32_t code;
++    int x;
++    int y;
++};
++
++static void Append(Bytes& out, const Bytes& more) {
++    out.insert(out.end(), more.begin(), more.end());
++}
++
++static Bytes CharacterMap() {
++    const int segments = static_cast<int>(glyphs.size()) + 1;
++    Bytes table = Words({0, 1, 3, 1, 0, 12, 4, 16 + 8 * segments, 0, 2 * segments, 0, 0, 0});
++    for (const auto& [code, glyph] : glyphs) Put16(table, code);
++    Append(table, Words({0xFFFF, 0}));
++    for (const auto& [code, glyph] : glyphs) Put16(table, code);
++    Put16(table, 0xFFFF);
++    for (const auto& [code, glyph] : glyphs) Put16(table, glyph - code);
++    Put16(table, 1);
++    for (int i = 0; i < segments; ++i) Put16(table, 0);
++    return table;
++}
++
++// Points must come in glyph order, as in any coverage table.
++static Bytes Coverage(const std::vector<AnchorPoint>& points, int format) {
++    Bytes table = Words({format, static_cast<int>(points.size())});
++    int index = 0;
++    for (const AnchorPoint& point : points) {
++        const int glyph = glyphs.at(static_cast<int>(point.code));
++        if (format == 1) Put16(table, glyph);
++        else Append(table, Words({glyph, glyph, index++}));
++    }
++    return table;
++}
++
++static Bytes AttachSubtable(const std::vector<AnchorPoint>& marks, const std::vector<AnchorPoint>& targets, int coverageFormat) {
++    const int markCount = static_cast<int>(marks.size());
++    const int targetCount = static_cast<int>(targets.size());
++    const Bytes markCoverage = Coverage(marks, coverageFormat);
++    const Bytes targetCoverage = Coverage(targets, coverageFormat);
++    const int targetCoverageAt = 12 + static_cast<int>(markCoverage.size());
++    const int marksAt = targetCoverageAt + static_cast<int>(targetCoverage.size());
++    const int targetsAt = marksAt + 2 + 10 * markCount;
++    Bytes table = Words({1, 12, targetCoverageAt, 1, marksAt, targetsAt});
++    Append(table, markCoverage);
++    Append(table, targetCoverage);
++    Put16(table, markCount);
++    for (int i = 0; i < markCount; ++i) Append(table, Words({0, 2 + 4 * markCount + 6 * i}));
++    for (const AnchorPoint& point : marks) Append(table, Words({1, point.x, point.y}));
++    Put16(table, targetCount);
++    for (int i = 0; i < targetCount; ++i) Put16(table, 2 + 2 * targetCount + 6 * i);
++    for (const AnchorPoint& point : targets) Append(table, Words({1, point.x, point.y}));
++    return table;
++}
++
++static Bytes PositioningTable() {
++    const Bytes markToBase = AttachSubtable({{SARA_II, -100, 520}, {MAI_EK, -80, 520}}, {{KO_KAI, 430, 500}}, 1);
++    const Bytes markToMark = AttachSubtable({{MAI_EK, -80, 520}}, {{SARA_II, -100, 770}, {NIKHAHIT, -120, 780}}, 2);
++    Bytes table = Words({1, 0, 10, 12, 38, 0,
++        2, 0x6D61, 0x726B, 14, 0x6D6B, 0x6D6B, 20, 0, 1, 0, 0, 1, 1,
++        2, 6, 14 + static_cast<int>(markToBase.size()),
++        4, 0, 1, 8});
++    Append(table, markToBase);
++    // The second lookup goes through an extension subtable.
++    Append(table, Words({9, 0, 1, 8, 1, 6, 0, 8}));
++    Append(table, markToMark);
++    return table;
++}
++
++struct ParsedCodes {
++    std::vector<std::uint32_t> codes;
++    std::size_t at;
++    FontHandle font;
++};
++
++static std::int32_t APS5_VABI ParseCodes(FontTextSource* source, void** order, FontTextParseResult* result) {
++    auto* parsed = static_cast<ParsedCodes*>(source->textObject);
++    *order = parsed->codes.data() + parsed->at;
++    if (parsed->at == parsed->codes.size()) {
++        result->Terminate.terminateCode = 0;
++        return 0;
++    }
++    result->FontCode.font = parsed->font;
++    result->FontCode.code = parsed->codes[parsed->at++];
++    return 1;
++}
++
++struct Placed {
++    float x;
++    float y;
++    float stepX;
++    float stepY;
++};
++
++struct Written {
++    std::vector<Placed> steps;
++    FontWritingMetrics metrics{};
++};
++
++static Written Write(const FontMemory& memory, FontHandle font, std::vector<std::uint32_t> codes, std::size_t start = 0) {
++    ParsedCodes parsed{std::move(codes), 0, font};
++    FontTextSource source{};
++    Require(sceFontTextSourceInit(&source, parsed.codes.data(), static_cast<std::uint32_t>(parsed.codes.size() * 4), ParseCodes, &parsed) == SCE_FONT_OK);
++    FontString string = nullptr;
++    Require(sceFontCreateString(&memory, &source, nullptr, &string) == SCE_FONT_OK);
++    std::uint32_t count = 0;
++    const FontTextCharacter* characters = sceFontStringRefersTextCharacters(string, &count);
++    Require(characters != nullptr && count == parsed.codes.size());
++    FontWriting writing{};
++    Require(sceFontWritingInit(&writing, string, characters + start) == SCE_FONT_OK);
++    Written written;
++    while (const FontWritingStep* step = sceFontWritingRefersRenderStep(&writing)) written.steps.push_back({step->Positioning.x, step->Positioning.y, step->x, step->y});
++    Require(written.steps.size() == count - start);
++    Require(sceFontWritingGetRenderMetrics(&writing, &written.metrics) == SCE_FONT_OK);
++    Require(sceFontDestroyString(&string) == SCE_FONT_OK);
++    return written;
++}
++
++static bool Near(float value, float expected) {
++    return std::fabs(value - expected) < 0.001f;
++}
++
++static bool At(const Placed& placed, float x, float y) {
++    return Near(placed.x, x) && Near(placed.y, y);
++}
++
++static bool AtPen(const Placed& placed) {
++    return placed.x == placed.stepX && placed.y == placed.stepY;
++}
++
++static FontHandle Open(FontLibrary library, const Bytes& data) {
++    FontHandle font = nullptr;
++    Require(sceFontOpenFontMemory(library, data.data(), static_cast<std::uint32_t>(data.size()), nullptr, &font) == SCE_FONT_OK);
++    Require(sceFontSetScalePixel(font, 100.0f, 100.0f) == SCE_FONT_OK);
++    return font;
++}
++
++int main() {
++    const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
++    FontMemory memory{};
++    Require(sceFontMemoryInit(&memory, nullptr, 0, &iface, nullptr, nullptr, nullptr) == SCE_FONT_OK);
++    FontLibrary library = nullptr;
++    Require(sceFontCreateLibrary(&memory, sceFontSelectLibraryFt(0), &library) == SCE_FONT_OK);
++    Require(sceFontSupportExternalFonts(library, 4, 0x52) == SCE_FONT_OK);
++
++    // 1000 units per em at 100 pixels, and every glyph advances 500 units.
++    const Bytes positioning = PositioningTable();
++    const Bytes data = BuildFont(GLYPH_COUNT, {{"cmap", CharacterMap()}, {"GPOS", positioning}});
++    FontHandle font = Open(library, data);
++
++    const Written stacked = Write(memory, font, {KO_KAI, SARA_II, MAI_EK, 'A'});
++    Require(AtPen(stacked.steps[0]));
++    Require(At(stacked.steps[1], 53.0f, 2.0f));
++    Require(At(stacked.steps[2], 51.0f, -23.0f));
++    Require(AtPen(stacked.steps[3]));
++    for (std::size_t i = 0; i < stacked.steps.size(); ++i) Require(Near(stacked.steps[i].stepX, 50.0f * static_cast<float>(i)) && stacked.steps[i].stepY == 0.0f);
++    Require(Near(stacked.metrics.advanceX, 200.0f) && stacked.metrics.advanceY == 0.0f);
++    Require(Near(stacked.metrics.Extent.top, -23.0f) && Near(stacked.metrics.Extent.bottom, 2.0f));
++
++    const Written single = Write(memory, font, {KO_KAI, MAI_EK});
++    Require(At(single.steps[1], 51.0f, 2.0f));
++    const Written belowVowel = Write(memory, font, {KO_KAI, SARA_U, MAI_EK});
++    Require(AtPen(belowVowel.steps[1]));
++    Require(At(belowVowel.steps[2], 51.0f, 2.0f));
++    const Written beforeSaraAm = Write(memory, font, {KO_KAI, MAI_EK, SARA_AM});
++    Require(At(beforeSaraAm.steps[1], 46.0f, -26.0f));
++    Require(AtPen(beforeSaraAm.steps[2]));
++    const Written fromTone = Write(memory, font, {KO_KAI, SARA_II, MAI_EK}, 2);
++    Require(At(fromTone.steps[0], -49.0f, -23.0f));
++
++    for (const Placed& placed : Write(memory, font, {MAI_EK, 'A', KO_KAI, SARA_AM}).steps) Require(AtPen(placed));
++    Write(memory, font, std::vector<std::uint32_t>(64, MAI_EK));
++
++    const Bytes plainData = BuildFont(GLYPH_COUNT, {{"cmap", CharacterMap()}});
++    FontHandle plain = Open(library, plainData);
++    for (const Placed& placed : Write(memory, plain, {KO_KAI, SARA_II, MAI_EK, SARA_AM}).steps) Require(AtPen(placed));
++    Require(sceFontCloseFont(plain) == SCE_FONT_OK);
++
++    for (std::size_t size = 1; size < positioning.size(); ++size) {
++        const Bytes cutData = BuildFont(GLYPH_COUNT, {{"cmap", CharacterMap()}, {"GPOS", Bytes(positioning.begin(), positioning.begin() + static_cast<std::ptrdiff_t>(size))}});
++        FontHandle cut = Open(library, cutData);
++        for (const Placed& placed : Write(memory, cut, {KO_KAI, SARA_II, MAI_EK, SARA_AM}).steps) Require(std::isfinite(placed.x) && std::isfinite(placed.y));
++        Require(sceFontCloseFont(cut) == SCE_FONT_OK);
++    }
++
++    Require(sceFontCloseFont(font) == SCE_FONT_OK);
++    Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);
++    Require(allocations == 0);
++    Require(sceFontMemoryTerm(&memory) == SCE_FONT_OK);
++}
+-- 
+2.56.1.windows.2
+
