@@ -57,5 +57,55 @@ namespace AstroHybrid.App.Tests
         {
             Assert.Equal(expected, HardwareDetector.NvidiaRtxSeries(name));
         }
+        [Theory]
+        [InlineData("NVIDIA GeForce GTX 1080", "NVIDIA", false)]
+        [InlineData("NVIDIA GeForce GTX 1080 Ti", "NVIDIA", false)]
+        [InlineData("NVIDIA GeForce GTX 1060 6GB", "NVIDIA", false)]
+        [InlineData("NVIDIA GeForce GTX 970", "NVIDIA", false)]
+        [InlineData("NVIDIA GeForce MX450", "NVIDIA", false)]
+        [InlineData("NVIDIA GeForce GTX 1660 SUPER", "NVIDIA", true)]
+        [InlineData("NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA", true)]
+        [InlineData("NVIDIA GeForce RTX 5070 Ti", "NVIDIA", true)]
+        [InlineData("AMD Radeon RX 5700 XT", "AMD", false)]
+        [InlineData("AMD Radeon RX 580 Series", "AMD", false)]
+        [InlineData("AMD Radeon RX Vega 64", "AMD", false)]
+        [InlineData("AMD Radeon RX 6600 XT", "AMD", true)]
+        [InlineData("AMD Radeon RX 9070 XT", "AMD", true)]
+        [InlineData("AMD Radeon 780M Graphics", "AMD", true)]
+        [InlineData("AMD Radeon(TM) Graphics", "AMD", null)]
+        [InlineData("Intel(R) UHD Graphics 770", "Intel", false)]
+        [InlineData("Intel(R) Iris(R) Xe Graphics", "Intel", false)]
+        [InlineData("Intel(R) Arc(TM) A770 Graphics", "Intel", true)]
+        [InlineData("Intel(R) Arc(TM) Graphics", "Intel", true)]
+        public void ClassifiesMeshShaderHardwareSupport(string name, string vendor, bool? expected)
+        {
+            var gpu = new GpuAdapter { Name = name, Vendor = vendor, RtxSeries = HardwareDetector.NvidiaRtxSeries(name) };
+            HardwareDetector.ApplyMeshShaderSupport(gpu);
+            Assert.Equal(expected, gpu.SupportsMeshShaders);
+        }
+
+        [Fact]
+        public void WarnsUnsupportedGtx1080WithNoWorkaroundAndPrefersSupportedDiscreteGpu()
+        {
+            var gtx1080 = new GpuAdapter { Name = "NVIDIA GeForce GTX 1080", Vendor = "NVIDIA", IsDiscrete = true };
+            HardwareDetector.ApplyMeshShaderSupport(gtx1080);
+            var singlePc = new HardwareInfo { Gpus = { gtx1080 } };
+            var warning = HardwareDetector.DescribeGpuRequirementWarning(singlePc);
+            Assert.NotNull(warning);
+            Assert.Contains("NVIDIA GeForce GTX 1080", warning);
+            Assert.Contains("no setting or configuration option", warning);
+
+            var intelUhd = new GpuAdapter { Name = "Intel(R) UHD Graphics", Vendor = "Intel", IsIntegrated = true, IsPrimaryDisplay = true };
+            HardwareDetector.ApplyMeshShaderSupport(intelUhd);
+            var rtx3060 = new GpuAdapter { Name = "NVIDIA GeForce RTX 3060 Laptop GPU", Vendor = "NVIDIA", IsDiscrete = true, RtxSeries = 30 };
+            HardwareDetector.ApplyMeshShaderSupport(rtx3060);
+            var laptop = new HardwareInfo { Gpus = { intelUhd, rtx3060 } };
+            Assert.Null(HardwareDetector.DescribeGpuRequirementWarning(laptop)); // Auto selects RTX 3060
+
+            laptop.SelectGpu(0); // User manually picked Intel UHD
+            var switchWarn = HardwareDetector.DescribeGpuRequirementWarning(laptop);
+            Assert.NotNull(switchWarn);
+            Assert.Contains("Switch to NVIDIA GeForce RTX 3060 Laptop GPU", switchWarn);
+        }
     }
 }
