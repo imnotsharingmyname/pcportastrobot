@@ -74,7 +74,6 @@ public partial class AdvancedView : UserControl, IPageRefresh
 
         HangWatchdogBox.IsChecked = _settings.HangWatchdog;
         MotionBox.IsChecked = _settings.PadMotion;
-        TriggerBox.IsChecked = _settings.TriggerState;
         DsSpeakerBox.IsChecked = _settings.DsWirelessSpeaker;
         DsHapticsBox.IsChecked = _settings.DsWirelessHaptics;
         ShaderCacheBox.IsChecked = _settings.ShaderCache;
@@ -119,7 +118,6 @@ public partial class AdvancedView : UserControl, IPageRefresh
 
         _settings.HangWatchdog = HangWatchdogBox.IsChecked == true;
         _settings.PadMotion = MotionBox.IsChecked == true;
-        _settings.TriggerState = TriggerBox.IsChecked == true;
         _settings.DsWirelessSpeaker = DsSpeakerBox.IsChecked == true;
         _settings.DsWirelessHaptics = DsHapticsBox.IsChecked == true;
         _settings.ShaderCache = ShaderCacheBox.IsChecked == true;

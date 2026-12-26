@@ -259,20 +259,6 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public bool TriggerState
-        {
-            get => _mainViewModel.Settings.TriggerState;
-            set
-            {
-                if (!Equals(_mainViewModel.Settings.TriggerState, value))
-                {
-                    _mainViewModel.Settings.TriggerState = value;
-                    OnPropertyChanged();
-                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
-                }
-            }
-        }
-
         public bool SkipIntro
         {
             get => _mainViewModel.Settings.SkipIntro;
@@ -320,8 +306,6 @@ namespace AstroHybrid.App.ViewModels
         public string PriorityNote => "Process priority (above normal recommended) and the command-processor thread priority (2 = highest) keep other programs off the reserved core.";
 
         public string MotionNote => "Enables physical accelerometer/gyroscope input on DualSense and Switch Pro controllers. Emulated right-stick tilt (View/Back + right stick) still works when this is off.";
-
-        public string TriggerNote2 => "Enables DualSense trigger effect state reporting. The game ignores L2/R2 without it.";
 
         public string SkipIntroNote => "Skips the opening PlayStation Studios and Team Asobi intro videos (-skipIntro).";
 

@@ -298,6 +298,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         env[name] = value
     configure_system_fonts(run, env)
     if args.hybrid:
+        # An install set up before the ship bullet patch (#522, #527) gets it once, without a new setup.
+        try:
+            from patch_game import upgrade_ship_bullets
+            upgrade_ship_bullets(binary)
+        except (ImportError, OSError, ValueError) as error:
+            log(f"== ship bullet upgrade skipped: {error}")
         configure_hybrid_cache(env)
         # An install set up before the progress guards (#561, #644, #646) gets them once, without a new setup.
         try:
