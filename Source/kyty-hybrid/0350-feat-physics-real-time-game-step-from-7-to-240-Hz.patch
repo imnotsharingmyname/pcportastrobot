@@ -27,10 +27,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  create mode 100644 tests/GameStepTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 6b431be..32ba3cd 100644
+index b280e69..5eabfa4 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1106,6 +1106,9 @@ endif()
+@@ -1114,6 +1114,9 @@ endif()
  add_executable(vblank_frame_limit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VblankFrameLimitTests.cpp")
  target_include_directories(vblank_frame_limit_tests PRIVATE "${KYTY_SOURCE_DIR}")
  
@@ -40,7 +40,7 @@ index 6b431be..32ba3cd 100644
  add_executable(eop_timestamp_tests EXCLUDE_FROM_ALL
  	"${KYTY_TESTS_DIR}/EopTimestampTests.cpp"
  )
-@@ -1282,6 +1285,7 @@ if(BUILD_TESTING)
+@@ -1299,6 +1302,7 @@ if(BUILD_TESTING)
  	add_test(NAME eop_timestamp COMMAND $<TARGET_FILE:eop_timestamp_tests>)
  	add_test(NAME host_input_pulse COMMAND $<TARGET_FILE:host_input_pulse_tests>)
  	add_test(NAME vblank_frame_limit COMMAND $<TARGET_FILE:vblank_frame_limit_tests>)
@@ -48,7 +48,7 @@ index 6b431be..32ba3cd 100644
  	add_test(NAME repeat_trace COMMAND $<TARGET_FILE:repeat_trace_tests>)
  	add_test(NAME binding_path COMMAND $<TARGET_FILE:binding_path_tests>)
  	add_test(NAME cp_recorder COMMAND $<TARGET_FILE:cp_recorder_tests>)
-@@ -2587,6 +2591,7 @@ if(BUILD_TESTING)
+@@ -2670,6 +2674,7 @@ if(BUILD_TESTING)
  		save_data_dialog_tests
  		http_uri_parse_tests
  		vblank_frame_limit_tests
@@ -115,10 +115,10 @@ index 0000000..aa48a0b
 +
 +#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_GAMESTEP_H_
 diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
-index 4b55ddf..eb88a2e 100644
+index 1905bb2..a29c76b 100644
 --- a/src/graphics/presentation/videoOut.cpp
 +++ b/src/graphics/presentation/videoOut.cpp
-@@ -30,6 +30,7 @@
+@@ -31,6 +31,7 @@
  #include "graphics/host_gpu/renderer/image/imageInfo.h"
  #include "graphics/host_gpu/renderer/render.h"
  #include "graphics/host_gpu/renderer/renderContext.h"
@@ -126,7 +126,7 @@ index 4b55ddf..eb88a2e 100644
  #include "graphics/presentation/performanceOverlay.h"
  #include "graphics/presentation/presenter.h"
  #include "graphics/presentation/vblankFrameLimit.h"
-@@ -950,7 +951,7 @@ std::atomic<bool> g_game_step_available {false};
+@@ -962,7 +963,7 @@ std::atomic<bool> g_game_step_available {false};
  // present writes the measured frame rate there; ASTROHYBRID_GAME_SPEED_PERCENT (25..150, default 100)
  // scales the result (90 = 10% slower). Every
  // present writes the measured frame rate there (the limit itself when the cadence holds it), clamped
@@ -135,7 +135,7 @@ index 4b55ddf..eb88a2e 100644
  void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t limit) {
  	static const bool enabled = [] {
  		const char* value = std::getenv("ASTROHYBRID_GAME_SPEED");
-@@ -1004,14 +1005,15 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+@@ -1041,14 +1042,15 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
  		}
  		return;
  	}
