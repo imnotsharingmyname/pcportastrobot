@@ -145,7 +145,7 @@ index 4b55ddf..eb88a2e 100644
 -	}
  	// Cap max physics/gameplay dt at 1/30 s (min rate 30 Hz) so heavy laptop/FG drops to 20-28 FPS
  	// do not break spawners, disappearing bridges/scarecrows (#188, #227), or collision triggers.
--	rate = std::clamp(rate, 30.0, 120.0) / step.scale;
+-	rate = std::clamp(rate, 30.0, double {MAX_GAME_STEP_RATE}) / step.scale;
 -	if (std::abs(rate - *step.fps) < 0.75) {
 +	// ASTROHYBRID_MIN_GAME_STEP_HZ (7..30) lowers the floor and ASTROHYBRID_MAX_GAME_STEP_HZ (60..240) raises the
 +	// ceiling. The launcher sets them only when the delta-time physics fixes are patched into the game executable.
