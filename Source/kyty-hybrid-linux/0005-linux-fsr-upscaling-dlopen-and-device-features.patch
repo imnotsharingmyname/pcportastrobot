@@ -4,19 +4,19 @@ Subject: [PATCH] linux: enable FSR 3.1/4.1.2 upscaling via dlopen and safe
  device features
 
 ---
- CMakeLists.txt                                |  14 +
- src/fsr_linux/include/api/include/ffx_api.h   | 217 ++++++++++++
- .../include/api/include/ffx_api_loader.h      |   8 +
- .../include/api/include/ffx_api_types.h       | 257 +++++++++++++++
- .../include/api/include/vk/ffx_api_vk.h       | 308 ++++++++++++++++++
- .../include/upscalers/include/ffx_upscale.h   | 230 +++++++++++++
- src/graphics/host_gpu/renderer/dlss.h         |   3 +
- src/graphics/host_gpu/renderer/fsr.cpp        |   9 +-
- src/graphics/host_gpu/renderer/fsr.inc        | 173 ++++++++--
- .../host_gpu/renderer/fsrLinuxPolicy.h        | 206 ++++++++++++
- .../presentation/window/vulkanWindow.cpp      |  70 ++++
- tests/LinuxFsrPolicyTests.cpp                 | 120 +++++++
- 12 files changed, 1588 insertions(+), 27 deletions(-)
+ CMakeLists.txt                                     |  14 +
+ src/fsr_linux/include/api/include/ffx_api.h        | 217 +++++++++++++++
+ src/fsr_linux/include/api/include/ffx_api_loader.h |   8 +
+ src/fsr_linux/include/api/include/ffx_api_types.h  | 257 +++++++++++++++++
+ src/fsr_linux/include/api/include/vk/ffx_api_vk.h  | 308 +++++++++++++++++++++
+ .../include/upscalers/include/ffx_upscale.h        | 230 +++++++++++++++
+ src/graphics/host_gpu/renderer/dlss.h              |   3 +
+ src/graphics/host_gpu/renderer/fsr.cpp             |   9 +-
+ src/graphics/host_gpu/renderer/fsr.inc             | 173 ++++++++++--
+ src/graphics/host_gpu/renderer/fsrLinuxPolicy.h    | 206 ++++++++++++++
+ src/graphics/presentation/window/vulkanWindow.cpp  |  68 +++++
+ tests/LinuxFsrPolicyTests.cpp                      | 120 ++++++++
+ 12 files changed, 1586 insertions(+), 27 deletions(-)
  create mode 100644 src/fsr_linux/include/api/include/ffx_api.h
  create mode 100644 src/fsr_linux/include/api/include/ffx_api_loader.h
  create mode 100644 src/fsr_linux/include/api/include/ffx_api_types.h
@@ -1599,22 +1599,16 @@ index 0000000..b5f112b
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRLINUXPOLICY_H_
 diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
-index 9950c9f..e46b812 100644
+index 9950c9f..4787f40 100644
 --- a/src/graphics/presentation/window/vulkanWindow.cpp
 +++ b/src/graphics/presentation/window/vulkanWindow.cpp
-@@ -1625,6 +1625,60 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+@@ -1625,6 +1625,58 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
  		                    reinterpret_cast<VkDeviceCreateInfo&>(create_info),
  		                    reinterpret_cast<VkPhysicalDeviceFeatures&>(device_features));
  	}
 +#if !defined(_WIN32)
 +	// ASTROHYBRID_FSR (Linux): enable optional compute-shader derivatives and FSR 4 ML features
 +	// strictly when the physical device actually supports them (never fail vkCreateDevice).
-+	struct FsrComputeDerivativesFeatures {
-+		VkStructureType sType;
-+		void*           pNext;
-+		VkBool32        computeDerivativeGroupQuads;
-+		VkBool32        computeDerivativeGroupLinear;
-+	} fsr_derivatives {static_cast<VkStructureType>(1000201000), nullptr, VK_FALSE, VK_FALSE};
 +	struct FsrCoopMatrixFeatures {
 +		VkStructureType sType;
 +		void*           pNext;
@@ -1632,14 +1626,18 @@ index 9950c9f..e46b812 100644
 +		bool deriv_supported = false;
 +		bool fsr4_ml_supported = false;
 +		if (HasExtension(device_extensions, "VK_KHR_compute_shader_derivatives")) {
-+			vk::PhysicalDeviceFeatures2 query {};
-+			query.pNext = &fsr_derivatives;
++			vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR supported {};
++			vk::PhysicalDeviceFeatures2                           query {};
++			query.pNext = &supported;
 +			physical_device.getFeatures2(&query);
-+			if (fsr_derivatives.computeDerivativeGroupQuads == VK_TRUE ||
-+			    fsr_derivatives.computeDerivativeGroupLinear == VK_TRUE) {
-+				deriv_supported      = true;
-+				fsr_derivatives.pNext = const_cast<void*>(create_info.pNext);
-+				create_info.pNext     = &fsr_derivatives;
++			// compute_derivatives is already in the chain when the device has quad derivatives. A structure
++			// type may appear only once there, so extend it instead of adding a second one.
++			const bool chained = compute_derivatives.computeDerivativeGroupQuads == VK_TRUE;
++			compute_derivatives.computeDerivativeGroupLinear = supported.computeDerivativeGroupLinear;
++			deriv_supported = chained || supported.computeDerivativeGroupLinear == VK_TRUE;
++			if (deriv_supported && !chained) {
++				compute_derivatives.pNext = const_cast<void*>(create_info.pNext);
++				create_info.pNext         = &compute_derivatives;
 +			}
 +		}
 +		if (Fsr::WantsFsr4() && HasExtension(device_extensions, "VK_KHR_cooperative_matrix") &&
@@ -1663,7 +1661,7 @@ index 9950c9f..e46b812 100644
  
  	vk::Device device = nullptr;
  
-@@ -2398,6 +2452,22 @@ void WindowContext::CreateVulkan() {
+@@ -2398,6 +2450,22 @@ void WindowContext::CreateVulkan() {
  				std::printf("XeSS: device extension %s unavailable\n", name);
  			}
  		}
