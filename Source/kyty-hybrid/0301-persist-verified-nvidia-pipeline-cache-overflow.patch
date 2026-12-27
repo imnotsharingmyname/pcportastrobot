@@ -1,0 +1,676 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Persist overflow Vulkan pipelines and verify prepared cache
+ data
+
+---
+ .../renderer/pipeline/pipelineCache.cpp       | 427 +++++++++++++-----
+ .../renderer/pipeline/pipelineCache.h         |   2 +
+ 2 files changed, 307 insertions(+), 122 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 456e894..bb03225 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -315,6 +315,51 @@ uint64_t EnvU64(const char* name, uint64_t default_value) {
+ 	return end != value ? parsed : default_value;
+ }
+ 
++// Leave headroom before NVIDIA's opaque cache stops exporting new entries. The limit
++// applies to each VkPipelineCache, even when both objects use the same VkDevice.
++constexpr size_t NvidiaDriverCacheSplitBytes = 160'000'000;
++
++template <typename Info>
++bool ProbeDriverCache(vk::Device device, vk::PipelineCache cache, const Info& info,
++                      vk::Pipeline* pipeline, bool require_application_cache_hit = false) {
++	if (cache == nullptr) return false;
++	auto probe = info;
++	probe.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
++	vk::PipelineCreationFeedback feedback {};
++	vk::PipelineCreationFeedbackCreateInfo feedback_info {};
++	if (require_application_cache_hit) {
++		feedback_info.pNext = probe.pNext;
++		feedback_info.pPipelineCreationFeedback = &feedback;
++		probe.pNext = &feedback_info;
++	}
++	vk::Pipeline result_pipeline {};
++	const auto result = [&] {
++		if constexpr (std::is_same_v<Info, vk::GraphicsPipelineCreateInfo>) {
++			return device.createGraphicsPipelines(cache, 1, &probe, nullptr, &result_pipeline);
++		} else {
++			return device.createComputePipelines(cache, 1, &probe, nullptr, &result_pipeline);
++		}
++	}();
++	const auto application_hit = vk::PipelineCreationFeedbackFlagBits::eValid |
++	                             vk::PipelineCreationFeedbackFlagBits::eApplicationPipelineCacheHit;
++	if (result == vk::Result::eSuccess && result_pipeline != nullptr &&
++	    (!require_application_cache_hit || (feedback.flags & application_hit) == application_hit)) {
++		*pipeline = result_pipeline;
++		return true;
++	}
++	if (result_pipeline != nullptr) device.destroyPipeline(result_pipeline, nullptr);
++	return false;
++}
++
++template <typename Info>
++bool ProbeFrozenDriverCaches(vk::Device device, std::span<const vk::PipelineCache> caches,
++                             const Info& info, vk::Pipeline* pipeline) {
++	for (const auto cache: caches) {
++		if (ProbeDriverCache(device, cache, info, pipeline)) return true;
++	}
++	return false;
++}
++
+ // When the background saver writes the driver cache (KYTY_PIPELINE_CACHE_SAVE=0 disables it and
+ // leaves only the save at exit). A save needs at least MIN_NEW (32) pipelines created since the
+ // last one and no new pipeline for SETTLE (2 s), so it does not compete with a compile burst; then
+@@ -4274,24 +4319,24 @@ struct PipelineCache::FastFirstState {
+ 			return plain();
+ 		}
+ 		const bool known = cache.IsKnownPipeline(content.key);
+-		if (probe_supported && (probe_all || known)) {
+-			auto probe_info  = info;
+-			probe_info.flags = vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+-			vk::Pipeline cached      = nullptr;
+-			const auto   probe_begin = CompileClockNs();
+-			const auto   probed =
+-			    device.createGraphicsPipelines(cache.m_driver_cache, 1, &probe_info, nullptr, &cached);
++		if (probe_supported && (probe_all || known || !cache.FrozenDriverCaches().empty())) {
++			const auto probe_begin = CompileClockNs();
++			const bool hit =
++			    ((probe_all || known) && ProbeDriverCache(device, cache.m_driver_cache, info, pipeline)) ||
++			    ProbeFrozenDriverCaches(device, cache.FrozenDriverCaches(), info, pipeline);
+ 			counters.probe_ns.fetch_add(CompileClockNs() - probe_begin, std::memory_order_relaxed);
+-			if (probed == vk::Result::eSuccess && cached != nullptr) {
++			if (hit) {
+ 				counters.cache_hits.fetch_add(1, std::memory_order_relaxed);
+ 				out.cache_hit = true;
+-				*pipeline     = cached;
+ 				cache.NoteKnownPipeline(content.key);
+-				return probed;
++				return vk::Result::eSuccess;
+ 			}
+-			if (cached != nullptr) device.destroyPipeline(cached, nullptr);
+ 			if (known) g_compile_totals.known_misses.fetch_add(1, std::memory_order_relaxed);
+ 		}
++		// When the primary has saturated, give the driver the writable cache on
++		// the first compile. Compiling without a cache first can make the later
++		// optimized create an internal hit without exporting the needed data.
++		if (!cache.FrozenDriverCaches().empty()) return plain();
+ 		if (!scheduler.TryReserve()) {
+ 			counters.cap_fallbacks.fetch_add(1, std::memory_order_relaxed);
+ 			return plain();
+@@ -4338,24 +4383,21 @@ struct PipelineCache::FastFirstState {
+ 			return plain();
+ 		}
+ 		const bool known = cache.IsKnownPipeline(key);
+-		if (probe_supported && (probe_all || known)) {
+-			auto probe_info  = info;
+-			probe_info.flags = vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+-			vk::Pipeline cached      = nullptr;
+-			const auto   probe_begin = CompileClockNs();
+-			const auto   probed =
+-			    device.createComputePipelines(cache.m_driver_cache, 1, &probe_info, nullptr, &cached);
++		if (probe_supported && (probe_all || known || !cache.FrozenDriverCaches().empty())) {
++			const auto probe_begin = CompileClockNs();
++			const bool hit =
++			    ((probe_all || known) && ProbeDriverCache(device, cache.m_driver_cache, info, pipeline)) ||
++			    ProbeFrozenDriverCaches(device, cache.FrozenDriverCaches(), info, pipeline);
+ 			counters.probe_ns.fetch_add(CompileClockNs() - probe_begin, std::memory_order_relaxed);
+-			if (probed == vk::Result::eSuccess && cached != nullptr) {
++			if (hit) {
+ 				counters.cache_hits.fetch_add(1, std::memory_order_relaxed);
+ 				out.cache_hit = true;
+-				*pipeline     = cached;
+ 				cache.NoteKnownPipeline(key);
+-				return probed;
++				return vk::Result::eSuccess;
+ 			}
+-			if (cached != nullptr) device.destroyPipeline(cached, nullptr);
+ 			if (known) g_compile_totals.known_misses.fetch_add(1, std::memory_order_relaxed);
+ 		}
++		if (!cache.FrozenDriverCaches().empty()) return plain();
+ 		if (!scheduler.TryReserve()) {
+ 			counters.cap_fallbacks.fetch_add(1, std::memory_order_relaxed);
+ 			return plain();
+@@ -4973,8 +5015,8 @@ bool DecodeJournalPayload(std::span<const uint8_t> bytes, JournalPayload& out) {
+ // path (RtState). A dispatch that comes first builds its pipeline as usual and the prewarmed one is
+ // dropped: wasted work, never a wait. KYTY_PIPELINE_PREWARM_THREADS (default 1, 4 when preparing, 1..8).
+ struct PipelineCache::ComputePrewarm {
+-	ComputePrewarm(PipelineCache& owner, size_t threads)
+-	    : cache(owner), queue(threads, SIZE_MAX, Common::PlaceCurrentThreadCold) {}
++	ComputePrewarm(PipelineCache& owner, size_t threads, bool preparing_list)
++	    : cache(owner), preparing(preparing_list), queue(threads, SIZE_MAX, Common::PlaceCurrentThreadCold) {}
+ 	~ComputePrewarm() { Stop(); }
+ 	ComputePrewarm(const ComputePrewarm&)            = delete;
+ 	ComputePrewarm& operator=(const ComputePrewarm&) = delete;
+@@ -5028,8 +5070,17 @@ struct PipelineCache::ComputePrewarm {
+ 		}
+ 		auto                      pipeline = std::make_unique<Pipeline>();
+ 		uint64_t                  key      = 0;
+-		ComputePipelineCreateHook hook     = [&](const vk::ComputePipelineCreateInfo& create, vk::Pipeline* out) {
++		ComputePipelineCreateHook hook = [&](const vk::ComputePipelineCreateInfo& create, vk::Pipeline* out) {
+             key = cache.m_known != nullptr ? ComputePipelineKey(create) : 0;
++            if (!preparing && ProbeFrozenDriverCaches(cache.m_graphics.device, cache.FrozenDriverCaches(), create, out)) {
++                return vk::Result::eSuccess;
++            }
++            if (preparing) {
++                auto snapshot = FastFirstState::ComputeSnapshot::Capture(create);
++                std::scoped_lock lock(verification_mutex);
++                if (snapshot != nullptr) prepared.emplace_back(std::move(snapshot));
++                else ++unverifiable;
++            }
+             return cache.m_graphics.device.createComputePipelines(cache.m_driver_cache, 1, &create, nullptr, out);
+ 		};
+ 		vk::Result          result = vk::Result::eSuccess;
+@@ -5057,9 +5108,31 @@ struct PipelineCache::ComputePrewarm {
+ 		g_compile_totals.prewarm_built.fetch_add(1, std::memory_order_relaxed);
+ 	}
+ 
++	bool VerifySaved(vk::PipelineCache saved) {
++		size_t misses = unverifiable;
++		auto& device = cache.m_graphics.device;
++		// All workers have joined. The published pipelines still own their layouts and
++		// the program cache still owns the shader modules named in the create infos.
++		for (const auto& snapshot: prepared) {
++			vk::Pipeline pipeline {};
++			if (ProbeDriverCache(device, saved, snapshot->info, &pipeline, true)) {
++				device.destroyPipeline(pipeline, nullptr);
++			} else {
++				++misses;
++			}
++		}
++		PipelineCacheLog("Prepare shaders: {} saved compute pipelines probed, {} not retained",
++		                 prepared.size(), misses);
++		return failed.load() == 0 && misses == 0;
++	}
++
+ 	PipelineCache&        cache;
+ 	std::atomic<bool>     stopped {false};
+ 	std::atomic<uint64_t> requested {0}, dropped {0}, failed {0};
++	const bool preparing;
++	std::mutex verification_mutex;
++	std::vector<std::shared_ptr<FastFirstState::ComputeSnapshot>> prepared;
++	size_t unverifiable = 0;
+ 	PipelineCompileQueue  queue; // last: joined before the rest goes
+ };
+ 
+@@ -5124,6 +5197,7 @@ struct PipelineCache::JournalReplay {
+ 		force    = force_known;
+ 		begin_ns = CompileClockNs();
+ 		const auto workers = std::max<uint32_t>(1, thread_count);
++		verify_threads = workers;
+ 		running = workers;
+ 		for (uint32_t i = 0; i < workers; i++) threads.emplace_back([this] { Worker(); });
+ 	}
+@@ -5229,7 +5303,7 @@ struct PipelineCache::JournalReplay {
+ 			                 static_cast<double>(g_compile_totals.journal_ns.load()) / 1e6, retargets.load(),
+ 			                 built_list.load(), skipped_known.load(), missing.load(), failed.load(),
+ 			                 skipped_full.load(), first_level, Level(), cache_bytes);
+-			items = {}; // the last worker: nothing reads the records any more
++			if (!preparing) items = {}; // preparation reuses the records to verify the saved cache
+ 		}
+ 	}
+ 
+@@ -5260,14 +5334,39 @@ struct PipelineCache::JournalReplay {
+ 		return cache_full.load(std::memory_order_relaxed);
+ 	}
+ 
+-	void Replay(const Item& item) {
++	// Recreate eligible list pipelines with compilation forbidden, using the just-saved
++	// blob in a new cache object. A successful create against the writable cache alone
++	// would also count driver-internal hits that did not survive serialization.
++	bool VerifySaved(vk::PipelineCache saved) {
++		std::atomic<size_t> index {0};
++		std::atomic<size_t> checked {0}, missed {0};
++		std::vector<std::jthread> verifiers;
++		for (unsigned worker = 0; worker < verify_threads; ++worker) {
++			verifiers.emplace_back([&] {
++				Common::PlaceCurrentThreadCold();
++				for (;;) {
++					const auto i = index.fetch_add(1, std::memory_order_relaxed);
++					if (i >= order.size()) break;
++					const auto& item = items[order[i]];
++					if (item.from_list) Replay(item, saved, &checked, &missed);
++				}
++			});
++		}
++		verifiers.clear(); // join before inspecting the totals
++		PipelineCacheLog("Prepare shaders: {} saved graphics pipelines probed, {} not retained",
++		                 checked.load(), missed.load());
++		return checked.load() != 0 && missed.load() == 0;
++	}
++
++	void Replay(const Item& item, vk::PipelineCache saved = {},
++	            std::atomic<size_t>* checked = nullptr, std::atomic<size_t>* missed = nullptr) {
+ 		const auto&    record = item.record;
+ 		JournalPayload payload;
+ 		if (!DecodeJournalPayload(record.payload, payload)) {
+ 			failed.fetch_add(1, std::memory_order_relaxed);
+ 			return;
+ 		}
+-		if (!item.from_list && CanSkip(record.key)) {
++		if (checked == nullptr && !item.from_list && CanSkip(record.key)) {
+ 			skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 			g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 			NoteReplayKey(record.key);
+@@ -5330,8 +5429,16 @@ struct PipelineCache::JournalReplay {
+ 		if (snapshot != nullptr) {
+ 			// The rebuilt create info must describe the journaled pipeline exactly.
+ 			const auto check = DescribeGraphicsPipeline(snapshot->Info(), signature.subspan(0));
+-			if (check.key != 0) NoteReplayKey(check.key);
+-			if (retargeted && check.key != 0 && CanSkip(check.key)) {
++			if (checked == nullptr && check.key != 0) NoteReplayKey(check.key);
++			if (checked != nullptr) {
++				if (check.key == record.key || (retargeted && check.key != 0)) {
++					checked->fetch_add(1, std::memory_order_relaxed);
++					if (!ProbeDriverCache(device, saved, snapshot->Info(), &pipeline, true)) {
++						missed->fetch_add(1, std::memory_order_relaxed);
++					}
++				}
++				ok = true; // verification has its own counters
++			} else if (retargeted && check.key != 0 && CanSkip(check.key)) {
+ 				skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 				g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 				ok = true;
+@@ -5344,7 +5451,7 @@ struct PipelineCache::JournalReplay {
+ 				HangWatchdog::Scope compile("graphics-pipeline-journal", record.key, 0, 0);
+ 				// A driver fault on a rebuilt create info (another translator's modules) costs the
+ 				// record, not the session.
+-				BuildContext context {&cache, &snapshot->Info(), &pipeline};
++				BuildContext context {&cache, &snapshot->Info(), &pipeline, !preparing};
+ 				const auto   fault = Common::CallCatchingStructuredException(&BuildSafely, &context);
+ 				const auto   ns    = CompileClockNs() - begin;
+ 				ok                 = fault == 0 && context.result == vk::Result::eSuccess && pipeline != nullptr;
+@@ -5384,13 +5491,19 @@ struct PipelineCache::JournalReplay {
+ 		PipelineCache*                        cache    = nullptr;
+ 		const vk::GraphicsPipelineCreateInfo* info     = nullptr;
+ 		vk::Pipeline*                         pipeline = nullptr;
++		bool                                  use_frozen = false;
+ 		vk::Result                            result   = vk::Result::eErrorUnknown;
+ 	};
+ 	static void BuildSafely(void* raw) {
+ 		auto& context  = *static_cast<BuildContext*>(raw);
+-		context.result = context.cache->m_graphics.device.createGraphicsPipelines(context.cache->m_driver_cache, 1,
+-		                                                                          context.info, nullptr,
+-		                                                                          context.pipeline);
++		auto& cache = *context.cache;
++		if (context.use_frozen &&
++		    ProbeFrozenDriverCaches(cache.m_graphics.device, cache.FrozenDriverCaches(), *context.info, context.pipeline)) {
++			context.result = vk::Result::eSuccess;
++		} else {
++			context.result = cache.m_graphics.device.createGraphicsPipelines(
++			    cache.m_driver_cache, 1, context.info, nullptr, context.pipeline);
++		}
+ 	}
+ 
+ 	void NoteReplayKey(uint64_t key) {
+@@ -5430,6 +5543,7 @@ struct PipelineCache::JournalReplay {
+ 	// the game created.
+ 	bool                         track        = false;
+ 	uint32_t                     first_level  = 0;
++	uint32_t                     verify_threads = 1;
+ 	uint64_t                     report_ns    = 10'000'000'000ull;
+ 	size_t                       cache_limit_bytes = 0; // 0: no limit
+ 	std::unordered_set<uint64_t> loaded_keys; // filled before Start; read-only afterwards
+@@ -5790,6 +5904,13 @@ void PipelineCache::RunListPrepare() {
+ 	size_t     size     = 0;
+ 	if (m_driver_cache != nullptr) (void)m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr);
+ 	Save();
++	if (!VerifyPreparedDriverCache() ||
++	    m_journal_replay->failed.load() != 0 || m_journal_replay->skipped_full.load() != 0) {
++		PipelineCacheLog("Prepare shaders: incomplete; the list could not be verified in the saved driver cache");
++		std::fflush(nullptr);
++		ExitPreparedProcess(3);
++	}
++	PipelineCacheLog("Prepare shaders: saved driver cache verified");
+ 	const auto& t = g_compile_totals;
+ 	PipelineCacheLog("Prepare shaders: done in {:.1f} s (shaders {:.1f} s, pipelines and saving {:.1f} s): {} "
+ 	                 "permutations replayed, {} graphics pipelines built, {} compute pipelines prewarmed; driver "
+@@ -5875,9 +5996,6 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 	InitializeDriverCache();
+ 	InitializePipelineList();
+ 	InitializeKnownPipelines();
+-	if (m_driver_cache != nullptr && DriverCacheSaveSettings::Get().enabled) {
+-		m_saver = std::make_unique<DriverCacheSaver>(*this);
+-	}
+ 	InitializeProgramDiskCache();
+ 	InitializeShaderPrecompile();
+ 	InitializePipelineJournal();
+@@ -6007,74 +6125,6 @@ PipelineCache::~PipelineCache() {
+ 	}
+ }
+ 
+-void PipelineCache::InitializeDriverCache() {
+-	const auto title_id = PipelineCacheFileTitleId();
+-	if (title_id.empty()) {
+-		return;
+-	}
+-	if (KYTY_BUILD != KYTY_BUILD_RELEASE) {
+-		PipelineCacheLog("Vulkan pipeline cache: disabled (non-Release build)");
+-		return;
+-	}
+-	// KYTY_PIPELINE_CACHE_PATH names another file (measurements of a first start: an empty cache
+-	// without touching the real one); the known-pipeline list goes next to it.
+-	if (const auto* custom = std::getenv("KYTY_PIPELINE_CACHE_PATH"); custom != nullptr && *custom != '\0') {
+-		m_driver_cache_path = std::filesystem::path(custom);
+-	} else {
+-		m_driver_cache_path = std::filesystem::path("_PipelineCache") / (title_id + ".bin");
+-	}
+-	auto path               = Common::PathToString(m_driver_cache_path);
+-	const bool cache_exists = Common::File::IsFileExisting(m_driver_cache_path);
+-	if (cache_exists) {
+-		PipelineCacheLog("Vulkan pipeline cache: loading {}", path);
+-	} else {
+-		PipelineCacheLog("Vulkan pipeline cache: initializing {}", path);
+-	}
+-	const auto           signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
+-	std::vector<uint8_t> initial_data;
+-	if (cache_exists) {
+-		ReadDriverCacheFile(m_driver_cache_path, signature, initial_data, true);
+-	}
+-	if (initial_data.empty()) {
+-		// A save writes "<file>.tmp" and then renames it over the file. Earlier builds deleted the
+-		// file before that rename, so a run killed in between left only the complete temporary
+-		// file. Its payload hash rejects a partially written one.
+-		auto temp_path = m_driver_cache_path;
+-		temp_path += ".tmp";
+-		if (Common::File::IsFileExisting(temp_path) &&
+-		    ReadDriverCacheFile(temp_path, signature, initial_data, false)) {
+-			path = Common::PathToString(temp_path);
+-			PipelineCacheLog("Vulkan pipeline cache: recovered the interrupted save {}", path);
+-		}
+-	}
+-
+-	vk::PipelineCacheCreateInfo create {};
+-	Common::RamStats::Range("driver cache load temporary", initial_data.data(), initial_data.capacity());
+-	create.initialDataSize = initial_data.size();
+-	create.pInitialData    = initial_data.empty() ? nullptr : initial_data.data();
+-	auto result = m_graphics.device.createPipelineCache(&create, nullptr, &m_driver_cache);
+-	if (result != vk::Result::eSuccess && !initial_data.empty()) {
+-		PipelineCacheLog("Vulkan pipeline cache: driver rejected {} ({}); starting empty", path,
+-		                 vk::to_string(result));
+-		initial_data.clear();
+-		create.initialDataSize = 0;
+-		create.pInitialData    = nullptr;
+-		result = m_graphics.device.createPipelineCache(&create, nullptr, &m_driver_cache);
+-	}
+-	if (result != vk::Result::eSuccess) {
+-		PipelineCacheLog("Vulkan pipeline cache: disabled ({})", vk::to_string(result));
+-		m_driver_cache = nullptr;
+-		return;
+-	}
+-	m_driver_cache_loaded = !initial_data.empty();
+-	if (!initial_data.empty()) {
+-		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
+-		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
+-	} else {
+-		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
+-	}
+-}
+-
+ // KYTY_PROGRAM_CACHE=0|1: the persistent translated-program cache (programDiskCache.h), next to
+ // the driver cache as _PipelineCache/<title>.programs.bin (KYTY_PROGRAM_CACHE_PATH names another
+ // file; tests use it). Default: ProgramDiskCacheDefault. KYTY_PROGRAM_CACHE_SAVE=0: no periodic
+@@ -6134,10 +6184,17 @@ void PipelineCache::InitializeProgramDiskCache() {
+ // compiled and the next boot compiled them again. The thread wakes once a second and saves by the
+ // DriverCacheSaveSettings rules; the command processor only bumps two atomics per new pipeline.
+ struct PipelineCache::DriverCacheSaver {
+-	explicit DriverCacheSaver(PipelineCache& owner): cache(owner), last_save_ns(CompileClockNs()) {
+-		thread = std::jthread([this](std::stop_token stop) { Run(stop); });
++	explicit DriverCacheSaver(PipelineCache& owner): cache(owner), last_save_ns(CompileClockNs()) {}
++	~DriverCacheSaver() {
++		Stop();
++		for (const auto handle: frozen) cache.m_graphics.device.destroyPipelineCache(handle, nullptr);
++	}
++
++	void Start() {
++		if (DriverCacheSaveSettings::Get().enabled) {
++			thread = std::jthread([this](std::stop_token stop) { Run(stop); });
++		}
+ 	}
+-	~DriverCacheSaver() { Stop(); }
+ 	DriverCacheSaver(const DriverCacheSaver&)            = delete;
+ 	DriverCacheSaver& operator=(const DriverCacheSaver&) = delete;
+ 
+@@ -6224,6 +6281,8 @@ struct PipelineCache::DriverCacheSaver {
+ 	static constexpr uint64_t WriteOversized = UINT64_MAX;
+ 
+ 	PipelineCache&        cache;
++	std::vector<vk::PipelineCache> frozen;
++	std::filesystem::path write_path;
+ 	std::atomic<uint64_t> created {0};
+ 	std::atomic<uint64_t> last_created_ns {0};
+ 	// Saver thread only, then Save() after Stop().
+@@ -6236,6 +6295,127 @@ struct PipelineCache::DriverCacheSaver {
+ 	std::jthread      thread; // Last: stopped before the members it uses are destroyed.
+ };
+ 
++namespace {
++
++vk::PipelineCache OpenDriverCache(GraphicContext& graphics, const std::filesystem::path& path,
++                                  bool allow_empty, size_t& loaded_bytes, bool recover_interrupted = true) {
++	const auto signature = DriverCacheSignature(graphics.GetPhysicalDeviceProperties());
++	std::vector<uint8_t> data;
++	if (!ReadDriverCacheFile(path, signature, data, false) && recover_interrupted) {
++		auto temporary = path;
++		temporary += ".tmp";
++		if (ReadDriverCacheFile(temporary, signature, data, false)) {
++			PipelineCacheLog("Vulkan pipeline cache: recovered the interrupted save {}",
++			                 Common::PathToString(temporary));
++		}
++	}
++	if (data.empty() && !allow_empty) return {};
++	const auto create = [&] {
++		vk::PipelineCacheCreateInfo info {};
++		info.initialDataSize = data.size();
++		info.pInitialData = data.empty() ? nullptr : data.data();
++		vk::PipelineCache handle {};
++		const auto result = graphics.device.createPipelineCache(&info, nullptr, &handle);
++		if (result != vk::Result::eSuccess) {
++			PipelineCacheLog("Vulkan pipeline cache: could not open {} ({})",
++			                 Common::PathToString(path), vk::to_string(result));
++			return vk::PipelineCache {};
++		}
++		return handle;
++	};
++	Common::RamStats::Range("driver cache load temporary", data.data(), data.capacity());
++	auto handle = create();
++	if (handle == nullptr && !data.empty() && allow_empty) {
++		data.clear();
++		handle = create();
++	}
++	loaded_bytes = handle != nullptr ? data.size() : 0;
++	if (handle != nullptr) {
++		PipelineCacheLog("Vulkan pipeline cache: {} {} bytes at {}", loaded_bytes != 0 ? "loaded" : "initialized",
++		                 loaded_bytes, Common::PathToString(path));
++	}
++	return handle;
++}
++
++} // namespace
++
++void PipelineCache::InitializeDriverCache() {
++	const auto title_id = PipelineCacheFileTitleId();
++	if (title_id.empty() || KYTY_BUILD != KYTY_BUILD_RELEASE) return;
++	const auto* custom = std::getenv("KYTY_PIPELINE_CACHE_PATH");
++	m_driver_cache_path = custom != nullptr && *custom != '\0' ? std::filesystem::path(custom)
++	                    : std::filesystem::path("_PipelineCache") / (title_id + ".bin");
++	size_t primary_bytes = 0;
++	m_driver_cache = OpenDriverCache(m_graphics, m_driver_cache_path, true, primary_bytes);
++	if (m_driver_cache == nullptr) return;
++	m_driver_cache_loaded = primary_bytes != 0;
++	m_saver = std::make_unique<DriverCacheSaver>(*this);
++	m_saver->write_path = m_driver_cache_path;
++	const auto* list = std::getenv("KYTY_PIPELINE_LIST");
++	const bool preparing_base = EnvU64("KYTY_PIPELINE_LIST_PREPARE", 0) != 0 &&
++	                            (list == nullptr || *list == '\0' || std::strcmp(list, "1") == 0 ||
++	                             std::filesystem::path(list).filename() == title_id + ".kyplst");
++	const bool split_supported = !preparing_base && m_graphics.GetPhysicalDeviceProperties().vendorID == 0x10de &&
++	                             m_graphics.pipeline_creation_cache_control_enabled &&
++	                             EnvU64("KYTY_PIPELINE_CACHE_OVERFLOW", 1) != 0;
++	if (split_supported) {
++		auto overflow_path = m_driver_cache_path;
++		overflow_path += ".overflow";
++		size_t overflow_bytes = 0;
++		const bool preparing = EnvU64("KYTY_PIPELINE_LIST_PREPARE", 0) != 0;
++		const bool primary_saturated = primary_bytes >= NvidiaDriverCacheSplitBytes;
++		auto overflow = OpenDriverCache(m_graphics, overflow_path,
++		                                preparing && primary_saturated, overflow_bytes);
++		if (preparing) {
++			if (overflow != nullptr) {
++				m_saver->write_path = std::move(overflow_path);
++				m_saver->frozen.push_back(m_driver_cache);
++				m_driver_cache = overflow;
++				m_driver_cache_loaded = m_driver_cache_loaded || overflow_bytes != 0;
++			}
++		} else if (primary_saturated || overflow != nullptr) {
++			// Lists can fill the driver's store with fewer exported bytes than the
++			// base pass. Keep the prepared blobs intact and give gameplay misses
++			// their own object, so they can be added even after both list passes.
++			auto gameplay_path = m_driver_cache_path;
++			gameplay_path += ".gameplay";
++			size_t gameplay_bytes = 0;
++			auto gameplay = OpenDriverCache(m_graphics, gameplay_path, true, gameplay_bytes);
++			if (gameplay != nullptr) {
++				m_saver->write_path = std::move(gameplay_path);
++				if (overflow != nullptr) m_saver->frozen.push_back(overflow);
++				m_saver->frozen.push_back(m_driver_cache);
++				m_driver_cache = gameplay;
++				m_driver_cache_loaded = m_driver_cache_loaded || overflow_bytes != 0 || gameplay_bytes != 0;
++			} else if (overflow != nullptr) {
++				m_saver->frozen.push_back(overflow);
++			}
++		}
++		if (!m_saver->frozen.empty()) {
++			PipelineCacheLog("Vulkan pipeline cache: retaining {} loaded objects; new pipelines go to {}",
++			                 m_saver->frozen.size(), Common::PathToString(m_saver->write_path));
++		}
++	}
++	m_saver->Start();
++}
++
++std::span<const vk::PipelineCache> PipelineCache::FrozenDriverCaches() const {
++	if (m_saver == nullptr) return {};
++	return m_saver->frozen;
++}
++
++bool PipelineCache::VerifyPreparedDriverCache() {
++	if (m_saver == nullptr) return false;
++	size_t saved_bytes = 0;
++	const auto saved = OpenDriverCache(m_graphics, m_saver->write_path, false, saved_bytes, false);
++	if (saved == nullptr) return false;
++	const bool verified = m_graphics.pipeline_creation_cache_control_enabled && m_journal_replay != nullptr &&
++	                      m_journal_replay->VerifySaved(saved) &&
++	                      (m_compute_prewarm == nullptr || m_compute_prewarm->VerifySaved(saved));
++	m_graphics.device.destroyPipelineCache(saved, nullptr);
++	return verified;
++}
++
+ void PipelineCache::NotePipelineCreated(uint64_t create_ns) {
+ 	if (m_saver == nullptr) {
+ 		return;
+@@ -6260,6 +6440,7 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 	    "pipeline-cache-snapshot",
+ 	    reinterpret_cast<uint64_t>(static_cast<VkPipelineCache>(m_driver_cache)), periodic);
+ 	const auto begin = CompileClockNs();
++	const auto& write_path = m_saver->write_path;
+ 	// Synchronization: vkGetPipelineCacheData has no externally synchronized parameter (vk.xml
+ 	// declares none for pipelineCache), and m_driver_cache is created without
+ 	// VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT, so vkCreate*Pipelines on the command
+@@ -6301,29 +6482,27 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
+ 	const auto payload_hash = XXH3_64bits(payload.data(), payload.size());
+ 	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
+-	if (periodic && prefix.size() + payload.size() > MaxDriverCacheFileSize) {
++	if (prefix.size() + payload.size() > MaxDriverCacheFileSize) {
+ 		// The loader rejects such a file and starts over; keep the last file that it accepts.
+-		// The exit save still writes it, which is what resets an overgrown cache.
+-		PipelineCacheLog("Vulkan pipeline cache: {} bytes exceed the {} byte cap; periodic saves "
+-		                 "stop, the exit save still writes it",
++		PipelineCacheLog("Vulkan pipeline cache: {} bytes exceed the {} byte cap; keeping the previous file",
+ 		                 payload.size(), MaxDriverCacheFileSize);
+-		return DriverCacheSaver::WriteOversized;
++		return periodic ? DriverCacheSaver::WriteOversized : 0;
+ 	}
+-	if (DriverCacheFileMatches(m_driver_cache_path, prefix, payload)) {
++	if (DriverCacheFileMatches(write_path, prefix, payload)) {
+ 		if (m_known != nullptr) m_known->Flush();
+ 		const auto complete = CompileClockNs();
+ 		PipelineCacheLog("Vulkan pipeline cache: unchanged {} bytes at {} ({}, serialize {:.1f} ms, "
+ 		                 "compare {:.1f} ms)",
+-		                 payload.size(), Common::PathToString(m_driver_cache_path), kind,
++		                 payload.size(), Common::PathToString(write_path), kind,
+ 		                 static_cast<double>(serialized - begin) / 1.0e6,
+ 		                 static_cast<double>(complete - serialized) / 1.0e6);
+ 		return payload.size();
+ 	}
+-	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
++	if (!Common::File::CreateDirectories(write_path.parent_path())) {
+ 		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
+ 		return 0;
+ 	}
+-	auto temp_path = m_driver_cache_path;
++	auto temp_path = write_path;
+ 	temp_path += ".tmp";
+ 	Common::File file;
+ 	uint32_t     prefix_written  = 0;
+@@ -6340,12 +6519,12 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 	// file first, so a kill between the delete and the move lost the cache.
+ 	std::error_code error;
+ 	if (prefix_written == prefix.size() && payload_written == payload.size() && flushed) {
+-		std::filesystem::rename(temp_path, m_driver_cache_path, error);
++		std::filesystem::rename(temp_path, write_path, error);
+ 	}
+ 	if (prefix_written != prefix.size() || payload_written != payload.size() || !flushed ||
+ 	    error) {
+ 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}{}",
+-		                 Common::PathToString(m_driver_cache_path),
++		                 Common::PathToString(write_path),
+ 		                 error ? " (" + error.message() + ")" : std::string());
+ 		return 0;
+ 	}
+@@ -6354,7 +6533,7 @@ uint64_t PipelineCache::WriteDriverCache(bool periodic) {
+ 	HangTrace::RecordPipelineCacheSave(payload.size(), serialized - begin, written - serialized);
+ 	PipelineCacheLog("Vulkan pipeline cache: saved {} bytes to {} ({}, serialize {:.1f} ms, write "
+ 	                 "{:.1f} ms)",
+-	                 payload.size(), Common::PathToString(m_driver_cache_path), kind,
++	                 payload.size(), Common::PathToString(write_path), kind,
+ 	                 static_cast<double>(serialized - begin) / 1.0e6,
+ 	                 static_cast<double>(written - serialized) / 1.0e6);
+ 	return payload.size();
+@@ -6490,7 +6669,7 @@ void PipelineCache::InitializeShaderPrecompile() {
+ 	if (EnvU64("KYTY_PIPELINE_PREWARM_COMPUTE", m_list != nullptr ? 1 : 0) != 0) {
+ 		const auto threads = static_cast<size_t>(
+ 		    std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREWARM_THREADS", prepare ? std::min<uint64_t>(PrepareThreads(4) / 2, 8) : 1), 1, 8));
+-		m_compute_prewarm  = std::make_unique<ComputePrewarm>(*this, threads);
++		m_compute_prewarm  = std::make_unique<ComputePrewarm>(*this, threads, prepare);
+ 		m_program_cache->prewarm_all_compute = true;
+ 		PipelineCacheLog("Compute prewarm: the pipelines of replayed compute programs are built on {} background "
+ 		                 "thread(s)", threads);
+@@ -7766,7 +7945,11 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	} else if (keyed && !prefetched) {
+ 		library_hook = [&](const vk::GraphicsPipelineCreateInfo& info,
+ 		                   std::span<const uint32_t> layout_signature, vk::Pipeline* pipeline) {
+-			content           = DescribeGraphicsPipeline(info, layout_signature);
++			content = DescribeGraphicsPipeline(info, layout_signature);
++			if (ProbeFrozenDriverCaches(m_graphics.device, FrozenDriverCaches(), info, pipeline)) {
++				NoteKnownPipeline(content.key);
++				return vk::Result::eSuccess;
++			}
+ 			const auto result = m_graphics.device.createGraphicsPipelines(m_driver_cache, 1, &info, nullptr, pipeline);
+ 			if (result == vk::Result::eSuccess) NoteKnownPipeline(content.key);
+ 			return result;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 2d401da..442be1f 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -495,6 +495,8 @@ private:
+ 	                              GraphicsPipelineKey& key) const;
+ 
+ 	void InitializeDriverCache();
++	std::span<const vk::PipelineCache> FrozenDriverCaches() const;
++	bool VerifyPreparedDriverCache();
+ 	void InitializeKnownPipelines();
+ 	void InitializePipelineList();
+ 	void InitializePipelineJournal();
