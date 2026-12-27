@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using AstroHybrid.App.Models;
 using AstroHybrid.App.Services;
 using AstroHybrid.Tests;
@@ -424,7 +425,8 @@ namespace AstroHybrid.App.Tests
         private static byte[] WithTiers(byte[] stock, (int Width, int Height)[] tiers)
         {
             var result = (byte[])stock.Clone();
-            foreach (var site in NativeUltrawidePatcher.BuildTierSites(NativeUltrawidePatcher.Standard16By9Tiers, tiers))
+            foreach (var site in NativeUltrawidePatcher.BuildTierSites(NativeUltrawidePatcher.Standard16By9Tiers, tiers)
+                .Append(NativeUltrawidePatcher.BuildLightTileSite(NativeUltrawidePatcher.Standard16By9Tiers, tiers)))
             {
                 int replaced = 0;
                 for (int offset; (offset = FindPattern(result, site.Signature)) >= 0; replaced++)
