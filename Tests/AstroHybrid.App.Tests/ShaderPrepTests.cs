@@ -435,16 +435,22 @@ namespace AstroHybrid.App.Tests
             Assert.Equal(3, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced).Count);
         }
 
-        [Fact]
-        public void LosingOnlyTheOverflowInvalidatesPreparation()
+        // The names Kyty 0303 gives the prepared files: .overflow, .overflow2, ... .overflow8.
+        [Theory]
+        [InlineData(1, "PPSA21567.bin.overflow")]
+        [InlineData(2, "PPSA21567.bin.overflow2")]
+        [InlineData(8, "PPSA21567.bin.overflow8")]
+        public void LosingOnlyOneOverflowInvalidatesPreparation(int lost, string name)
         {
             WithLists();
             var settings = Variables();
             var directory = Path.Combine(_root, "_PipelineCache");
             Directory.CreateDirectory(directory);
-            var overflow = Path.Combine(directory, ShaderPrep.DriverCacheOverflowFile);
+            Assert.Equal(name, ShaderPrep.DriverCacheOverflow(lost));
+            var overflow = Path.Combine(directory, name);
             File.WriteAllBytes(Path.Combine(directory, ShaderPrep.DriverCacheFile), new byte[10000]);
-            File.WriteAllBytes(overflow, new byte[4000]);
+            for (var index = 1; index <= ShaderPrep.MaxDriverCacheOverflowFiles; ++index)
+                File.WriteAllBytes(Path.Combine(directory, ShaderPrep.DriverCacheOverflow(index)), new byte[4000]);
             ShaderPrep.MarkDone(_root, settings);
             ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);
             File.WriteAllBytes(overflow, new byte[5000]);

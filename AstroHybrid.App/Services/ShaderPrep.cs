@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Linq;
@@ -184,7 +185,12 @@ namespace AstroHybrid.App.Services
         public const string DriverCacheFile = "PPSA21567.bin";
         public const string DriverCacheOverflowFile = DriverCacheFile + ".overflow";
         private const string CacheSizePrefix = "driver cache bytes ";
-        private const string OverflowSizePrefix = "driver cache overflow bytes ";
+        // Kyty 0303 numbers the prepared files after the first (.overflow2, .overflow3, ...) and stops at eight.
+        public const int MaxDriverCacheOverflowFiles = 8;
+
+        private static string OverflowSuffix(int index) => index == 1 ? "" : index.ToString(CultureInfo.InvariantCulture);
+        public static string DriverCacheOverflow(int index) => DriverCacheOverflowFile + OverflowSuffix(index);
+        private static string OverflowSizePrefix(int index) => "driver cache overflow" + OverflowSuffix(index) + " bytes ";
 
         private static FileInfo DriverCache(string runHybrid, string file) =>
             new FileInfo(Path.Combine(runHybrid, "_PipelineCache", file));
@@ -192,7 +198,8 @@ namespace AstroHybrid.App.Services
         private static bool CacheLost(string runHybrid, string[] markerLines)
         {
             return CacheFileLost(runHybrid, markerLines, DriverCacheFile, CacheSizePrefix) ||
-                   CacheFileLost(runHybrid, markerLines, DriverCacheOverflowFile, OverflowSizePrefix);
+                   Enumerable.Range(1, MaxDriverCacheOverflowFiles).Any(index =>
+                       CacheFileLost(runHybrid, markerLines, DriverCacheOverflow(index), OverflowSizePrefix(index)));
         }
 
         private static bool CacheFileLost(string runHybrid, string[] markerLines, string file, string prefix)
@@ -212,9 +219,12 @@ namespace AstroHybrid.App.Services
                 Directory.CreateDirectory(Path.Combine(runHybrid, "_PipelineCache"));
                 var text = Key(runHybrid, variables, launchEnvironment);
                 var cache = DriverCache(runHybrid, DriverCacheFile);
-                var overflow = DriverCache(runHybrid, DriverCacheOverflowFile);
                 if (cache.Exists && cache.Length > 0) text += "\n" + CacheSizePrefix + cache.Length;
-                if (overflow.Exists && overflow.Length > 0) text += "\n" + OverflowSizePrefix + overflow.Length;
+                for (var index = 1; index <= MaxDriverCacheOverflowFiles; ++index)
+                {
+                    var overflow = DriverCache(runHybrid, DriverCacheOverflow(index));
+                    if (overflow.Exists && overflow.Length > 0) text += "\n" + OverflowSizePrefix(index) + overflow.Length;
+                }
                 // Write the marker whole or not at all: a half-written one would read as another key (one more preparation).
                 var marker = MarkerPath(runHybrid);
                 var temp = marker + ".tmp";
