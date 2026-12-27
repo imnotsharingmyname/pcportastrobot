@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] test: tell the renderer that the harness device has
+ VK_EXT_image_view_min_lod
+
+Since the extension became optional (#211) the renderer only limits a view's levels when GraphicContext::image_view_min_lod_enabled is set. The GPU test harness requires and enables the extension on its device but never set the field, so its views had no minimum LOD: TextureMinLodAfterSamplerClamp failed on every card, and the 25 CTest entries that reach it stopped there without running the cases that follow.
+---
+ tests/ShaderRecompilerComputeTests.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 89c484d3331306694e97ce76ba54f718a9bd5331..35d8e823add86a60287aec4dcd8ecba6dfe4d6c2 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -32411,6 +32411,7 @@ private:
+     // The harness device requires and enables both (production rasterization features).
+     m_runtime_context.color_write_enable_enabled = true;
+     m_runtime_context.depth_clip_enable_enabled = true;
++    m_runtime_context.image_view_min_lod_enabled = true;
+     m_runtime_context.storage_image_read_without_format_enabled =
+         m_storage_image_read_without_format;
+     m_runtime_context.sampler_filter_minmax_enabled = m_sampler_filter_minmax;
+-- 
+2.56.1.windows.2
+
