@@ -46,7 +46,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         OverlayBox.ItemsSource = OverlayLabels;
         PresentFilterBox.ItemsSource = PresentationOptions.FilterLabels;
         UltrawideSideFillBox.ItemsSource = PresentationOptions.SideFillLabels;
-        RenderResolutionBox.ItemsSource = new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
+        RenderResolutionBox.ItemsSource = AstroHybrid.App.Services.RenderProfiles.Labels;
 
         // Windows-only rows keep the WPF labels and values so the page reads the
         // same; they are disabled and explained underneath.
@@ -140,7 +140,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         UltrawideBox.IsChecked = _settings.Ultrawide && ultrawideAvailable;
         UltrawideSideFillBox.IsEnabled = UltrawideBox.IsChecked == true;
         UltrawideSideFillBox.SelectedIndex = PresentationOptions.SideFillIndex(_settings.UltrawideSideFill);
-        RenderResolutionBox.SelectedIndex = _settings.Fixed4K ? 2 : _settings.Fixed1080p ? 1 : 0;
+        RenderResolutionBox.SelectedIndex = AstroHybrid.App.Services.RenderProfiles.Index(_settings.Fixed1080p, _settings.Fixed1368p, _settings.Fixed4K);
         RenderScaleSlider.Value = Math.Clamp(_settings.RenderScalePercent, 50, 100);
         ShowRenderScale();
         VsyncBox.IsChecked = _settings.VSync;
@@ -273,8 +273,9 @@ public partial class GraphicsView : UserControl, IPageRefresh
             _settings.UltrawideSideFill = PresentationOptions.SideFillIndex(UltrawideSideFillBox.SelectedIndex);
         if (RenderResolutionBox.SelectedIndex >= 0)
         {
-            _settings.Fixed1080p = RenderResolutionBox.SelectedIndex == 1;
-            _settings.Fixed4K = RenderResolutionBox.SelectedIndex == 2;
+            _settings.Fixed1080p = RenderResolutionBox.SelectedIndex == AstroHybrid.App.Services.RenderProfiles.Fixed1080p;
+            _settings.Fixed1368p = RenderResolutionBox.SelectedIndex == AstroHybrid.App.Services.RenderProfiles.Fixed1368p;
+            _settings.Fixed4K = RenderResolutionBox.SelectedIndex == AstroHybrid.App.Services.RenderProfiles.Fixed4K;
         }
         if (_settings.Fixed4K)
             _settings.RenderScalePercent = (int)RenderScaleSlider.Value;

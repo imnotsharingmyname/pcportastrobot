@@ -255,17 +255,18 @@ namespace AstroHybrid.App.ViewModels
 
         public string UltrawideNote => "Experimental: new bugs, crashes and visual problems are still being found and fixed. If something looks wrong or the game crashes, turn ultrawide off. Renders 3D natively in 21:9 (3440x1440) or 32:9 (3840x1080) with Hor+ camera, 100% native scale by default, centered 16:9 HUD, and 1:1 aspect-preserving presentation. 16:9 remains unchanged.";
 
-        public string[] RenderResolutionLabels => new[] { "Dynamic (game) / Native 100% in ultrawide", "Fixed 1920 × 1080 (reduced internal resolution)", "Fixed native temporal output (custom render scale)" };
+        public string[] RenderResolutionLabels => Services.RenderProfiles.Labels;
 
         public int RenderResolutionIndex
         {
-            get => _mainViewModel.Settings.Fixed4K ? 2 : _mainViewModel.Settings.Fixed1080p ? 1 : 0;
+            get => Services.RenderProfiles.Index(_mainViewModel.Settings.Fixed1080p, _mainViewModel.Settings.Fixed1368p, _mainViewModel.Settings.Fixed4K);
             set
             {
-                if (value >= 0 && value < 3 && value != RenderResolutionIndex)
+                if (value >= 0 && value < Services.RenderProfiles.Labels.Length && value != RenderResolutionIndex)
                 {
-                    _mainViewModel.Settings.Fixed1080p = value == 1;
-                    _mainViewModel.Settings.Fixed4K = value == 2;
+                    _mainViewModel.Settings.Fixed1080p = value == Services.RenderProfiles.Fixed1080p;
+                    _mainViewModel.Settings.Fixed1368p = value == Services.RenderProfiles.Fixed1368p;
+                    _mainViewModel.Settings.Fixed4K = value == Services.RenderProfiles.Fixed4K;
                     OnPropertyChanged();
                     OnPropertyChanged(nameof(ShowRenderScale));
                     OnPropertyChanged(nameof(RenderScaleText));
@@ -312,10 +313,12 @@ namespace AstroHybrid.App.ViewModels
             {
                 var st = _mainViewModel.Settings;
                 int aspect = ActiveAspectRatio;
-                if (st.Fixed1080p)
+                if ((st.Fixed1368p || st.Fixed1080p) && !st.Fixed4K)
                 {
-                    var target = aspect == 32 ? "2304 × 648" : aspect == 21 ? "2432 × 1016" : "1920 × 1080";
-                    return $"Notice: Fixed 1080p caps internal render resolution to {target} (softer image than native).";
+                    // The wide profiles have one tier for both choices: their counterpart of the game's 2432 x 1368.
+                    var name = st.Fixed1368p ? "Fixed 1368p" : "Fixed 1080p";
+                    var target = aspect == 32 ? "2304 × 648" : aspect == 21 ? "2432 × 1016" : st.Fixed1368p ? "2432 × 1368" : "1920 × 1080";
+                    return $"Notice: {name} caps internal render resolution to {target} (softer image than native).";
                 }
                 if (st.Fixed4K)
                 {

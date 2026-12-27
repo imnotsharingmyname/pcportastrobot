@@ -52,6 +52,47 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void Fixed1368pLocksTierOneAndKeepsEveryTierTable()
+        {
+            var (original, patched) = RenderResolutionFixture.CreateTierLocked(tier: 1);
+            string source = Path.Combine(_runtime, "AstroBot.exe");
+            File.WriteAllBytes(source, original);
+            DateTime sourceStamp = File.GetLastWriteTimeUtc(source);
+
+            var fixedLaunch = LaunchEnvironment(fixed1080p: false, fixed1368p: true);
+            Assert.Equal("AstroBot-Fixed1368p.exe", fixedLaunch["ASTROHYBRID_EXE"]);
+            string destination = Path.Combine(_runtime, fixedLaunch["ASTROHYBRID_EXE"]);
+            Assert.Equal(patched, File.ReadAllBytes(destination));
+            Assert.Equal(original, File.ReadAllBytes(source));
+            Assert.Equal(sourceStamp, File.GetLastWriteTimeUtc(destination));
+            int selection = original.Length - RenderResolutionFixture.TierSelection.Length / 2 - 1;
+            Assert.Equal(new[] { 7, 25, 26, 27, 28, 30 }.Select(offset => selection + offset),
+                DifferingOffsets(original, File.ReadAllBytes(destination)));
+            // The same bytes as the tier-1 comparison variant used to measure it.
+            Assert.Equal(patched, File.ReadAllBytes(Path.Combine(_runtime, RenderResolutionPatcher.CreateNativeTierVariant(source, 1))));
+
+            var dynamicLaunch = LaunchEnvironment(fixed1080p: false);
+            Assert.Equal(dynamicLaunch["KYTY_GPU_WIDTH"], fixedLaunch["KYTY_GPU_WIDTH"]);
+            Assert.Equal(dynamicLaunch["KYTY_GPU_HEIGHT"], fixedLaunch["KYTY_GPU_HEIGHT"]);
+        }
+
+        [Theory]
+        [InlineData(false, false, false, RenderProfiles.Dynamic, "AstroBot.exe")]
+        [InlineData(true, false, false, RenderProfiles.Fixed1080p, "AstroBot-Fixed1080p.exe")]
+        [InlineData(false, true, false, RenderProfiles.Fixed1368p, "AstroBot-Fixed1368p.exe")]
+        [InlineData(true, true, false, RenderProfiles.Fixed1368p, "AstroBot-Fixed1368p.exe")]
+        [InlineData(true, true, true, RenderProfiles.Fixed4K, "AstroBot-Fixed4K.exe")]
+        public void ListedProfileMatchesTheLaunchedVariant(bool fixed1080p, bool fixed1368p, bool fixed4K, int index, string executable)
+        {
+            File.WriteAllBytes(Path.Combine(_runtime, "AstroBot.exe"), RenderResolutionFixture.CreateTierLocked(tier: 0).Original);
+
+            Assert.Equal(index, RenderProfiles.Index(fixed1080p, fixed1368p, fixed4K));
+            Assert.Equal(executable, LaunchEnvironment(fixed1080p, fixed4K, fixed1368p: fixed1368p)["ASTROHYBRID_EXE"]);
+            Assert.Equal(4, RenderProfiles.Labels.Length);
+            Assert.Equal("Fixed 2432 × 1368", RenderProfiles.Labels[RenderProfiles.Fixed1368p]);
+        }
+
+        [Fact]
         public void Fixed1080pReplacesAVariantFromTheEarlierTierSizePatch()
         {
             var (original, patched) = RenderResolutionFixture.CreateTierLocked(tier: 0);
@@ -217,19 +258,27 @@ namespace AstroHybrid.App.Tests
         [Fact]
         public void MissingLightTileTableIsAllowedAndDuplicateLightTileTablesFailSafely()
         {
-            var (missingOriginal, missingPatched) = RenderResolutionFixture.Create(lightTileTableCount: 0);
+            // Only the scaled profile rewrites the tables: Fixed 1080p and 1368p keep the ones of the tier they lock.
+            byte[] stockTier = RenderResolutionFixture.Parse(RenderResolutionFixture.TierSelection);
+            byte[] fixedTier = RenderResolutionFixture.Parse(RenderResolutionFixture.LockedTierSelection(4));
+            var size = RenderResolutionPatcher.Scaled4KRenderSize(67);
+            var (missingOriginal, missingPatched) = RenderResolutionFixture.Create(
+                patchedWidth: size.Width, patchedHeight: size.Height, lightTileTableCount: 0);
+            missingOriginal = missingOriginal.Concat(stockTier).ToArray();
+            missingPatched = missingPatched.Concat(fixedTier).ToArray();
             string source = Path.Combine(_runtime, "AstroBot.exe");
             File.WriteAllBytes(source, missingOriginal);
 
-            string name = RenderResolutionPatcher.CreateFixed1080pVariant(source);
+            string name = RenderResolutionPatcher.CreateScaled4KVariant(source, 67);
             Assert.Equal(missingPatched, File.ReadAllBytes(Path.Combine(_runtime, name)));
 
             var (duplicateOriginal, _) = RenderResolutionFixture.Create(lightTileTableCount: 2);
+            duplicateOriginal = duplicateOriginal.Concat(stockTier).ToArray();
             File.WriteAllBytes(source, duplicateOriginal);
-            string destination = Path.Combine(_runtime, "AstroBot-Fixed1080p.exe");
+            string destination = Path.Combine(_runtime, name);
             File.WriteAllText(destination, "previous variant");
 
-            var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateFixed1080pVariant(source));
+            var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateScaled4KVariant(source, 67));
             Assert.Contains("light tile count tables", error.Message);
             Assert.Equal(duplicateOriginal, File.ReadAllBytes(source));
             Assert.Equal("previous variant", File.ReadAllText(destination));
@@ -276,10 +325,10 @@ namespace AstroHybrid.App.Tests
             return bytes;
         }
 
-        private Dictionary<string, string> LaunchEnvironment(bool fixed1080p, bool fixed4K = false, int percent = 100)
+        private Dictionary<string, string> LaunchEnvironment(bool fixed1080p, bool fixed4K = false, int percent = 100, bool fixed1368p = false)
         {
             var settings = new AppSettings
-                { Lighting = 1, Size = 3, Fixed1080p = fixed1080p, Fixed4K = fixed4K, RenderScalePercent = percent };
+                { Lighting = 1, Size = 3, Fixed1080p = fixed1080p, Fixed1368p = fixed1368p, Fixed4K = fixed4K, RenderScalePercent = percent };
             var method = typeof(LauncherService).GetMethod("BuildEnvironmentVariables", BindingFlags.Instance | BindingFlags.NonPublic);
             return (Dictionary<string, string>)method!.Invoke(new LauncherService(_root), new object?[] { settings, null, null })!;
         }
