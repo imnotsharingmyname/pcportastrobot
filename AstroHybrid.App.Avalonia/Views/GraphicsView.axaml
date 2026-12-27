@@ -9,7 +9,7 @@
         <StackPanel>
           <TextBlock Text="Display" Classes="section" Margin="0,0,0,10" />
 
-          <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto"
+          <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto"
                 RowSpacing="10">
             <TextBlock Grid.Row="0" Grid.Column="0" Text="Display resolution" Classes="body"
                        VerticalAlignment="Center" />
@@ -26,29 +26,35 @@
             <TextBlock Grid.Row="3" Grid.Column="1" x:Name="WindowSizeNote" Classes="muted" TextWrapping="Wrap" />
 
             <CheckBox Grid.Row="4" Grid.Column="1" x:Name="UltrawideBox"
-                      Content="Ultrawide 21:9 rendering" IsCheckedChanged="OnCheckCommitted" />
-            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" />
+                      Content="Ultrawide 21:9 rendering (experimental, has bugs)" IsCheckedChanged="OnCheckCommitted" />
+            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" TextWrapping="Wrap" />
 
-            <TextBlock Grid.Row="6" Grid.Column="0" Text="Graphics card" Classes="body"
+            <TextBlock Grid.Row="6" Grid.Column="0" Text="16:9 screen sides"
+                       Classes="body" TextWrapping="Wrap" VerticalAlignment="Center" />
+            <ComboBox Grid.Row="6" Grid.Column="1" x:Name="UltrawideSideFillBox" Width="300"
+                      HorizontalAlignment="Left" SelectionChanged="OnCommitted"
+                      AutomationProperties.Name="16:9 screen sides" />
+
+            <TextBlock Grid.Row="7" Grid.Column="0" Text="Graphics card" Classes="body"
                        VerticalAlignment="Center" />
-            <ComboBox Grid.Row="6" Grid.Column="1" x:Name="GpuBox" Width="400"
+            <ComboBox Grid.Row="7" Grid.Column="1" x:Name="GpuBox" Width="400"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
-            <TextBlock Grid.Row="7" Grid.Column="1" x:Name="GpuNote" Classes="muted" />
+            <TextBlock Grid.Row="8" Grid.Column="1" x:Name="GpuNote" Classes="muted" />
 
-            <CheckBox Grid.Row="10" Grid.Column="1" x:Name="VsyncBox"
+            <CheckBox Grid.Row="11" Grid.Column="1" x:Name="VsyncBox"
                       Content="VSync (no tearing; may add a little input delay)"
                       IsCheckedChanged="OnCheckCommitted" />
-            <CheckBox Grid.Row="11" Grid.Column="1" x:Name="StrictVsyncBox"
+            <CheckBox Grid.Row="12" Grid.Column="1" x:Name="StrictVsyncBox"
                       Content="Strict VSync (FIFO; use if Mailbox still tears)"
                       IsCheckedChanged="OnCheckCommitted" />
-            <TextBlock Grid.Row="12" Grid.Column="1" Classes="muted" TextWrapping="Wrap"
+            <TextBlock Grid.Row="13" Grid.Column="1" Classes="muted" TextWrapping="Wrap"
                        Text="Mailbox retains the existing pacing. Strict VSync uses FIFO. Changes apply on next launch." />
-            <TextBlock Grid.Row="8" Grid.Column="0" Text="Render profile" Classes="body"
+            <TextBlock Grid.Row="9" Grid.Column="0" Text="Render profile" Classes="body"
                        VerticalAlignment="Center" />
-            <ComboBox Grid.Row="8" Grid.Column="1" x:Name="RenderResolutionBox" Width="300"
+            <ComboBox Grid.Row="9" Grid.Column="1" x:Name="RenderResolutionBox" Width="300"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted"
                       ToolTip.Tip="Choose the game's rendering policy. Presentation follows the display settings." />
-            <StackPanel Grid.Row="9" Grid.ColumnSpan="2" x:Name="RenderScalePanel" Orientation="Horizontal" IsVisible="False">
+            <StackPanel Grid.Row="10" Grid.ColumnSpan="2" x:Name="RenderScalePanel" Orientation="Horizontal" IsVisible="False">
               <TextBlock Text="Render scale" Classes="body" Width="150" VerticalAlignment="Center" />
               <Slider x:Name="RenderScaleSlider" Width="145" Minimum="50" Maximum="100" TickFrequency="1"
                       IsSnapToTickEnabled="True" ValueChanged="OnRenderScaleChanged" />

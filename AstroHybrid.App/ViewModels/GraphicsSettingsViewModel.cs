@@ -235,9 +235,24 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string UltrawideNote => "Uses the matching 21:9 or 32:9 game patch and render resolution (2560x1080 / 3440x1440 / 5120x2160 / 3840x1080 / 5120x1440) when enabled; 16:9 remains unchanged. The window size is set separately under Window size.";
+        public string[] UltrawideSideFillLabels => PresentationOptions.SideFillLabels;
 
-        public string[] RenderResolutionLabels => new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
+        public int UltrawideSideFillIndex
+        {
+            get => PresentationOptions.SideFillIndex(_mainViewModel.Settings.UltrawideSideFill);
+            set
+            {
+                if (value == UltrawideSideFillIndex || value < 0 || value >= UltrawideSideFillLabels.Length)
+                    return;
+                _mainViewModel.Settings.UltrawideSideFill = value;
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
+
+        public string UltrawideNote => "Experimental: new bugs, crashes and visual problems are still being found and fixed. If something looks wrong or the game crashes, turn ultrawide off. Renders 3D natively in 21:9 (3440x1440) or 32:9 (3840x1080) with Hor+ camera, 100% native scale by default, centered 16:9 HUD, and 1:1 aspect-preserving presentation. 16:9 remains unchanged.";
+
+        public string[] RenderResolutionLabels => new[] { "Dynamic (game) / Native 100% in ultrawide", "Fixed 1920 × 1080 (reduced internal resolution)", "Fixed native temporal output (custom render scale)" };
 
         public int RenderResolutionIndex
         {
@@ -250,6 +265,9 @@ namespace AstroHybrid.App.ViewModels
                     _mainViewModel.Settings.Fixed4K = value == 2;
                     OnPropertyChanged();
                     OnPropertyChanged(nameof(ShowRenderScale));
+                    OnPropertyChanged(nameof(RenderScaleText));
+                    OnPropertyChanged(nameof(RenderResolutionNote));
+                    OnPropertyChanged(nameof(ActiveSummary));
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
             }
@@ -266,16 +284,54 @@ namespace AstroHybrid.App.ViewModels
                 _mainViewModel.Settings.RenderScalePercent = value;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(RenderScaleText));
+                OnPropertyChanged(nameof(RenderResolutionNote));
+                OnPropertyChanged(nameof(ActiveSummary));
                 _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
             }
         }
+
+        private int ActiveAspectRatio =>
+            _mainViewModel.Settings.IsSuperUltrawideSize ? 32 :
+            (_mainViewModel.Settings.Ultrawide || _mainViewModel.Settings.IsUltrawideSize) ? 21 : 16;
 
         public string RenderScaleText
         {
             get
             {
-                var size = Services.RenderResolutionPatcher.Scaled4KRenderSize(RenderScalePercent);
+                var size = Services.RenderResolutionPatcher.Scaled4KRenderSize(RenderScalePercent, ActiveAspectRatio);
                 return $"{RenderScalePercent}% ({size.Width} × {size.Height})";
+            }
+        }
+
+        public string RenderResolutionNote
+        {
+            get
+            {
+                var st = _mainViewModel.Settings;
+                int aspect = ActiveAspectRatio;
+                if (st.Fixed1080p)
+                {
+                    var target = aspect == 32 ? "2304 × 648" : aspect == 21 ? "2432 × 1016" : "1920 × 1080";
+                    return $"Notice: Fixed 1080p caps internal render resolution to {target} (softer image than native).";
+                }
+                if (st.Fixed4K)
+                {
+                    var size = Services.RenderResolutionPatcher.Scaled4KRenderSize(RenderScalePercent, aspect);
+                    return RenderScalePercent < 100
+                        ? $"Notice: custom render scale renders internally at {size.Width} × {size.Height} ({RenderScalePercent}%) before temporal upscaling."
+                        : $"Renders at full native 100% ({size.Width} × {size.Height}) with zero internal downscaling.";
+                }
+                if (aspect != 16)
+                {
+                    int upscale = _mainViewModel.EffectiveUpscale;
+                    int defaultPct = Services.RenderResolutionPatcher.DefaultUltrawideRenderScalePercent(upscale, st.DlssQuality);
+                    var size = Services.RenderResolutionPatcher.Scaled4KRenderSize(defaultPct, aspect);
+                    var outSize = Services.RenderResolutionPatcher.Scaled4KRenderSize(100, aspect);
+                    return defaultPct == 100
+                        ? $"Ultrawide native 1:1 ({outSize.Width} × {outSize.Height}) with zero internal downscaling."
+                        : $"Ultrawide upscaler renders at {size.Width} × {size.Height} ({defaultPct}%) -> {outSize.Width} × {outSize.Height} directly.";
+                }
+                return "Uses the game's standard dynamic resolution tiers in 16:9.";
             }
         }
 
@@ -633,6 +689,8 @@ namespace AstroHybrid.App.ViewModels
                 parts.Add(st.Lighting == 1 ? "ray-traced lighting" : "faster lighting");
                 var upscale = _mainViewModel.EffectiveUpscale;
                 parts.Add(upscale != 0 ? UpscalerName(upscale) + " upscaling" : "the game's own upscaling");
+                if (st.Fixed1080p) parts.Add("Fixed 1080p reduced render resolution");
+                else if (st.Fixed4K && RenderScalePercent < 100) parts.Add($"{RenderScalePercent}% render scale");
                 if (st.FrameGenMode != 0)
                 {
                     var targetValues = new[] { 0, 50, 60, 90, 120, 144, 165 };
