@@ -49,12 +49,12 @@ Validation: kyty_emulator plus seven focused targets compiled; ten focused CTest
  .../presentation/window/vulkanWindow.cpp      |   2 +
  tests/DrawPrepCertLeanTests.cpp               |  90 ++++++
  tests/GpuHazardTests.cpp                      | 223 ++++++++++++++
- tests/LiveSwitchTests.cpp                     |  51 ++++
+ tests/LiveSwitchTests.cpp                     |  52 ++++
  tests/MemoryTrackerTests.cpp                  | 134 +++++++++
  tests/StaticOnceTests.cpp                     |  33 +++
  tests/SubmitWaitTests.cpp                     | 118 ++++++++
  tests/UpscalerViewCacheTests.cpp              |  92 ++++++
- 46 files changed, 2775 insertions(+), 219 deletions(-)
+ 46 files changed, 2776 insertions(+), 219 deletions(-)
  create mode 100644 src/common/staticOnce.h
  create mode 100644 src/graphics/host_gpu/renderer/drawPrep/bookkeep.h
  create mode 100644 src/graphics/host_gpu/renderer/hazardTracker.h
@@ -4298,7 +4298,7 @@ index 0000000..7fb2f52
 +	return 0;
 +}
 diff --git a/tests/LiveSwitchTests.cpp b/tests/LiveSwitchTests.cpp
-index 0728ec8..fe6c12a 100644
+index 0728ec8..13c5fd5 100644
 --- a/tests/LiveSwitchTests.cpp
 +++ b/tests/LiveSwitchTests.cpp
 @@ -9,8 +9,10 @@
@@ -4312,7 +4312,7 @@ index 0728ec8..fe6c12a 100644
  #include <chrono>
  #include <cinttypes>
  #include <cstdint>
-@@ -334,6 +336,54 @@ void TestThread() {
+@@ -334,6 +336,55 @@ void TestThread() {
  	std::printf("thread: ok\n");
  }
  
@@ -4353,21 +4353,22 @@ index 0728ec8..fe6c12a 100644
 +	}
 +	Check(g_once_runs.load() == 1, "StaticOnce initializer ran once");
 +	Check(wrong.load() == 0, "StaticOnce value seen by every thread");
-+	Check(Common::StaticOnceFast(), "KYTY_STATIC_ONCE_FAST is on by default");
-+	Live::Testing::StageText("KYTY_STATIC_ONCE_FAST=0\n");
++	Check(!Common::StaticOnceFast(), "KYTY_STATIC_ONCE_FAST is off by default");
++	Live::Testing::StageText("KYTY_STATIC_ONCE_FAST=1\n");
 +	Live::OnCpFlip();
-+	Check(!Common::StaticOnceFast(), "KYTY_STATIC_ONCE_FAST=0 applied");
-+	Check(OnceValue() == 42 && g_once_runs.load() == 1, "StaticOnce guarded path keeps the value");
++	Check(Common::StaticOnceFast(), "KYTY_STATIC_ONCE_FAST=1 applied");
++	Check(OnceValue() == 42 && g_once_runs.load() == 1, "StaticOnce fast path keeps the value");
 +	Live::Testing::StageText("KYTY_STATIC_ONCE_FAST=\n");
 +	Live::OnCpFlip();
-+	Check(Common::StaticOnceFast(), "KYTY_STATIC_ONCE_FAST unset again");
++	Check(!Common::StaticOnceFast(), "KYTY_STATIC_ONCE_FAST unset again");
++	Check(OnceValue() == 42 && g_once_runs.load() == 1, "StaticOnce guarded path keeps the value");
 +	std::printf("static_once: ok\n");
 +}
 +
  } // namespace
  
  int main() {
-@@ -342,6 +392,7 @@ int main() {
+@@ -342,6 +393,7 @@ int main() {
  	TestRegistration();
  	TestSpin();
  	TestThread();
