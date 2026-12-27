@@ -1,0 +1,965 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Test and gate texture page tags and batched fault scans
+
+---
+ CMakeLists.txt                                |   3 +
+ .../host_gpu/renderer/cache/faultManager.cpp  |  17 +-
+ .../renderer/cache/taggedImagePageBucket.h    |  91 +++++++++++
+ .../host_gpu/renderer/cache/textureCache.cpp  | 152 +++++++++++-------
+ .../host_gpu/renderer/cache/textureCache.h    |  31 ++++
+ .../renderer/pipeline/textureBindingMemo.cpp  | 132 ++++++++++-----
+ .../shaders/fault_buffer_process.comp         |  49 +++++-
+ tests/ImagePageTableTests.cpp                 |  29 ++++
+ tests/ShaderRecompilerComputeTests.cpp        |  48 ++++--
+ 9 files changed, 442 insertions(+), 110 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8d347cf..004aaf3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2530,6 +2530,9 @@ if(BUILD_TESTING)
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
+ 	add_test(NAME texture_cache_htile_clear
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
++	add_test(NAME texture_cache_htile_clear_tagged
++		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
++	set_tests_properties(texture_cache_htile_clear_tagged PROPERTIES ENVIRONMENT "KYTY_TEXTURE_PAGE_TAGS=1")
+ 	add_test(NAME buffer_cache_ranges
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
+ 	add_cp_recorder_variants(texture_cache_image_overlap --image-overlap-only)
+diff --git a/src/graphics/host_gpu/renderer/cache/faultManager.cpp b/src/graphics/host_gpu/renderer/cache/faultManager.cpp
+index 822cc46..55b578b 100644
+--- a/src/graphics/host_gpu/renderer/cache/faultManager.cpp
++++ b/src/graphics/host_gpu/renderer/cache/faultManager.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include <bit>
+ #include <cinttypes>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ 
+@@ -35,6 +36,16 @@ bool StoreLogEnabled() {
+ 	return ShaderRecompiler::GetCodegenOptions().bda_store_log;
+ }
+ 
++// KYTY_FAULT_SCAN_WORDS=16 (optional, default 1; chenxiao07/KytyPS5 b7aa2b877):
++// bitmap words each invocation of fault_buffer_process.comp reads via specialization constant 0.
++uint32_t FaultScanWords() {
++	static const uint32_t words = [] {
++		const auto* value = std::getenv("KYTY_FAULT_SCAN_WORDS");
++		return value && std::strcmp(value, "16") == 0 ? 16u : 1u;
++	}();
++	return words;
++}
++
+ } // namespace
+ 
+ FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler,
+@@ -74,6 +85,10 @@ FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler
+ 	stage.stage  = vk::ShaderStageFlagBits::eCompute;
+ 	stage.module = module;
+ 	stage.pName  = "main";
++	const uint32_t                   scan_words = FaultScanWords();
++	const vk::SpecializationMapEntry scan_entry {0, 0, sizeof(uint32_t)};
++	const vk::SpecializationInfo     scan_spec {1, &scan_entry, sizeof(uint32_t), &scan_words};
++	stage.pSpecializationInfo = &scan_spec;
+ 	vk::ComputePipelineCreateInfo pipeline_info {};
+ 	pipeline_info.stage  = stage;
+ 	pipeline_info.layout = m_fault_process_pipeline_layout;
+@@ -142,7 +157,7 @@ void FaultManager::ProcessFaultBuffer() {
+ 	m_scheduler.Current().PushDescriptors(vk::PipelineBindPoint::eCompute,
+ 	                             m_fault_process_pipeline_layout, 0,
+ 	                             static_cast<uint32_t>(writes.size()), writes.data());
+-	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 32;
++	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 32 / FaultScanWords();
+ 	const auto num_workgroups = (num_threads + 63) / 64;
+ 	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
+ 	dependency.pBufferMemoryBarriers = &post_barrier;
+diff --git a/src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h b/src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h
+new file mode 100644
+index 0000000..51ea0e7
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h
+@@ -0,0 +1,91 @@
++#ifndef GRAPHICS_HOST_GPU_TAGGED_IMAGE_PAGE_BUCKET_H_
++#define GRAPHICS_HOST_GPU_TAGGED_IMAGE_PAGE_BUCKET_H_
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++namespace Libs::Graphics {
++
++template <typename Id>
++struct ImagePageTag {
++	uint64_t address = 0;
++	uint64_t size = 0;
++	Id id {};
++};
++
++// Preserve owner order across overflow and erasure, including re-registration.
++template <typename Id>
++class TaggedImagePageBucket final {
++public:
++	using Entry = ImagePageTag<Id>;
++	static constexpr size_t InlineCapacity = 4;
++
++	void push_back(const Entry& entry) {
++		if (m_overflow != nullptr) {
++			m_overflow->push_back(entry);
++			return;
++		}
++		if (m_inline_size < InlineCapacity) {
++			m_inline[m_inline_size++] = entry;
++			return;
++		}
++		auto overflow = std::make_unique<std::vector<Entry>>();
++		overflow->reserve(InlineCapacity * 2);
++		overflow->assign(m_inline.begin(), m_inline.end());
++		overflow->push_back(entry);
++		m_overflow = std::move(overflow);
++	}
++
++	[[nodiscard]] bool Erase(Id id) noexcept {
++		if (m_overflow != nullptr) {
++			const auto found = std::find_if(m_overflow->begin(), m_overflow->end(),
++			                                [id](const Entry& e) { return e.id == id; });
++			if (found == m_overflow->end()) {
++				return false;
++			}
++			m_overflow->erase(found);
++			if (m_overflow->size() == InlineCapacity) {
++				std::copy(m_overflow->begin(), m_overflow->end(), m_inline.begin());
++				m_inline_size = InlineCapacity;
++				m_overflow.reset();
++			}
++			return true;
++		}
++		for (size_t i = 0; i < m_inline_size; ++i) {
++			if (m_inline[i].id == id) {
++				for (size_t j = i + 1; j < m_inline_size; ++j) {
++					m_inline[j - 1] = m_inline[j];
++				}
++				--m_inline_size;
++				return true;
++			}
++		}
++		return false;
++	}
++
++	template <typename Func>
++	void ForEach(Func&& func) const {
++		if (m_overflow != nullptr) {
++			for (const auto& entry: *m_overflow) {
++				func(entry);
++			}
++			return;
++		}
++		for (size_t i = 0; i < m_inline_size; ++i) {
++			func(m_inline[i]);
++		}
++	}
++
++private:
++	std::array<Entry, InlineCapacity>   m_inline {};
++	std::unique_ptr<std::vector<Entry>> m_overflow;
++	size_t                                       m_inline_size = 0;
++};
++
++} // namespace Libs::Graphics
++
++#endif
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 1bd6f82..4fbe228 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -405,6 +405,9 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ 	m_graphics.relieve_memory_pressure = [this](uint64_t bytes) { return RelieveMemoryPressure(bytes); };
+ 	m_image_page_counts = std::make_unique<std::atomic<uint32_t>[]>(
+ 	    size_t {1} << (ImagePageTable::kAddressSpaceBits - ImagePageTable::kPageBits));
++	if (const auto* tagged = std::getenv("KYTY_TEXTURE_PAGE_TAGS"); tagged && std::strcmp(tagged, "1") == 0) {
++		m_tagged_image_pages = std::make_unique<TaggedImagePageTable>();
++	}
+ 	m_fault_fast_path = EnvNotZero("KYTY_TEXTURE_FAULT_FAST_PATH");
+ 	m_texel_sync_skip = EnvNotZero("KYTY_TEXEL_SYNC_SKIP");
+ 	LOGF("Image alias bytes (KYTY_ALIAS_BYTES): %s\n",
+@@ -1056,12 +1059,18 @@ void TextureCache::RegisterImage(ImageId id) {
+ 	                           image.IsGpuModified() ? Coherence::Source::ImageGpuModified
+ 	                                                 : Coherence::Source::ImageRegister);
+ 	NoteStructureChange(image);
+-	ForEachPage(image.live.address, image.live.size, [this, id](uint64_t page) {
++	const uint64_t live_addr = image.live.address;
++	const uint64_t live_size = image.live.size;
++	ForEachPage(live_addr, live_size, [this, id, live_addr, live_size](uint64_t page) {
+ 		// Counted before the image enters the page's owner list, so a lock-free zero count means
+ 		// FindImagesInRegion finds nothing there (NoImagesOnPages); and before the image can
+ 		// watch pages (TrackImage follows registration).
+ 		m_image_page_counts[page].fetch_add(1, std::memory_order_seq_cst);
+-		m_image_page_table[page].push_back(id);
++		if (m_tagged_image_pages) {
++			(*m_tagged_image_pages)[page].push_back({live_addr, live_size, id});
++		} else {
++			m_image_page_table[page].push_back(id);
++		}
+ 	});
+ 	image.registered = true;
+ 	NoteImageStateChange();
+@@ -1106,8 +1115,13 @@ void TextureCache::UnregisterImage(ImageId id) {
+ 		EXIT("TextureCache: registered image is outside the guest address space\n");
+ 	}
+ 	ForEachPage(image.live.address, image.live.size, [this, id](uint64_t page) {
+-		auto* owners = m_image_page_table.Find(page);
+-		if (owners == nullptr || !owners->Erase(id)) {
++		bool erased = false;
++		if (m_tagged_image_pages) {
++			if (auto* owners = m_tagged_image_pages->Find(page)) erased = owners->Erase(id);
++		} else if (auto* owners = m_image_page_table.Find(page)) {
++			erased = owners->Erase(id);
++		}
++		if (!erased) {
+ 			EXIT("TextureCache: image missing from page owner index\n");
+ 		}
+ 		// After UntrackImage above: the image no longer watches these pages.
+@@ -1853,24 +1867,45 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
+ 		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionPages,
+ 		                            pages.last_exclusive - pages.first);
+ 	}
+-	TexelImageLookup::ForEachOwnerList(m_image_page_table, address, size, [&](const ImageIds& owners) {
+-		owners.ForEach([&](ImageId id) {
+-			auto* image = m_slot_images.try_get(id);
+-			if (image == nullptr) {
+-				return;
+-			}
+-			if (image->query_epoch == query_epoch) {
+-				return;
+-			}
+-			image->query_epoch = query_epoch;
+-			if (track_mem) [[unlikely]] {
+-				MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionCandidates);
+-			}
+-			if (image->Overlaps(address, size, page_overlap)) {
+-				result.push_back(id);
++	if (m_tagged_image_pages) {
++		for (uint64_t page = pages.first; page < pages.last_exclusive; ++page) {
++			const auto* owners = m_tagged_image_pages->Find(page);
++			if (owners == nullptr) {
++				continue;
+ 			}
++			owners->ForEach([&](const ImagePageEntry& entry) {
++				const uint64_t base_page = entry.address >> ImagePageTable::kPageBits;
++				if (page != std::max(pages.first, base_page)) {
++					return;
++				}
++				if (track_mem) [[unlikely]] {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionCandidates);
++				}
++				const bool overlaps = page_overlap
++				                          ? ImagePageRangesOverlap(entry.address, entry.size, address, size)
++				                          : ImageRangeOverlaps(entry.address, entry.size, address, size);
++				if (overlaps && m_slot_images.try_get(entry.id) != nullptr) {
++					result.push_back(entry.id);
++				}
++			});
++		}
++	} else {
++		TexelImageLookup::ForEachOwnerList(m_image_page_table, address, size, [&](const ImageIds& owners) {
++			owners.ForEach([&](ImageId id) {
++				const auto* image = m_slot_images.try_get(id);
++				if (image == nullptr || image->query_epoch == query_epoch) {
++					return;
++				}
++				image->query_epoch = query_epoch;
++				if (track_mem) [[unlikely]] {
++					MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionCandidates);
++				}
++				if (image->Overlaps(address, size, page_overlap)) {
++					result.push_back(id);
++				}
++			});
+ 		});
+-	});
++	}
+ 	if (track_mem && !result.empty()) [[unlikely]] {
+ 		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionHits, result.size());
+ 	}
+@@ -1883,21 +1918,20 @@ ImageId TextureCache::FindImageWithSameBacking(const ImageInfo& requested,
+ 	if (!ImagePageTable::TryGetPageRange(requested.data.address, requested.data.size, pages)) {
+ 		return {};
+ 	}
+-	const auto* owners = m_image_page_table.Find(pages.first);
+-	if (owners == nullptr) {
+-		return {};
+-	}
+ 	ImageId result {};
+ 	// SameBacking requires an identical start address, so every possible exact match is
+ 	// already present on the first page. Preserve the last-match ordering used by the
+ 	// full region search without visiting the remaining pages or building a candidate list.
+ 	// Read the live index under m_lock so unregister, alias replacement and reused slot
+ 	// generations cannot leave a cached result pointing at a retired image.
+-	owners->ForEach([&](ImageId id) {
+-		const auto* image = m_slot_images.try_get(id);
++	ForEachImagePageEntry(pages.first, [&](const ImagePageEntry& entry, const Image* known) {
++		if (entry.address != requested.data.address) {
++			return;
++		}
++		const auto* image = known != nullptr ? known : m_slot_images.try_get(entry.id);
+ 		if (image != nullptr && image->registered &&
+ 		    SameBacking(image->info, requested, exact_format)) {
+-			result = id;
++			result = entry.id;
+ 		}
+ 	});
+ 	return result;
+@@ -4816,16 +4850,17 @@ static bool SameAliasGrid(const ImageInfo& a, const ImageInfo& b) {
+ 
+ bool TextureCache::HasAliasPartner(uint64_t page, ImageId found, const Image& image) const {
+ 	bool partner = false;
+-	if (const auto* owners = m_image_page_table.Find(page); owners != nullptr) {
+-		owners->ForEach([&](ImageId id) {
+-			const auto* other = m_slot_images.try_get(id);
+-			if (id != found && other != nullptr && other->registered &&
++	ForEachImagePageEntry(page, [&](const ImagePageEntry& entry, const Image* known) {
++			if (entry.id == found || entry.address != image.info.data.address) {
++				return;
++			}
++			const auto* other = known != nullptr ? known : m_slot_images.try_get(entry.id);
++			if (other != nullptr && other->registered &&
+ 			    other->info.data == image.info.data && SameAliasGrid(other->info, image.info) &&
+ 			    other->backing.samples == image.backing.samples) {
+ 				partner = true;
+ 			}
+-		});
+-	}
++	});
+ 	return partner;
+ }
+ 
+@@ -6385,20 +6420,30 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
+ 			return false;
+ 		}
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::TextureCleanProofMisses);
+-		const auto* owners = m_image_page_table.Find(address >> ImagePageTable::kPageBits);
+ 		bool page_modified = false;
+-		if (owners != nullptr) {
+-			for (const auto id: *owners) {
+-				const auto* image = m_slot_images.try_get(id);
++		bool hit = false;
++		ForEachImagePageEntry(address >> ImagePageTable::kPageBits,
++		                      [&](const ImagePageEntry& entry, const Image* known) {
++				if (hit) {
++					return;
++				}
++				const bool overlaps_query = ImageRangeOverlaps(entry.address, entry.size, address, size);
++				const bool overlaps_proof =
++				    overlaps_query || ImageRangeOverlaps(entry.address, entry.size, proof_begin, proof_size);
++				if (!overlaps_proof) {
++					return;
++				}
++				const auto* image = known != nullptr ? known : m_slot_images.try_get(entry.id);
+ 				if (image == nullptr || image->depth_id || !image->IsGpuModified()) {
+-					continue;
++					return;
+ 				}
+-				if (image->Overlaps(address, size, false)) {
+-					return true;
++				if (overlaps_query) {
++					hit = true;
++					return;
+ 				}
+-				page_modified |= image->Overlaps(proof_begin, proof_size, false);
+-			}
+-		}
++				page_modified = true;
++		});
++		if (hit) return true;
+ 		if (!page_modified) {
+ 			proof = {page, m_clean_image_epoch};
+ 			Profiler::CountFrameEvent(Profiler::FrameEvent::TextureCleanProofStores);
+@@ -6413,18 +6458,17 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
+ 		// Scalar SRT reads stay within one page. Keep multi-page queries on the
+ 		// deduplicated path so large clean ranges cannot revisit every owner.
+ 		if (pages.last_exclusive - pages.first == 1) {
+-			const auto* owners = m_image_page_table.Find(pages.first);
+-			if (owners == nullptr) {
+-				return false;
+-			}
+-			for (const auto id: *owners) {
+-				const auto* image = m_slot_images.try_get(id);
+-				if (image != nullptr && image->Overlaps(address, size, false) &&
+-				    !image->depth_id && image->IsGpuModified()) {
+-					return true;
++			bool hit = false;
++			ForEachImagePageEntry(pages.first, [&](const ImagePageEntry& entry, const Image* known) {
++				if (hit || !ImageRangeOverlaps(entry.address, entry.size, address, size)) {
++					return;
+ 				}
+-			}
+-			return false;
++				const auto* image = known != nullptr ? known : m_slot_images.try_get(entry.id);
++				if (image != nullptr && !image->depth_id && image->IsGpuModified()) {
++					hit = true;
++				}
++			});
++			return hit;
+ 		}
+ 	}
+ 	for (const auto id: FindImagesInRegion(address, size, false)) {
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index b0179b1..844bc34 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -13,11 +13,13 @@
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/renderer/cache/imageCacheGcPolicy.h"
+ #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
++#include "graphics/host_gpu/renderer/cache/taggedImagePageBucket.h"
+ #include "graphics/host_gpu/renderer/image/blitHelper.h"
+ #include "graphics/host_gpu/renderer/image/dccClear.h"
+ #include "graphics/host_gpu/renderer/image/image.h"
+ #include "graphics/host_gpu/renderer/image/tiler.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <deque>
+@@ -272,8 +274,26 @@ private:
+ 		uint32_t decodable_mask = 0;
+ 	};
+ 
++	using ImagePageEntry = ImagePageTag<ImageId>;
++
+ 	using ImageIds       = InlinePageOwnerList<ImageId, 16>;
+ 	using ImagePageTable = MultiLevelPageTable<ImageIds, 20, 40, 10>;
++	using TaggedImagePageTable = MultiLevelPageTable<TaggedImagePageBucket<ImageId>, 20, 40, 10>;
++
++	template <typename Visit>
++	void ForEachImagePageEntry(uint64_t page, Visit&& visit) const {
++		if (m_tagged_image_pages) {
++			if (const auto* owners = m_tagged_image_pages->Find(page)) {
++				owners->ForEach([&](const ImagePageEntry& entry) { visit(entry, nullptr); });
++			}
++		} else if (const auto* owners = m_image_page_table.Find(page)) {
++			for (auto id : *owners) {
++				if (const auto* image = m_slot_images.try_get(id)) {
++					visit(ImagePageEntry{image->live.address, image->live.size, id}, image);
++				}
++			}
++		}
++	}
+ 
+ 	// Callers have validated the nonempty 40-bit range with TryGetPageRange.
+ 	template <typename Func>
+@@ -316,6 +336,16 @@ private:
+ 	void                      FreeImage(ImageId id, HangTrace::ImageFreeReason reason =
+ 	                                                    HangTrace::ImageFreeReason::Other);
+ 	void                      TouchImage(Image& image);
++	// Inline fast path for TextureBindingMemo::TryRepeatViews / TryRepeatResolve: avoids the full
++	// TouchImage call when the image is already touched in the current GC tick and frame.
++	void TouchImageFast(Image& image, uint64_t current_frame) noexcept {
++		if (!HangTrace::Enabled() && image.registered && m_lru_touch_skip &&
++		    m_lru_touch_skip_verify == 0 && image.lru_tick >= m_gc_tick &&
++		    image.frame_accessed_last == current_frame) [[likely]] {
++			return;
++		}
++		TouchImage(image);
++	}
+ 	void                      SyncAliasFromOwner(ImageId id);
+ 	void                      TrackImage(ImageId id);
+ 	// Chunk-granular tracking (Image::ChunkState). Caller holds m_lock.
+@@ -559,6 +589,7 @@ private:
+ 	uint64_t m_gpu_dcc_fallbacks = 0;
+ 	Common::SlotVector<Image>                         m_slot_images;
+ 	ImagePageTable                                    m_image_page_table;
++	std::unique_ptr<TaggedImagePageTable> m_tagged_image_pages;
+ 	std::unordered_map<vk::Format, ImageId>           m_null_images;
+ 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
+ 	std::unordered_set<ImageId>                       m_download_images;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+index 77a1778..cc748dd 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "common/astroHybrid.h"
+ #include "common/assert.h"
++#include "common/liveSwitch.h"
+ #include "common/onceValue.h"
+ #include "common/profiler.h"
+ #include "graphics/host_gpu/memTrackStats.h"
+@@ -10,6 +11,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+ 
++#include <array>
+ #include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -86,21 +88,26 @@ int RevalidateVerifyMode() {
+ 	return mode;
+ }
+ 
++// KYTY_TEX_REPEAT_FAST (live, default off): single-pass TryRepeatViews/TryRepeatResolve
++// with stack image/view cache and inline TouchImageFast.
++Live::Switch g_tex_repeat_fast("KYTY_TEX_REPEAT_FAST", Live::ParseDefaultOff);
++
+ } // namespace
+ 
+ bool TextureBindingMemo::HasPartner(const TextureCache& cache, uint64_t page, ImageId found,
+                                     const Image& image) {
+ 	bool partner = false;
+-	if (const auto* owners = cache.m_image_page_table.Find(page); owners != nullptr) {
+-		owners->ForEach([&](ImageId id) {
+-			const auto* other = cache.m_slot_images.try_get(id);
+-			if (id != found && other != nullptr && other->registered &&
++	cache.ForEachImagePageEntry(page, [&](const TextureCache::ImagePageEntry& entry, const Image* known) {
++			if (entry.id == found || entry.address != image.info.data.address) {
++				return;
++			}
++			const auto* other = known != nullptr ? known : cache.m_slot_images.try_get(entry.id);
++			if (other != nullptr && other->registered &&
+ 			    other->info.data == image.info.data && other->info.extent == image.info.extent &&
+ 			    other->backing.samples == image.backing.samples) {
+ 				partner = true;
+ 			}
+-		});
+-	}
++	});
+ 	return partner;
+ }
+ 
+@@ -119,14 +126,13 @@ void TextureBindingMemo::ReportRevalidateMismatch() {
+ 	}
+ }
+ 
+-// ASTROHYBRID_OPT_2=1 (startup, default 0): the memo defaults to 32768 entries (~31 MiB host RAM,
+-// no VRAM) instead of 4096. Sky Garden binds more distinct textures per frame than 4096 entries
+-// hold, so run-start draws (~24% of draws, ~18 us each against ~5 us for a continuation) resolve
+-// their ~11 textures from scratch every frame. An explicit KYTY_TEXTURE_MEMO_SLOTS still wins.
+-// =0 or unset: the original default (4096).
++// Keep the main memo size unless KYTY_TEX_MEMO_LARGE or ASTROHYBRID_OPT_2 is requested.
++// Explicit KYTY_TEXTURE_MEMO_SLOTS still takes precedence.
+ uint32_t TextureBindingMemo::SlotCount() {
+ 	static constexpr auto slots_init = [] {
+-		const uint32_t fallback = AstroHybrid::Opt2() ? 32768u : 4096u;
++		const auto* large = std::getenv("KYTY_TEX_MEMO_LARGE");
++		const bool use_large = AstroHybrid::Opt2() || (large && std::strcmp(large, "1") == 0);
++		const uint32_t fallback = use_large ? 32768u : 4096u;
+ 		const auto*    value    = std::getenv("KYTY_TEXTURE_MEMO_SLOTS");
+ 		const auto     count = value != nullptr && value[0] != '\0' ? std::strtoul(value, nullptr, 10) : 0ul;
+ 		return count >= 64 && count <= (1ul << 22u) ? static_cast<uint32_t>(count) : fallback;
+@@ -523,7 +529,8 @@ const TextureBindingMemo::Entry* TextureBindingMemo::ViewEntry(const TextureBind
+ 	    binding.desc.type != TextureCache::BindingType::Texture) {
+ 		return nullptr;
+ 	}
+-	const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
++	const auto count = SlotCount();
++	const auto& entry = m_entries[binding.memo_slot < count ? binding.memo_slot : (binding.memo_slot % count)];
+ 	if (entry.tag != binding.memo_tag || entry.image != binding.image_id || entry.view == nullptr) {
+ 		return nullptr;
+ 	}
+@@ -591,25 +598,37 @@ bool TextureBindingMemo::TryRepeatResolve(TextureCache& cache, std::span<Texture
+ 	if (!m_entries) {
+ 		return false;
+ 	}
++	const auto count = SlotCount();
++	const auto slot_of = [count](uint32_t s) noexcept -> uint32_t {
++		return s < count ? s : (s % count);
++	};
+ 	// KYTY_CP_COMMIT=texdcc: DCC certificates first, outside the lock (as TryResolve checks them).
+ 	for (const auto& binding: bindings) {
+-		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
++		const auto& entry = m_entries[slot_of(binding.memo_slot)];
+ 		if (binding.memo_tag != 0 && entry.tag == binding.memo_tag && entry.dcc &&
+ 		    !DccStateHolds(cache, entry)) {
+ 			return false;
+ 		}
+ 	}
++	const bool fast = g_tex_repeat_fast.On() && bindings.size() <= 32;
++	std::array<Image*, 32>         cached_images {};
++	std::array<const Entry*, 32>   cached_entries {};
+ 	std::scoped_lock lock {cache.m_lock};
+-	for (const auto& binding: bindings) {
+-		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
++	for (size_t i = 0; i < bindings.size(); ++i) {
++		const auto& binding = bindings[i];
++		const auto& entry   = m_entries[slot_of(binding.memo_slot)];
+ 		if (binding.memo_tag == 0 || entry.tag != binding.memo_tag || entry.image != binding.image_id) {
+ 			return false;
+ 		}
+ 		if (entry.null_image) {
++			if (fast) {
++				cached_images[i]  = nullptr;
++				cached_entries[i] = &entry;
++			}
+ 			continue;
+ 		}
+ 		// TryResolve's conditions for a hit that needs no revalidation.
+-		const auto* image = cache.m_slot_images.try_get(entry.image);
++		auto* image = cache.m_slot_images.try_get(entry.image);
+ 		if (image == nullptr || !image->registered || image->depth_id ||
+ 		    image->binding.needs_rebind || entry.requested_first < image->resident_first ||
+ 		    cache.PageVersion(entry.page) != entry.page_version ||
+@@ -617,19 +636,36 @@ bool TextureBindingMemo::TryRepeatResolve(TextureCache& cache, std::span<Texture
+ 		    (entry.dcc && !cache.MetadataPagesHold(entry.dcc_noop))) {
+ 			return false;
+ 		}
++		if (fast) {
++			cached_images[i]  = image;
++			cached_entries[i] = &entry;
++		}
+ 	}
+ 	if (!apply) {
+ 		return true;
+ 	}
+ 	const auto tick = cache.m_scheduler.CurrentTick();
+-	for (const auto& binding: bindings) {
+-		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
+-		if (!entry.null_image) {
+-			auto& image              = cache.m_slot_images[entry.image];
+-			image.tick_accessed_last = tick;
+-			cache.TouchImage(image);
+-			if (entry.dcc) {
+-				ApplyDcc(cache, entry, image);
++	if (fast) {
++		const auto frame = cache.Frame();
++		for (size_t i = 0; i < bindings.size(); ++i) {
++			if (auto* image = cached_images[i]; image != nullptr) {
++				image->tick_accessed_last = tick;
++				cache.TouchImageFast(*image, frame);
++				if (cached_entries[i]->dcc) {
++					ApplyDcc(cache, *cached_entries[i], *image);
++				}
++			}
++		}
++	} else {
++		for (const auto& binding: bindings) {
++			const auto& entry = m_entries[slot_of(binding.memo_slot)];
++			if (!entry.null_image) {
++				auto& image              = cache.m_slot_images[entry.image];
++				image.tick_accessed_last = tick;
++				cache.TouchImage(image);
++				if (entry.dcc) {
++					ApplyDcc(cache, entry, image);
++				}
+ 			}
+ 		}
+ 	}
+@@ -646,7 +682,8 @@ uint32_t TextureBindingMemo::RepeatResolveFailure(TextureCache&
+ 		return 2;
+ 	}
+ 	for (const auto& binding: bindings) {
+-		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
++		const auto count = SlotCount();
++	const auto& entry = m_entries[binding.memo_slot < count ? binding.memo_slot : (binding.memo_slot % count)];
+ 		if (binding.memo_tag != 0 && entry.tag == binding.memo_tag && entry.dcc &&
+ 		    !cache.MetadataStateHolds(entry.dcc_noop)) {
+ 			return 1;
+@@ -654,7 +691,8 @@ uint32_t TextureBindingMemo::RepeatResolveFailure(TextureCache&
+ 	}
+ 	std::scoped_lock lock {cache.m_lock};
+ 	for (const auto& binding: bindings) {
+-		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
++		const auto count = SlotCount();
++	const auto& entry = m_entries[binding.memo_slot < count ? binding.memo_slot : (binding.memo_slot % count)];
+ 		if (binding.memo_tag == 0 || entry.tag != binding.memo_tag || entry.image != binding.image_id) {
+ 			return 2;
+ 		}
+@@ -686,15 +724,23 @@ bool TextureBindingMemo::TryRepeatViews(TextureCache& cache, std::span<TextureBi
+ 	if (!m_entries) {
+ 		return false;
+ 	}
++	const auto count = SlotCount();
++	const auto slot_of = [count](uint32_t s) noexcept -> uint32_t {
++		return s < count ? s : (s % count);
++	};
++	const bool fast = g_tex_repeat_fast.On() && bindings.size() <= 32;
++	std::array<Image*, 32>        cached_images {};
++	std::array<vk::ImageView, 32> cached_views {};
+ 	std::scoped_lock lock {cache.m_lock};
+-	for (const auto& binding: bindings) {
+-		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
++	for (size_t i = 0; i < bindings.size(); ++i) {
++		const auto& binding = bindings[i];
++		const auto& entry   = m_entries[slot_of(binding.memo_slot)];
+ 		if (binding.memo_tag == 0 || binding.desc.type != TextureCache::BindingType::Texture ||
+ 		    entry.tag != binding.memo_tag || entry.image != binding.image_id ||
+ 		    entry.view == nullptr) {
+ 			return false;
+ 		}
+-		const auto* image = cache.m_slot_images.try_get(binding.image_id);
++		auto* image = cache.m_slot_images.try_get(binding.image_id);
+ 		// RebindImages resolves a binding again when its image is gone, unregistered (null images
+ 		// never are) or awaits a rebind; then TryAcquireView's conditions.
+ 		if (image == nullptr || image->binding.needs_rebind) {
+@@ -706,14 +752,26 @@ bool TextureBindingMemo::TryRepeatViews(TextureCache& cache, std::span<TextureBi
+ 		     !RefreshIsNoOp(*image))) {
+ 			return false;
+ 		}
++		if (fast) {
++			cached_images[i] = image;
++			cached_views[i]  = entry.view;
++		}
+ 	}
+ 	if (!apply) {
+ 		return true;
+ 	}
+-	for (auto& binding: bindings) {
+-		const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
+-		cache.TouchImage(cache.m_slot_images[binding.image_id]);
+-		binding.image_view = entry.view;
++	if (fast) {
++		const auto frame = cache.Frame();
++		for (size_t i = 0; i < bindings.size(); ++i) {
++			cache.TouchImageFast(*cached_images[i], frame);
++			bindings[i].image_view = cached_views[i];
++		}
++	} else {
++		for (auto& binding: bindings) {
++			const auto& entry = m_entries[slot_of(binding.memo_slot)];
++			cache.TouchImage(cache.m_slot_images[binding.image_id]);
++			binding.image_view = entry.view;
++		}
+ 	}
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::TextureViewMemoHits, bindings.size());
+ 	if (MemTrackStats::Enabled()) [[unlikely]] {
+@@ -726,7 +784,8 @@ vk::ImageView TextureBindingMemo::EntryView(const TextureBinding& binding) const
+ 	if (!m_entries || binding.memo_tag == 0) {
+ 		return nullptr;
+ 	}
+-	const auto& entry = m_entries[SlotIndex(binding.memo_slot)];
++	const auto count = SlotCount();
++	const auto& entry = m_entries[binding.memo_slot < count ? binding.memo_slot : (binding.memo_slot % count)];
+ 	return entry.tag == binding.memo_tag ? entry.view : nullptr;
+ }
+ 
+@@ -735,7 +794,8 @@ void TextureBindingMemo::RecordView(const TextureBinding& binding, vk::ImageView
+ 	    binding.desc.type != TextureCache::BindingType::Texture) {
+ 		return;
+ 	}
+-	auto& entry = m_entries[SlotIndex(binding.memo_slot)];
++	const auto count = SlotCount();
++	auto& entry = m_entries[binding.memo_slot < count ? binding.memo_slot : (binding.memo_slot % count)];
+ 	if (entry.tag == binding.memo_tag && entry.image == binding.image_id) {
+ 		entry.view = view;
+ 	}
+diff --git a/src/graphics/host_gpu/shaders/fault_buffer_process.comp b/src/graphics/host_gpu/shaders/fault_buffer_process.comp
+index 04a86ba..73d26cc 100644
+--- a/src/graphics/host_gpu/shaders/fault_buffer_process.comp
++++ b/src/graphics/host_gpu/shaders/fault_buffer_process.comp
+@@ -6,9 +6,18 @@
+ 
+ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+ 
++// Bitmap words each invocation reads (FaultManager, KYTY_FAULT_SCAN_WORDS): 1 reads and clears one word;
++// 16 (chenxiao07/KytyPS5 b7aa2b877) reads four uvec4s, each pass consecutive across the invocations, skips zero
++// blocks and clears only the nonzero words it reports. Past MAX_PAGE_FAULTS the words not reached stay set for the
++// next processing.
++layout(constant_id = 0) const uint WORDS_PER_INVOCATION = 1u;
++
+ layout(std430, binding = 0) buffer input_buf {
+     uint fault_buffer[];
+ };
++layout(std430, binding = 0) buffer input_vec {
++    uvec4 fault_vec[];
++};
+ 
+ layout(std430, binding = 1) buffer output_buf {
+     uint64_t download_buffer[];
+@@ -17,19 +26,47 @@ layout(std430, binding = 1) buffer output_buf32 {
+     uint download_buffer32[];
+ };
+ 
+-void main() {
+-    const uint id = gl_GlobalInvocationID.x;
+-    uint word = fault_buffer[id];
+-    fault_buffer[id] = 0u;
+-    const uint base_bit = id * 32u;
++// Reports the set bits of `word` (bitmap word `index`); false once the list is full.
++bool Report(uint index, uint word) {
++    const uint base_bit = index * 32u;
+     while (word != 0u) {
+         const uint store_index = atomicAdd(download_buffer32[0], 1u) + 1u;
+         if (store_index >= MAX_PAGE_FAULTS) {
+-            return;
++            return false;
+         }
+         const uint bit = findLSB(word);
+         word &= word - 1;
+         const uint page = base_bit + bit;
+         download_buffer[store_index] = uint64_t(page) << CACHING_PAGEBITS;
+     }
++    return true;
++}
++
++void main() {
++    if (WORDS_PER_INVOCATION == 1u) {
++        const uint id = gl_GlobalInvocationID.x;
++        const uint word = fault_buffer[id];
++        fault_buffer[id] = 0u;
++        Report(id, word);
++        return;
++    }
++    const uint invocations = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
++    for (uint pass = 0u; pass < WORDS_PER_INVOCATION / 4u; ++pass) {
++        const uint  vec   = pass * invocations + gl_GlobalInvocationID.x;
++        const uvec4 words = fault_vec[vec];
++        if (all(equal(words, uvec4(0u)))) {
++            continue;
++        }
++        for (uint component = 0u; component < 4u; ++component) {
++            const uint word = words[component];
++            if (word == 0u) {
++                continue;
++            }
++            const uint index = vec * 4u + component;
++            fault_buffer[index] = 0u;
++            if (!Report(index, word)) {
++                return;
++            }
++        }
++    }
+ }
+diff --git a/tests/ImagePageTableTests.cpp b/tests/ImagePageTableTests.cpp
+index 940310b..8045241 100644
+--- a/tests/ImagePageTableTests.cpp
++++ b/tests/ImagePageTableTests.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
++#include "graphics/host_gpu/renderer/cache/taggedImagePageBucket.h"
+ 
+ #include <cstdint>
+ #include <cstdio>
+@@ -168,6 +169,33 @@ void TestOneMiBBoundaries() {
+ 	      "final guest byte uses the final one-MiB page");
+ }
+ 
++void TestTaggedOwnerLifecycle() {
++	using Tagged = Libs::Graphics::TaggedImagePageBucket<uint32_t>;
++	using TaggedTable = Libs::Graphics::MultiLevelPageTable<Tagged, 20, 40, 10>;
++	constexpr uint64_t boundary = uint64_t {1} << TaggedTable::kPageBits;
++	TaggedTable tags;
++	auto& first = tags[0];
++	for (uint32_t id = 1; id <= 4; ++id) first.push_back({id * 16u, 8, id});
++	const Tagged::Entry cross{boundary - 4, 16, 5};
++	first.push_back(cross);
++	tags[1].push_back(cross);
++
++	std::vector<uint32_t> order;
++	first.ForEach([&](const auto& entry) { order.push_back(entry.id); });
++	Check((order == std::vector<uint32_t>{1, 2, 3, 4, 5}), "overflow preserves owner order");
++	Check(first.Erase(3), "erase from overflow spills back to inline");
++	Check(!first.Erase(3), "erasing a non-owner preserves the other tags");
++	Check(first.Erase(5) && tags[1].Erase(5), "unregister removes tags from both coarse pages");
++	tags[1].push_back({boundary + 32, 8, 5});
++	first.ForEach([&](const auto& entry) { Check(entry.id != 5, "old location is absent"); });
++	order.clear();
++	tags[1].ForEach([&](const auto& entry) {
++		Check(entry.address == boundary + 32 && entry.size == 8, "re-registration stores the new byte range");
++		order.push_back(entry.id);
++	});
++	Check((order == std::vector<uint32_t>{5}), "new location has exactly one current tag");
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -179,6 +207,7 @@ int main() {
+ 	TestOneMiBRegistrationGranularity();
+ 	TestSharedCoarsePageLifecycle();
+ 	TestOneMiBBoundaries();
++	TestTaggedOwnerLifecycle();
+ 	std::printf("ImagePageTableTests: all cases passed\n");
+ 	return 0;
+ }
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index b327bf7..2d381e3 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -443,11 +443,22 @@ struct TextureCacheTestAccess {
+     return result;
+   }
+ 
++  static size_t PageOwnerCountLocked(const TextureCache &cache, uint64_t page) {
++    if (cache.m_tagged_image_pages) {
++      size_t count = 0;
++      if (const auto *owners = cache.m_tagged_image_pages->Find(page)) {
++        owners->ForEach([&](const auto &) { ++count; });
++      }
++      return count;
++    }
++    const auto *owners = cache.m_image_page_table.Find(page);
++    return owners == nullptr ? 0 : owners->size();
++  }
++
+   static size_t PageOwnerCount(TextureCache &cache, uint64_t address) {
+     std::lock_guard lock(cache.m_lock);
+-    const auto *owners = cache.m_image_page_table.Find(static_cast<size_t>(
+-        address >> TextureCache::ImagePageTable::kPageBits));
+-    return owners == nullptr ? 0 : owners->size();
++    return PageOwnerCountLocked(cache,
++                                address >> TextureCache::ImagePageTable::kPageBits);
+   }
+ 
+   static size_t OwnedPageCount(TextureCache &cache, uint64_t address,
+@@ -459,25 +470,37 @@ struct TextureCacheTestAccess {
+     }
+     size_t count = 0;
+     for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+-      const auto *owners = cache.m_image_page_table.Find(page);
+-      count += owners != nullptr && owners->Contains(id) ? 1 : 0;
++      if (cache.m_tagged_image_pages) {
++        if (const auto *owners = cache.m_tagged_image_pages->Find(page)) {
++          owners->ForEach([&](const auto &entry) { count += entry.id == id; });
++        }
++      } else if (const auto *owners = cache.m_image_page_table.Find(page)) {
++        count += owners->Contains(id);
++      }
+     }
+     return count;
+   }
+ 
+   static void AddPageOwner(TextureCache &cache, uint64_t address, ImageId id) {
+     std::lock_guard lock(cache.m_lock);
+-    cache
+-        .m_image_page_table[static_cast<size_t>(
+-            address >> TextureCache::ImagePageTable::kPageBits)]
+-        .push_back(id);
++    const auto page = address >> TextureCache::ImagePageTable::kPageBits;
++    if (cache.m_tagged_image_pages) {
++      // The injected stale owner covers this byte but has no live slot.
++      (*cache.m_tagged_image_pages)[page].push_back({address, 1, id});
++    } else {
++      cache.m_image_page_table[page].push_back(id);
++    }
+   }
+ 
+   static bool RemovePageOwner(TextureCache &cache, uint64_t address,
+                               ImageId id) {
+     std::lock_guard lock(cache.m_lock);
+-    auto *owners = cache.m_image_page_table.Find(static_cast<size_t>(
+-        address >> TextureCache::ImagePageTable::kPageBits));
++    const auto page = address >> TextureCache::ImagePageTable::kPageBits;
++    if (cache.m_tagged_image_pages) {
++      auto *owners = cache.m_tagged_image_pages->Find(page);
++      return owners != nullptr && owners->Erase(id);
++    }
++    auto *owners = cache.m_image_page_table.Find(page);
+     return owners != nullptr && owners->Erase(id);
+   }
+ 
+@@ -695,8 +718,7 @@ struct TextureCacheTestAccess {
+       return false;
+     }
+     for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+-      const auto *owners = cache.m_image_page_table.Find(page);
+-      const size_t listed = owners == nullptr ? 0 : owners->size();
++      const size_t listed = PageOwnerCountLocked(cache, page);
+       if (cache.m_image_page_counts[page].load() != listed) {
+         return false;
+       }
