@@ -210,6 +210,7 @@ namespace AstroHybrid.App.Services
             var normalPasses = 0;
             var failed = false;
             var advancedFailed = false;
+            var advancedPrepared = false;
             for (var pass = 0; pass < lists.Count; pass++)
             {
                 var list = lists[pass];
@@ -230,11 +231,12 @@ namespace AstroHybrid.App.Services
                 {
                     ShaderPrep.RecordPass(runHybridPath, variables, launchEnvironment, list, ShaderPrep.CoverageStatus.Done, summary,
                         summary.ExitCode is int code && code != 0 ? $"helper exit {code} after its done line" : "");
-                    if (!advanced) prepared++;
+                    if (advanced) advancedPrepared = true;
+                    else prepared++;
                     continue;
                 }
                 var detail = result == ShaderPrep.Result.NoList ? "not a usable pipeline list for this game"
-                           : $"helper exit {summary.ExitCode?.ToString() ?? "unknown"} before its done line";
+                           : $"helper exit {summary.ExitCode?.ToString() ?? "unknown"} without verified cache coverage";
                 ShaderPrep.RecordPass(runHybridPath, variables, launchEnvironment, list, ShaderPrep.CoverageStatus.Failed, summary, detail);
                 AppendDebugLog($"Shader preparation: {list}: {detail}.");
                 if (advanced) advancedFailed = true;
@@ -243,11 +245,8 @@ namespace AstroHybrid.App.Services
             AppendDebugLog($"Shader preparation ({ShaderPrep.ModeName(mode)}): {lists.Count} pass(es) in {started.Elapsed.TotalSeconds:0} s" +
                 $"{(failed ? ", a normal list failed" : "")}{(advancedFailed ? ", the advanced list failed" : "")}.");
             if (failed) return ShaderPrep.Result.Failed;
-            if (normalPasses > 0)
-            {
-                if (prepared == 0) return ShaderPrep.Result.NoList;
-                ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
-            }
+            if (normalPasses > 0 && prepared == 0) return ShaderPrep.Result.NoList;
+            if (prepared > 0 || advancedPrepared) ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
             return advancedFailed ? ShaderPrep.Result.AdvancedFailed : ShaderPrep.Result.Done;
         }
 
@@ -309,13 +308,13 @@ namespace AstroHybrid.App.Services
             psi.EnvironmentVariables["DISABLE_VK_LAYER_VALVE_steam_fossilize_1"] = "1";
 
             using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            var sawDone = false;
+            summary ??= new ShaderPrep.PassSummary();
             var sawNoList = false;
             var logLock = new object();
             process.OutputDataReceived += (s, e) =>
             {
                 if (string.IsNullOrEmpty(e.Data)) return;
-                if (summary != null) lock (summary) summary.Update(e.Data);
+                summary.Update(e.Data);
                 if (logPath != null && ShaderPrep.IsLogged(e.Data))
                 {
                     lock (logLock)
@@ -337,7 +336,6 @@ namespace AstroHybrid.App.Services
                     var step = ShaderPrep.Step(e.Data);
                     if (step != null) status?.Report(step);
                 }
-                if (ShaderPrep.IsDone(e.Data)) sawDone = true;
                 if (ShaderPrep.IsNoList(e.Data)) sawNoList = true;
             };
             process.ErrorDataReceived += (s, e) => { };
@@ -351,17 +349,16 @@ namespace AstroHybrid.App.Services
                 await Task.Run(() => process.WaitForExit());
             }
             if (ct.IsCancellationRequested) return ShaderPrep.Result.Cancelled;
-            if (summary != null) summary.ExitCode = process.ExitCode;
+            summary.ExitCode = process.ExitCode;
             if (sawNoList) return ShaderPrep.Result.NoList;
-            if (sawDone)
+            if (summary.Completed)
             {
-                // The helper prints its done line only after every pipeline is compiled and saved, so the
-                // cache is complete even when the process then fails during teardown (seen: 0xC0000409).
+                // The verification and done lines precede process teardown, which can fail independently.
                 if (process.ExitCode != 0)
                     AppendDebugLog($"Shader preparation finished but the helper exited with {process.ExitCode} while closing; cache kept.");
                 return ShaderPrep.Result.Done;
             }
-            AppendDebugLog($"Shader preparation of {listSetting} did not complete (exit {process.ExitCode}, done={sawDone}).");
+            AppendDebugLog($"Shader preparation of {listSetting} did not verify the saved cache (exit {process.ExitCode}, verified={summary.CacheVerified}).");
             return ShaderPrep.Result.Failed;
         }
 

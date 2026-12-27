@@ -436,6 +436,38 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void LosingOnlyTheOverflowInvalidatesPreparation()
+        {
+            WithLists();
+            var settings = Variables();
+            var directory = Path.Combine(_root, "_PipelineCache");
+            Directory.CreateDirectory(directory);
+            var overflow = Path.Combine(directory, ShaderPrep.DriverCacheOverflowFile);
+            File.WriteAllBytes(Path.Combine(directory, ShaderPrep.DriverCacheFile), new byte[10000]);
+            File.WriteAllBytes(overflow, new byte[4000]);
+            ShaderPrep.MarkDone(_root, settings);
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);
+            File.WriteAllBytes(overflow, new byte[5000]);
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));
+            File.Delete(overflow);
+            Assert.Equal(3, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced).Count);
+        }
+
+        [Fact]
+        public void DoneRequiresPriorVerificationOfTheSavedBlob()
+        {
+            const string done = "Prepare shaders: done in 2.1 s (shaders 0.8 s, pipelines and saving 1.3 s)";
+            var summary = new ShaderPrep.PassSummary { ExitCode = 0 };
+            summary.Update("Vulkan pipeline cache: saved 168000000 bytes");
+            summary.Update(done);
+            Assert.False(summary.Completed);
+            summary.Update("Prepare shaders: saved driver cache verified");
+            Assert.False(summary.Completed);
+            summary.Update(done);
+            Assert.True(summary.Completed);
+        }
+
+        [Fact]
         public void FailedAdvancedListLeavesNormalInUseUntilPrepareNow()
         {
             WithLists();

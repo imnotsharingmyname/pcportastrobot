@@ -182,15 +182,25 @@ namespace AstroHybrid.App.Services
         // driver or GPU) or starts over beyond its 512 MB cap: then it holds far less than the preparation built, and the
         // next Play prepares again instead of compiling everything during the session.
         public const string DriverCacheFile = "PPSA21567.bin";
+        public const string DriverCacheOverflowFile = DriverCacheFile + ".overflow";
         private const string CacheSizePrefix = "driver cache bytes ";
+        private const string OverflowSizePrefix = "driver cache overflow bytes ";
 
-        private static string DriverCachePath(string runHybrid) => Path.Combine(runHybrid, "_PipelineCache", DriverCacheFile);
+        private static FileInfo DriverCache(string runHybrid, string file) =>
+            new FileInfo(Path.Combine(runHybrid, "_PipelineCache", file));
 
         private static bool CacheLost(string runHybrid, string[] markerLines)
         {
-            if (markerLines.Length < 2 || !markerLines[1].StartsWith(CacheSizePrefix, StringComparison.Ordinal)) return false;
-            if (!long.TryParse(markerLines[1].Substring(CacheSizePrefix.Length).Trim(), out var prepared) || prepared <= 0) return false;
-            var cache = new FileInfo(DriverCachePath(runHybrid));
+            return CacheFileLost(runHybrid, markerLines, DriverCacheFile, CacheSizePrefix) ||
+                   CacheFileLost(runHybrid, markerLines, DriverCacheOverflowFile, OverflowSizePrefix);
+        }
+
+        private static bool CacheFileLost(string runHybrid, string[] markerLines, string file, string prefix)
+        {
+            var line = markerLines.Skip(1).FirstOrDefault(value => value.StartsWith(prefix, StringComparison.Ordinal));
+            if (line == null) return false;
+            if (!long.TryParse(line.Substring(prefix.Length).Trim(), out var prepared) || prepared <= 0) return true;
+            var cache = DriverCache(runHybrid, file);
             return !cache.Exists || cache.Length < prepared / 2;
         }
 
@@ -201,8 +211,10 @@ namespace AstroHybrid.App.Services
             {
                 Directory.CreateDirectory(Path.Combine(runHybrid, "_PipelineCache"));
                 var text = Key(runHybrid, variables, launchEnvironment);
-                var cache = new FileInfo(DriverCachePath(runHybrid));
-                if (cache.Exists) text += "\n" + CacheSizePrefix + cache.Length;
+                var cache = DriverCache(runHybrid, DriverCacheFile);
+                var overflow = DriverCache(runHybrid, DriverCacheOverflowFile);
+                if (cache.Exists && cache.Length > 0) text += "\n" + CacheSizePrefix + cache.Length;
+                if (overflow.Exists && overflow.Length > 0) text += "\n" + OverflowSizePrefix + overflow.Length;
                 // Write the marker whole or not at all: a half-written one would read as another key (one more preparation).
                 var marker = MarkerPath(runHybrid);
                 var temp = marker + ".tmp";
@@ -346,6 +358,7 @@ namespace AstroHybrid.App.Services
         //   "Prepare shaders: done in 19.1 s (...)"
         public sealed class PassSummary
         {
+            private const string VerifiedSave = "Prepare shaders: saved driver cache verified";
             private static readonly System.Text.RegularExpressions.Regex ShaderDone = new System.Text.RegularExpressions.Regex(
                 @"^Shader precompile: done, (\d+)/(\d+)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
             private static readonly System.Text.RegularExpressions.Regex Replay = new System.Text.RegularExpressions.Regex(
@@ -360,6 +373,8 @@ namespace AstroHybrid.App.Services
             public long Failed { get; private set; }
             public int? ExitCode { get; set; }
             public double Seconds { get; private set; }
+            public bool CacheVerified { get; private set; }
+            public bool Completed { get; private set; }
 
             public void Update(string line)
             {
@@ -374,8 +389,12 @@ namespace AstroHybrid.App.Services
                     Known = long.Parse(m.Groups[4].Value, inv);
                     if (m.Groups[5].Success) Failed = long.Parse(m.Groups[5].Value, inv);
                 }
+                else if (string.Equals(line, VerifiedSave, StringComparison.Ordinal)) CacheVerified = true;
                 else if ((m = Done.Match(line)).Success && double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, inv, out var s))
+                {
                     Seconds = s;
+                    Completed = CacheVerified;
+                }
             }
         }
 
