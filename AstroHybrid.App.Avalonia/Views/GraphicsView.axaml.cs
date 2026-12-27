@@ -45,6 +45,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         FpsBox.ItemsSource = FpsLabels;
         OverlayBox.ItemsSource = OverlayLabels;
         PresentFilterBox.ItemsSource = PresentationOptions.FilterLabels;
+        UltrawideSideFillBox.ItemsSource = PresentationOptions.SideFillLabels;
         RenderResolutionBox.ItemsSource = new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
 
         // Windows-only rows keep the WPF labels and values so the page reads the
@@ -94,7 +95,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
 
         UltrawideBox.IsEnabled = ultrawideAvailable;
         UltrawideNote.Text = ultrawideAvailable
-            ? "Renders at the 21:9 aspect; 16:9 users keep the original framing."
+            ? "Experimental: new bugs, crashes and visual problems are still being found and fixed. If something looks wrong or the game crashes, turn ultrawide off. Renders at the 21:9 aspect; 16:9 users keep the original framing."
             : "The 21:9 patch is not in this runtime; re-run setup to build it.";
 
         var fsr4Ready = _backend.Fsr4ProviderReady;
@@ -122,7 +123,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         RayTracingNote.Text = !lightingAvailable
             ? "The lighting patches are not in this runtime; re-run setup to build AstroBot-NonRT."
             : _settings.Lighting == 1
-                ? "ON: the base build. Kyty's software ray tracing runs the game's tiled lighting and GI passes (KYTY_RT_SOFTWARE)."
+                ? "ON: the base build. Kyty's software ray tracing runs the game's original tiled lighting passes (KYTY_RT_SOFTWARE)."
                 : "OFF: AstroBot-NonRT, the faster lighting build. Switch to ON to play the original ray-traced lighting.";
 
         ResolutionBox.SelectedIndex = displaySizes.SelectedIndex;
@@ -137,6 +138,8 @@ public partial class GraphicsView : UserControl, IPageRefresh
         FullscreenBox.IsChecked = _settings.Fullscreen;
         RefreshWindowSize();
         UltrawideBox.IsChecked = _settings.Ultrawide && ultrawideAvailable;
+        UltrawideSideFillBox.IsEnabled = UltrawideBox.IsChecked == true;
+        UltrawideSideFillBox.SelectedIndex = PresentationOptions.SideFillIndex(_settings.UltrawideSideFill);
         RenderResolutionBox.SelectedIndex = _settings.Fixed4K ? 2 : _settings.Fixed1080p ? 1 : 0;
         RenderScaleSlider.Value = Math.Clamp(_settings.RenderScalePercent, 50, 100);
         ShowRenderScale();
@@ -237,7 +240,10 @@ public partial class GraphicsView : UserControl, IPageRefresh
     {
         RenderScalePanel.IsVisible = _settings.Fixed4K;
         int percent = (int)RenderScaleSlider.Value;
-        var size = AstroHybrid.App.Services.RenderResolutionPatcher.Scaled4KRenderSize(percent);
+        int aspectRatio = _settings.Ultrawide
+            ? (_settings.Width > 0 && _settings.Height > 0 && (double)_settings.Width / _settings.Height >= 3.0 ? 32 : 21)
+            : 16;
+        var size = AstroHybrid.App.Services.RenderResolutionPatcher.Scaled4KRenderSize(percent, aspectRatio);
         RenderScaleText.Text = $"{percent}% ({size.Width} × {size.Height})";
     }
 
@@ -262,6 +268,9 @@ public partial class GraphicsView : UserControl, IPageRefresh
             _settings.WindowSize = WindowSizeOptions.Normalize(WindowSizeBox.SelectedIndex);
         }
         _settings.Ultrawide = UltrawideBox.IsChecked == true && UltrawideBox.IsEnabled;
+        UltrawideSideFillBox.IsEnabled = _settings.Ultrawide;
+        if (UltrawideSideFillBox.SelectedIndex >= 0)
+            _settings.UltrawideSideFill = PresentationOptions.SideFillIndex(UltrawideSideFillBox.SelectedIndex);
         if (RenderResolutionBox.SelectedIndex >= 0)
         {
             _settings.Fixed1080p = RenderResolutionBox.SelectedIndex == 1;
@@ -289,7 +298,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         _settings.PresentFilter = PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilterBox.SelectedIndex)];
 
         RayTracingNote.Text = _settings.Lighting == 1
-            ? "ON: the base build. Kyty's software ray tracing runs the game's tiled lighting and GI passes (KYTY_RT_SOFTWARE)."
+            ? "ON: the base build. Kyty's software ray tracing runs the game's original tiled lighting passes (KYTY_RT_SOFTWARE)."
             : "OFF: AstroBot-NonRT, the faster lighting build. Switch to ON to play the original ray-traced lighting.";
 
         RefreshWindowSize();

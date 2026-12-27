@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf(fs): cache immutable /app0/ path resolution and
+ sceKernelStat, skip FindFirstFileExW on native Windows missing leaf
+
+---
+ core/libs/prx/libc/src/General.cpp        | 101 +++++++++++++++++++++-
+ core/libs/prx/libkernel/File/src/Open.cpp |  74 ++++++++++++++++
+ core/libs/tests/GuestPathCase.cpp         |  19 ++++
+ 3 files changed, 191 insertions(+), 3 deletions(-)
+
+diff --git a/core/libs/prx/libc/src/General.cpp b/core/libs/prx/libc/src/General.cpp
+index 38e566edf2..0a57900abd 100644
+--- a/core/libs/prx/libc/src/General.cpp
++++ b/core/libs/prx/libc/src/General.cpp
+@@ -6,6 +6,8 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <mutex>
++#include <shared_mutex>
++#include <unordered_map>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
+@@ -301,7 +303,63 @@ bool MatchWineLiteralNames(const std::filesystem::path& directory, std::span<Nam
+     return true;
+ }
+ 
++bool PathFastEnabled() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("APS5_PATH_FAST");
++        return !env || env[0] != '0';
++    }();
++    return enabled;
++}
++
++bool IsImmutableApp0Path(const char* path) {
++    if (!path) return false;
++    const std::string_view sv(path);
++    const bool underApp0 = sv.starts_with("/app0/") || sv.starts_with("/app0\\");
++    return underApp0 && sv.find("..") == std::string_view::npos;
++}
++
++struct App0ResolveEntry {
++    std::filesystem::path host;
++    bool missingLeaf = false;
++};
++
++struct App0ResolveCache {
++    std::shared_mutex mutex;
++    std::unordered_map<std::string, App0ResolveEntry> entries;
++    void Clear() {
++        std::unique_lock lock(mutex);
++        entries.clear();
++    }
++};
++
++App0ResolveCache& GetApp0ResolveCache() {
++    static auto* cache = new App0ResolveCache();
++    return *cache;
++}
++
+ bool CaseInsensitiveDirectoryWindows(const std::filesystem::path& directory) {
++    if (PathFastEnabled()) {
++        static auto* cacheLock = new std::shared_mutex();
++        static auto* cache = new std::unordered_map<std::wstring, bool>();
++        const auto& key = directory.native();
++        {
++            std::shared_lock lock(*cacheLock);
++            if (const auto it = cache->find(key); it != cache->end()) return it->second;
++        }
++        const auto handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
++            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
++        if (handle == INVALID_HANDLE_VALUE) return false;
++        const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
++        struct { ULONG flags; } information{};
++        constexpr auto caseSensitiveInfo = static_cast<FILE_INFO_BY_HANDLE_CLASS>(23);
++        const bool ci = GetFileInformationByHandleEx(handle, caseSensitiveInfo, &information, sizeof(information)) &&
++            (information.flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) == 0;
++        {
++            std::unique_lock lock(*cacheLock);
++            if (cache->size() < 8192u) cache->emplace(key, ci);
++        }
++        return ci;
++    }
+     const auto handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
+         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+     if (handle == INVALID_HANDLE_VALUE) return false;
+@@ -411,6 +469,19 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
+     if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return direct;
+     const auto failure = GetLastError();
+     const bool missing = attributes == INVALID_FILE_ATTRIBUTES && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND);
++    if (missing && failure == ERROR_FILE_NOT_FOUND && !relative.empty() && !module && PathFastEnabled() &&
++        !WineDirectoryQuery() && WineLiteralName(relative.back())) {
++        const auto parent = direct.parent_path();
++        if (CaseInsensitiveDirectoryWindows(parent)) {
++            if (missingLeaf && direct.native().size() < MAX_PATH) {
++                using IsDosDeviceName = ULONG (NTAPI*)(PCWSTR);
++                static const auto isDosDeviceName = reinterpret_cast<IsDosDeviceName>(
++                    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlIsDosDeviceName_U"));
++                *missingLeaf = isDosDeviceName && isDosDeviceName(direct.c_str()) == 0;
++            }
++            return direct;
++        }
++    }
+     if (missing && failure == ERROR_FILE_NOT_FOUND && !relative.empty() && WineLiteralName(relative.back())) {
+         // A successful lookup of the parent plus a complete negative for every possible
+         // leaf name avoids repeating Wine's case-insensitive fallback in symlink_status.
+@@ -528,7 +599,7 @@ std::optional<std::filesystem::path> ResolveAlias(const std::string& guestPath,
+ }
+ 
+ struct WorkingDirectory {
+-    std::mutex mutex;
++    std::shared_mutex mutex;
+     const std::filesystem::path root = std::filesystem::canonical(std::filesystem::current_path());
+     std::filesystem::path current = root;
+ };
+@@ -912,6 +983,7 @@ extern "C" void AddPathAlias_nid_no_patch(const char* guestPrefix, const char* h
+     }
+     auto& aliases = Aliases();
+     std::lock_guard lock(aliases.mutex);
++    GetApp0ResolveCache().Clear();
+     const auto prefix = TrimSlashes(guestPrefix);
+     std::erase_if(aliases.blocked, [&](const auto& entry) { return SameName(entry, prefix); });
+     for (auto& entry : aliases.entries) {
+@@ -931,6 +1003,7 @@ extern "C" void AddPathProvider_nid_no_patch(const char* guestPath, PathProvider
+     if (path.empty()) { APS5_INVALID_ARG_EX; }
+     auto& aliases = Aliases();
+     std::lock_guard lock(aliases.mutex);
++    GetApp0ResolveCache().Clear();
+     for (auto& entry : aliases.providers) {
+         if (SameName(entry.first, path)) {
+             entry.second = provide;
+@@ -948,9 +1021,11 @@ extern "C" void RemovePathAlias_nid_no_patch(const char* guestPrefix) {
+     std::lock_guard lock(aliases.mutex);
+     const auto prefix = TrimSlashes(guestPrefix);
+     std::erase_if(aliases.entries, [&](const auto& entry) { return SameName(entry.first, prefix); });
++    GetApp0ResolveCache().Clear();
+ }
+ 
+ extern "C" void RecordWrittenPath_nid_no_patch(const std::filesystem::path& path) {
++    GetApp0ResolveCache().Clear();
+     auto& registry = Written();
+     std::lock_guard lock(registry.mutex);
+     registry.dirty[path.lexically_normal()] = true;
+@@ -1008,14 +1083,34 @@ extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
+     std::erase_if(aliases.entries, [&](const auto& entry) { return SameName(entry.first, prefix); });
+     std::erase_if(aliases.blocked, [&](const auto& entry) { return SameName(entry, prefix); });
+     aliases.blocked.push_back(prefix);
++    GetApp0ResolveCache().Clear();
+ }
+ 
+ static std::filesystem::path ResolveLocked(const char* path, bool module, bool archived, bool* missingLeaf = nullptr) {
+     if (!path) { APS5_INVALID_ARG_EX; }
+     if (archived) AppArchiveReady_nid_no_patch();
++    const bool cacheable = archived && !module && PathFastEnabled() && IsImmutableApp0Path(path) && PathOverlays().empty();
++    if (cacheable) {
++        auto& cache = GetApp0ResolveCache();
++        std::shared_lock lock(cache.mutex);
++        if (const auto it = cache.entries.find(path); it != cache.entries.end()) {
++            if (missingLeaf) *missingLeaf = it->second.missingLeaf;
++            return it->second.host;
++        }
++    }
+     auto& state = Directories();
+-    std::lock_guard lock(state.mutex);
+-    return Resolve(state, path, module, archived, missingLeaf);
++    std::shared_lock lock(state.mutex);
++    bool localMissing = false;
++    auto resolved = Resolve(state, path, module, archived, cacheable ? &localMissing : missingLeaf);
++    if (missingLeaf && cacheable) *missingLeaf = localMissing;
++    if (cacheable) {
++        auto& cache = GetApp0ResolveCache();
++        std::unique_lock wlock(cache.mutex);
++        if (cache.entries.size() < 65536u) {
++            cache.entries.emplace(path, App0ResolveEntry{resolved, localMissing});
++        }
++    }
++    return resolved;
+ }
+ 
+ extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) {
+diff --git a/core/libs/prx/libkernel/File/src/Open.cpp b/core/libs/prx/libkernel/File/src/Open.cpp
+index 2f1bbdd7f7..8b75adcb89 100644
+--- a/core/libs/prx/libkernel/File/src/Open.cpp
++++ b/core/libs/prx/libkernel/File/src/Open.cpp
+@@ -24,10 +24,43 @@
+ 
+ #include <cerrno>
+ #include <cstdarg>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <shared_mutex>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
++#include <unordered_map>
++
++namespace {
++bool App0StatCacheEnabled() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("APS5_PATH_FAST");
++        return !env || env[0] != '0';
++    }();
++    return enabled;
++}
++
++bool IsImmutableApp0StatPath(std::string_view sv) {
++    return (sv.starts_with("/app0/") || sv.starts_with("/app0\\")) && sv.find("..") == std::string_view::npos;
++}
++
++struct CachedApp0Stat {
++    int result = 0;
++    FileStat stat{};
++};
++
++struct App0StatCache {
++    std::shared_mutex mutex;
++    std::unordered_map<std::string, CachedApp0Stat> entries;
++};
++
++App0StatCache& GetApp0StatCache() {
++    static auto* cache = new App0StatCache();
++    return *cache;
++}
++}
+ 
+ #ifdef _WIN32
+ #include <fcntl.h>
+@@ -318,6 +351,12 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
+     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
+     path = copy.c_str();
+     if (copy.empty()) return SCE_KERNEL_ERROR_ENOENT;
++    if (((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY || (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC))) &&
++        IsImmutableApp0StatPath(copy)) {
++        auto& cache = GetApp0StatCache();
++        std::unique_lock lock(cache.mutex);
++        cache.entries.clear();
++    }
+     APS5_LOG_OUT("path=%s flags=0x%X nativeFlags=0x%X mode=0%o", path, flags, MapFlags(flags), mode);
+     if (path != nullptr && File::IsRandomDevicePath(path)) {
+         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY) throw std::runtime_error(std::string(__func__) + ": writing to " + path + " is not implemented");
+@@ -485,9 +524,39 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
+     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceErrorFromErrno(error);
+     path = copy.c_str();
+     if (copy.empty()) return SceErrorFromErrno(2);
++    const bool cacheable = App0StatCacheEnabled() && IsImmutableApp0StatPath(copy);
++    if (cacheable) {
++        auto& cache = GetApp0StatCache();
++        std::shared_lock lock(cache.mutex);
++        if (const auto it = cache.entries.find(copy); it != cache.entries.end()) {
++            if (it->second.result != 0) return it->second.result;
++            if (sb == nullptr) return SceErrorFromErrno(GuestEfault);
++            if (!GuestCopyOut_nid_no_patch(sb, &it->second.stat, sizeof(FileStat))) return SceErrorFromErrno(GuestEfault);
++            return 0;
++        }
++    }
+     std::filesystem::path native;
+     bool missingLeaf = false;
+     if (const int error = ResolveArchivedReadPath(path, native, missingLeaf)) return SceKernelError(error);
++    if (cacheable) {
++        const int res = StatNative(native, std::string_view(path).back() == '/', sb, missingLeaf);
++        if (res == 0 && sb != nullptr) {
++            FileStat snapshot{};
++            std::memcpy(&snapshot, sb, sizeof(FileStat));
++            auto& cache = GetApp0StatCache();
++            std::unique_lock lock(cache.mutex);
++            if (cache.entries.size() < 65536u) {
++                cache.entries.emplace(copy, CachedApp0Stat{0, snapshot});
++            }
++        } else if (res == SceErrorFromErrno(ENOENT)) {
++            auto& cache = GetApp0StatCache();
++            std::unique_lock lock(cache.mutex);
++            if (cache.entries.size() < 65536u) {
++                cache.entries.emplace(copy, CachedApp0Stat{res, {}});
++            }
++        }
++        return res;
++    }
+     return StatNative(native, std::string_view(path).back() == '/', sb, missingLeaf);
+ }
+ 
+@@ -519,6 +588,11 @@ int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb,
+ }
+ 
+ int APS5_VABI sceKernelUnlink(const char* path) {
++    if (path != nullptr && IsImmutableApp0StatPath(path)) {
++        auto& cache = GetApp0StatCache();
++        std::unique_lock lock(cache.mutex);
++        cache.entries.clear();
++    }
+     std::string copy;
+     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceErrorFromErrno(error);
+     path = copy.c_str();
+diff --git a/core/libs/tests/GuestPathCase.cpp b/core/libs/tests/GuestPathCase.cpp
+index beff6c3885..5688801ad1 100644
+--- a/core/libs/tests/GuestPathCase.cpp
++++ b/core/libs/tests/GuestPathCase.cpp
+@@ -178,6 +178,25 @@ int main(int argc, char** argv) {
+     CheckRead("/case-MOUNT/settings.INI", 'x');
+     RemovePathAlias_nid_no_patch("CASE-mount");
+     Require(access_nid_postfix("/case-mount/settings.ini", 0) == -1);
++
++    // Verify /app0/ resolve + sceKernelStat cache hit and invalidation on mutation.
++    {
++        const auto fakeApp0 = directory / "FakeApp0";
++        Require(std::filesystem::create_directories(fakeApp0));
++        { std::ofstream file(fakeApp0 / "Asset.bin", std::ios::binary); file << "abcde"; }
++        AddPathAlias_nid_no_patch("app0", fakeApp0.string().c_str());
++        FileStat st1{}, st2{};
++        Require(sceKernelStat("/app0/Asset.bin", &st1) == 0 && st1.st_size == 5);
++        Require(sceKernelStat("/app0/Asset.bin", &st2) == 0 && st2.st_size == 5);
++        Require(sceKernelStat("/app0/Missing.bin", &st1) == SCE_KERNEL_ERROR_ENOENT);
++        Require(sceKernelStat("/app0/Missing.bin", &st1) == SCE_KERNEL_ERROR_ENOENT);
++        const int wfd = sceKernelOpen("/app0/Created.bin", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0600);
++        Require(wfd >= 0 && sceKernelWrite(wfd, "12", 2) == 2 && sceKernelClose(wfd) == 0);
++        Require(sceKernelStat("/app0/Created.bin", &st1) == 0 && st1.st_size == 2);
++        Require(sceKernelUnlink("/app0/Created.bin") == 0);
++        Require(sceKernelStat("/app0/Created.bin", &st1) == SCE_KERNEL_ERROR_ENOENT);
++        RemovePathAlias_nid_no_patch("app0");
++    }
+ #ifndef _WIN32
+     std::filesystem::create_directory_symlink("Data", directory / "Linked");
+     CheckRead("linked/SETTINGS.INI", 'x');
+-- 
+2.56.1.windows.2
+

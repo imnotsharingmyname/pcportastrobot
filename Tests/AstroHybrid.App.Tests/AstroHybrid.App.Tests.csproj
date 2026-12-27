@@ -39,6 +39,7 @@
     <Reference Include="netstandard" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="LightingExposurePatchTests.cs" />
     <Compile Include="ZArchiveFixture.cs" />
     <Compile Include="ZArchiveReaderTests.cs" />
     <Compile Include="GameValidatorArchiveTests.cs" />
@@ -54,10 +55,14 @@
     <Compile Include="InstallationManagerTests.cs" />
     <Compile Include="CrashLogTests.cs" />
     <Compile Include="GameSetupPatchTests.cs" />
+    <Compile Include="LauncherDisplayTests.cs" />
+    <Compile Include="NativeUltrawidePatcherTests.cs" />
+    <Compile Include="TriggerStateTests.cs" />
     <Compile Include="ShaderPrepTests.cs" />
     <Compile Include="FrameGenLaunchTests.cs" />
     <Compile Include="PresentationSettingsTests.cs" />
     <Compile Include="HardwareDetectorTests.cs" />
+    <Compile Include="ExternalStutterAdvisorTests.cs" />
     <Compile Include="XessRuntimeTests.cs" />
     <Compile Include="ControllerDetectorTests.cs" />
     <Compile Include="ControllerPromptsTests.cs" />
@@ -71,6 +76,9 @@
     <Compile Include="WindowSizeTests.cs" />
     <Compile Include="Batch2MaintenanceTests.cs" />
     <Compile Include="ControlCentreSettingsTests.cs" />
+    <Compile Include="ForkPatchesTests.cs" />
+    <Compile Include="ControllerSettingsViewModelTests.cs" />
+    <Compile Include="SystemFontsDiagnosticTests.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\AstroHybrid.App\AstroHybrid.App.csproj">

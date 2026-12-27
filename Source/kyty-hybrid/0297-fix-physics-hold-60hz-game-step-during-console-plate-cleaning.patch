@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(physics): hold 60Hz game step during console plate
+ cleaning (#631, #511)
+
+Automatically hold Astro Bot's 60Hz native physics step while GfxRenderStageSprayCount reports active ps5_builder_plate brushing (and restore real-time step immediately upon completion, with ASTROHYBRID_PLATE_60HZ=0 opt-out). Prevents non-60Hz real-time step distortion of per-frame brush filters that left the cleaning minigame stuck (#631, #511) without requiring manual F6.
+---
+ CMakeLists.txt                             |  5 ++
+ src/graphics/presentation/plateStepGuard.h | 50 ++++++++++++++++++++
+ src/graphics/presentation/videoOut.cpp     | 47 ++++++++++++++----
+ tests/PlateStepGuardTests.cpp              | 55 ++++++++++++++++++++++
+ 4 files changed, 148 insertions(+), 9 deletions(-)
+ create mode 100644 src/graphics/presentation/plateStepGuard.h
+ create mode 100644 tests/PlateStepGuardTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e8242f7..be842bc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -990,6 +990,9 @@ add_executable(host_input_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostInputTes
+ target_link_libraries(host_input_tests common fmt::fmt SDL3::SDL3-static)
+ target_include_directories(host_input_tests PRIVATE ${inc_headers})
+ 
++add_executable(plate_step_guard_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PlateStepGuardTests.cpp")
++target_include_directories(plate_step_guard_tests PRIVATE ${inc_headers})
++
+ add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/SaveDataMemoryTests.cpp"
+ )
+@@ -1446,6 +1449,7 @@ if(BUILD_TESTING)
+     add_test(NAME controller_tilt_env COMMAND $<TARGET_FILE:controller_settings_tests> --tilt-env)
+     set_tests_properties(controller_tilt_env PROPERTIES ENVIRONMENT "ASTROHYBRID_TILT_STRENGTH=50;ASTROHYBRID_TILT_INVERT_Y=1;ASTROHYBRID_PAD_MOTION=0" TIMEOUT 30)
+ 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
++	add_test(NAME plate_step_guard COMMAND $<TARGET_FILE:plate_step_guard_tests>)
+ 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
+ 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
+ 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
+@@ -2588,6 +2592,7 @@ if(BUILD_TESTING)
+ 		pad_haptics_tests
+ 		controller_settings_tests
+ 		host_input_tests
++		plate_step_guard_tests
+ 		save_data_memory_tests
+ 		png_enc_tests
+ 		ces_tests
+diff --git a/src/graphics/presentation/plateStepGuard.h b/src/graphics/presentation/plateStepGuard.h
+new file mode 100644
+index 0000000..6039567
+--- /dev/null
++++ b/src/graphics/presentation/plateStepGuard.h
+@@ -0,0 +1,50 @@
++#pragma once
++
++#include <cmath>
++#include <cstdint>
++
++namespace Kyty::Libs::VideoOut {
++
++// Astro Bot (PPSA21567) frame-step block (image +0x400000 + 0x8FF0040) and
++// GfxRenderStageSprayCount output (spray, brush, active, active2 at 0xF8E37A0).
++inline constexpr uint64_t kDefaultAstroGameStepAddr   = 0x93F0040ull;
++inline constexpr uint64_t kDefaultAstroSprayCountAddr = 0xF8E37A0ull;
++
++// Returns true while the PS5 cover plate cleaning minigame (ps5_builder_plate) is actively
++// brushing either side. During that minigame, non-60 Hz real-time steps (ASTROHYBRID_GAME_SPEED=1)
++// distort per-frame brush filters (PosFilter/SpeedFilterUp/StickRotFilter/Damping) and prevent
++// clean coverage / completion (#631, #511); holding 60 Hz automatically until active drops back
++// to 0 restores native PS5 behavior without requiring manual F6.
++inline bool IsPlateCleaningActive(float spray, float brush, float active) noexcept {
++	if (!std::isfinite(spray) || !std::isfinite(brush) || !std::isfinite(active)) {
++		return false;
++	}
++	return spray >= 0.99f && spray <= 1.01f &&
++	       brush > 0.10f && brush < 0.99f &&
++	       active > 0.50f && active <= 1.01f;
++}
++
++// Hysteresis tracker so single-frame GfxRenderStageSprayCount reset blips (active=0 for 1 frame)
++// do not bounce out of 60Hz mid-cleaning; releases cleanly after 60 consecutive inactive frames.
++struct PlateCleaningLatch {
++	static constexpr uint32_t kReleaseFrames = 60;
++	bool                      locked         = false;
++	uint32_t                  inactive_count = 0;
++
++	bool Update(float spray, float brush, float active) noexcept {
++		if (IsPlateCleaningActive(spray, brush, active)) {
++			locked         = true;
++			inactive_count = 0;
++			return true;
++		}
++		if (locked) {
++			if (++inactive_count >= kReleaseFrames) {
++				locked         = false;
++				inactive_count = 0;
++			}
++		}
++		return locked;
++	}
++};
++
++} // namespace Kyty::Libs::VideoOut
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 4b55ddf..cb1fe04 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/presentation/videoOut.h"
++#include "graphics/presentation/plateStepGuard.h"
+ 
+ #include "common/abi.h"
+ 
+@@ -931,14 +932,17 @@ std::atomic<uint32_t>& FrameLimitChoice() {
+ }
+ 
+ struct GameStep {
+-	double*   fps   = nullptr;
+-	float*    dt    = nullptr;
+-	uint64_t* us    = nullptr;
+-	bool      ready = false;
+-	bool      dead  = false;
+-	double    ema   = 0.0;
+-	double    scale = 1.0;
+-	uint64_t  last  = 0;
++	double*                                   fps               = nullptr;
++	float*                                    dt                = nullptr;
++	uint64_t*                                 us                = nullptr;
++	const float*                              plate_clean       = nullptr;
++	Kyty::Libs::VideoOut::PlateCleaningLatch  plate_latch {};
++	bool                                      ready             = false;
++	bool                                      dead              = false;
++	bool                                      plate_lock_active = false;
++	double                                    ema               = 0.0;
++	double                                    scale             = 1.0;
++	uint64_t                                  last              = 0;
+ };
+ 
+ std::atomic<bool> g_fixed_physics_step {false};
+@@ -982,6 +986,21 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 		step.us    = reinterpret_cast<uint64_t*>(addr + 16);
+ 		step.ready = true;
+ 		g_game_step_available.store(true, std::memory_order_release);
++		const char* plate_60hz_env = std::getenv("ASTROHYBRID_PLATE_60HZ");
++		const bool  plate_60hz_on  = plate_60hz_env == nullptr || std::strcmp(plate_60hz_env, "0") != 0;
++		if (plate_60hz_on && custom == nullptr && addr == Kyty::Libs::VideoOut::kDefaultAstroGameStepAddr) {
++#if defined(_WIN32)
++			MEMORY_BASIC_INFORMATION plate_info {};
++			if (VirtualQuery(reinterpret_cast<void*>(Kyty::Libs::VideoOut::kDefaultAstroSprayCountAddr), &plate_info,
++			                 sizeof(plate_info)) == sizeof(plate_info) &&
++			    plate_info.State == MEM_COMMIT &&
++			    (plate_info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_READONLY)) != 0) {
++				step.plate_clean = reinterpret_cast<const float*>(Kyty::Libs::VideoOut::kDefaultAstroSprayCountAddr);
++			}
++#else
++			step.plate_clean = reinterpret_cast<const float*>(Kyty::Libs::VideoOut::kDefaultAstroSprayCountAddr);
++#endif
++		}
+ 		if (const char* speed = std::getenv("ASTROHYBRID_GAME_SPEED_PERCENT"); speed != nullptr) {
+ 			step.scale = std::clamp(std::strtod(speed, nullptr), 25.0, 150.0) / 100.0;
+ 		}
+@@ -996,7 +1015,17 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 	if (step.ema == 0.0) {
+ 		return;
+ 	}
+-	if (g_fixed_physics_step.load(std::memory_order_relaxed)) {
++	const bool plate_active = step.plate_clean != nullptr &&
++	                          step.plate_latch.Update(step.plate_clean[0], step.plate_clean[1],
++	                                                  step.plate_clean[2]);
++	if (plate_active != step.plate_lock_active) {
++		step.plate_lock_active = plate_active;
++		std::printf("Game speed: console plate cleaning %s — %s\n",
++		            plate_active ? "active" : "finished",
++		            plate_active ? "holding 60Hz physics step (#631/#511)"
++		                         : "restoring real-time step");
++	}
++	if (g_fixed_physics_step.load(std::memory_order_relaxed) || plate_active) {
+ 		if (std::abs(*step.fps - 60.0) >= 0.01) {
+ 			*step.fps = 60.0;
+ 			*step.dt  = 1.0f / 60.0f;
+diff --git a/tests/PlateStepGuardTests.cpp b/tests/PlateStepGuardTests.cpp
+new file mode 100644
+index 0000000..fd50e30
+--- /dev/null
++++ b/tests/PlateStepGuardTests.cpp
+@@ -0,0 +1,55 @@
++#include "graphics/presentation/plateStepGuard.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <limits>
++
++namespace {
++
++void Check(bool ok, const char* message) {
++	if (!ok) {
++		std::fprintf(stderr, "PlateStepGuardTests FAIL: %s\n", message);
++		std::exit(1);
++	}
++}
++
++} // namespace
++
++int main() {
++	using Kyty::Libs::VideoOut::IsPlateCleaningActive;
++
++	// Outside ps5_builder_plate (or during intro before plate lowers): all zeros -> inactive.
++	Check(!IsPlateCleaningActive(0.0f, 0.0f, 0.0f), "zeroed telemetry must not trigger 60Hz lock");
++
++	// Side 1 active brushing (0.5215 -> 0.6001) and Side 2 active brushing (0.6001 -> 0.6729).
++	Check(IsPlateCleaningActive(1.0f, 0.5215f, 1.0f), "side 1 start must activate 60Hz lock");
++	Check(IsPlateCleaningActive(1.0f, 0.5975f, 1.0f), "side 1 threshold must keep 60Hz lock");
++	Check(IsPlateCleaningActive(1.0f, 0.6729f, 1.0f), "side 2 brushing must keep 60Hz lock");
++
++	// Immediately after Side 2 completes (st650=5): active drops to 0 -> release lock.
++	Check(!IsPlateCleaningActive(1.0f, 0.6738f, 0.0f), "completed plate (active=0) must release lock");
++
++	// Guard against unrelated memory / garbage / NaN / inf.
++	const float nan = std::numeric_limits<float>::quiet_NaN();
++	const float inf = std::numeric_limits<float>::infinity();
++	Check(!IsPlateCleaningActive(nan, 0.55f, 1.0f), "NaN spray must not trigger lock");
++	Check(!IsPlateCleaningActive(1.0f, inf, 1.0f), "Inf brush must not trigger lock");
++	Check(!IsPlateCleaningActive(0.5f, 0.55f, 1.0f), "partial spray must not trigger lock");
++	Check(!IsPlateCleaningActive(1.0f, 1.0f, 1.0f), "out-of-range brush must not trigger lock");
++	Check(!IsPlateCleaningActive(1.0f, 0.55f, 2.0f), "out-of-range active flag must not trigger lock");
++
++	// Latch ignores transient 1-frame SprayCount reset blips and releases cleanly after 60 inactive frames.
++	Kyty::Libs::VideoOut::PlateCleaningLatch latch;
++	Check(!latch.Update(0.0f, 0.0f, 0.0f), "latch must stay off initially");
++	Check(latch.Update(1.0f, 0.5215f, 1.0f), "latch must engage on first active frame");
++	for (int i = 0; i < 5; ++i) {
++		Check(latch.Update(0.0f, 0.0f, 0.0f), "latch must ride through transient reset blips");
++	}
++	Check(latch.Update(1.0f, 0.5900f, 1.0f), "latch must reset inactive count on active frame");
++	for (uint32_t i = 0; i < Kyty::Libs::VideoOut::PlateCleaningLatch::kReleaseFrames - 1; ++i) {
++		Check(latch.Update(1.0f, 0.6738f, 0.0f), "latch must hold during debounce window");
++	}
++	Check(!latch.Update(1.0f, 0.6738f, 0.0f), "latch must release once debounce window finishes");
++
++	return 0;
++}
+-- 
+2.56.1.windows.2
+

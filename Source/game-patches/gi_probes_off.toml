@@ -1,3 +1,6 @@
+# Not applied by the launcher anymore: turning GI probes off makes dust in the shade dark brown
+# and shaded sand purplish. Kept as a reference for the bytes that UpgradeLightingExposure undoes
+# on installations set up by 1.2.41 or earlier.
 # ASTRO BOT PPSA21567 01.019.000: disable GI probes and their lighting shaders.
 # Ported from the community 01.018.000 GoldHEN mod (KytyPS5 issue #1011, mod 2). The 13-byte sequence
 # "0F B6 82 A0 07 00 00 | 88 87 E4 05 00 00" is identical and unique in 01.019.000 (va 0x70ce313):

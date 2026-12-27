@@ -326,6 +326,97 @@ namespace AstroHybrid.App.Services
             // Intel XeSS Super Resolution (Vulkan): every GPU with DP4a. XeSS frame generation and
             // Xe Low Latency exist only for D3D12, so this Vulkan port has no Intel frame generation.
             ApplyXessSupport(gpu);
+            ApplyMeshShaderSupport(gpu);
+        }
+
+        // Hardware VK_EXT_mesh_shader support (required by Astro Bot's NGG mesh shaders).
+        // Conservative: marks false only for architectures definitively known to lack hardware
+        // mesh shaders (#552, #565), true for known supported families, and null when unknown so
+        // new/unrecognized GPUs are never falsely flagged.
+        internal static void ApplyMeshShaderSupport(GpuAdapter gpu)
+        {
+            var n = (gpu.Name ?? "").ToLowerInvariant();
+            switch (gpu.Vendor)
+            {
+                case "NVIDIA":
+                    if (gpu.RtxSeries >= 20 ||
+                        Regex.IsMatch(n, @"\bgtx\s*16\d{2}\b") ||
+                        Regex.IsMatch(n, @"\b(?:quadro\s+|nvidia\s+)t\d{3,4}\b") ||
+                        n.Contains("titan rtx"))
+                    {
+                        gpu.SupportsMeshShaders = true;
+                    }
+                    else if (Regex.IsMatch(n, @"\bgtx\s*(?:10\d{2}|[4-9]\d{2})\b") ||
+                             Regex.IsMatch(n, @"\bgt\s*(?:10\d{2}|[2-9]\d{2})\b") ||
+                             Regex.IsMatch(n, @"\bmx\s*[1-4]\d{2}\b") ||
+                             Regex.IsMatch(n, @"\bquadro\s*[pmk]\d{3,4}\b") ||
+                             Regex.IsMatch(n, @"\btitan\s*(?:x|xp|v)\b"))
+                    {
+                        gpu.SupportsMeshShaders = false;
+                    }
+                    else
+                    {
+                        gpu.SupportsMeshShaders = null;
+                    }
+                    break;
+                case "AMD":
+                    if (Regex.IsMatch(n, @"\brx\s*[6789]\d{3}\b") ||
+                        Regex.IsMatch(n, @"\bradeon\s+pro\s+w[6789]\d{3}\b") ||
+                        Regex.IsMatch(n, @"\b[678]\d0m\b"))
+                    {
+                        gpu.SupportsMeshShaders = true;
+                    }
+                    else if (Regex.IsMatch(n, @"\brx\s*5\d{3}\b") ||
+                             Regex.IsMatch(n, @"\brx\s*(?:4\d{2}|5\d{2})\b") ||
+                             n.Contains("vega") ||
+                             n.Contains("radeon vii") ||
+                             Regex.IsMatch(n, @"\bradeon\s*(?:\(tm\)\s*)?(?:r[579]|hd)\b"))
+                    {
+                        gpu.SupportsMeshShaders = false;
+                    }
+                    else
+                    {
+                        // Generic "AMD Radeon(TM) Graphics" can be RDNA2/3/3.5 (Ryzen 7000/8000/9000) or older Vega.
+                        gpu.SupportsMeshShaders = null;
+                    }
+                    break;
+                case "Intel":
+                    if (Regex.IsMatch(n, @"\barc\b"))
+                    {
+                        gpu.SupportsMeshShaders = true;
+                    }
+                    else if (n.Contains("hd graphics") || n.Contains("uhd graphics") ||
+                             Regex.IsMatch(n, @"\biris(?:\(r\))?\s*(?:plus|pro|xe)\b"))
+                    {
+                        gpu.SupportsMeshShaders = false;
+                    }
+                    else
+                    {
+                        gpu.SupportsMeshShaders = null;
+                    }
+                    break;
+                default:
+                    gpu.SupportsMeshShaders = null;
+                    break;
+            }
+        }
+
+        internal static string? DescribeGpuRequirementWarning(HardwareInfo? pc)
+        {
+            var selected = pc?.SelectedGpu;
+            if (selected == null || selected.SupportsMeshShaders != false)
+                return null;
+
+            var alternate = pc?.FirstMeshShaderCapableGpu;
+            if (alternate != null && !ReferenceEquals(alternate, selected))
+            {
+                return $"Selected GPU ({selected.Name}) does not support hardware mesh shaders (VK_EXT_mesh_shader). " +
+                       $"Switch to {alternate.Name} (or Automatic) in Graphics Settings to run Astro Bot.";
+            }
+
+            return $"Unsupported GPU: {selected.Name} does not support hardware mesh shaders (VK_EXT_mesh_shader), " +
+                   "which Astro Bot strictly requires. There is no setting or configuration option to enable it on this GPU. " +
+                   "An NVIDIA GTX 16 / RTX 20+, AMD RX 6000+, or Intel Arc GPU is required.";
         }
 
         // PCI device IDs of Intel's discrete GPUs: DG1 (Iris Xe MAX, 0x4905-0x4909), Alchemist

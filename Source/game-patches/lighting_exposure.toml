@@ -1,0 +1,14 @@
+# ASTRO BOT PPSA21567 01.019.000: automatic exposure measures the finished picture.
+# The game measures the illuminance texture (out_illuminance) that only its tile-based lighting writes. With
+# non_tiled_lighting nothing writes it, so the exposure followed whatever was in that memory and could burn out a whole
+# level (#620). At va 0x73ac068 the exposure pass does "cmp byte [r14+0x2C], 0; je +8" to choose between the two
+# measures; always taking that branch selects the picture, with the same shader. Only for use with non_tiled_lighting.
+format = 1
+
+[[patch]]
+name        = "lighting_exposure"
+target      = "eboot.elf"
+va          = 0x73ac06d
+expected    = "7408"
+value       = "eb08"
+description = "measure the exposure from the picture instead of the illuminance texture"

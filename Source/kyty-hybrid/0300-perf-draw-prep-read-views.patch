@@ -1,0 +1,1866 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Resolve read buffer views on the draw preparation threads
+
+Consecutive draws of a batch share their structure and differ in the guest
+ranges of a few buffers, yet the command processor looked every range up
+again for every draw: some 54,000 lookups a frame in Sky Garden, the largest
+single part of a draw's commit.
+
+KYTY_DRAW_PREP_VIEWS (live; unset: off) lets the thread that prepared a draw
+resolve the read-only ranges too: stage buffers, merged vertex ranges and the
+index range. It reads a sequence-locked copy of the buffer cache's page table
+and takes lock-free snapshots of the tracker regions. The result carries a
+certificate, the buffer structure generation and the serials of the regions
+touched, which the command processor compares once per stage. Written,
+formatted, dirty or uncached ranges stay with the command processor, which
+copies small dirty ones without a slot of the big binding memo.
+
+verify and exit resolve every accepted view the usual way too and compare.
+KYTY_DRAW_PREP_VIEWS_STATS=1 prints the totals every ten seconds.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/graphics/host_gpu/memoryTracker.h         |   6 +
+ src/graphics/host_gpu/parkingLock.h           |   3 +
+ src/graphics/host_gpu/regionManager.h         |  26 ++
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 302 ++++++++++++++++--
+ .../host_gpu/renderer/cache/bufferCache.h     |  55 ++++
+ .../host_gpu/renderer/cache/readViewIndex.h   | 182 +++++++++++
+ .../host_gpu/renderer/cache/readViews.h       | 101 ++++++
+ .../renderer/drawPrep/bindingPlan.cpp         |  86 +++++
+ .../host_gpu/renderer/drawPrep/bindingPlan.h  |  17 +-
+ .../host_gpu/renderer/drawPrep/drawPrep.cpp   |   2 +-
+ .../renderer/pipeline/cpDrawHotpath.h         |  24 ++
+ .../renderer/pipeline/descriptors.cpp         | 166 ++++++++--
+ .../host_gpu/renderer/pipeline/descriptors.h  |  12 +-
+ src/graphics/host_gpu/renderer/render.h       |   6 +
+ src/graphics/host_gpu/renderer/renderDraw.cpp |  88 ++++-
+ tests/BufferBindingTests.cpp                  | 124 +++++++
+ tests/MemoryTrackerTests.cpp                  | 121 +++++++
+ 17 files changed, 1251 insertions(+), 70 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/cache/readViewIndex.h
+ create mode 100644 src/graphics/host_gpu/renderer/cache/readViews.h
+
+diff --git a/src/graphics/host_gpu/memoryTracker.h b/src/graphics/host_gpu/memoryTracker.h
+index bb3da7ae7908057e78507feb68b934eb819b9662..e9a3b4ee60b03c35bbdd65e19da25d5e74e1039c 100644
+--- a/src/graphics/host_gpu/memoryTracker.h
++++ b/src/graphics/host_gpu/memoryTracker.h
+@@ -138,6 +138,12 @@ public:
+ 		}
+ 		return m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+ 	}
++	// The region holding `vaddr`, or null before its first use. Any thread.
++	[[nodiscard]] const RegionManager* RegionOf(uint64_t vaddr) const noexcept {
++		return vaddr < TRACKER_ADDRESS_SIZE
++		           ? m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire)
++		           : nullptr;
++	}
+ 	// The same over the regions' dirtying serials (RegionManager::Dirtied): unchanged means no page
+ 	// of the range's regions turned CPU-dirty in between (verify modes). 0 as above.
+ 	[[nodiscard]] uint64_t RangeDirtiedSignature(uint64_t vaddr, uint64_t size) const noexcept {
+diff --git a/src/graphics/host_gpu/parkingLock.h b/src/graphics/host_gpu/parkingLock.h
+index 7134359ef4ce8b38cefa461cd7839c18879ca53a..916c86eaab80bfcef8ad3ac5a67fcd2f16f526b3 100644
+--- a/src/graphics/host_gpu/parkingLock.h
++++ b/src/graphics/host_gpu/parkingLock.h
+@@ -67,6 +67,9 @@ public:
+ 			(void)LockContended();
+ 		}
+ 	}
++	// Whether some thread holds the lock now. False (an acquire load of the last release) also
++	// means everything done under it before is visible to the caller.
++	[[nodiscard]] bool Held() const noexcept { return m_state.load(std::memory_order_acquire) != 0; }
+ 
+ 	void unlock() noexcept {
+ 		if (m_state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
+diff --git a/src/graphics/host_gpu/regionManager.h b/src/graphics/host_gpu/regionManager.h
+index bca52c0d658e8bf8a6bd169167c280a2bec01433..09e91a7ed12683f6fdcd5d39efddd12335bd0d10 100644
+--- a/src/graphics/host_gpu/regionManager.h
++++ b/src/graphics/host_gpu/regionManager.h
+@@ -69,6 +69,8 @@ public:
+ 		m_owner.store(0, std::memory_order_relaxed);
+ 		m_lock.unlock();
+ 	}
++	// ParkingSpinLock::Held.
++	[[nodiscard]] bool Held() const noexcept { return m_lock.Held(); }
+ 
+ private:
+ 	static uint32_t CurrentThread() noexcept {
+@@ -160,6 +162,30 @@ public:
+ 		});
+ 	}
+ 
++	// The dirty state of a range and the serial it holds under, without `lock` (any thread;
++	// KYTY_DRAW_PREP_VIEWS): while Serial() still returns `serial`, a locked query answers the same.
++	// False when a transition was in progress or ran meanwhile. Every transition advances the serial
++	// before it changes a bit and holds the lock until the mirrors are published, so
++	//  - one that advanced the serial before the first load below is either finished (the lock was
++	//    seen free after it, which makes its mirrors visible) or still holds the lock;
++	//  - one that advanced it later either moved the second load, or none of its mirror words were
++	//    read, and Serial() has moved for whoever compares it with `serial`.
++	struct DirtySnapshot {
++		uint64_t serial = 0;
++		bool     cpu    = false;
++		bool     gpu    = false;
++	};
++	[[nodiscard]] bool TakeSnapshot(uint64_t offset, uint64_t size,
++	                                DirtySnapshot& snapshot) const noexcept {
++		snapshot.serial = m_serial.load(std::memory_order_acquire);
++		if (lock.Held()) {
++			return false;
++		}
++		snapshot.cpu = IsCpuModifiedRelaxed(offset, size);
++		snapshot.gpu = IsGpuModifiedRelaxed(offset, size);
++		std::atomic_thread_fence(std::memory_order_acquire);
++		return m_serial.load(std::memory_order_relaxed) == snapshot.serial;
++	}
+ 	// Consult the existing published mirror only when the opt-in walk is active. Do not
+     // maintain an extra dirty-word counter on every fault when the feature is disabled.
+ 	[[nodiscard]] bool AnyCpuModifiedRelaxed() const noexcept {
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 4bb0715bc8d19eec94db82d9bd224c202e6d308b..0062fc31cd3132d8084e00ca208767a32e79b6c8 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1214,6 +1214,7 @@ void BufferCache::RegisterPages(BufferId id, uint64_t address, uint64_t bytes) {
+ 		m_page_table[pages.first + i] = id;
+ 		addresses[i] = first_address + (i << CACHING_PAGEBITS);
+ 	}
++	PublishViewPages(id, address, bytes);
+ 	EnsureBdaTableResident(pages.first, count);
+ 	WriteDataBuffer(m_bda_pagetable_buffer, pages.first * sizeof(vk::DeviceAddress),
+ 	                addresses.data(), count * sizeof(vk::DeviceAddress));
+@@ -1239,6 +1240,11 @@ void BufferCache::ChangeRegister(BufferId id) {
+ 		for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+ 			m_page_table[page] = {};
+ 		}
++		if (m_view_index != nullptr) {
++			const ReadViewIndex::Change change(m_view_index.get());
++			InvalidateBdaSynchronization();
++			m_view_index->UnmapPages(pages.first, size_pages);
++		}
+ 		const auto found = m_buffers.find(buffer.CpuAddress());
+ 		EXIT_IF(found == m_buffers.end() || found->second != id);
+ 		m_buffers.erase(found);
+@@ -1255,6 +1261,24 @@ void BufferCache::ChangeRegister(BufferId id) {
+ 	}
+ }
+ 
++void BufferCache::PublishViewPages(BufferId id, uint64_t address, uint64_t bytes) {
++	if (m_view_index == nullptr) {
++		return;
++	}
++	const auto& buffer = m_slot_buffers[id];
++	PageTable::PageRange pages {};
++	EXIT_IF(!PageTable::TryGetPageRange(address, bytes, pages));
++	// The generation moves inside the bracket, so a reader that saw this mapping (or a grown size)
++	// also saw a generation no earlier certificate carries.
++	const ReadViewIndex::Change change(m_view_index.get());
++	InvalidateBdaSynchronization();
++	if (m_view_index->SetBuffer({buffer.CpuAddress(), buffer.Size(),
++	                             reinterpret_cast<uint64_t>(static_cast<VkBuffer>(buffer.Handle())),
++	                             id.index, id.generation})) {
++		m_view_index->MapPages(pages.first, pages.last_exclusive - pages.first, id.index);
++	}
++}
++
+ // KYTY_BUFFER_LRU_SKIP=1 (default off): draws touch the same buffers many times per GC tick. The
+ // buffer mirrors its LRU item's tick (lru_tick, set by Insert and every Touch, the only writers of
+ // the item's tick), so a touch in a tick the item already holds, which LeastRecentlyUsedCache::Touch
+@@ -1581,6 +1605,19 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 	if (m_commit_epoch.writes != CommitEpochMode::Off) {
+ 		m_written_epoch = std::make_unique<WrittenEpochMemo[]>(WrittenEpochSlots);
+ 	}
++	// KYTY_DRAW_PREP_VIEWS (readViews.h): the views stand for the lock-free tracker queries and the
++	// per-epoch reuse of stream copies, so they need both, without the verify modes that replay them.
++	if (std::getenv("KYTY_DRAW_PREP_VIEWS") != nullptr && SyncEpoch::Enabled() && m_relaxed_queries &&
++	    RelaxedVerifyMode() == 0 && m_range_memo_verify == 0 && m_binding_memo_verify == 0) {
++		m_view_index = std::make_unique<ReadViewIndex>();
++		m_stream_reads.resize(StreamReadMemoSlots);
++		std::printf("KYTY_DRAW_PREP_VIEWS: available, mode %d\n", ReadViewsMode());
++	} else if (std::getenv("KYTY_DRAW_PREP_VIEWS") != nullptr) {
++		std::printf("KYTY_DRAW_PREP_VIEWS: not available (sync epoch %d, relaxed queries %d, verify "
++		            "modes %d %d %d)\n", SyncEpoch::Enabled() ? 1 : 0, m_relaxed_queries ? 1 : 0,
++		            RelaxedVerifyMode(), static_cast<int>(m_range_memo_verify),
++		            static_cast<int>(m_binding_memo_verify));
++	}
+ 	m_false_sharing = FalseSharingWritesEnabled();
+ 	if (m_false_sharing) {
+ 		m_false_sharing_verify = EnvVerifyMode("KYTY_FALSE_SHARING_WRITES_VERIFY");
+@@ -1609,6 +1646,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 	const auto null_id =
+ 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
+ 	EXIT_IF(null_id != NULL_BUFFER_ID);
++	m_view_null_buffer = GetBuffer(null_id).Handle();
+ 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
+ 	if (SideReadbackEnabled()) {
+ 		// Eager copies reuse the side-readback registry, so they need it.
+@@ -3771,6 +3809,215 @@ bool BufferCache::VerifyRelaxedSnapshot(uint64_t vaddr, uint64_t size,
+ 	return false;
+ }
+ 
++static Live::Switch g_read_views("KYTY_DRAW_PREP_VIEWS", [](const char* value) -> int64_t {
++	if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
++		return 0;
++	}
++	return std::strcmp(value, "verify") == 0 ? 2 : std::strcmp(value, "exit") == 0 ? 3 : 1;
++});
++
++int BufferCache::ReadViewsMode() noexcept {
++	return static_cast<int>(g_read_views.Get());
++}
++
++void BufferCache::PlanReadViews(std::span<const ReadViewRequest> requests,
++                                const ReadViewLimits& limits, ReadViewSet& set) const {
++	set.Reset();
++	const auto count = requests.size();
++	if (m_view_index == nullptr || count > UINT16_MAX) {
++		return;
++	}
++	set.sources.resize(count);
++	set.views.resize(count);
++	const auto plan = [&] {
++		set.structure = m_bda_structure_epoch.load(std::memory_order_acquire);
++		set.regions.clear();
++		set.buffers.clear();
++		set.pending.clear();
++		set.adjustments.assign((count + 3u) / 4u, 0u);
++		// Resolves binding i, or returns why the command processor must.
++		const auto resolve = [&](size_t i) -> std::optional<ReadViewReason> {
++			const auto& request = requests[i];
++			set.sources[i]      = {request.address, request.size, BufferId {}};
++			if (request.address == 0 || request.size == 0) {
++				set.views[i] = vk::DescriptorBufferInfo {m_view_null_buffer, 0, 16};
++				return std::nullopt;
++			}
++			if (!request.raw_read) {
++				return ReadViewReason::Written;
++			}
++			if (request.size > limits.max_range || request.address >= TRACKER_ADDRESS_SIZE ||
++			    request.size > TRACKER_ADDRESS_SIZE - request.address) {
++				return ReadViewReason::Large;
++			}
++			const auto known = set.regions.size();
++			auto       at    = request.address;
++			const auto end   = request.address + request.size;
++			const auto drop  = [&](ReadViewReason reason) {
++				set.regions.resize(known);
++				return reason;
++			};
++			while (at != end) {
++				const auto  offset = at % TRACKER_REGION_SIZE;
++				const auto  bytes  = std::min(TRACKER_REGION_SIZE - offset, end - at);
++				const auto* region = m_memory_tracker.RegionOf(at);
++				if (region == nullptr) {
++					return drop(ReadViewReason::NoRegion);
++				}
++				RegionManager::DirtySnapshot snapshot;
++				if (!region->TakeSnapshot(offset, bytes, snapshot)) {
++					return drop(ReadViewReason::Moving);
++				}
++				if (snapshot.cpu) {
++					return drop(request.size <= CACHING_PAGESIZE && !snapshot.gpu
++					                ? ReadViewReason::Stream
++					                : ReadViewReason::Large);
++				}
++				const auto stamp =
++				    std::ranges::find(set.regions, region, &ReadViewSet::RegionStamp::region);
++				if (stamp == set.regions.end()) {
++					if (set.regions.size() == ReadViewSet::MaxRegions) {
++						return drop(ReadViewReason::Regions);
++					}
++					set.regions.push_back({region, snapshot.serial});
++				} else if (stamp->serial != snapshot.serial) {
++					return drop(ReadViewReason::Moving);
++				}
++				at += bytes;
++			}
++			ReadViewIndex::Buffer buffer;
++			if (!m_view_index->Find(request.address, request.size, buffer)) {
++				return drop(ReadViewReason::NoBuffer);
++			}
++			const auto view = CpDrawHotpath::StorageView::Make(
++			    request.address - buffer.address, request.size, request.uniform, limits.offsets,
++			    limits.max_range, limits.range_cap);
++			if (!view.supported) {
++				return drop(ReadViewReason::Alignment);
++			}
++			set.views[i] = vk::DescriptorBufferInfo {
++			    vk::Buffer(reinterpret_cast<VkBuffer>(buffer.handle)), view.offset, view.range};
++			set.adjustments[i / 4u] |= view.adjustment << ((i % 4u) * 8u);
++			const BufferId id {buffer.index, buffer.generation};
++			if (std::ranges::find(set.buffers, id) == set.buffers.end()) {
++				set.buffers.push_back(id);
++			}
++			set.sources[i].id = id;
++			return std::nullopt;
++		};
++		for (size_t i = 0; i < count; i++) {
++			if (const auto reason = resolve(i)) {
++				set.pending.push_back({static_cast<uint16_t>(i), *reason});
++			}
++		}
++	};
++	// A change of the registered buffers is rare and short: one more try, then without views.
++	set.valid = (m_view_index->Read(plan) || m_view_index->Read(plan)) && set.structure != UINT64_MAX;
++}
++
++bool BufferCache::ReadViewSerialsHold(const ReadViewSet& set) const noexcept {
++	return std::ranges::all_of(set.regions, [](const ReadViewSet::RegionStamp& stamp) {
++		return stamp.region->Serial() == stamp.serial;
++	});
++}
++
++bool BufferCache::AcceptReadViews(const ReadViewSet& set) {
++	auto& totals = m_read_view_totals;
++	totals.sets++;
++	if (!ReadViewStructureHolds(set) || m_scheduler.Current().IsInvalid()) {
++		totals.structure++;
++		return false;
++	}
++	if (!ReadViewSerialsHold(set)) {
++		totals.serial++;
++		return false;
++	}
++	for (const auto id: set.buffers) {
++		if (id.index >= m_view_touched.size()) [[unlikely]] {
++			m_view_touched.resize(std::max<size_t>(m_slot_buffers.capacity(), id.index + size_t {1}),
++			                      UINT64_MAX);
++		}
++		if (auto& touched = m_view_touched[id.index]; touched != m_gc_tick) {
++			TouchBuffer(m_slot_buffers[id]);
++			touched = m_gc_tick;
++		}
++	}
++	totals.accepted++;
++	totals.regions += set.regions.size();
++	totals.views += set.views.size() - set.pending.size();
++	return true;
++}
++
++bool BufferCache::TryStreamRead(uint64_t vaddr, uint64_t size, uint64_t& offset) {
++	auto& totals = m_read_view_totals;
++	if (size == 0 || size > CACHING_PAGESIZE) {
++		totals.stream_refused++;
++		return false;
++	}
++	// ObtainReadBindingMemo's stream entry: the same epoch, recording and tracker state.
++	const auto epoch     = SyncEpoch::Current();
++	const auto signature = m_memory_tracker.RangeSignature(vaddr, size);
++	auto&      memo      = m_stream_reads[(BindingMemoHash(vaddr, size) >> 32u) % StreamReadMemoSlots];
++	if (memo.vaddr == vaddr && memo.size == size && memo.epoch == epoch && signature != 0 &&
++	    memo.signature == signature && memo.tick == m_scheduler.CurrentTick()) {
++		totals.stream_hits++;
++		offset = memo.offset;
++		return true;
++	}
++	MemoryTracker::DirtyState state;
++	if (signature == 0 || !m_memory_tracker.QueryDirtyRelaxed(vaddr, size, state) || !state.cpu ||
++	    state.gpu || !CopyToStream(vaddr, size, offset)) {
++		totals.stream_refused++;
++		return false;
++	}
++	totals.stream_copies++;
++	if (m_memory_tracker.RangeSignature(vaddr, size) == signature) {
++		memo = {vaddr, size, epoch, m_scheduler.CurrentTick(), signature, offset};
++	}
++	return true;
++}
++
++void BufferCache::PrintReadViewTotals() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_DRAW_PREP_VIEWS_STATS");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	auto& t = m_read_view_totals;
++	if (!enabled || (t.sets & 0xfffu) != 0) {
++		return;
++	}
++	const auto now = std::chrono::steady_clock::now();
++	if (now - m_read_view_report < std::chrono::seconds(10)) {
++		return;
++	}
++	const bool first   = m_read_view_report.time_since_epoch().count() == 0;
++	m_read_view_report = now;
++	if (!first && t.sets != 0) {
++		const auto reason = [&](ReadViewReason r) {
++			return static_cast<unsigned long long>(t.pending[static_cast<size_t>(r)]);
++		};
++		std::printf(
++		    "ReadViews 10s: sets %llu accepted %llu (structure %llu serial %llu) | views %llu regions "
++		    "%llu | stream hits %llu copies %llu refused %llu | pending stream %llu written %llu large "
++		    "%llu no-region %llu moving %llu regions %llu no-buffer %llu alignment %llu | verify %llu "
++		    "checks %llu mismatches %llu races\n",
++		    static_cast<unsigned long long>(t.sets), static_cast<unsigned long long>(t.accepted),
++		    static_cast<unsigned long long>(t.structure), static_cast<unsigned long long>(t.serial),
++		    static_cast<unsigned long long>(t.views), static_cast<unsigned long long>(t.regions),
++		    static_cast<unsigned long long>(t.stream_hits),
++		    static_cast<unsigned long long>(t.stream_copies),
++		    static_cast<unsigned long long>(t.stream_refused), reason(ReadViewReason::Stream),
++		    reason(ReadViewReason::Written), reason(ReadViewReason::Large),
++		    reason(ReadViewReason::NoRegion), reason(ReadViewReason::Moving),
++		    reason(ReadViewReason::Regions), reason(ReadViewReason::NoBuffer),
++		    reason(ReadViewReason::Alignment), static_cast<unsigned long long>(t.verify_checks),
++		    static_cast<unsigned long long>(t.verify_mismatches),
++		    static_cast<unsigned long long>(t.verify_races));
++		std::fflush(stdout);
++	}
++	t = {};
++}
++
+ bool BufferCache::CanReuseReadBufferViews() const noexcept {
+ 	return m_binding_memo != nullptr && m_binding_memo_cross && m_binding_memo_verify == 0 &&
+ 	       m_commit_epoch.reads == CommitEpochMode::Fast && GuestGpu::IsGpuThread();
+@@ -4611,6 +4858,34 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
+ 	cache->m_deferred_hi   = 0;
+ }
+ 
++bool BufferCache::CopyToStream(uint64_t vaddr, uint64_t size, uint64_t& stream_offset) {
++	const auto alignment = std::max<uint64_t>(
++	    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
++	auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
++	bool read = false;
++	if (mapped != nullptr && StreamDirectReadEnabled()) {
++		std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
++		read = true;
++	} else if (mapped != nullptr && TryDeferStreamCopy(mapped, vaddr, size)) {
++		read = true; // KYTY_STREAM_COPY_DEFER: the recorder copies the bytes
++	} else if (mapped != nullptr) {
++		// KYTY_CP_COMMIT=streamread: the reservation is committed only after a successful
++		// read, so the direct read may leave partial bytes in it when it fails.
++		const uint64_t probe_t0 = StreamCopyProbe() ? __rdtsc() : 0;
++		read = CpCommit::Enabled(CpCommit::Part::StreamRead)
++		           ? Libs::LibKernel::Memory::TryReadBackingDirect(vaddr, mapped, size)
++		           : Libs::LibKernel::Memory::TryReadBacking(vaddr, mapped, size);
++		if (probe_t0 != 0) {
++			StreamCopyProbeAdd(size, __rdtsc() - probe_t0, vaddr);
++		}
++	}
++	if (read) {
++		m_stream_buffer.Commit();
++		stream_offset = offset;
++	}
++	return read;
++}
++
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64_t size,
+                                                           bool is_written, bool is_texel_buffer,
+                                                           BufferId id, BufferId* obtained) {
+@@ -4679,31 +4954,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ 		} else {
+ 			stream = decide();
+ 		}
+-		if (stream) {
+-			const auto alignment = std::max<uint64_t>(
+-			    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+-			auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
+-			bool read = false;
+-			if (mapped != nullptr && StreamDirectReadEnabled()) {
+-				std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
+-				read = true;
+-			} else if (mapped != nullptr && TryDeferStreamCopy(mapped, vaddr, size)) {
+-				read = true; // KYTY_STREAM_COPY_DEFER: the recorder copies the bytes
+-			} else if (mapped != nullptr) {
+-				// KYTY_CP_COMMIT=streamread: the reservation is committed only after a successful
+-				// read, so the direct read may leave partial bytes in it when it fails.
+-				const uint64_t probe_t0 = StreamCopyProbe() ? __rdtsc() : 0;
+-				read = CpCommit::Enabled(CpCommit::Part::StreamRead)
+-				           ? Libs::LibKernel::Memory::TryReadBackingDirect(vaddr, mapped, size)
+-				           : Libs::LibKernel::Memory::TryReadBacking(vaddr, mapped, size);
+-				if (probe_t0 != 0) {
+-					StreamCopyProbeAdd(size, __rdtsc() - probe_t0, vaddr);
+-				}
+-			}
+-			if (read) {
+-				m_stream_buffer.Commit();
+-				return {&m_stream_buffer, offset};
+-			}
++		if (uint64_t offset = 0; stream && CopyToStream(vaddr, size, offset)) {
++			return {&m_stream_buffer, offset};
+ 		}
+ 	}
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index de394f1fe5c8f0e161d03d78f5e99a129341892a..6231b6b3cd95d68ecd5c257ebce772b663fde574 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -12,6 +12,8 @@
+ #include "graphics/host_gpu/renderer/cache/faultManager.h"
+ #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+ #include "graphics/host_gpu/renderer/cache/readBufferViewProof.h"
++#include "graphics/host_gpu/renderer/cache/readViewIndex.h"
++#include "graphics/host_gpu/renderer/cache/readViews.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+ #include "graphics/host_gpu/writeTickMap.h"
+ 
+@@ -165,6 +167,37 @@ public:
+ 		Buffer* buffer = nullptr;
+ 		uint64_t touched = UINT64_MAX;
+ 	};
++	// KYTY_DRAW_PREP_VIEWS (readViews.h). 0 off, 1 on, 2 verify, 3 exit.
++	[[nodiscard]] static int ReadViewsMode() noexcept;
++	// Whether this cache keeps what the views need; constant after construction.
++	[[nodiscard]] bool CanPlanReadViews() const noexcept { return m_view_index != nullptr; }
++	// Any thread: resolves the requests whose ranges are clean and cached into `set`, with their
++	// certificate, and lists the others as pending. Takes no lock and changes nothing here.
++	void PlanReadViews(std::span<const ReadViewRequest> requests, const ReadViewLimits& limits,
++	                   ReadViewSet& set) const;
++	// GPU thread, right before the set's views are used: whether its certificate still holds; then
++	// its buffers' LRU entries are touched, as the lookups it replaces would.
++	[[nodiscard]] bool AcceptReadViews(const ReadViewSet& set);
++	// GPU thread: whether the buffers registered are the ones the set was planned against.
++	[[nodiscard]] bool ReadViewStructureHolds(const ReadViewSet& set) const noexcept {
++		return m_bda_structure_epoch.load(std::memory_order_acquire) == set.structure;
++	}
++	// The other half of the certificate, without the structure (any thread).
++	[[nodiscard]] bool ReadViewSerialsHold(const ReadViewSet& set) const noexcept;
++	// GPU thread: the stream copy ObtainBuffer makes of a small CPU-dirty range that is not
++	// GPU-dirty (the ring offset in `offset`), or false when the usual path must decide.
++	[[nodiscard]] bool TryStreamRead(uint64_t vaddr, uint64_t size, uint64_t& offset);
++	[[nodiscard]] const Buffer& StreamBufferForReads() const noexcept { return m_stream_buffer; }
++	// GPU thread; KYTY_DRAW_PREP_VIEWS_STATS=1 prints them every ten seconds.
++	struct ReadViewTotals {
++		uint64_t sets = 0, accepted = 0, structure = 0, serial = 0; // stages offered and their fate
++		uint64_t regions = 0, views = 0;                            // of the accepted ones
++		uint64_t stream_hits = 0, stream_copies = 0, stream_refused = 0;
++		uint64_t pending[static_cast<size_t>(ReadViewReason::Count)] {};
++		uint64_t verify_checks = 0, verify_mismatches = 0, verify_races = 0;
++	};
++	[[nodiscard]] ReadViewTotals& GetReadViewTotals() noexcept { return m_read_view_totals; }
++	void PrintReadViewTotals();
+ 	[[nodiscard]] bool CanReuseReadBufferViews() const noexcept;
+ 	[[nodiscard]] bool TouchReadBufferView(ReadBufferViewProof& proof, uint64_t vaddr, uint64_t size);
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
+@@ -336,6 +369,9 @@ private:
+ 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
+ 	void                   Register(BufferId id);
+ 	void RegisterPages(BufferId id, uint64_t address, uint64_t bytes);
++	// KYTY_DRAW_PREP_VIEWS: `id`'s pages [address, address + bytes) in the view index (inside a
++	// ReadViewIndex::Change that also advances the structure epoch).
++	void PublishViewPages(BufferId id, uint64_t address, uint64_t bytes);
+ 	void Unregister(BufferId id);
+ 	template <bool insert>
+ 	void ChangeRegister(BufferId id);
+@@ -559,6 +595,9 @@ private:
+ 	                                                                 BufferId id, ReadBufferViewProof* proof);
+ 	// KYTY_CP_COMMIT_STATS=steps: the last ObtainReadBindingMemo call was a memo hit.
+ 	bool m_last_read_hit = false;
++	// Copies a small guest range to the stream ring (ObtainBufferNow's stream decision was taken).
++	// False when the ring has no room without waiting or the range cannot be read.
++	[[nodiscard]] bool CopyToStream(uint64_t vaddr, uint64_t size, uint64_t& stream_offset);
+ 	// The binding without the memo; *obtained receives the cache buffer's id (unchanged for a
+ 	// stream copy).
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferNow(uint64_t vaddr, uint64_t size,
+@@ -927,6 +966,22 @@ private:
+ 	uint32_t                                          m_upload_batch_depth = 0;
+ 	uint32_t                                          m_hot_sweep_frame  = 0;
+ 	std::atomic_uint64_t                               m_bda_structure_epoch {1};
++	// KYTY_DRAW_PREP_VIEWS (null: off for the process). Everything below is the GPU thread's.
++	std::unique_ptr<ReadViewIndex>                     m_view_index;
++	vk::Buffer                                         m_view_null_buffer = nullptr;
++	std::vector<uint64_t>                              m_view_touched; // by slot: the last GC tick
++	struct StreamReadMemo {
++		uint64_t vaddr     = 0;
++		uint64_t size      = 0;
++		uint64_t epoch     = 0;
++		uint64_t tick      = 0;
++		uint64_t signature = 0;
++		uint64_t offset    = 0;
++	};
++	static constexpr size_t                            StreamReadMemoSlots = 512;
++	std::vector<StreamReadMemo>                        m_stream_reads;
++	ReadViewTotals                                     m_read_view_totals;
++	std::chrono::steady_clock::time_point              m_read_view_report {};
+ 	// GPU-thread-only snapshots taken BEFORE the last full scan, never after it.
+ 	uint64_t                                          m_bda_scanned_cpu_epoch = 0;
+ 	uint64_t                                          m_bda_scanned_structure_epoch = 0;
+diff --git a/src/graphics/host_gpu/renderer/cache/readViewIndex.h b/src/graphics/host_gpu/renderer/cache/readViewIndex.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..44ca4982173839bfc4fe5d849d2020890d9a3adc
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/readViewIndex.h
+@@ -0,0 +1,182 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_READVIEWINDEX_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_READVIEWINDEX_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++
++namespace Libs::Graphics {
++
++// A copy of the buffer cache's page table and of its buffers' extents that other threads may read
++// while the owner changes the cache (KYTY_DRAW_PREP_VIEWS, readViews.h).
++//
++// One writer: the thread that owns the buffer cache brackets every change of the registered buffers
++// with Change, and advances its structure generation inside the bracket. Any thread reads through
++// Read, whose body runs between two loads of the sequence: it returns true only when no change was
++// in progress or happened meanwhile, so what the body found is one state of the table, and a
++// structure generation loaded in the body is the one that state belongs to. Everything the body
++// reads is atomic, so a body that overlaps a change reads stale or mixed values but is well defined;
++// its results are dropped. Memory is only added, never moved or freed before the destructor.
++class ReadViewIndex final {
++public:
++	static constexpr uint32_t PageBits    = 14; // BufferCache::CACHING_PAGEBITS
++	static constexpr uint32_t AddressBits = 40;
++
++	struct Buffer {
++		uint64_t address    = 0;
++		uint64_t size       = 0;
++		uint64_t handle     = 0;
++		uint32_t index      = 0;
++		uint32_t generation = 0;
++	};
++
++	ReadViewIndex()
++	    : m_pages(std::make_unique<std::atomic<PageBucket*>[]>(PageBuckets)),
++	      m_slots(std::make_unique<std::atomic<SlotBucket*>[]>(SlotBuckets)) {}
++	~ReadViewIndex() {
++		for (uint32_t i = 0; i < PageBuckets; i++) {
++			delete m_pages[i].load(std::memory_order_relaxed);
++		}
++		for (uint32_t i = 0; i < SlotBuckets; i++) {
++			delete m_slots[i].load(std::memory_order_relaxed);
++		}
++	}
++	ReadViewIndex(const ReadViewIndex&)            = delete;
++	ReadViewIndex& operator=(const ReadViewIndex&) = delete;
++
++	// The writer's bracket; nests. A null index is a no-op (the feature is off).
++	class Change final {
++	public:
++		explicit Change(ReadViewIndex* index) noexcept: m_index(index) {
++			if (m_index != nullptr && m_index->m_depth++ == 0) {
++				m_index->m_sequence.store(m_index->m_sequence.load(std::memory_order_relaxed) + 1,
++				                          std::memory_order_relaxed);
++				// The odd sequence becomes visible no later than anything stored in the bracket.
++				std::atomic_thread_fence(std::memory_order_release);
++			}
++		}
++		~Change() {
++			if (m_index != nullptr && --m_index->m_depth == 0) {
++				m_index->m_sequence.store(m_index->m_sequence.load(std::memory_order_relaxed) + 1,
++				                          std::memory_order_release);
++			}
++		}
++		Change(const Change&)            = delete;
++		Change& operator=(const Change&) = delete;
++
++	private:
++		ReadViewIndex* m_index;
++	};
++
++	// Writer, inside a Change. False when the slot index is out of range (never published: readers
++	// then find no buffer on its pages).
++	bool SetBuffer(const Buffer& buffer) {
++		const auto bucket = buffer.index >> SlotBucketBits;
++		if (bucket >= SlotBuckets) {
++			return false;
++		}
++		auto* slots = m_slots[bucket].load(std::memory_order_relaxed);
++		if (slots == nullptr) {
++			slots = new SlotBucket;
++			m_slots[bucket].store(slots, std::memory_order_release);
++		}
++		auto& slot = slots->slots[buffer.index & (SlotBucketSize - 1)];
++		slot.address.store(buffer.address, std::memory_order_relaxed);
++		slot.size.store(buffer.size, std::memory_order_relaxed);
++		slot.handle.store(buffer.handle, std::memory_order_relaxed);
++		slot.generation.store(buffer.generation, std::memory_order_relaxed);
++		return true;
++	}
++	void MapPages(uint64_t first, uint64_t count, uint32_t index) { StorePages(first, count, index + 1); }
++	void UnmapPages(uint64_t first, uint64_t count) { StorePages(first, count, 0); }
++
++	// Any thread.
++	template <typename Body>
++	[[nodiscard]] bool Read(Body&& body) const {
++		const auto before = m_sequence.load(std::memory_order_acquire);
++		if ((before & 1u) != 0) {
++			return false;
++		}
++		body();
++		std::atomic_thread_fence(std::memory_order_acquire);
++		return m_sequence.load(std::memory_order_relaxed) == before;
++	}
++
++	// In a Read body: the buffer owning the page of `address`, when it holds the whole range
++	// (BufferCache::FindBuffer's hit).
++	[[nodiscard]] bool Find(uint64_t address, uint64_t size, Buffer& found) const {
++		if (address >= (uint64_t {1} << AddressBits)) {
++			return false;
++		}
++		const auto  page  = address >> PageBits;
++		const auto* pages = m_pages[page >> PageBucketBits].load(std::memory_order_acquire);
++		if (pages == nullptr) {
++			return false;
++		}
++		const auto owner =
++		    pages->owners[page & (PageBucketSize - 1)].load(std::memory_order_relaxed);
++		if (owner == 0) {
++			return false;
++		}
++		const auto  index = owner - 1;
++		const auto* slots = m_slots[index >> SlotBucketBits].load(std::memory_order_acquire);
++		if (slots == nullptr) {
++			return false;
++		}
++		const auto& slot = slots->slots[index & (SlotBucketSize - 1)];
++		found.address    = slot.address.load(std::memory_order_relaxed);
++		found.size       = slot.size.load(std::memory_order_relaxed);
++		found.handle     = slot.handle.load(std::memory_order_relaxed);
++		found.generation = slot.generation.load(std::memory_order_relaxed);
++		found.index      = index;
++		return address >= found.address && size <= found.size &&
++		       address - found.address <= found.size - size;
++	}
++
++private:
++	static constexpr uint32_t PageBucketBits = 10;
++	static constexpr uint32_t PageBucketSize = 1u << PageBucketBits;
++	static constexpr uint32_t PageBuckets    = 1u << (AddressBits - PageBits - PageBucketBits);
++	static constexpr uint32_t SlotBucketBits = 10;
++	static constexpr uint32_t SlotBucketSize = 1u << SlotBucketBits;
++	static constexpr uint32_t SlotBuckets    = 1u << 10u; // a million buffers
++
++	struct PageBucket {
++		std::atomic<uint32_t> owners[PageBucketSize] {}; // slot index + 1; 0: no buffer
++	};
++	struct alignas(32) Slot {
++		std::atomic<uint64_t> address {0};
++		std::atomic<uint64_t> size {0};
++		std::atomic<uint64_t> handle {0};
++		std::atomic<uint32_t> generation {0};
++	};
++	struct SlotBucket {
++		Slot slots[SlotBucketSize];
++	};
++
++	void StorePages(uint64_t first, uint64_t count, uint32_t owner) {
++		for (uint64_t page = first; page < first + count; page++) {
++			auto& entry = m_pages[page >> PageBucketBits];
++			auto* pages = entry.load(std::memory_order_relaxed);
++			if (pages == nullptr) {
++				if (owner == 0) {
++					continue;
++				}
++				pages = new PageBucket;
++				entry.store(pages, std::memory_order_release);
++			}
++			pages->owners[page & (PageBucketSize - 1)].store(owner, std::memory_order_relaxed);
++		}
++	}
++
++	// Even: at rest; odd: a change is in progress.
++	alignas(64) std::atomic<uint64_t>           m_sequence {0};
++	alignas(64) uint32_t                        m_depth = 0; // the writer's
++	std::unique_ptr<std::atomic<PageBucket*>[]> m_pages;
++	std::unique_ptr<std::atomic<SlotBucket*>[]> m_slots;
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_READVIEWINDEX_H_
+diff --git a/src/graphics/host_gpu/renderer/cache/readViews.h b/src/graphics/host_gpu/renderer/cache/readViews.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce3f884c749b5945dab9c0a9dd24eb7e2adad463
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/readViews.h
+@@ -0,0 +1,101 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_READVIEWS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_READVIEWS_H_
++
++#include "common/slotVector.h"
++#include "graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h"
++#include "graphics/host_gpu/vulkanCommon.h"
++
++#include <cstdint>
++#include <vector>
++
++// KYTY_DRAW_PREP_VIEWS (live; unset: off and nothing is kept for it; 0, 1, verify, exit).
++//
++// Consecutive draws of a batch share their structure (program, targets, textures) and differ in the
++// guest ranges of a few buffers. The thread that prepared a draw resolves those ranges too: the
++// host buffer, offset, range and offset adjustment of every read-only raw binding whose pages hold
++// no CPU write the GPU has not received, with the certificate under which the command processor would
++// resolve the same view:
++//  - the buffer cache's structure generation (it advances before any registered buffer appears,
++//    moves, grows or goes away);
++//  - the mutation serial of every tracker region the ranges touch (it advances under the region lock
++//    before any CPU-dirty, GPU-dirty or hot bit changes, so before a write fault lets a guest write
++//    through).
++// While both hold, the pages are still clean, so ObtainBuffer would find the same buffer at the same
++// offset, copy nothing to the stream ring and upload nothing. The command processor compares the
++// certificate once per stage instead of looking every range up, and touches each buffer's LRU entry
++// once per collector tick. Bindings the worker cannot prove (written, formatted, dirty, not cached)
++// stay pending and are resolved by the command processor as before. A set whose certificate fails is
++// dropped as a whole.
++//
++// A small dirty range is only a hint (`stream`): the command processor takes the decision again from
++// the tracker, and copies the bytes to the stream ring without the page lookup and without a slot of
++// the big binding memo, which such one-draw ranges only churn. A small memo keeps the copies that
++// several draws of one epoch read.
++//
++// verify, exit: every accepted view is also resolved the usual way, whose result is used; a
++// difference while the certificate still holds is a mismatch (logged; exit stops the emulator).
++namespace Libs::Graphics {
++
++class RegionManager;
++using BufferId = Common::SlotId;
++
++struct BufferSource {
++	uint64_t address = 0;
++	uint64_t size    = 0;
++	BufferId id;
++};
++
++// Why a binding was left to the command processor.
++enum class ReadViewReason : uint8_t {
++	Stream,     // a small CPU-dirty range: copied for the draw
++	Written,    // written or formatted
++	Large,      // dirty and too large for a stream copy, or beyond the device's range limit
++	NoRegion,   // the tracker has not seen some page yet
++	Moving,     // a tracker transition was in progress
++	Regions,    // the set's region list is full
++	NoBuffer,   // no cache buffer holds the range
++	Alignment,  // the offset adjustment does not fit
++	Count
++};
++
++struct ReadViewRequest {
++	uint64_t address = 0;
++	uint64_t size    = 0;
++	bool     raw_read = false; // read-only and unformatted
++	bool     uniform  = false; // bound through a uniform-buffer descriptor
++};
++
++struct ReadViewLimits {
++	CpDrawHotpath::BufferOffsetMasks offsets;
++	uint64_t                         max_range = 0;
++	uint64_t                         range_cap = 0;
++};
++
++struct ReadViewSet {
++	struct RegionStamp {
++		const RegionManager* region = nullptr;
++		uint64_t             serial = 0;
++	};
++	struct Pending {
++		uint16_t       binding = 0;
++		ReadViewReason reason  = ReadViewReason::Written;
++	};
++	static constexpr size_t MaxRegions = 32;
++
++	bool                                  valid     = false;
++	uint64_t                              structure = 0;
++	uint32_t                              out_of_bounds = 0; // 1 << BufferOutOfBoundsCombination, all
++	std::vector<RegionStamp>              regions;
++	std::vector<BufferId>                 buffers; // unique; LRU touches
++	std::vector<Pending>                  pending;
++	std::vector<BufferSource>             sources; // every binding
++	std::vector<vk::DescriptorBufferInfo> views;   // pending ones are not set
++	// The bindings' offset adjustments, one byte each, as RebindBuffers packs them.
++	std::vector<uint32_t>                 adjustments;
++
++	void Reset() { valid = false; }
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_READVIEWS_H_
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.cpp b/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.cpp
+index 641b4d373e54b10eb574ddfbb30bb220daf04bae..3dd15468c96853b6c0a620cca74868b91e1ff110 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.cpp
+@@ -3,11 +3,13 @@
+ #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
+ 
+ #include "common/assert.h"
++#include "common/emulatorConfig.h"
+ #include "common/logging/log.h"
+ #include "common/onceValue.h"
+ #include "common/profiler.h"
+ #include "graphics/guest_gpu/hardwareContext.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/renderer/cache/samplerCache.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+@@ -94,6 +96,58 @@ bool PlanRanges(const CompiledShaderInfo& program, const ResourceSnapshot& resou
+ 	return true;
+ }
+ 
++// Whether the draws' buffer views may be planned at all: the switches that give a read binding more
++// than its lookup are left to the command processor.
++bool ReadViewsPlanned(const BindingPlanContext& context) {
++	return context.buffers != nullptr && context.buffers->CanPlanReadViews() &&
++	       BufferCache::ReadViewsMode() != 0 &&
++	       !Config::SyncRawImageBuffersEnabled() && !Config::GraphicsDebugDumpEnabled();
++}
++
++// FindBuffers' sources and RebindBuffers' views of a stage whose ranges are planned.
++void PlanStageViews(const BindingPlanContext& context, const CompiledShaderInfo& program,
++                    const ResourceSnapshot& resources, StagePlan& stage) {
++	static thread_local std::vector<ReadViewRequest> requests;
++	const auto&          graphics = *context.graphics;
++	const auto&          device   = graphics.GetPhysicalDeviceProperties().limits;
++	const ReadViewLimits limits {
++	    {graphics.StorageMinAlignment(), device.minUniformBufferOffsetAlignment},
++	    device.maxStorageBufferRange, StorageRangeCap(graphics)};
++	const std::vector<uint32_t>* uniforms = nullptr;
++	if (limits.offsets.uniform != limits.offsets.storage) {
++		for (const auto& binding: program.bindings.descriptors) {
++			if (binding.kind == ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers) {
++				uniforms = &binding.resources;
++				break;
++			}
++		}
++	}
++	const auto count = stage.ranges.size();
++	requests.resize(count);
++	uint32_t out_of_bounds = 0;
++	for (size_t i = 0; i < count; i++) {
++		const auto& range    = stage.ranges[i];
++		const auto& resource = program.info.buffers[i];
++		auto        size     = range.size;
++		out_of_bounds |= 1u << range.out_of_bounds_mode;
++		if (size > UnboundedReadLimit(graphics) &&
++		    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).NumRecords() ==
++		        UINT32_MAX) {
++			if (resource.written && BufferRangeFixesEnabled()) {
++				return; // FindBuffers bounds it and logs that
++			}
++			if (!resource.written) {
++				size = UnboundedReadLimit(graphics);
++			}
++		}
++		requests[i] = {range.address, size, !resource.written && !resource.formatted,
++		               uniforms != nullptr &&
++		                   std::ranges::binary_search(*uniforms, static_cast<uint32_t>(i))};
++	}
++	context.buffers->PlanReadViews(requests, limits, stage.read_views);
++	stage.read_views.out_of_bounds = out_of_bounds;
++}
++
+ // PrepareBindings' shader data after RebindBuffers' reset and fields (offsets not packed yet).
+ bool PlanShaderData(const CompiledShaderInfo& program, const ResourceSnapshot& resources,
+                     std::vector<uint32_t>& shader_data, bool& mip_stats_active) {
+@@ -447,6 +501,32 @@ void PlanVertexRanges(const PreparedDraw& prepared, VertexRangePlan& ranges) {
+ 	ranges.valid        = AssignVertexRanges(info, ranges, unassigned);
+ }
+ 
++// The host buffers of the merged vertex ranges and of the index range (DrawIndex's source).
++void PlanVertexViews(const BindingPlanContext& context, const DrawIndexArgs* index_args,
++                     BindingPlan& plan) {
++	static thread_local std::vector<ReadViewRequest> requests;
++	requests.clear();
++	const auto& ranges = plan.vertex_ranges;
++	for (uint32_t i = 0; i < ranges.merged_count; i++) {
++		const auto& range = ranges.merged[i];
++		requests.push_back({range.base_address, range.acquired_end - range.base_address, true, false});
++	}
++	if (index_args != nullptr) {
++		const auto     type = static_cast<Prospero::IndexType>(index_args->index_type_and_size);
++		const uint64_t element = type == Prospero::IndexType::kIndex16   ? 2
++		                         : type == Prospero::IndexType::kIndex32 ? 4
++		                                                                 : 0;
++		if (element != 0 && index_args->index_count != 0 && index_args->index_addr != nullptr) {
++			requests.push_back({reinterpret_cast<uint64_t>(index_args->index_addr),
++			                    index_args->index_count * element, true, false});
++			plan.index_view = true;
++		}
++	}
++	if (!requests.empty()) {
++		context.buffers->PlanReadViews(requests, {{1, 1}, UINT64_MAX, UINT64_MAX}, plan.vertex_views);
++	}
++}
++
+ } // namespace
+ 
+ uint32_t BindingParts() {
+@@ -577,12 +657,15 @@ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapsho
+ 	if (prepared.pixel_active && pixel_program == nullptr) {
+ 		return;
+ 	}
++	const bool views      = ReadViewsPlanned(context);
+ 	const auto plan_stage = [&](const CompiledShaderInfo& program, const ResourceSnapshot& data,
+ 	                            StagePlan& stage) {
+ 		if (BindingPartEnabled(parts, BindingPart::Buffers)) {
+ 			stage.ranges_valid = PlanRanges(program, data, stage);
+ 			if (!stage.ranges_valid) {
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepBindingAbstainRanges);
++			} else if (views) {
++				PlanStageViews(context, program, data, stage);
+ 			}
+ 		}
+ 		if (BindingPartEnabled(parts, BindingPart::UserData)) {
+@@ -624,6 +707,9 @@ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapsho
+ 	}
+ 	if (BindingPartEnabled(parts, BindingPart::Buffers)) {
+ 		PlanVertexRanges(prepared, plan.vertex_ranges);
++		if (views && plan.vertex_ranges.valid) {
++			PlanVertexViews(context, index_args, plan);
++		}
+ 	}
+ 	if (BindingPartEnabled(parts, BindingPart::Pipeline)) {
+ 		PlanPipeline(context, registers, index_args, prepared, plan);
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.h b/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.h
+index 754a3eb6f95dd3d1875a745fa84be1f463e4b164..437a4516b329a977e62f2f996cf04b12dac0007c 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.h
+@@ -1,6 +1,7 @@
+ #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_BINDINGPLAN_H_
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_BINDINGPLAN_H_
+ 
++#include "graphics/host_gpu/renderer/cache/readViews.h"
+ #include "graphics/host_gpu/renderer/debug.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+@@ -27,7 +28,10 @@
+ //  - sampler handles: permanent (the sampler cache never evicts);
+ //  - shader-data user dwords and mip-statistics fields, texture memo hashes, program flags, the
+ //    target export mapping: pure.
+-// A preparing thread never calls into the buffer or texture cache, the tracker, the scheduler or
++//  - buffer views (KYTY_DRAW_PREP_VIEWS, cache/readViews.h): the buffer structure generation and
++//    the serials of the tracker regions the ranges touch.
++// Except for the views' lock-free snapshots (BufferCache::PlanReadViews),
++// a preparing thread never calls into the buffer or texture cache, the tracker, the scheduler or
+ // Vulkan objects, never writes a shared memo and never exits or logs: where the serial code would,
+ // it leaves the item to the command processor, which runs today's code in order. Every side effect
+ // (FindBuffer, ObtainBuffer and its memo touches, texture resolution, uploads, pipeline creation)
+@@ -43,6 +47,7 @@ namespace Libs::Graphics {
+ 
+ struct DrawIndexArgs;
+ struct GraphicContext;
++class BufferCache;
+ class SamplerCache;
+ class TextureBindingMemo;
+ 
+@@ -129,8 +134,11 @@ struct StagePlan {
+ 	// P4b-2: the memo entry tag found for every image binding's key (0: none).
+ 	bool                  texture_tags_valid = false;
+ 	std::vector<uint64_t> texture_tags;
++	// KYTY_DRAW_PREP_VIEWS: FindBuffers' sources and RebindBuffers' views (needs `ranges`).
++	ReadViewSet read_views;
+ 
+ 	void Reset() {
++		read_views.Reset();
+ 		ranges_valid         = false;
+ 		shader_data_valid    = false;
+ 		mip_stats_active     = false;
+@@ -177,6 +185,10 @@ struct BindingPlan {
+ 	StagePlan vertex;
+ 	StagePlan pixel;
+ 	VertexRangePlan vertex_ranges;
++	// KYTY_DRAW_PREP_VIEWS: the merged vertex ranges in order, then the index range of an indexed
++	// draw with 16- or 32-bit indices (index_view), as plain buffer offsets.
++	ReadViewSet vertex_views;
++	bool        index_view = false;
+ 	// KYTY_LOD_STATS_PLAIN_VARIANT=on: the draw uses the pixel program without mip statistics.
+ 	bool plain_pixel = false;
+ 	// Pipeline: the object GetGraphicsPipeline returns for the draw and the generation it was
+@@ -207,6 +219,8 @@ struct BindingPlan {
+ 		vertex.Reset();
+ 		pixel.Reset();
+ 		vertex_ranges.valid = false;
++		vertex_views.Reset();
++		index_view          = false;
+ 		plain_pixel         = false;
+ 		pipeline            = nullptr;
+ 		pipeline_generation = 0;
+@@ -223,6 +237,7 @@ struct BindingPlanContext {
+ 	SamplerCache*             samplers     = nullptr;
+ 	const GraphicContext*     graphics     = nullptr;
+ 	const TextureBindingMemo* texture_memo = nullptr; // FindHint only
++	const BufferCache*        buffers      = nullptr; // PlanReadViews only
+ };
+ 
+ // The plan of a draw whose preparation succeeded (prepared.ok), on the preparing thread, from the
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index 54a47aa38f793f2e83e63f396e5ebd43aa151e68..9b6eea675703bac35ffc6b936c7a332991fe3c34 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -1267,7 +1267,7 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact)
+ BindingPlanContext MakeBindingPlanContext(RenderContext& renderer) {
+ 	(void)BindingParts(); // read (and logged) here, before any worker needs it
+ 	return {&renderer.GetPipelineCache(), &renderer.GetSamplerCache(), &renderer.GetGraphics(),
+-	        &renderer.GetRenderExecutor().GetTextureMemo()};
++	        &renderer.GetRenderExecutor().GetTextureMemo(), &renderer.GetBufferCache()};
+ }
+ 
+ // The DrawPrep#k thread's number k (0 on other threads): its busy time is FrameWait
+diff --git a/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h b/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h
+index 4f25aa50ef13f9199986fa4ae92909f7907a1c0a..1e650c9819f42e487205a1455590aa58f7ee7203 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h
++++ b/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h
+@@ -96,6 +96,30 @@ struct BufferOffsetMasks {
+ 	}
+ };
+ 
++// The descriptor of a raw storage or uniform view of [offset, offset + size) of a host buffer.
++struct StorageView {
++	uint64_t offset     = 0;
++	uint64_t range      = 0;
++	uint32_t adjustment = 0; // bytes from the descriptor's offset to the guest range
++	bool     supported  = false;
++
++	static constexpr StorageView Make(uint64_t offset, uint64_t size, bool uniform_view,
++	                                  const BufferOffsetMasks& masks, uint64_t max_range,
++	                                  uint64_t range_cap) {
++		const auto adjustment = masks.Adjustment(offset, uniform_view);
++		if (adjustment >= 256 || adjustment > max_range || size > max_range - adjustment) {
++			return {};
++		}
++		// Shaders bounds-check storage buffers in whole dwords (OpArrayLength floors the range), and
++		// may leave plain dword loads to robustBufferAccess2 (HostBufferRobustness). NVIDIA then
++		// returns data for a dword that is only partly inside the range, so bind whole dwords: a
++		// no-op for every shader-side check, and it makes the device check match them.
++		const auto bytes = size + adjustment;
++		const auto range = std::min(bytes >= 4u ? bytes & ~uint64_t {3} : bytes, range_cap);
++		return {offset - adjustment, range, static_cast<uint32_t>(adjustment), true};
++	}
++};
++
+ // KYTY_SKIP_TARGETS_MEMO: single-entry memo for NoteSkipTargets() (renderDraw.cpp).
+ // Returns true (skip redundant TextureCache::TryGetImage lookups) when the current draw's
+ // frame, color target count, depth id, and color ids all match the previously noted draw.
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 786dd474b1c94ba627d2dd6ad274511b18ee0d01..8d058019872c93bcba0a5fb97ec7f4e9e7fbd519 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -195,7 +195,7 @@ static bool WriteRangeImageStatsEnabled() {
+ // every bounds-checked load reads 0. Ratchet & Clank binds its whole vertex pool with one 3 GiB V#:
+ // all world vertices collapsed to one point and the G-buffer stayed empty. Data past the cap reads
+ // 0 under the cap, as all of it did before.
+-static uint64_t StorageRangeCap(const GraphicContext& graphics) {
++uint64_t StorageRangeCap(const GraphicContext& graphics) {
+ 	static std::atomic<int64_t> mode_once {Common::OnceUnset};
+ 	const auto mode = static_cast<int>(Common::Once(mode_once, [] {
+ 		const auto* value = std::getenv("KYTY_STORAGE_RANGE_CAP");
+@@ -268,21 +268,13 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 		                              BufferLookupStats::Now() - lookup_start);
+ 	}
+ 	BufferLookupStats::PartScope descriptor_scope(BufferLookupStats::Part::Descriptor);
+-	const auto adjustment     = limits.offsets.Adjustment(offset, uniform_view);
+-	const auto aligned_offset = offset - adjustment;
+-	if (adjustment >= 256 || size > limits.max_range - adjustment) {
++	const auto view = CpDrawHotpath::StorageView::Make(offset, size, uniform_view, limits.offsets,
++	                                                   limits.max_range, limits.range_cap);
++	if (!view.supported) {
+ 		EXIT("storage buffer offset adjustment is unsupported\n");
+ 	}
+-	buffer_offset = static_cast<uint32_t>(adjustment);
+-	// Shaders bounds-check storage buffers in whole dwords (OpArrayLength floors the range), and
+-	// may leave plain dword loads to robustBufferAccess2 (HostBufferRobustness). NVIDIA then
+-	// returns data for a dword that is only partly inside the range, so bind whole dwords: a
+-	// no-op for every shader-side check, and it makes the device check match them.
+-	const auto range =
+-	    std::min(size + adjustment >= 4u ? Common::AlignDown(size + adjustment, uint64_t {4})
+-	                                     : size + adjustment,
+-	             limits.range_cap);
+-	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, range};
++	buffer_offset = view.adjustment;
++	const vk::DescriptorBufferInfo result {buffer->Handle(), view.offset, view.range};
+ 	if (retained != nullptr && retained->proof.region != nullptr) {
+ 		retained->view = result;
+ 		retained->adjustment = buffer_offset;
+@@ -1664,6 +1656,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
+ 	prepared.xframe_verify_views = false;
+ 	prepared.plan             = plan;
+ 	prepared.plan_shader_data = false;
++	prepared.read_views       = nullptr;
+ 	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
+ 	prepared.flattened_srt = {};
+ 	prepared.shader_data_buffer = {};
+@@ -1866,6 +1859,43 @@ static void NoteBufferOutOfBoundsMode(const ShaderBufferResource& descriptor, ui
+ 	     descriptor.NumRecords(), address);
+ }
+ 
++uint64_t UnboundedReadLimit(const GraphicContext& graphics) {
++	return std::min<uint64_t>(
++	    uint64_t {256} * 1024 * 1024,
++	    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
++	        (graphics.StorageMinAlignment() - 1));
++}
++
++// KYTY_DRAW_PREP_VIEWS: the sources and views the preparing thread resolved, while the registered
++// buffers are the ones it saw. Only its pending bindings look their buffer up here (a small dirty
++// range needs one only for shaders that reach memory by address); RebindBuffers checks the rest of
++// the certificate where the views are used. A buffer created or joined in between fails it, and the
++// ids left unset then make the usual path look every range up (KYTY_LAZY_FIND_BUFFER's rule).
++bool RenderExecutor::TakeReadViews(PreparedBindings& prepared) {
++	auto& set   = prepared.plan->read_views;
++	auto& cache = m_context.GetBufferCache();
++	if (!set.valid || BufferCache::ReadViewsMode() == 0 ||
++	    set.sources.size() != prepared.runtime->program->info.buffers.size() ||
++	    (g_buffer_out_of_bounds_seen.load(std::memory_order_relaxed) & set.out_of_bounds) !=
++	        set.out_of_bounds ||
++	    !cache.ReadViewStructureHolds(set)) {
++		return false;
++	}
++	set.valid = false; // its vectors are swapped out: one use
++	prepared.buffer_sources.swap(set.sources);
++	auto& totals = cache.GetReadViewTotals();
++	for (const auto& pending: set.pending) {
++		totals.pending[static_cast<size_t>(pending.reason)]++;
++		if (auto& source = prepared.buffer_sources[pending.binding];
++		    pending.reason != ReadViewReason::Stream || m_draw_uses_dma) {
++			source.id = cache.FindBuffer(source.address, source.size);
++		}
++	}
++	prepared.read_views = &set;
++	m_read_views_draw   = true;
++	return true;
++}
++
+ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	EXIT_IF(prepared.runtime == nullptr || !*prepared.runtime);
+@@ -1891,12 +1921,11 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+ 		OwnedCounters::Add(DrawPrep::GetBindingTotals().ranges_used, 1);
+ 	}
+ 	const bool verify = use_plan && DrawPrep::BindingsVerifyMode() != 0;
++	if (use_plan && !verify && TakeReadViews(prepared)) {
++		return;
++	}
+ 	const bool prefetch_at_find = cache.CanPrefetchReadBinding(true);
+-	const auto& graphics = m_context.GetGraphics();
+-	const uint64_t unbounded_read_limit = std::min<uint64_t>(
+-	    uint64_t {256} * 1024 * 1024,
+-	    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
+-	        (graphics.StorageMinAlignment() - 1));
++	const uint64_t unbounded_read_limit = UnboundedReadLimit(m_context.GetGraphics());
+ 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+ 		uint64_t address = 0;
+ 		uint64_t size    = 0;
+@@ -2243,6 +2272,51 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
+ // use the stage's cached uniform mask instead of searching each resource list.
+ static Live::Switch g_rebind_lean("KYTY_REBIND_LEAN", Live::ParseDefaultOff);
+ 
++// KYTY_DRAW_PREP_VIEWS=verify|exit: every accepted view against the usual path's, whose result is
++// bound. A difference while the certificate still holds is a mismatch.
++template <typename Resolve>
++void RenderExecutor::VerifyReadViews(PreparedBindings& prepared, const ReadViewSet& views,
++                                     Resolve&& resolve) {
++	auto&       cache  = m_context.GetBufferCache();
++	auto&       totals = cache.GetReadViewTotals();
++	const auto& layout = prepared.runtime->program->bindings;
++	size_t      next   = 0;
++	for (uint32_t i = 0; i < prepared.buffers.size(); i++) {
++		if (next < views.pending.size() && views.pending[next].binding == i) {
++			next++;
++			continue;
++		}
++		uint32_t   adjustment = 0;
++		const auto serial     = resolve(i, adjustment);
++		const auto shift      = (i % 4u) * 8u;
++		const auto planned    = (views.adjustments[i / 4u] >> shift) & 0xffu;
++		totals.verify_checks++;
++		if (serial == prepared.buffers[i] && adjustment == planned) {
++			continue;
++		}
++		if (cache.ReadViewStructureHolds(views) && cache.ReadViewSerialsHold(views)) {
++			totals.verify_mismatches++;
++			std::printf("ReadViewsVerify: binding %u at 0x%016" PRIx64 " (0x%" PRIx64
++			            " bytes): planned offset 0x%" PRIx64 " range 0x%" PRIx64 " +%u, resolved 0x%" PRIx64
++			            " range 0x%" PRIx64 " +%u, %s buffer\n",
++			            i, prepared.buffer_sources[i].address, prepared.buffer_sources[i].size,
++			            static_cast<uint64_t>(prepared.buffers[i].offset),
++			            static_cast<uint64_t>(prepared.buffers[i].range), planned,
++			            static_cast<uint64_t>(serial.offset), static_cast<uint64_t>(serial.range),
++			            adjustment, serial.buffer == prepared.buffers[i].buffer ? "same" : "another");
++			std::fflush(stdout);
++			if (BufferCache::ReadViewsMode() == 3) {
++				EXIT("ReadViewsVerify: a planned view differs from the resolved one\n");
++			}
++		} else {
++			totals.verify_races++;
++		}
++		prepared.buffers[i] = serial;
++		auto& word          = prepared.shader_data[layout.memory_offset_dword + i / 4u];
++		word                = (word & ~(0xffu << shift)) | (adjustment << shift);
++	}
++}
++
+ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	auto* pass = CpGaps::CurrentDrawPassSample();
+@@ -2304,8 +2378,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	prefetch_scope.Stop();
+ 	CommitStats::StepMark(CommitStats::Step::RbHead);
+ 	const auto& bindings = prepared.buffer_bindings;
+-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+-		uint32_t buffer_offset = 0;
++	const auto  resolve  = [&](uint32_t i, uint32_t& buffer_offset) {
+ 		const std::vector<GuestRange>* written = nullptr;
+ 		// Read-only bindings return nullptr without consulting the write proof.
+ 		if (program.info.buffers[i].written) {
+@@ -2322,11 +2395,46 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 		}
+ 		const bool uniform_view = storage.offsets.uniform != storage.offsets.storage &&
+ 		                          bindings.Uniform(i, lean);
+-		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
+-		                                               program.info.buffers[i], program.stage, i,
+-		                                               buffer_offset, written, uniform_view,
+-		                                               storage, retain_views ? &prepared.cached_buffer_views[i] : nullptr));
+-		pack_memory_offset(i, buffer_offset);
++		return NativeStorageBuffer(m_context, prepared.buffer_sources[i], program.info.buffers[i],
++		                           program.stage, i, buffer_offset, written, uniform_view, storage,
++		                           retain_views ? &prepared.cached_buffer_views[i] : nullptr);
++	};
++	// KYTY_DRAW_PREP_VIEWS: the certificate holds from here to the draw unless a pending binding
++	// below registers or joins a buffer, which the draw's join check catches (m_read_views_draw).
++	auto* views = std::exchange(prepared.read_views, nullptr);
++	if (views != nullptr && cache.AcceptReadViews(*views)) {
++		prepared.buffers.swap(views->views);
++		for (size_t word = 0; word < views->adjustments.size(); word++) {
++			prepared.shader_data[layout.memory_offset_dword + word] |= views->adjustments[word];
++		}
++		for (const auto& pending: views->pending) {
++			const uint32_t i             = pending.binding;
++			const auto&    source        = prepared.buffer_sources[i];
++			uint32_t       buffer_offset = 0;
++			if (uint64_t offset = 0; pending.reason == ReadViewReason::Stream &&
++			                         cache.TryStreamRead(source.address, source.size, offset)) {
++				const auto view = CpDrawHotpath::StorageView::Make(
++				    offset, source.size, bindings.Uniform(i, lean), storage.offsets,
++				    storage.max_range, storage.range_cap);
++				EXIT_IF(!view.supported);
++				prepared.buffers[i] =
++				    vk::DescriptorBufferInfo {cache.StreamBufferForReads().Handle(), view.offset, view.range};
++				buffer_offset = view.adjustment;
++			} else {
++				prepared.buffers[i] = resolve(i, buffer_offset);
++			}
++			pack_memory_offset(i, buffer_offset);
++		}
++		if (BufferCache::ReadViewsMode() >= 2) [[unlikely]] {
++			VerifyReadViews(prepared, *views, resolve);
++		}
++		cache.PrintReadViewTotals();
++	} else {
++		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
++			uint32_t buffer_offset = 0;
++			prepared.buffers.push_back(resolve(i, buffer_offset));
++			pack_memory_offset(i, buffer_offset);
++		}
+ 	}
+ 	CommitStats::StepMark(CommitStats::Step::RbBindings);
+ 	prepared.mip_stats_canary = false;
+@@ -2573,11 +2681,13 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const>
+ 		uses_dma |= stage->runtime->program->info.uses_dma;
+ 		uses_bvh |= stage->runtime->program->info.uses_bvh;
+ 	}
+-	m_lazy_find = !uses_dma && g_lazy_find_buffer.On();
++	m_lazy_find       = !uses_dma && g_lazy_find_buffer.On();
++	m_draw_uses_dma   = uses_dma;
++	m_read_views_draw = false;
+ 	for (auto* stage: stages) {
+ 		FindBuffers(*stage);
+ 	}
+-	m_lazy_find_draw = m_lazy_find;
++	m_lazy_find_draw = m_lazy_find || m_read_views_draw;
+ 	m_lazy_find      = false;
+ 	CommitStats::StepMark(CommitStats::Step::FindBuffers);
+ 	if (uses_dma) {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index d4a281eaa80aabc15dff548cc769cd8a3c558e06..a04fb8c49ed484c7915d8fc9db57e212c463d5b5 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -37,11 +37,7 @@ struct TextureBinding {
+ };
+ 
+ struct PreparedBindings {
+-	struct BufferSource {
+-		uint64_t address = 0;
+-		uint64_t size    = 0;
+-		BufferId id;
+-	};
++	using BufferSource = Graphics::BufferSource;
+ 	struct CachedBufferView {
+ 		BufferCache::ReadBufferViewProof proof;
+ 		vk::DescriptorBufferInfo view;
+@@ -57,6 +53,8 @@ struct PreparedBindings {
+ 	std::vector<BufferSource>             buffer_sources;
+ 	std::vector<vk::DescriptorBufferInfo> buffers;
+ 	std::vector<CachedBufferView>          cached_buffer_views;
++	// KYTY_DRAW_PREP_VIEWS: the plan's views, taken by FindBuffers for the next RebindBuffers only.
++	ReadViewSet*                          read_views = nullptr;
+ 	std::vector<TextureBinding>           images;
+ 	std::vector<vk::Sampler>              samplers;
+ 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
+@@ -102,6 +100,10 @@ struct PreparedBindings {
+ 	PartialPush partial_push;
+ };
+ 
++// KYTY_STORAGE_RANGE_CAP (descriptors.cpp): the largest range a storage descriptor may have.
++[[nodiscard]] uint64_t StorageRangeCap(const GraphicContext& graphics);
++// The bytes bound of a read through an unbounded V# (FindBuffers).
++[[nodiscard]] uint64_t UnboundedReadLimit(const GraphicContext& graphics);
+ // NoteBufferOutOfBoundsMode's combination of a V# (OOB_SELECT, stride, swizzle, ADD_TID): the bit
+ // index it logs once per run.
+ [[nodiscard]] uint32_t BufferOutOfBoundsCombination(const ShaderBufferResource& descriptor);
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index d73421cb99275e9c5fc0acaa8ff7213413991544..221748764e13f2c004c8b8f2bbfc65f60588a749 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1138,6 +1138,10 @@ public:
+ 	// Each stage's FindBuffers in order (upstream's form of the call).
+ 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
+ 	void                           RebindBuffers(PreparedBindings& bindings);
++	// KYTY_DRAW_PREP_VIEWS (cache/readViews.h).
++	[[nodiscard]] bool             TakeReadViews(PreparedBindings& bindings);
++	template <typename Resolve>
++	void VerifyReadViews(PreparedBindings& bindings, const ReadViewSet& views, Resolve&& resolve);
+ 	void                           RebindImages(PreparedBindings& bindings);
+ 	// keep_images (KYTY_DRAW_RUN continuation): no image transition is recorded; the images are in
+ 	// the states the previous draw left them in (DrawRunImagesUnchanged).
+@@ -1601,6 +1605,8 @@ private:
+ 	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
+ 	bool          m_lazy_find          = false; // KYTY_LAZY_FIND_BUFFER: FindBuffers leaves read V#s' ids unset
+ 	bool          m_lazy_find_draw     = false; // KYTY_LAZY_FIND_BUFFER: force RebindAfterJoin check for this draw
++	bool          m_draw_uses_dma      = false; // some stage of the draw reaches memory by address
++	bool          m_read_views_draw    = false; // KYTY_DRAW_PREP_VIEWS: the draw took planned views
+ 	bool          m_run_verify         = false; // verify mode: the draw would have continued
+ 	uint64_t      m_run_key            = 0;     // the committed draw's structure key (the engine)
+ 	uint64_t      m_run_targets_key    = 0;     // and its registers' part (KYTY_DRAW_RUN_TARGETS)
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 5421cd0445c2378f8a6d4e2e6424c6a5321b095d..453280a1dfbe19d87501ca61be790068c88e2c00 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -1829,7 +1829,8 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&
+ static void AcquireVertexBuffersInto(CommandBuffer&                   buffer,
+                                      const ShaderVertexInputInfo&     vs_input_info,
+                                      const DrawPrep::VertexRangePlan* planned,
+-                                     PreparedVertexBuffers&           prepared) {
++                                     PreparedVertexBuffers&           prepared,
++                                     const ReadViewSet*               views = nullptr) {
+ 	KYTY_PROFILER_DETAIL_FUNCTION();
+ 	EXIT_IF(vs_input_info.buffers_num < 0 ||
+ 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
+@@ -1868,15 +1869,29 @@ static void AcquireVertexBuffersInto(CommandBuffer&                   buffer,
+ 
+ 	auto& cache = buffer.GetContext().GetBufferCache();
+ 	struct Acquired {
+-		Buffer*  buffer;
+-		uint64_t offset;
++		vk::Buffer buffer;
++		uint64_t   offset;
+ 	};
+ 	std::array<Acquired, ShaderVertexInputInfo::RES_MAX> acquired; // [0, merged_count) written
++	size_t next_pending = 0;
+ 	for (uint32_t i = 0; i < ranges->merged_count; i++) {
+-		const auto& range           = ranges->merged[i];
+-		const auto  size            = range.acquired_end - range.base_address;
++		const auto& range = ranges->merged[i];
++		const auto  size  = range.acquired_end - range.base_address;
++		if (views != nullptr) {
++			// KYTY_DRAW_PREP_VIEWS: accepted by the caller for exactly these ranges.
++			if (next_pending == views->pending.size() || views->pending[next_pending].binding != i) {
++				acquired[i] = {views->views[i].buffer, views->views[i].offset};
++				continue;
++			}
++			if (uint64_t offset = 0;
++			    views->pending[next_pending++].reason == ReadViewReason::Stream &&
++			    cache.TryStreamRead(range.base_address, size, offset)) {
++				acquired[i] = {cache.StreamBufferForReads().Handle(), offset};
++				continue;
++			}
++		}
+ 		const auto [handle, offset] = cache.ObtainBuffer(range.base_address, size, false);
+-		acquired[i]                 = {handle, offset};
++		acquired[i]                 = {handle->Handle(), offset};
+ 		SetVulkanObjectNameF(
+ 		    buffer.GetContext().GetGraphics().device, handle->Handle(),
+ 		    "Kyty.VertexBufferRange[guest=0x{:016x} size=0x{:x}]", range.base_address, size);
+@@ -1899,7 +1914,7 @@ static void AcquireVertexBuffersInto(CommandBuffer&                   buffer,
+ 
+ 		const auto  index = ranges->merged_index[i];
+ 		const auto& range = ranges->merged[index];
+-		prepared.buffers[i] = acquired[index].buffer->Handle();
++		prepared.buffers[i] = acquired[index].buffer;
+ 		prepared.offsets[i] = acquired[index].offset + vertex.addr - range.base_address;
+ 		prepared.sizes[i]   = std::min(size, range.acquired_end - vertex.addr);
+ 		SetVulkanObjectNameF(
+@@ -3743,8 +3758,42 @@ void RenderExecutor::DrawRunVerify(const DrawRenderState& state, const RenderSta
+ 	}
+ }
+ 
++// KYTY_DRAW_PREP_VIEWS=verify|exit: the accepted vertex and index views against the buffers the
++// usual lookup finds. False when the caller must not use the set (a mismatch, or a race).
++static bool VerifyVertexViews(BufferCache& cache, const ReadViewSet& set) {
++	auto&  totals = cache.GetReadViewTotals();
++	size_t next   = 0;
++	for (size_t i = 0; i < set.views.size(); i++) {
++		if (next < set.pending.size() && set.pending[next].binding == i) {
++			next++;
++			continue;
++		}
++		totals.verify_checks++;
++		const auto& source          = set.sources[i];
++		const auto [handle, offset] = cache.ObtainBuffer(source.address, source.size, false);
++		if (handle->Handle() == set.views[i].buffer && offset == set.views[i].offset) {
++			continue;
++		}
++		if (cache.ReadViewStructureHolds(set) && cache.ReadViewSerialsHold(set)) {
++			totals.verify_mismatches++;
++			std::printf("ReadViewsVerify: vertex or index range %zu at 0x%016" PRIx64 " (0x%" PRIx64
++			            " bytes): planned offset 0x%" PRIx64 ", resolved 0x%" PRIx64 "\n",
++			            i, source.address, source.size, static_cast<uint64_t>(set.views[i].offset), offset);
++			std::fflush(stdout);
++			if (BufferCache::ReadViewsMode() == 3) {
++				EXIT("ReadViewsVerify: a planned vertex view differs from the resolved one\n");
++			}
++		} else {
++			totals.verify_races++;
++		}
++		return false;
++	}
++	return true;
++}
++
+ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffer,
+-                                              const DrawIndexBufferSource& source) {
++                                              const DrawIndexBufferSource& source,
++                                              const ReadViewSet*           views = nullptr) {
+ 	KYTY_PROFILER_DETAIL_FUNCTION();
+ 	PreparedIndexBuffer prepared;
+ 	if (source.size == 0) {
+@@ -3758,6 +3807,13 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
+ 		SetVulkanObjectNameF(buffer.GetContext().GetGraphics().device, prepared.buffer,
+ 		                     "Kyty.IndexBuffer[guest=transient size=0x{:x} type={}]", source.size,
+ 		                     static_cast<uint32_t>(source.type));
++	} else if (views != nullptr && views->sources.back().address == source.address &&
++	           views->sources.back().size == source.size &&
++	           (views->pending.empty() ||
++	            views->pending.back().binding + size_t {1} != views->sources.size())) {
++		// KYTY_DRAW_PREP_VIEWS: the set's last range is this one, resolved and accepted.
++		prepared.buffer = views->views.back().buffer;
++		prepared.offset = views->views.back().offset;
+ 	} else {
+ 		auto [buffer_ptr, offset] =
+ 		    buffer.GetContext().GetBufferCache().ObtainBuffer(source.address, source.size, false);
+@@ -4490,13 +4546,25 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepBindingFallbackVm);
+ 			}
+ 		}
++		// KYTY_DRAW_PREP_VIEWS: the host buffers of those ranges and of the index range. A pending
++		// range that registers or joins a buffer moves the count the draw checks below.
++		const ReadViewSet* views = nullptr;
++		if (auto& cache = m_context.GetBufferCache();
++		    vertex_ranges != nullptr && plan->vertex_views.valid && BufferCache::ReadViewsMode() != 0 &&
++		    CpCommit::Enabled(CpCommit::Part::Draws) && DrawPrep::BindingsVerifyMode() == 0 &&
++		    cache.AcceptReadViews(plan->vertex_views) &&
++		    (BufferCache::ReadViewsMode() < 2 || VerifyVertexViews(cache, plan->vertex_views))) {
++			views            = &plan->vertex_views;
++			m_lazy_find_draw = true;
++		}
+ 		if (CpCommit::Enabled(CpCommit::Part::Draws)) {
+-			AcquireVertexBuffersInto(buffer, state.vertex_info[0], vertex_ranges, vertex_bindings);
++			AcquireVertexBuffersInto(buffer, state.vertex_info[0], vertex_ranges, vertex_bindings, views);
+ 		} else {
+ 			vertex_bindings = AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_ranges);
+ 		}
+ 		CommitStats::StepMark(CommitStats::Step::VertexAcquire);
+-		index_binding = PrepareIndexBuffer(buffer, index_source);
++		index_binding =
++		    PrepareIndexBuffer(buffer, index_source, plan_stages && plan->index_view ? views : nullptr);
+ 	}
+ 	PreparedIndirectBuffers indirect_buffers;
+ 	MeshIndirect::Converter::Slot mesh_slot;
+diff --git a/tests/BufferBindingTests.cpp b/tests/BufferBindingTests.cpp
+index a6a6308045477e4eae0b8d0aa1cb044eb83911e0..42b35ef40a2513bfc96db62513bfb7ed8451247a 100644
+--- a/tests/BufferBindingTests.cpp
++++ b/tests/BufferBindingTests.cpp
+@@ -1,11 +1,15 @@
+ #include "graphics/host_gpu/renderer/cache/readBufferViewProof.h"
++#include "graphics/host_gpu/renderer/cache/readViewIndex.h"
+ #include "graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h"
+ #include "graphics/host_gpu/renderer/pipeline/partialPushRecipe.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
++#include <thread>
+ #include <vector>
+ 
+ namespace {
+@@ -72,6 +76,124 @@ void CheckOffsets() {
+ 	}
+ }
+ 
++// StorageView against the arithmetic it was taken from (NativeStorageBuffer).
++void CheckStorageViews() {
++	constexpr uint64_t max_range = UINT32_MAX;
++	constexpr uint64_t cap       = 0x7ffffffc;
++	for (uint64_t alignment: {uint64_t {1}, uint64_t {16}, uint64_t {64}, uint64_t {256}}) {
++		const BufferOffsetMasks masks {16, alignment};
++		for (bool uniform: {false, true}) {
++			for (uint64_t offset: {uint64_t {0}, uint64_t {4}, uint64_t {60}, uint64_t {0x12345},
++			                       uint64_t {0x1fffffff3}}) {
++				for (uint64_t size: {uint64_t {1}, uint64_t {3}, uint64_t {4}, uint64_t {7},
++				                     uint64_t {256}, uint64_t {0x10001}, cap + 1}) {
++					const auto view   = StorageView::Make(offset, size, uniform, masks, max_range, cap);
++					const auto adjust = offset % (uniform ? std::max<uint64_t>(16, alignment) : 16);
++					const auto bytes  = size + adjust;
++					Require(view.supported && view.adjustment == adjust && view.offset == offset - adjust,
++					        "view offset");
++					Require(view.range == std::min(bytes >= 4 ? bytes / 4 * 4 : bytes, cap),
++					        "view range");
++				}
++			}
++		}
++	}
++	const BufferOffsetMasks masks {16, 512};
++	Require(!StorageView::Make(256, 4, true, masks, max_range, cap).supported, "adjustment of 256");
++	Require(!StorageView::Make(4, max_range, false, masks, max_range, cap).supported, "range limit");
++}
++
++void CheckReadViewIndex() {
++	using Libs::Graphics::ReadViewIndex;
++	using Change = ReadViewIndex::Change;
++	constexpr uint64_t page = uint64_t {1} << ReadViewIndex::PageBits;
++	ReadViewIndex         index;
++	ReadViewIndex::Buffer found;
++	const auto find = [&](uint64_t address, uint64_t size) {
++		bool hit = false;
++		Require(index.Read([&] { hit = index.Find(address, size, found); }), "a quiet read");
++		return hit;
++	};
++	Require(!find(5 * page, 16), "an empty index");
++	{
++		const Change change(&index);
++		Require(index.SetBuffer({5 * page, 3 * page, 0xabc, 7, 2}), "slot in range");
++		index.MapPages(5, 3, 7);
++		Require(!index.Read([] {}), "a read inside a change");
++		const Change nested(&index);
++	}
++	Require(find(5 * page, 3 * page) && found.address == 5 * page && found.size == 3 * page &&
++	            found.handle == 0xabc && found.index == 7 && found.generation == 2,
++	        "the whole buffer");
++	Require(find(8 * page - 1, 1) && !find(8 * page - 1, 2) && !find(8 * page, 1) &&
++	            !find(5 * page - 1, 2),
++	        "the buffer's bounds");
++	Require(!find(uint64_t {1} << ReadViewIndex::AddressBits, 1) && !find(UINT64_MAX, 1),
++	        "addresses outside the table");
++	Require(!find(6 * page, UINT64_MAX), "a size that wraps");
++	{
++		const Change change(&index);
++		index.UnmapPages(5, 3);
++		index.UnmapPages(uint64_t {1} << 25u, 2); // never mapped
++		Require(!index.SetBuffer({0, page, 1, UINT32_MAX - 1, 0}), "slot out of range");
++	}
++	Require(!find(5 * page, 16), "an unregistered buffer");
++	{
++		const Change none(nullptr);
++	}
++
++	// Readers against a writer that replaces the buffer of the same pages: everything read under one
++	// sequence belongs to one state, and the generation read with it is that state's.
++	std::atomic<uint64_t> structure {1};
++	std::atomic<bool>     stop {false};
++	std::atomic<uint32_t> reads {0}, failures {0};
++	std::vector<std::thread> readers;
++	for (int i = 0; i < 3; i++) {
++		readers.emplace_back([&] {
++			while (!stop.load(std::memory_order_relaxed)) {
++				uint64_t              generation = 0;
++				bool                  hit        = false;
++				ReadViewIndex::Buffer buffer;
++				if (!index.Read([&] {
++					    generation = structure.load(std::memory_order_acquire);
++					    hit        = index.Find(40 * page + 128, 64, buffer);
++				    }) ||
++				    generation == 1) {
++					continue;
++				}
++				reads.fetch_add(1, std::memory_order_relaxed);
++				const bool ok = hit && buffer.generation == generation && buffer.handle == generation * 3 &&
++				                buffer.address == 40 * page && buffer.size == page * (1 + generation % 4) &&
++				                buffer.index == 1000 + generation % 64;
++				if (!ok) {
++					failures.fetch_add(1, std::memory_order_relaxed);
++				}
++			}
++		});
++	}
++	const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
++	for (uint64_t generation = 2; std::chrono::steady_clock::now() < end; generation++) {
++		{
++			const Change change(&index);
++			structure.store(generation, std::memory_order_release);
++			index.UnmapPages(40, 4);
++			const auto slot = static_cast<uint32_t>(1000 + generation % 64);
++			(void)index.SetBuffer({40 * page, page * (1 + generation % 4), generation * 3, slot,
++			                       static_cast<uint32_t>(generation)});
++			index.MapPages(40, 1 + generation % 4, slot);
++		}
++		if (generation % 16 == 0) {
++			std::this_thread::yield();
++		}
++	}
++	stop = true;
++	for (auto& reader: readers) {
++		reader.join();
++	}
++	Require(failures.load() == 0, "a read mixed two states of the index");
++	Require(reads.load() > 100, "the concurrent reads never completed");
++}
++
+ void CheckPartialPush() {
+ 	struct Program {
+ 		uint32_t base;
+@@ -147,6 +269,8 @@ void CheckReadBufferViewStamp() {
+ int main() {
+ 	CheckBindings();
+ 	CheckOffsets();
++	CheckStorageViews();
++	CheckReadViewIndex();
+ 	CheckPartialPush();
+ 	CheckReadBufferViewStamp();
+ 	std::puts("Buffer binding tests passed");
+diff --git a/tests/MemoryTrackerTests.cpp b/tests/MemoryTrackerTests.cpp
+index 0e09307dabecb7b6a34376cc9704906e07b0fe03..5f8178504eaa68b9e60b2217461fc26844945388 100644
+--- a/tests/MemoryTrackerTests.cpp
++++ b/tests/MemoryTrackerTests.cpp
+@@ -2414,6 +2414,126 @@ void TestLockFreeDirtyQueries() {
+   Release(memory);
+ }
+ 
++// KYTY_DRAW_PREP_VIEWS: a region snapshot taken without the lock, by any thread, answers what the
++// locked queries answer for as long as the region's serial stands.
++void TestRegionSnapshots() {
++  constexpr uint64_t region_size = Libs::Graphics::TRACKER_REGION_SIZE;
++  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
++  using Snapshot = Libs::Graphics::RegionManager::DirtySnapshot;
++  TrackerHarness harness;
++  auto &tracker = harness.tracker;
++  auto *memory = AllocateFixedGuestRange(region_size, region_size);
++  const auto address = reinterpret_cast<uint64_t>(memory);
++  const auto upload = [&](uint64_t page, bool written) {
++    tracker.ForEachUploadRange(address + page * page_size, page_size, written,
++                               [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
++  };
++  Check(tracker.RegionOf(address) == nullptr && tracker.RegionOf(TRACKER_ADDRESS_SIZE) == nullptr,
++        "a region the tracker has not seen has no snapshot");
++  upload(0, false);
++  const auto *region = tracker.RegionOf(address);
++  Check(region != nullptr && region == tracker.RegionOf(address + region_size - 1),
++        "a used region was not found");
++
++  Snapshot clean;
++  Check(region->TakeSnapshot(0, page_size, clean) && !clean.cpu && !clean.gpu &&
++            clean.serial == region->Serial(),
++        "a clean page's snapshot");
++  tracker.MarkRegionAsCpuModified(address, page_size);
++  Check(region->Serial() != clean.serial, "a guest write left a clean snapshot standing");
++  Snapshot dirty;
++  Check(region->TakeSnapshot(16, 32, dirty) && dirty.cpu && !dirty.gpu, "a dirty page's snapshot");
++  upload(0, false);
++  Check(region->Serial() != dirty.serial, "an upload left a dirty snapshot standing");
++  tracker.MarkRegionAsGpuModified(address, page_size);
++  Snapshot owned;
++  Check(region->TakeSnapshot(0, page_size, owned) && owned.gpu, "a GPU-written page's snapshot");
++  tracker.UnmarkRegionAsGpuModified(address, page_size);
++  Check(region->Serial() != owned.serial, "losing GPU ownership left a snapshot standing");
++
++  // No snapshot while a transition holds the region.
++  std::binary_semaphore entered{0};
++  std::binary_semaphore finish{0};
++  std::jthread holder([&] {
++    tracker.ForEachUploadRange(address, page_size, true, [](uint64_t, uint64_t) noexcept {},
++                               [&]() noexcept {
++                                 entered.release();
++                                 finish.acquire();
++                               });
++  });
++  entered.acquire();
++  Snapshot busy;
++  const bool taken = region->TakeSnapshot(0, page_size, busy);
++  finish.release();
++  holder.join();
++  Check(!taken, "a snapshot was taken inside a transition");
++  tracker.UnmarkRegionAsGpuModified(address, page_size);
++
++  // Readers against a thread that keeps changing the pages: whenever the serial still stands after
++  // the locked queries ran, they and the snapshot must agree.
++  std::atomic_bool stop{false};
++  std::atomic<uint32_t> failures{0};
++  std::atomic<uint32_t> compared{0};
++  std::atomic<uint32_t> seen{0};
++  std::vector<std::jthread> readers;
++  for (uint32_t reader = 0; reader < 3; reader++) {
++    readers.emplace_back([&, reader] {
++      std::minstd_rand random(reader + 1);
++      while (!stop.load(std::memory_order_relaxed)) {
++        const uint64_t page = random() % 8;
++        const uint64_t bytes = page_size * (1 + random() % 2);
++        Snapshot snapshot;
++        if (!region->TakeSnapshot(page * page_size, bytes, snapshot)) {
++          continue;
++        }
++        const bool cpu = tracker.IsRegionCpuModified(address + page * page_size, bytes);
++        const bool gpu = tracker.IsRegionGpuModified(address + page * page_size, bytes);
++        if (region->Serial() != snapshot.serial) {
++          continue;
++        }
++        compared.fetch_add(1, std::memory_order_relaxed);
++        seen.fetch_or(1u << ((cpu ? 1u : 0u) + (gpu ? 2u : 0u)), std::memory_order_relaxed);
++        if (cpu != snapshot.cpu || gpu != snapshot.gpu) {
++          failures.fetch_add(1, std::memory_order_relaxed);
++        }
++      }
++    });
++  }
++  std::minstd_rand random(77);
++  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
++  for (uint32_t round = 0; std::chrono::steady_clock::now() < end; round++) {
++    const uint64_t page = random() % 9;
++    switch (random() % 4) {
++    case 0:
++      // A page has one owner: the GPU's writes are read back before a guest write is let through.
++      tracker.UnmarkRegionAsGpuModified(address + page * page_size, page_size);
++      tracker.MarkRegionAsCpuModified(address + page * page_size, page_size);
++      break;
++    case 1: upload(page, false); break;
++    case 2:
++      upload(page, false);
++      tracker.MarkRegionAsGpuModified(address + page * page_size, page_size);
++      break;
++    default: tracker.UnmarkRegionAsGpuModified(address + page * page_size, page_size); break;
++    }
++    if (round % 4 == 0) {
++      std::this_thread::yield();
++    }
++    if (round % 64 == 0) {
++      std::this_thread::sleep_for(std::chrono::microseconds(50));
++    }
++  }
++  stop.store(true, std::memory_order_relaxed);
++  readers.clear();
++  Check(failures.load() == 0, "a standing snapshot disagrees with the locked queries");
++  Check(compared.load() > 1000 && (seen.load() & 7u) == 7u,
++        "the concurrent snapshots did not cover clean, CPU-dirty and GPU-dirty pages");
++  tracker.UnmarkRegionAsGpuModified(address, region_size);
++  tracker.MarkRegionAsCpuModified(address, region_size);
++  tracker.UntrackMemory(address, region_size);
++  Release(memory);
++}
++
+ void TestConcurrentColdUploads() {
+   constexpr auto region_size = Libs::Graphics::TRACKER_REGION_SIZE;
+   constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+@@ -3137,6 +3257,7 @@ int main(int argc, char **argv) {
+   TestCrossRegionUpload();
+   TestDirtyRegionWalk();
+   TestLockFreeDirtyQueries();
++  TestRegionSnapshots();
+   TestConcurrentColdUploads();
+   TestUploadDoesNotSerializeDisjointRegion();
+   TestDownloadDoesNotSerializeDisjointRegion();
+-- 
+2.56.1.windows.2
+

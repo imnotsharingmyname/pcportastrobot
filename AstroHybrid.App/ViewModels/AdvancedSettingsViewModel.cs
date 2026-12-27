@@ -1,6 +1,9 @@
 using System;
 using System.ComponentModel;
+using System.Threading.Tasks;
+using System.Windows.Input;
 using AstroHybrid.App.Models;
+using AstroHybrid.App.Services;
 
 namespace AstroHybrid.App.ViewModels
 {
@@ -11,11 +14,100 @@ namespace AstroHybrid.App.ViewModels
         public AdvancedSettingsViewModel(MainWindowViewModel mainViewModel)
         {
             _mainViewModel = mainViewModel;
-            _mainViewModel.PropertyChanged += (sender, e) => OnPropertyChanged(string.Empty);
+            _mainViewModel.PropertyChanged += (sender, e) =>
+            {
+                OnPropertyChanged(string.Empty);
+                // A setting that changes what the preparation builds (lighting, executable, renderer switches, GPU) or
+                // the end of a game: read the preparation state again.
+                if (e.PropertyName == nameof(MainWindowViewModel.Settings) || e.PropertyName == nameof(MainWindowViewModel.IsLaunching))
+                    _ = RefreshShaderPrepStatusAsync();
+            };
+            PrepareShadersNowCommand = new RelayCommand(async () => await PrepareShadersNowAsync(), () => !_preparing && !_mainViewModel.IsLaunching);
+            _ = RefreshShaderPrepStatusAsync();
+        }
+
+        // Shader preparation: Normal (quick default) or Advanced (optional, longer before the first Play: more shaders
+        // and pipelines, ShaderPrep.Mode). Saved with the other settings; Play prepares what the chosen mode lacks.
+        public string[] ShaderPrepModeLabels => new[]
+        {
+            "Normal - quick (recommended)",
+            "Advanced - longer, prepares bosses, later zones and cutscenes too"
+        };
+
+        public int ShaderPrepModeIndex
+        {
+            get => _mainViewModel.Settings.ShaderPrepMode == 1 ? 1 : 0;
+            set
+            {
+                var mode = value == 1 ? 1 : 0;
+                if (_mainViewModel.Settings.ShaderPrepMode != mode)
+                {
+                    _mainViewModel.Settings.ShaderPrepMode = mode;
+                    OnPropertyChanged();
+                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+        }
+
+        public string ShaderPrepNote =>
+            "Normal prepares the shader lists the game needs in most levels, in a few minutes. Advanced also prepares a " +
+            "longer list recorded in bosses, later zones, cutscenes and effects that first show up deep into a level, so " +
+            "fewer shaders compile while you play; it takes longer the first time. Switching from Normal to Advanced only " +
+            "builds what is new, and you can stop at any time without losing what is compiled.";
+
+        private string _shaderPrepStatus = "Reading the shader preparation state...";
+        private bool _preparing;
+        private int _statusRequest;
+
+        public string ShaderPrepStatus
+        {
+            get => _shaderPrepStatus;
+            private set { if (_shaderPrepStatus != value) { _shaderPrepStatus = value; OnPropertyChanged(); } }
+        }
+
+        public ICommand PrepareShadersNowCommand { get; }
+
+        private async Task RefreshShaderPrepStatusAsync()
+        {
+            var request = ++_statusRequest;
+            try
+            {
+                if (_mainViewModel.InstallationState?.IsInstalled != true) { ShaderPrepStatus = "Set up the game first."; return; }
+                var text = await _mainViewModel.DescribeShaderPreparationAsync();
+                if (request == _statusRequest) ShaderPrepStatus = text;
+            }
+            catch (Exception ex)
+            {
+                if (request == _statusRequest) ShaderPrepStatus = "Could not read the shader preparation state: " + ex.Message;
+            }
+        }
+
+        private async Task PrepareShadersNowAsync()
+        {
+            if (_preparing) return;
+            _preparing = true;
+            try
+            {
+                var result = await _mainViewModel.PrepareShadersNowAsync();
+                ShaderPrepStatus = result switch
+                {
+                    null => "Nothing left to prepare for the current settings. " + ShaderPrepStatus,
+                    ShaderPrep.Result.Cancelled => "Preparation stopped; what was compiled is kept and the next one continues from there.",
+                    ShaderPrep.Result.Failed => "The preparation did not finish (see Logs\\shader-prep.log). Play prepares again.",
+                    ShaderPrep.Result.NoList => "No usable pipeline list for this game.",
+                    _ => ShaderPrepStatus
+                };
+            }
+            finally
+            {
+                _preparing = false;
+                await RefreshShaderPrepStatusAsync();
+            }
         }
 
         // Lighting/Renderer
-        public string[] LightingLabels => new[] { "OFF - Faster lighting (Non-RT, recommended)", "ON - Ray Tracing (Original lighting)" };
+        private static readonly string[] LightingLabelList = { "OFF - Faster lighting (Non-RT, recommended)", "ON - Ray Tracing (Original lighting)" };
+        public string[] LightingLabels => LightingLabelList;
 
         public int LightingIndex
         {
@@ -60,7 +152,8 @@ namespace AstroHybrid.App.ViewModels
             "Arabic", "French (Canada)", "Czech", "Hungarian", "Greek", "Romanian", "Thai", "Vietnamese", "Indonesian", "Ukrainian",
         };
 
-        public string[] SpeedLabels => new[] { "100% - real time", "95%", "90%", "85%", "80%", "75% (recommended)" };
+        private static readonly string[] SpeedLabelList = { "100% - real time", "95%", "90%", "85%", "80%", "75% (recommended)" };
+        public string[] SpeedLabels => SpeedLabelList;
 
         public int SpeedIndex
         {
@@ -132,7 +225,8 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string[] PriorityOptions => new[] { "normal", "abovenormal", "high" };
+        private static readonly string[] PriorityOptionList = { "normal", "abovenormal", "high" };
+        public string[] PriorityOptions => PriorityOptionList;
 
         public int CpPriority
         {
@@ -148,7 +242,8 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public int[] CpPriorityOptions => new[] { 1, 2 };
+        private static readonly int[] CpPriorityOptionList = { 1, 2 };
+        public int[] CpPriorityOptions => CpPriorityOptionList;
 
         public bool MotionControls
         {
@@ -158,20 +253,6 @@ namespace AstroHybrid.App.ViewModels
                 if (!Equals(_mainViewModel.Settings.MotionControls, value))
                 {
                     _mainViewModel.Settings.MotionControls = value;
-                    OnPropertyChanged();
-                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
-                }
-            }
-        }
-
-        public bool TriggerState
-        {
-            get => _mainViewModel.Settings.TriggerState;
-            set
-            {
-                if (!Equals(_mainViewModel.Settings.TriggerState, value))
-                {
-                    _mainViewModel.Settings.TriggerState = value;
                     OnPropertyChanged();
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
@@ -195,7 +276,8 @@ namespace AstroHybrid.App.ViewModels
         // Experimental Features
         public bool IsExperimentalExpanded { get; set; } = false;
 
-        public string[] AsyncStagingOptions => new[] { "Automatic (AMD on, others off)", "Off (compatibility)", "On (experimental)" };
+        private static readonly string[] AsyncStagingOptionList = { "Automatic (AMD on, others off)", "Off (compatibility)", "On (experimental)" };
+        public string[] AsyncStagingOptions => AsyncStagingOptionList;
         public int AsyncStagingIndex
         {
             get => _mainViewModel.Settings.AsyncVulkanStaging is bool enabled ? (enabled ? 2 : 1) : 0;
@@ -211,7 +293,7 @@ namespace AstroHybrid.App.ViewModels
         }
 
         // Info texts
-        public string LightingNote => "Faster lighting uses the NonRT renderer (AstroBot-NonRT.exe) which disables GI probes and some lighting shaders for better performance.";
+        public string LightingNote => "Faster lighting uses the game's non-tiled renderer (AstroBot-NonRT.exe) for better performance while keeping indirect lighting.";
 
         public string SpeedNote => "The game runs in real-time regardless of FPS. Lower values slow down the game simulation.";
 
@@ -223,9 +305,7 @@ namespace AstroHybrid.App.ViewModels
 
         public string PriorityNote => "Process priority (above normal recommended) and the command-processor thread priority (2 = highest) keep other programs off the reserved core.";
 
-        public string MotionNote => "Enables accelerometer/gyroscope input for shake and tilt moves. Disable if your controller doesn't have motion sensors.";
-
-        public string TriggerNote2 => "Enables DualSense trigger effect state reporting. The game ignores L2/R2 without it.";
+        public string MotionNote => "Enables physical accelerometer/gyroscope input on DualSense and Switch Pro controllers. Emulated right-stick tilt (View/Back + right stick) still works when this is off.";
 
         public string SkipIntroNote => "Skips the opening PlayStation Studios and Team Asobi intro videos (-skipIntro).";
 

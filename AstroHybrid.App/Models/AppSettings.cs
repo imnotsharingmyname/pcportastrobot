@@ -36,12 +36,17 @@ namespace AstroHybrid.App.Models
 
         [JsonPropertyName("presentFilter")]
         public int PresentFilter { get; set; } = 0;
+        public int UltrawideSideFill { get; set; }
 
         [JsonIgnore]
         public string PresentFilterMode => PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilter)];
 
         [JsonPropertyName("realspeed")]
         public bool RealSpeed { get; set; } = true;
+
+        // The physics fixes for frame rates below 60 FPS (Services/ForkPatches.cs). false takes them out of the game.
+        [JsonPropertyName("physicsFixes")]
+        public bool PhysicsFixes { get; set; } = true;
 
         [JsonPropertyName("speed")]
         public int Speed { get; set; } = 0;
@@ -134,6 +139,12 @@ namespace AstroHybrid.App.Models
         // Right-stick tilt strength in percent of the default 45 degrees at full deflection (25-200, #146).
         [JsonPropertyName("tiltStrength")]
         public int TiltStrength { get; set; } = 100;
+
+        [JsonPropertyName("tiltInvertX")]
+        public bool TiltInvertX { get; set; } = false;
+
+        [JsonPropertyName("tiltInvertY")]
+        public bool TiltInvertY { get; set; } = false;
 
         // DualSense speaker: the sounds the game plays on the controller's own speaker (#143). Off keeps
         // them silent (not moved to the PC speakers).
@@ -257,6 +268,11 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("shaderCache")]
         public bool ShaderCache { get; set; } = true;
 
+        // Shader preparation before Play (ShaderPrep.Mode): 0 Normal, the quick default (shipped and hybrid lists);
+        // 1 Advanced, optional and longer (also the advanced list: bosses, later zones, cutscenes, late effects).
+        [JsonPropertyName("shaderPrepMode")]
+        public int ShaderPrepMode { get; set; } = 0;
+
         [JsonPropertyName("drawPrepTuning")]
         public bool DrawPrepTuning { get; set; } = true;
 
@@ -268,9 +284,6 @@ namespace AstroHybrid.App.Models
 
         [JsonPropertyName("padMotion")]
         public bool MotionControls { get; set; } = true;
-
-        [JsonPropertyName("triggerState")]
-        public bool TriggerState { get; set; } = true;
 
         [JsonPropertyName("skipIntro")]
         public bool SkipIntro { get; set; } = false;
@@ -419,6 +432,7 @@ namespace AstroHybrid.App.Models
             if (FrameGenTarget < 0 || FrameGenTarget > 6) FrameGenTarget = 2;
             if (DlssQuality < 0 || DlssQuality > 3) DlssQuality = 0;
             PresentFilter = PresentationOptions.FilterIndex(PresentFilter);
+            UltrawideSideFill = PresentationOptions.SideFillIndex(UltrawideSideFill);
             DlssPreset = PresentationOptions.PresetIndex(DlssPreset);
             CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
             CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);

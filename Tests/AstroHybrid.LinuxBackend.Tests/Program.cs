@@ -23,6 +23,65 @@ foreach (bool fullscreen in new[] { false, true })
         }))
         throw new Exception("Incorrect display arguments");
 }
+foreach (var (index, value) in new[] { (0, "auto"), (1, "black"), (-1, "auto") })
+{
+    var settings = new AppSettings
+    {
+        Width = 5120, Height = 1440, Ultrawide = true, UltrawideSideFill = index,
+    };
+    var display = Backend.DisplayArguments(settings, nativeUltrawide: true);
+    if (!display.Skip(9).SequenceEqual(new[]
+        {
+            "--env", "ASTROHYBRID_NATIVE_ULTRAWIDE", "1",
+            "--env", "ASTROHYBRID_UW_16X9_SIDES", value,
+        }))
+        throw new Exception("Incorrect native ultrawide side fill arguments");
+    if (Backend.DisplayArguments(settings).Length != 9)
+        throw new Exception("Legacy ultrawide must keep its existing display arguments");
+}
+foreach (var (percent, boost, expectedScale, expectedFloor) in new[]
+{
+    (0, true, "0", "0"),
+    (10, false, "10", "0"),
+    (70, true, "70", "67"),
+    (100, false, "100", "0"),
+    (150, true, "150", "144"),
+    (250, true, "200", "192"),
+})
+{
+    var rumble = Backend.RumbleArguments(new AppSettings { RumblePercent = percent, RumbleSwitchBoost = boost });
+    if (!rumble.SequenceEqual(new[]
+        {
+            "--env", "ASTROHYBRID_RUMBLE_SCALE", expectedScale,
+            "--env", "ASTROHYBRID_RUMBLE_SWITCH_FLOOR", expectedFloor,
+        }))
+        throw new Exception($"Incorrect rumble arguments for {percent}% boost={boost}");
+}
+foreach (var (toggle, strength, invX, invY, expectedStrength) in new[]
+{
+    (false, 100, false, false, "100"),
+    (true, 50, true, false, "50"),
+    (false, 200, false, true, "200"),
+    (false, 10, true, true, "25"),
+    (true, 999, false, false, "200"),
+})
+{
+    var tilt = Backend.TiltArguments(new AppSettings
+    {
+        TiltToggle = toggle,
+        TiltStrength = strength,
+        TiltInvertX = invX,
+        TiltInvertY = invY,
+    });
+    if (!tilt.SequenceEqual(new[]
+        {
+            "--env", "ASTROHYBRID_TILT_TOGGLE", toggle ? "1" : "0",
+            "--env", "ASTROHYBRID_TILT_STRENGTH", expectedStrength,
+            "--env", "ASTROHYBRID_TILT_INVERT_X", invX ? "1" : "0",
+            "--env", "ASTROHYBRID_TILT_INVERT_Y", invY ? "1" : "0",
+        }))
+        throw new Exception($"Incorrect tilt arguments for strength={strength}");
+}
 if (!OperatingSystem.IsLinux())
 {
     Console.WriteLine("Display argument checks passed. Process lifecycle checks require Linux.");
@@ -43,7 +102,9 @@ try
     Directory.CreateDirectory(Path.Combine(backend.HybridDirectory, "libs"));
     foreach (var name in new[] { "AstroBot", "libs/kyty_gpu.so", "libs/libAstroHybridHost.prx" })
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");
-    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3, ControlCentreButton = "touchpad", PresentFilter = "area" };
+    // "TriggerState" was a checkbox until 1.2.41: a saved "off" must not take L2/R2 away from the game (#534).
+    var settings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>("{\"TriggerState\":false}")!;
+    settings.GamePath = root; settings.DirectAudio = false; settings.DsSpeakerVolume = 35; settings.Fixed1080p = true; settings.WindowSize = 3; settings.ControlCentreButton = "touchpad"; settings.PresentFilter = "area";
     backend.StartGame(settings);
     if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
         throw new Exception("An unsupported game executable should report the fixed resolution mismatch");
