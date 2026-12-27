@@ -43,7 +43,10 @@ namespace AstroHybrid.App.Services
             // Whether the game waits for the GPU to read bytes the GPU did not write (Kyty 0302).
             "KYTY_READ_FAULT_CPU_BYTES",
             // Whether a draw waits for its new pipeline or is skipped meanwhile: nothing it builds changes.
-            SkipSwitch
+            SkipSwitch,
+            // HDR output (HdrOptions.ApplyEnvironment): the swapchain, its metadata and the present pass. Changing the
+            // brightness, or Windows HDR in Automatic, does not change what the lists build.
+            "KYTY_GPU_HDR", "KYTY_GPU_HDR_PEAK", "KYTY_GPU_HDR_FULL_FRAME", "KYTY_GPU_HDR_PAPER_WHITE", "KYTY_GPU_HDR_BLACK"
         };
 
         public static string ListPath(string runHybrid) => Path.Combine(runHybrid, "PipelineLists", "PPSA21567.kyplst");

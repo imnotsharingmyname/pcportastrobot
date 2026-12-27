@@ -101,6 +101,64 @@
                 </StackPanel>
             </Border>
 
+            <!-- Native HDR (KYTY_GPU_HDR*): the game's own HDR10 picture on the main display. -->
+            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
+                <StackPanel>
+                    <TextBlock Text="HDR" Style="{StaticResource SectionHeaderStyle}"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                        <TextBlock Style="{StaticResource BodyTextStyle}" Text="HDR output" VerticalAlignment="Center" Width="150"/>
+                        <ComboBox ItemsSource="{Binding HdrModeLabels}" SelectedIndex="{Binding HdrModeIndex}"
+                                  Style="{StaticResource ModernComboBoxStyle}" HorizontalAlignment="Left" Width="400"/>
+                        <Button Content="Refresh" Command="{Binding RefreshHdrCommand}" Style="{StaticResource SecondaryButtonStyle}"
+                                Margin="12,0,0,0" ToolTip="Read the display's HDR state again (after changing Windows HDR)."/>
+                    </StackPanel>
+                    <TextBlock Text="{Binding HdrDisplayNote}" Style="{StaticResource MutedTextStyle}" Margin="0,8,0,0" TextWrapping="Wrap"/>
+                    <ItemsControl ItemsSource="{Binding HdrWarnings}" Margin="0,6,0,0"
+                                  Visibility="{Binding HasHdrWarnings, Converter={StaticResource BooleanToVisibilityConverter}}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding}" Foreground="{StaticResource WarningBrush}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <StackPanel IsEnabled="{Binding HdrControlsEnabled}" Margin="0,6,0,0">
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <TextBlock Text="Peak brightness" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center" Width="150"/>
+                            <Slider Width="300" Minimum="400" Maximum="4000" TickFrequency="10" IsSnapToTickEnabled="True"
+                                    Value="{Binding HdrPeak, Mode=TwoWay}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding HdrPeakText}" Style="{StaticResource BodyTextStyle}" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <TextBlock Text="Full-screen brightness" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center" Width="150"/>
+                            <Slider Width="300" Minimum="100" Maximum="{Binding HdrPeak}" TickFrequency="10" IsSnapToTickEnabled="True"
+                                    Value="{Binding HdrFullFrame, Mode=TwoWay}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding HdrFullFrameText}" Style="{StaticResource BodyTextStyle}" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <TextBlock Text="Paper white" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center" Width="150"/>
+                            <Slider Width="300" Minimum="80" Maximum="500" TickFrequency="10" IsSnapToTickEnabled="True"
+                                    Value="{Binding HdrPaperWhite, Mode=TwoWay}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding HdrPaperWhiteText}" Style="{StaticResource BodyTextStyle}" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <TextBlock Text="Black level" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center" Width="150"/>
+                            <Slider Width="300" Minimum="0" Maximum="2" TickFrequency="0.01" IsSnapToTickEnabled="True"
+                                    Value="{Binding HdrBlack, Mode=TwoWay}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding HdrBlackText}" Style="{StaticResource BodyTextStyle}" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                            <Button Content="Calibrate HDR..." Command="{Binding CalibrateHdrCommand}" Style="{StaticResource SecondaryButtonStyle}"
+                                    ToolTip="Three full-screen steps on the main display, as on PS5: peak, full-screen brightness and paper white."/>
+                            <Button Content="Use display values" Command="{Binding ResetHdrCommand}" Style="{StaticResource SecondaryButtonStyle}" Margin="12,0,0,0"/>
+                        </StackPanel>
+                        <TextBlock Text="{Binding HdrCalibrationNote}" Style="{StaticResource BodyTextStyle}" Margin="0,8,0,0" TextWrapping="Wrap"/>
+                        <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,8,0,0" TextWrapping="Wrap"
+                                   Text="The game tone maps its highlights to the peak and full-screen brightness. Paper white sets the brightness of mid-tones, menus, the performance overlay and trophy pop-ups: 200 nits by default, 300 nits keeps the game's own (PS5) brightness. Run the Windows HDR Calibration app first so Windows reports your display's real values, then calibrate here. On OLED keep black at 0 nits."/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
             <!-- Advanced: less-used options, collapsed by default. -->
             <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
                 <Expander Header="Advanced" IsExpanded="{Binding IsAdvancedExpanded}" Foreground="{StaticResource TextPrimaryBrush}">
