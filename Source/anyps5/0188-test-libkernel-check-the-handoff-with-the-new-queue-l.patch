@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid-contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 07:16:51 -0300
+Subject: [PATCH] test(libkernel): check the condition handoff with the new
+ queue lock
+
+The handoff test of 0051 took the queue lock as a std::mutex, and 0115 made it a
+slim reader/writer lock on Windows, so the test did not build with both patches.
+---
+ core/libs/prx/libkernel/Time/TimedWait.cpp | 2 +-
+ core/libs/tests/GuestConditionHandoff.cpp  | 8 +++++---
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Time/TimedWait.cpp b/core/libs/prx/libkernel/Time/TimedWait.cpp
+index ec3298114c3..3c39d562d65 100644
+--- a/core/libs/prx/libkernel/Time/TimedWait.cpp
++++ b/core/libs/prx/libkernel/Time/TimedWait.cpp
+@@ -21,7 +21,7 @@
+ namespace TimedWait {
+ 
+ #if defined(APS5_TEST_CONDITION_HANDOFF)
+-void TestBeforeConditionEvent(std::mutex& queueLock);
++void TestBeforeConditionEvent(QueueLock& queueLock);
+ void TestAfterConditionTimeout();
+ #endif
+ 
+diff --git a/core/libs/tests/GuestConditionHandoff.cpp b/core/libs/tests/GuestConditionHandoff.cpp
+index 0e1f9ed4f2e..1d9fdd4be14 100644
+--- a/core/libs/tests/GuestConditionHandoff.cpp
++++ b/core/libs/tests/GuestConditionHandoff.cpp
+@@ -4,13 +4,15 @@
+ #include <latch>
+ #include <thread>
+ 
++#include <windows.h>
++
+ namespace {
+ struct Handoff {
+     std::latch queued{1};
+     std::latch beforeSetEvent{1};
+     std::latch expired{1};
+     std::latch nextQueued{1};
+-    std::mutex* notifierLock = nullptr;
++    TimedWait::QueueLock* notifierLock = nullptr;
+     bool firstTimeout = true;
+     bool unlockedBeforeDelivery = false;
+ };
+@@ -50,7 +52,7 @@ void CheckHandoff(bool broadcast) {
+ }
+ 
+ namespace TimedWait {
+-void TestBeforeConditionEvent(std::mutex& queueLock) {
++void TestBeforeConditionEvent(QueueLock& queueLock) {
+     current->notifierLock = &queueLock;
+     current->beforeSetEvent.count_down();
+     current->expired.wait();
+@@ -62,7 +64,7 @@ void TestAfterConditionTimeout() {
+     current->firstTimeout = false;
+     // If the notifier unlocked first, let the waiter reuse its event before
+     // the old notification is delivered. A second wait must never get it.
+-    if (current->notifierLock->try_lock()) {
++    if (TryAcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(current->notifierLock))) {
+         current->unlockedBeforeDelivery = true;
+         current->notifierLock->unlock();
+     }
