@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:36:26 -0300
 Subject: [PATCH] perf: let the game's queue run beside DLSS-G, opt-in
 
 DLSS-G blocks the presenting queue, which is also Kyty's graphics queue,
@@ -23,7 +24,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  5 files changed, 109 insertions(+), 4 deletions(-)
 
 diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
-index 88d9232..94b1ac1 100644
+index b693d971..91de70ba 100644
 --- a/src/graphics/host_gpu/renderer/frameGen.cpp
 +++ b/src/graphics/host_gpu/renderer/frameGen.cpp
 @@ -6,6 +6,7 @@
@@ -43,7 +44,7 @@ index 88d9232..94b1ac1 100644
  void SetWindow(void*) {}
  bool Loaded() {
  	return false;
-@@ -225,6 +226,12 @@ struct State {
+@@ -228,6 +229,12 @@ struct State {
  	// ASTROHYBRID_DLSSG_DISPLAY_CAP: the Reflex frame limit last given for it (0 = none).
  	bool                       display_cap = false;
  	uint32_t                   cap_us = 0;
@@ -56,7 +57,7 @@ index 88d9232..94b1ac1 100644
  };
  
  State& Get() {
-@@ -265,6 +272,9 @@ bool ApplyOptionsLocked(State& s) {
+@@ -268,6 +275,9 @@ bool ApplyOptionsLocked(State& s) {
  	sl::DLSSGOptions   options {};
  	options.mode                = s.options_enabled ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
  	options.numFramesToGenerate = plan.frames_to_gen;
@@ -66,7 +67,7 @@ index 88d9232..94b1ac1 100644
  	if (s.require_inputs) {
  		// Off between tagged frames without releasing DLSS-G's resources (no hitch when it resumes).
  		options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-@@ -331,6 +341,11 @@ void Summary(sl::Result state_result, const sl::DLSSGState& state) {
+@@ -334,6 +344,11 @@ void Summary(sl::Result state_result, const sl::DLSSGState& state) {
  	            static_cast<unsigned long long>(tags), static_cast<unsigned long long>(tag_failures),
  	            static_cast<unsigned long long>(sleeps), s.camera_valid ? "yes" : "no",
  	            s.frames_generated + 1, reported_fps, s.switches);
@@ -78,7 +79,7 @@ index 88d9232..94b1ac1 100644
  	if (s.display_fit || s.display_cap) {
  		std::printf("DLSS-G 10s: display fit %ux of %ux, display %.0f Hz, %u changes, screen limit %.1f FPS\n", s.fit.current + 1,
  		            s.fit.requested + 1, s.refresh_hz, s.fit_changes, s.cap_us != 0 ? 1e6 / s.cap_us : 0.0);
-@@ -427,6 +442,9 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+@@ -430,6 +445,9 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
  	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_REQUIRE_TAGS"); value != nullptr && value[0] != '\0') {
  		s.require_inputs = std::strcmp(value, "0") != 0;
  	}
@@ -88,7 +89,7 @@ index 88d9232..94b1ac1 100644
  	// Off until the first frame with inputs: loading screens present before the game's temporal pass.
  	s.options_enabled = !s.require_inputs;
  	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_DYNAMIC_RES");
-@@ -451,11 +469,12 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+@@ -458,11 +476,12 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
  	return s.api.gipa;
  }
  
@@ -102,7 +103,7 @@ index 88d9232..94b1ac1 100644
  	const auto fetch = [&](sl::Feature feature, const char* name) {
  		void* function = nullptr;
  		return s.api.feature_function(feature, name, function) == sl::Result::eOk ? function : nullptr;
-@@ -519,6 +538,9 @@ void OnDeviceReady() {
+@@ -526,6 +545,9 @@ void OnDeviceReady() {
  		std::printf("DLSS-G: while frames are generated, the frames shown are limited to just under the display's "
  		            "refresh rate (ASTROHYBRID_DLSSG_DISPLAY_CAP=0: no limit)\n");
  	}
@@ -112,7 +113,7 @@ index 88d9232..94b1ac1 100644
  	ApplyOptions();
  	s.active.store(true, std::memory_order_release);
  	if (s.require_inputs) {
-@@ -766,6 +788,10 @@ void PresentEnd(uint64_t frame) {
+@@ -773,6 +795,10 @@ void PresentEnd(uint64_t frame) {
  		{
  			std::scoped_lock lock(s.options_mutex);
  			state_result = s.api.dlssg_get_state(viewport, state, nullptr);
@@ -123,8 +124,8 @@ index 88d9232..94b1ac1 100644
  		}
  		if (state_result == sl::Result::eOk) {
  			s.presents++;
-@@ -827,6 +853,41 @@ void SetCamera(const float* c) {
- 	s.camera_wanted = false;
+@@ -835,6 +861,41 @@ void SetCamera(const float* c) {
+ 	s.camera_frame.store(CurrentFrame(), std::memory_order_release);
  }
  
 +namespace {
@@ -165,7 +166,7 @@ index 88d9232..94b1ac1 100644
  bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& motion,
                const float jitter_uv[2], uint32_t width, uint32_t height) {
  	if (Fsr::FrameGenActive()) {
-@@ -889,6 +950,9 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+@@ -897,6 +958,9 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
  	sl::ResourceTag    tags[]     = {
          sl::ResourceTag(&depth_res, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, extent_ptr),
          sl::ResourceTag(&motion_res, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, extent_ptr)};
@@ -176,7 +177,7 @@ index 88d9232..94b1ac1 100644
  	if (s.api.set_tag(*token, viewport, tags, 2, reinterpret_cast<sl::CommandBuffer*>(cmd)) !=
  	    sl::Result::eOk) {
 diff --git a/src/graphics/host_gpu/renderer/frameGen.h b/src/graphics/host_gpu/renderer/frameGen.h
-index 27bae97..676a206 100644
+index 27bae972..676a206c 100644
 --- a/src/graphics/host_gpu/renderer/frameGen.h
 +++ b/src/graphics/host_gpu/renderer/frameGen.h
 @@ -46,6 +46,10 @@
@@ -200,7 +201,7 @@ index 27bae97..676a206 100644
  void SetWindow(void* hwnd);
  [[nodiscard]] bool Active();
 diff --git a/src/graphics/host_gpu/renderer/frameGenPolicy.h b/src/graphics/host_gpu/renderer/frameGenPolicy.h
-index 058b590..fe133a0 100644
+index 5945329b..302383ab 100644
 --- a/src/graphics/host_gpu/renderer/frameGenPolicy.h
 +++ b/src/graphics/host_gpu/renderer/frameGenPolicy.h
 @@ -114,6 +114,25 @@ struct PresentGate {
@@ -227,10 +228,10 @@ index 058b590..fe133a0 100644
 +};
 +
  // The constants of a frame reset DLSS-G's history unless the previous frame was tagged too (after
- // a loading screen, a menu or any present that was not interpolated) with a valid camera.
- [[nodiscard]] inline bool HistoryValid(bool previous_camera_valid, bool previous_frame_tagged,
+ // a loading screen, a menu or any present that was not interpolated), with a valid camera and no
+ // camera cut between consecutive frames.
 diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
-index ae14f4f..0a94736 100644
+index ae14f4f1..0a94736d 100644
 --- a/src/graphics/presentation/window/vulkanWindow.cpp
 +++ b/src/graphics/presentation/window/vulkanWindow.cpp
 @@ -2397,7 +2397,7 @@ void WindowContext::CreateVulkan() {
@@ -243,10 +244,10 @@ index ae14f4f..0a94736 100644
  	                    static_cast<VkPhysicalDevice>(graphic_ctx.physical_device),
  	                    static_cast<VkDevice>(graphic_ctx.device));
 diff --git a/tests/FrameGenPolicyTests.cpp b/tests/FrameGenPolicyTests.cpp
-index 8a004e1..f1efc85 100644
+index 5e7c042b..7d1e518c 100644
 --- a/tests/FrameGenPolicyTests.cpp
 +++ b/tests/FrameGenPolicyTests.cpp
-@@ -198,6 +198,23 @@ void TestDisplayCap() {
+@@ -203,6 +203,23 @@ void TestDisplayCap() {
  
  } // namespace
  
@@ -270,7 +271,7 @@ index 8a004e1..f1efc85 100644
  int main() {
  	TestDynamicResOptionsPlan();
  	TestResizeDirtyPolicy();
-@@ -210,6 +227,7 @@ int main() {
+@@ -215,6 +232,7 @@ int main() {
  	TestDisplayFitLeavesFittingOutputAlone();
  	TestDisplayFitRestoredUnderAGameLimit();
  	TestDisplayCap();

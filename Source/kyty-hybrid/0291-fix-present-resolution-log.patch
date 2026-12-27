@@ -5,23 +5,27 @@ Subject: [PATCH] fix(present): report picture rectangle and active filter in
  Resolution 10s
 
 ---
- .../host_gpu/renderer/resolutionStats.cpp     |  7 +-
- .../host_gpu/renderer/resolutionStats.h       | 54 +++++++++++++-
- .../presentation/window/swapchain.cpp         | 16 +++--
+ .../host_gpu/renderer/resolutionStats.cpp     | 11 +--
+ .../host_gpu/renderer/resolutionStats.h       | 58 ++++++++++++++-
+ .../presentation/window/swapchain.cpp         | 15 ++--
  tests/ResolutionStatsTests.cpp                | 71 +++++++++++++++++++
- 4 files changed, 137 insertions(+), 11 deletions(-)
+ 4 files changed, 137 insertions(+), 18 deletions(-)
 
 diff --git a/src/graphics/host_gpu/renderer/resolutionStats.cpp b/src/graphics/host_gpu/renderer/resolutionStats.cpp
-index bd80eef..4fd5405 100644
+index 192af974..4fd54058 100644
 --- a/src/graphics/host_gpu/renderer/resolutionStats.cpp
 +++ b/src/graphics/host_gpu/renderer/resolutionStats.cpp
-@@ -58,11 +58,8 @@ void Print(const Presentation& present, const Histogram& histogram) {
+@@ -58,15 +58,8 @@ void Print(const Presentation& present, const Histogram& histogram) {
  	if (passes.empty()) {
  		passes = " [unknown]";
  	}
+-	const char* filter_name = present.area_filter ? "area"
+-	                          : present.box_filter ? "box"
+-	                          : present.exact_copy ? "1:1 copy"
+-	                          : present.video_out == present.picture ? "1:1 blit" : "linear blit";
 -	std::printf("Resolution 10s: temporal%s; video-out %s -> picture %s (%s); swapchain %s; drawable %s\n",
 -	            passes.c_str(), Describe(present.video_out).c_str(), Describe(present.picture).c_str(),
--	            present.box_filter ? "box" : (present.video_out == present.picture ? "1:1 blit" : "linear blit"),
+-	            filter_name,
 -	            Describe(present.swapchain).c_str(),
 -	            Describe(present.drawable).c_str());
 +	const auto presentation = FormatPresentation(present);
@@ -30,7 +34,7 @@ index bd80eef..4fd5405 100644
  }
  
 diff --git a/src/graphics/host_gpu/renderer/resolutionStats.h b/src/graphics/host_gpu/renderer/resolutionStats.h
-index a7c14ab..aaee910 100644
+index 62e53c2f..5b5eabd0 100644
 --- a/src/graphics/host_gpu/renderer/resolutionStats.h
 +++ b/src/graphics/host_gpu/renderer/resolutionStats.h
 @@ -1,10 +1,14 @@
@@ -48,7 +52,7 @@ index a7c14ab..aaee910 100644
  
  namespace Libs::Graphics {
  
-@@ -52,14 +56,62 @@ struct Temporal {
+@@ -52,16 +56,64 @@ struct Temporal {
  	bool operator==(const Temporal&) const = default;
  };
  
@@ -60,7 +64,10 @@ index a7c14ab..aaee910 100644
  	Size swapchain;
  	Size drawable;
 -	bool box_filter = false;
+-	bool exact_copy = false;
+-	bool area_filter = false;
 +	Filter filter = Filter::Blit;
++	bool exact_copy = false; // same size and format: copied instead of blitted
 +	bool operator==(const Presentation&) const = default;
  };
  
@@ -80,7 +87,8 @@ index a7c14ab..aaee910 100644
 +		case Filter::Area: return "area";
 +		case Filter::Box: return "box";
 +		case Filter::Blit:
-+			return present.video_out.Valid() && present.video_out == present.picture
++			return present.exact_copy ? "1:1 copy"
++			       : present.video_out.Valid() && present.video_out == present.picture
 +			           ? "1:1 blit"
 +			           : "linear blit";
 +	}
@@ -113,10 +121,10 @@ index a7c14ab..aaee910 100644
  	struct Bin {
  		Temporal pass;
 diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
-index 38637f8..4ae6a15 100644
+index 44e1888d..f8c803d5 100644
 --- a/src/graphics/presentation/window/swapchain.cpp
 +++ b/src/graphics/presentation/window/swapchain.cpp
-@@ -1135,9 +1135,13 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+@@ -1277,9 +1277,13 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
  	const auto filter_mode = PresentFilterMode();
  	const vk::Rect2D picture_area {{picture.x, picture.y},
  	    {static_cast<uint32_t>(picture.width), static_cast<uint32_t>(picture.height)}};
@@ -130,31 +138,30 @@ index 38637f8..4ae6a15 100644
 +	                                           {picture_area.extent.width, picture_area.extent.height})
 +	        : ResolutionStats::Filter::Blit;
 +	const bool filtered = present_filter != ResolutionStats::Filter::Blit;
+ 	const bool exact_copy = native_ultrawide && source != nullptr && !letterboxed &&
+ 	                        source_extent == m_extent && source->image.format == m_format;
  	if (fsr_swapchain_owner) {
- 		Fsr::SetPresentHudless(source != nullptr ? source->hudless : 0);
- 	}
-@@ -1188,7 +1192,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+@@ -1335,7 +1339,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
  	if (filtered) {
  		m_filter.Record(m_window.graphic_ctx.device, vk_command, source->view, 0, source_extent,
  		                m_image_views[m_image_index], m_format, m_extent, picture_area,
 -		                filter_mode == PresentFilterPolicy::Mode::Box, letterboxed);
 +		                present_filter == ResolutionStats::Filter::Box, letterboxed);
-+		picture_extent = picture_area.extent;
- 	} else if (source != nullptr) {
- 		if (letterboxed) {
- 			const vk::ClearColorValue black {};
-@@ -1233,7 +1238,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
- 		ResolutionStats::RecordPresent({{source_extent.width, source_extent.height},
- 		                                {picture_extent.width, picture_extent.height},
+ 	} else if (exact_copy) {
+ 		vk::ImageCopy copy {};
+ 		copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+@@ -1385,8 +1389,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 		                                {picture_area.extent.width, picture_area.extent.height},
  		                                {m_extent.width, m_extent.height},
--		                                {m_window_extent.width, m_window_extent.height}, filtered});
-+		                                {m_window_extent.width, m_window_extent.height},
-+		                                present_filter});
+ 		                                {m_window_extent.width, m_window_extent.height},
+-		                                filtered && filter_mode == PresentFilterPolicy::Mode::Box, exact_copy,
+-		                                filtered && filter_mode == PresentFilterPolicy::Mode::Area});
++		                                present_filter, exact_copy});
  	}
  
  	// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's swapchain takes its images in the shader-read
 diff --git a/tests/ResolutionStatsTests.cpp b/tests/ResolutionStatsTests.cpp
-index 1909c89..7e6907c 100644
+index 1909c897..7e6907c7 100644
 --- a/tests/ResolutionStatsTests.cpp
 +++ b/tests/ResolutionStatsTests.cpp
 @@ -2,10 +2,12 @@
@@ -251,5 +258,3 @@ index 1909c89..7e6907c 100644
 +
 +	TestPresentationFormatting();
  }
--- 
-2.56.1.windows.2

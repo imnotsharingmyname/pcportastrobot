@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:37:50 -0300
 Subject: [PATCH] Keep write-tick and protection alternatives opt-in
 
 ---
@@ -11,10 +12,10 @@ Subject: [PATCH] Keep write-tick and protection alternatives opt-in
  create mode 100644 tests/WriteTickMapTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index a2bf12d..d85954c 100644
+index edb2b1c7..996e90ef 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -891,6 +891,10 @@ add_executable(mem_track_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MemTrac
+@@ -909,6 +909,10 @@ add_executable(mem_track_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MemTrac
  target_link_libraries(mem_track_stats_tests common)
  target_include_directories(mem_track_stats_tests PRIVATE ${inc_headers})
  
@@ -25,9 +26,9 @@ index a2bf12d..d85954c 100644
  add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
  	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
  	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
-@@ -1302,10 +1306,15 @@ if(BUILD_TESTING)
- 	add_test(NAME swapchain_acquire COMMAND $<TARGET_FILE:swapchain_acquire_tests>)
+@@ -1352,10 +1356,15 @@ if(BUILD_TESTING)
  	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
+ 	add_test(NAME ordered_completion COMMAND $<TARGET_FILE:ordered_completion_tests>)
  	add_test(NAME mem_track_stats COMMAND $<TARGET_FILE:mem_track_stats_tests>)
 +	add_test(NAME write_tick_map COMMAND $<TARGET_FILE:write_tick_map_tests>)
  	add_test(NAME image_gpu_keep_device
@@ -41,16 +42,16 @@ index a2bf12d..d85954c 100644
  	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
  	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
  	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
-@@ -2545,6 +2554,7 @@ if(BUILD_TESTING)
- 		clear_register_decode_tests
+@@ -2661,6 +2670,7 @@ if(BUILD_TESTING)
  		range_set_tests
+ 		ordered_completion_tests
  		mem_track_stats_tests
 +		write_tick_map_tests
  		memory_tracker_tests
  		page_manager_tests
  		archive_file_tests
 diff --git a/src/graphics/host_gpu/regionManager.h b/src/graphics/host_gpu/regionManager.h
-index bca52c0..b003fde 100644
+index 09e91a7e..238c7b15 100644
 --- a/src/graphics/host_gpu/regionManager.h
 +++ b/src/graphics/host_gpu/regionManager.h
 @@ -12,8 +12,10 @@
@@ -64,7 +65,7 @@ index bca52c0..b003fde 100644
  #include <utility>
  
  #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-@@ -101,8 +103,15 @@ public:
+@@ -103,8 +105,15 @@ public:
  			EXIT("invalid region tracking manager construction\n");
  		}
  		m_cpu_dirty.Fill();
@@ -82,7 +83,7 @@ index bca52c0..b003fde 100644
  		PublishCpuMirror();
  	}
  
-@@ -195,12 +204,12 @@ public:
+@@ -221,12 +230,12 @@ public:
  				EXIT("GPU dirty state conflicts with CPU dirty state\n");
  			}
  		}
@@ -99,7 +100,7 @@ index bca52c0..b003fde 100644
  				Bump();
  			}
  			if (source == DirtySource::Cpu && enable && changes) {
-@@ -222,9 +231,9 @@ public:
+@@ -248,9 +257,9 @@ public:
  			PublishGpuMirror(start, end);
  		}
  		if constexpr (source == DirtySource::Cpu) {
@@ -111,7 +112,7 @@ index bca52c0..b003fde 100644
  		}
  	}
  
-@@ -247,11 +256,11 @@ public:
+@@ -273,11 +282,11 @@ public:
  			bits.UnsetRange(start, end);
  			if constexpr (source == DirtySource::Cpu) {
  				PublishCpuMirror(start, end);
@@ -125,7 +126,7 @@ index bca52c0..b003fde 100644
  			}
  		}
  		for (const auto [first, last]: mask) {
-@@ -300,6 +309,7 @@ public:
+@@ -326,6 +335,7 @@ public:
  		// another watcher (an image) and are not part of a fault/reprotect cycle.
  		const RegionBits already_dirty(m_cpu_dirty, start, end);
  		result.already_dirty = already_dirty.Any();
@@ -133,7 +134,7 @@ index bca52c0..b003fde 100644
  		m_cpu_dirty.SetRange(start, end);
  		// The pages whose CPU-dirty bits may change: the faulting ones and the fault-ahead window.
  		size_t changed_begin = start;
-@@ -317,6 +327,7 @@ public:
+@@ -343,6 +353,7 @@ public:
  			    RegionBits(all, window_begin, window_end) & ~m_gpu_dirty & ~m_cpu_dirty;
  			result.ahead_pages = window.Count();
  			m_cpu_dirty |= window;
@@ -141,7 +142,7 @@ index bca52c0..b003fde 100644
  			for (const auto [first, last]: window) {
  				on_ahead(m_cpu_addr + first * TRACKER_PAGE_SIZE,
  				         (last - first) * TRACKER_PAGE_SIZE);
-@@ -324,7 +335,7 @@ public:
+@@ -350,7 +361,7 @@ public:
  		}
  		// Published before the pages become writable: a guest write can only land after it.
  		PublishCpuMirror(changed_begin, changed_end);
@@ -150,7 +151,7 @@ index bca52c0..b003fde 100644
  		if (policy.hot_frames == 0) {
  			return result;
  		}
-@@ -389,11 +400,11 @@ public:
+@@ -415,11 +426,11 @@ public:
  			}
  		}
  		// Hot pages are always CPU-dirty, so `normal` holds exactly the pages to clear.
@@ -164,7 +165,7 @@ index bca52c0..b003fde 100644
  		}
  		for (const auto [first, last]: normal) {
  			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE, false);
-@@ -426,8 +437,8 @@ public:
+@@ -452,8 +463,8 @@ public:
  	uint32_t SettleHot(uint64_t vaddr, uint64_t size, std::atomic_uint32_t& hot_count,
  	                   Func&& func) {
  		const auto [start, end] = GetPageRange(vaddr, size);
@@ -175,7 +176,7 @@ index bca52c0..b003fde 100644
  		if (settled == 0) {
  			return 0;
  		}
-@@ -436,7 +447,7 @@ public:
+@@ -462,7 +473,7 @@ public:
  		hot_count.fetch_sub(settled, std::memory_order_relaxed);
  		m_cpu_dirty ^= hot;
  		PublishCpuMirror(start, end);
@@ -184,7 +185,7 @@ index bca52c0..b003fde 100644
  		for (const auto [first, last]: hot) {
  			for (auto page = first; page < last; page++) {
  				func(m_cpu_addr + page * TRACKER_PAGE_SIZE);
-@@ -503,7 +514,8 @@ public:
+@@ -529,7 +540,8 @@ public:
  	std::pair<uint64_t, uint64_t> ClearReadbackPending(uint64_t vaddr, uint64_t size) {
  		const auto [start, end] = GetPageRange(vaddr, size);
  		const RegionBits pending(m_readback_pending, start, end);
@@ -194,7 +195,7 @@ index bca52c0..b003fde 100644
  		if (pending.Any()) {
  			Bump();
  		}
-@@ -521,7 +533,7 @@ public:
+@@ -547,7 +559,7 @@ public:
  			retained += last - first;
  		}
  		if (cleared != 0) {
@@ -203,7 +204,7 @@ index bca52c0..b003fde 100644
  		}
  		return {cleared, retained};
  	}
-@@ -552,16 +564,22 @@ private:
+@@ -578,16 +590,22 @@ private:
  		}
  	}
  
@@ -233,7 +234,7 @@ index bca52c0..b003fde 100644
  	}
  
  	template <DirtySource source>
-@@ -604,8 +622,11 @@ private:
+@@ -630,8 +648,11 @@ private:
  	RegionBits   m_cpu_dirty;
  	RegionBits   m_gpu_dirty;
  	RegionBits   m_readback_pending;
@@ -248,7 +249,7 @@ index bca52c0..b003fde 100644
  	RegionBits                    m_hot;
  	std::unique_ptr<FaultHistory> m_history;
 diff --git a/src/graphics/host_gpu/writeTickMap.h b/src/graphics/host_gpu/writeTickMap.h
-index 717a3b1..42245d0 100644
+index 717a3b16..42245d00 100644
 --- a/src/graphics/host_gpu/writeTickMap.h
 +++ b/src/graphics/host_gpu/writeTickMap.h
 @@ -6,8 +6,10 @@
@@ -475,7 +476,7 @@ index 717a3b1..42245d0 100644
  #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_WRITETICKMAP_H_
 diff --git a/tests/WriteTickMapTests.cpp b/tests/WriteTickMapTests.cpp
 new file mode 100644
-index 0000000..05fe09d
+index 00000000..05fe09d4
 --- /dev/null
 +++ b/tests/WriteTickMapTests.cpp
 @@ -0,0 +1,91 @@

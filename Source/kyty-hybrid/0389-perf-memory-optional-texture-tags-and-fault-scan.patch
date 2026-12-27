@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:40:07 -0300
 Subject: [PATCH] Test and gate texture page tags and batched fault scans
 
 ---
@@ -16,10 +17,10 @@ Subject: [PATCH] Test and gate texture page tags and batched fault scans
  create mode 100644 src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 8d347cf..004aaf3 100644
+index 996e90ef..da063440 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -2530,6 +2530,9 @@ if(BUILD_TESTING)
+@@ -2637,6 +2637,9 @@ if(BUILD_TESTING)
  		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
  	add_test(NAME texture_cache_htile_clear
  		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
@@ -30,7 +31,7 @@ index 8d347cf..004aaf3 100644
  		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
  	add_cp_recorder_variants(texture_cache_image_overlap --image-overlap-only)
 diff --git a/src/graphics/host_gpu/renderer/cache/faultManager.cpp b/src/graphics/host_gpu/renderer/cache/faultManager.cpp
-index 822cc46..55b578b 100644
+index 822cc46e..55b578bd 100644
 --- a/src/graphics/host_gpu/renderer/cache/faultManager.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/faultManager.cpp
 @@ -13,6 +13,7 @@
@@ -80,7 +81,7 @@ index 822cc46..55b578b 100644
  	dependency.pBufferMemoryBarriers = &post_barrier;
 diff --git a/src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h b/src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h
 new file mode 100644
-index 0000000..51ea0e7
+index 00000000..51ea0e71
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/cache/taggedImagePageBucket.h
 @@ -0,0 +1,91 @@
@@ -176,10 +177,10 @@ index 0000000..51ea0e7
 +
 +#endif
 diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
-index 1bd6f82..4fbe228 100644
+index 082831db..42717e9f 100644
 --- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
-@@ -405,6 +405,9 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+@@ -413,6 +413,9 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
  	m_graphics.relieve_memory_pressure = [this](uint64_t bytes) { return RelieveMemoryPressure(bytes); };
  	m_image_page_counts = std::make_unique<std::atomic<uint32_t>[]>(
  	    size_t {1} << (ImagePageTable::kAddressSpaceBits - ImagePageTable::kPageBits));
@@ -189,7 +190,7 @@ index 1bd6f82..4fbe228 100644
  	m_fault_fast_path = EnvNotZero("KYTY_TEXTURE_FAULT_FAST_PATH");
  	m_texel_sync_skip = EnvNotZero("KYTY_TEXEL_SYNC_SKIP");
  	LOGF("Image alias bytes (KYTY_ALIAS_BYTES): %s\n",
-@@ -1056,12 +1059,18 @@ void TextureCache::RegisterImage(ImageId id) {
+@@ -1164,12 +1167,18 @@ void TextureCache::RegisterImage(ImageId id) {
  	                           image.IsGpuModified() ? Coherence::Source::ImageGpuModified
  	                                                 : Coherence::Source::ImageRegister);
  	NoteStructureChange(image);
@@ -209,8 +210,8 @@ index 1bd6f82..4fbe228 100644
 +		}
  	});
  	image.registered = true;
- 	NoteImageStateChange();
-@@ -1106,8 +1115,13 @@ void TextureCache::UnregisterImage(ImageId id) {
+ 	if (HangTrace::Enabled()) {
+@@ -1221,8 +1230,13 @@ void TextureCache::UnregisterImage(ImageId id) {
  		EXIT("TextureCache: registered image is outside the guest address space\n");
  	}
  	ForEachPage(image.live.address, image.live.size, [this, id](uint64_t page) {
@@ -226,7 +227,7 @@ index 1bd6f82..4fbe228 100644
  			EXIT("TextureCache: image missing from page owner index\n");
  		}
  		// After UntrackImage above: the image no longer watches these pages.
-@@ -1853,24 +1867,45 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
+@@ -1969,24 +1983,45 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
  		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionPages,
  		                            pages.last_exclusive - pages.first);
  	}
@@ -288,7 +289,7 @@ index 1bd6f82..4fbe228 100644
  	if (track_mem && !result.empty()) [[unlikely]] {
  		MemTrackStats::AddUnchecked(MemTrackStats::Counter::TexRegionHits, result.size());
  	}
-@@ -1883,21 +1918,20 @@ ImageId TextureCache::FindImageWithSameBacking(const ImageInfo& requested,
+@@ -1999,21 +2034,20 @@ ImageId TextureCache::FindImageWithSameBacking(const ImageInfo& requested,
  	if (!ImagePageTable::TryGetPageRange(requested.data.address, requested.data.size, pages)) {
  		return {};
  	}
@@ -316,7 +317,7 @@ index 1bd6f82..4fbe228 100644
  		}
  	});
  	return result;
-@@ -4816,16 +4850,17 @@ static bool SameAliasGrid(const ImageInfo& a, const ImageInfo& b) {
+@@ -4946,16 +4980,17 @@ static bool SameAliasGrid(const ImageInfo& a, const ImageInfo& b) {
  
  bool TextureCache::HasAliasPartner(uint64_t page, ImageId found, const Image& image) const {
  	bool partner = false;
@@ -340,7 +341,7 @@ index 1bd6f82..4fbe228 100644
  	return partner;
  }
  
-@@ -6385,20 +6420,30 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
+@@ -6515,20 +6550,30 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
  			return false;
  		}
  		Profiler::CountFrameEvent(Profiler::FrameEvent::TextureCleanProofMisses);
@@ -381,7 +382,7 @@ index 1bd6f82..4fbe228 100644
  		if (!page_modified) {
  			proof = {page, m_clean_image_epoch};
  			Profiler::CountFrameEvent(Profiler::FrameEvent::TextureCleanProofStores);
-@@ -6413,18 +6458,17 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
+@@ -6543,18 +6588,17 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
  		// Scalar SRT reads stay within one page. Keep multi-page queries on the
  		// deduplicated path so large clean ranges cannot revisit every owner.
  		if (pages.last_exclusive - pages.first == 1) {
@@ -411,7 +412,7 @@ index 1bd6f82..4fbe228 100644
  	}
  	for (const auto id: FindImagesInRegion(address, size, false)) {
 diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
-index b0179b1..844bc34 100644
+index e0e1ae02..28b43f6d 100644
 --- a/src/graphics/host_gpu/renderer/cache/textureCache.h
 +++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
 @@ -13,11 +13,13 @@
@@ -428,7 +429,7 @@ index b0179b1..844bc34 100644
  #include <array>
  #include <atomic>
  #include <deque>
-@@ -272,8 +274,26 @@ private:
+@@ -277,8 +279,26 @@ private:
  		uint32_t decodable_mask = 0;
  	};
  
@@ -455,7 +456,7 @@ index b0179b1..844bc34 100644
  
  	// Callers have validated the nonempty 40-bit range with TryGetPageRange.
  	template <typename Func>
-@@ -316,6 +336,16 @@ private:
+@@ -334,6 +354,16 @@ private:
  	void                      FreeImage(ImageId id, HangTrace::ImageFreeReason reason =
  	                                                    HangTrace::ImageFreeReason::Other);
  	void                      TouchImage(Image& image);
@@ -472,7 +473,7 @@ index b0179b1..844bc34 100644
  	void                      SyncAliasFromOwner(ImageId id);
  	void                      TrackImage(ImageId id);
  	// Chunk-granular tracking (Image::ChunkState). Caller holds m_lock.
-@@ -559,6 +589,7 @@ private:
+@@ -577,6 +607,7 @@ private:
  	uint64_t m_gpu_dcc_fallbacks = 0;
  	Common::SlotVector<Image>                         m_slot_images;
  	ImagePageTable                                    m_image_page_table;
@@ -481,7 +482,7 @@ index b0179b1..844bc34 100644
  	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
  	std::unordered_set<ImageId>                       m_download_images;
 diff --git a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
-index 77a1778..cc748dd 100644
+index 77a1778f..cc748ddb 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
 +++ b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
 @@ -3,6 +3,7 @@
@@ -749,7 +750,7 @@ index 77a1778..cc748dd 100644
  		entry.view = view;
  	}
 diff --git a/src/graphics/host_gpu/shaders/fault_buffer_process.comp b/src/graphics/host_gpu/shaders/fault_buffer_process.comp
-index 04a86ba..73d26cc 100644
+index 04a86bad..73d26cc4 100644
 --- a/src/graphics/host_gpu/shaders/fault_buffer_process.comp
 +++ b/src/graphics/host_gpu/shaders/fault_buffer_process.comp
 @@ -6,9 +6,18 @@
@@ -826,7 +827,7 @@ index 04a86ba..73d26cc 100644
 +    }
  }
 diff --git a/tests/ImagePageTableTests.cpp b/tests/ImagePageTableTests.cpp
-index 940310b..8045241 100644
+index 940310bb..8045241e 100644
 --- a/tests/ImagePageTableTests.cpp
 +++ b/tests/ImagePageTableTests.cpp
 @@ -1,4 +1,5 @@
@@ -878,10 +879,10 @@ index 940310b..8045241 100644
  	return 0;
  }
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index b327bf7..2d381e3 100644
+index de9e61db..ade4d1b2 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
-@@ -443,11 +443,22 @@ struct TextureCacheTestAccess {
+@@ -447,11 +447,22 @@ struct TextureCacheTestAccess {
      return result;
    }
  
@@ -907,7 +908,7 @@ index b327bf7..2d381e3 100644
    }
  
    static size_t OwnedPageCount(TextureCache &cache, uint64_t address,
-@@ -459,25 +470,37 @@ struct TextureCacheTestAccess {
+@@ -463,25 +474,37 @@ struct TextureCacheTestAccess {
      }
      size_t count = 0;
      for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
@@ -953,7 +954,7 @@ index b327bf7..2d381e3 100644
      return owners != nullptr && owners->Erase(id);
    }
  
-@@ -695,8 +718,7 @@ struct TextureCacheTestAccess {
+@@ -699,8 +722,7 @@ struct TextureCacheTestAccess {
        return false;
      }
      for (size_t page = pages.first; page < pages.last_exclusive; ++page) {

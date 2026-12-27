@@ -36,20 +36,20 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/graphics/presentation/window/hdrPolicy.h  |  40 ++-
  .../presentation/window/hdrPresent.cpp        | 340 ++++++++++++++++++
  src/graphics/presentation/window/hdrPresent.h |  76 ++++
- .../presentation/window/swapchain.cpp         |  96 ++++-
+ .../presentation/window/swapchain.cpp         |  99 ++++-
  tests/HdrPolicyTests.cpp                      |  37 +-
- 7 files changed, 674 insertions(+), 32 deletions(-)
+ 7 files changed, 673 insertions(+), 36 deletions(-)
  create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_hdr.frag
  create mode 100644 src/graphics/presentation/window/hdrPresent.cpp
  create mode 100644 src/graphics/presentation/window/hdrPresent.h
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 1fed6fb..5f9f315 100644
+index 02ead440..047de485 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -467,6 +467,7 @@ add_gpu_blit_shader(gpu_blit_color32_to_depth gpu_blit_color32_to_depth.frag)
- add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
- add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
+@@ -469,6 +469,7 @@ add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
+ add_gpu_blit_shader(gpu_video_out_side_fill_vertex gpu_video_out_side_fill.vert)
+ add_gpu_blit_shader(gpu_video_out_side_fill_fragment gpu_video_out_side_fill.frag)
  add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 +add_gpu_blit_shader(gpu_video_out_hdr gpu_video_out_hdr.frag)
  list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
@@ -57,7 +57,7 @@ index 1fed6fb..5f9f315 100644
  set(gpu_dcc_generated_dir "${PROJECT_BINARY_DIR}/gpu_dcc_shaders")
 diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_hdr.frag b/src/graphics/host_gpu/shaders/gpu_video_out_hdr.frag
 new file mode 100644
-index 0000000..7a84784
+index 00000000..7a84784d
 --- /dev/null
 +++ b/src/graphics/host_gpu/shaders/gpu_video_out_hdr.frag
 @@ -0,0 +1,116 @@
@@ -178,7 +178,7 @@ index 0000000..7a84784
 +	color    = vec4(SrgbFromLinear(sdr), 1.0);
 +}
 diff --git a/src/graphics/presentation/window/hdrPolicy.h b/src/graphics/presentation/window/hdrPolicy.h
-index 0c57eb9..7bba3ec 100644
+index 0c57eb93..7bba3ec2 100644
 --- a/src/graphics/presentation/window/hdrPolicy.h
 +++ b/src/graphics/presentation/window/hdrPolicy.h
 @@ -99,6 +99,27 @@ inline constexpr float MinSceneScale = 0.25f;
@@ -237,7 +237,7 @@ index 0c57eb9..7bba3ec 100644
  // Sets the default of the 32-bit scalar specialization constant decorated SpecId `spec_id` in a
 diff --git a/src/graphics/presentation/window/hdrPresent.cpp b/src/graphics/presentation/window/hdrPresent.cpp
 new file mode 100644
-index 0000000..28cd481
+index 00000000..28cd4819
 --- /dev/null
 +++ b/src/graphics/presentation/window/hdrPresent.cpp
 @@ -0,0 +1,340 @@
@@ -583,7 +583,7 @@ index 0000000..28cd481
 +} // namespace Libs::Graphics
 diff --git a/src/graphics/presentation/window/hdrPresent.h b/src/graphics/presentation/window/hdrPresent.h
 new file mode 100644
-index 0000000..e565a18
+index 00000000..e565a186
 --- /dev/null
 +++ b/src/graphics/presentation/window/hdrPresent.h
 @@ -0,0 +1,76 @@
@@ -664,10 +664,10 @@ index 0000000..e565a18
 +
 +#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRPRESENT_H_
 diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
-index 38637f8..51d2165 100644
+index f8c803d5..e5caf890 100644
 --- a/src/graphics/presentation/window/swapchain.cpp
 +++ b/src/graphics/presentation/window/swapchain.cpp
-@@ -16,6 +16,9 @@
+@@ -18,6 +18,9 @@
  #include "graphics/host_gpu/renderer/renderContext.h"
  #include "graphics/host_gpu/renderer/resolutionStats.h"
  #include "graphics/host_gpu/vulkanCommon.h"
@@ -677,7 +677,7 @@ index 38637f8..51d2165 100644
  #include "graphics/presentation/window/lowLatency.h"
  #include "graphics/presentation/openxrHeadset.h"
  #include "graphics/presentation/performanceOverlay.h"
-@@ -302,6 +305,10 @@ public:
+@@ -313,6 +316,10 @@ public:
  	[[nodiscard]] vk::Format Format() const noexcept { return m_format; }
  	[[nodiscard]] bool       IsMinimized() const noexcept { return m_minimized; }
  	[[nodiscard]] bool IsHdrSupported() const noexcept { return m_hdr_supported.load(); }
@@ -688,10 +688,10 @@ index 38637f8..51d2165 100644
  	bool SetHdr(bool hdr) {
  		const bool changed = m_hdr_active != (hdr && IsHdrSupported());
  		m_hdr_requested = hdr;
-@@ -313,6 +320,12 @@ private:
- 	/// Destroys the swapchain Vulkan objects and resets all members.
- 	void Destroy();
+@@ -326,6 +333,12 @@ private:
  	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer);
+ 	/// Prints the "Present status:" line (presentStatus.h) when anything in it changed.
+ 	void ReportStatus();
 +	// ASTROHYBRID_HDR: HDR10 static metadata of the display (VK_EXT_hdr_metadata).
 +	void SetHdrMetadata();
 +	// Nits of SDR white in the overlays on an HDR10 swapchain.
@@ -701,7 +701,7 @@ index 38637f8..51d2165 100644
  
  	WindowContext&   m_window;
  	vk::SwapchainKHR m_handle = nullptr;
-@@ -320,6 +333,8 @@ private:
+@@ -333,6 +346,8 @@ private:
  	std::atomic_bool m_hdr_supported {false};
  	bool             m_hdr_requested = false;
  	bool             m_hdr_active    = false;
@@ -710,16 +710,16 @@ index 38637f8..51d2165 100644
  	vk::Extent2D     m_extent {};
  	// Drawable pixel size observed when this swapchain was created.
  	vk::Extent2D                   m_window_extent {};
-@@ -340,6 +355,8 @@ private:
- 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
+@@ -355,6 +370,8 @@ private:
  	vk::Sampler                    m_overlay_sampler     = nullptr;
  	PresentFilter                  m_filter; // KYTY_PRESENT_BOX_DOWNSCALE
+ 	PresentSideFill                m_side_fill;
 +	HdrPresent                     m_hdr_present; // ASTROHYBRID_HDR: PQ frames scaled in linear light
 +	PresentCapture                 m_capture;     // KYTY_HDR_CAPTURE_DIR
  	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
  	uint32_t                       m_frame_index         = 0;
- 	std::chrono::steady_clock::time_point m_next_acquire_timeout_log {};
-@@ -408,7 +425,14 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
+ 	PresentStatus::State           m_status; // what Create() asked for and got; ReportStatus() adds the rest
+@@ -424,7 +441,14 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
  		           graphics.GetFormatProperties(candidate.format).optimalTilingFeatures &
  		           vk::FormatFeatureFlagBits::eBlitDst);
  	});
@@ -735,18 +735,23 @@ index 38637f8..51d2165 100644
  	m_hdr_active           = m_hdr_requested && IsHdrSupported();
  	if (m_hdr_active) {
  		return *hdr_format;
-@@ -526,6 +550,10 @@ void Swapchain::Create() {
+@@ -550,11 +574,11 @@ void Swapchain::Create() {
  	create_info.imageArrayLayers = 1;
  	create_info.imageUsage =
  	    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst;
-+	if (PresentCapture::Enabled() &&
-+	    (surface.capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc)) {
-+		create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
-+	}
++	const bool can_read_back =
++	    static_cast<bool>(surface.capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc);
+ 	const char* capture_directory = std::getenv("ASTROHYBRID_SWAPCHAIN_CAPTURE_DIR");
+-	m_capture_swapchain = capture_directory != nullptr && capture_directory[0] != '\0' &&
+-	                      static_cast<bool>(surface.capabilities.supportedUsageFlags &
+-	                                        vk::ImageUsageFlagBits::eTransferSrc);
+-	if (m_capture_swapchain) {
++	m_capture_swapchain = capture_directory != nullptr && capture_directory[0] != '\0' && can_read_back;
++	if (m_capture_swapchain || (PresentCapture::Enabled() && can_read_back)) {
+ 		create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
+ 	}
  	create_info.imageSharingMode = vk::SharingMode::eExclusive;
- 	create_info.preTransform     = transform;
- 	create_info.compositeAlpha   = composite;
-@@ -558,6 +586,10 @@ void Swapchain::Create() {
+@@ -600,6 +624,10 @@ void Swapchain::Create() {
  	EXIT_IF(m_handle == nullptr);
  	LowLatency::OnSwapchainCreated(static_cast<VkSwapchainKHR>(m_handle));
  	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
@@ -757,17 +762,17 @@ index 38637f8..51d2165 100644
  
  	m_images = EnumerateVulkan<vk::Image>(
  	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
-@@ -643,6 +675,8 @@ void Swapchain::Destroy() {
- 	m_overlay_descriptors = nullptr;
+@@ -686,6 +714,8 @@ void Swapchain::Destroy() {
  	m_overlay_sampler     = nullptr;
  	m_filter.Release(graphics.device);
+ 	m_side_fill.Release(graphics.device);
 +	m_hdr_present.Release(graphics.device);
 +	m_capture.Release(graphics);
  
  	for (const auto semaphore: m_image_acquired) {
  		if (semaphore != nullptr) {
-@@ -987,6 +1021,31 @@ void PresentFilter::Release(vk::Device device) {
- 	m_format      = vk::Format::eUndefined;
+@@ -1120,6 +1150,31 @@ void PresentSideFill::Release(vk::Device device) {
+ 	m_sampler     = nullptr;
  }
  
 +// ASTROHYBRID_HDR: the display's luminance as HDR10 static metadata. FSR's frame-generation
@@ -798,7 +803,7 @@ index 38637f8..51d2165 100644
  void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer) {
  	auto device = m_window.graphic_ctx.device;
  	if (m_overlay_pipeline == nullptr) {
-@@ -1007,7 +1066,7 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
+@@ -1140,7 +1195,7 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
  		RequireVulkanSuccess(
  		    device.createDescriptorSetLayout(&descriptors, nullptr, &m_overlay_descriptors),
  		    "create video-out overlay descriptor layout");
@@ -807,7 +812,7 @@ index 38637f8..51d2165 100644
  		vk::PipelineLayoutCreateInfo layout {};
  		layout.setLayoutCount         = 1;
  		layout.pSetLayouts            = &m_overlay_descriptors;
-@@ -1092,8 +1151,9 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
+@@ -1225,8 +1280,9 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
  	const uint32_t flags = (layer.premultiplied_alpha ? 1u : 0u) |
  	                       (m_hdr_active ? 2u : 0u) | (frame.hdr ? 4u : 0u) |
  	                       (frame.image.format == vk::Format::eR16G16B16A16Sfloat ? 8u : 0u);
@@ -818,36 +823,39 @@ index 38637f8..51d2165 100644
  	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_overlay_pipeline);
  	vk::RenderingAttachmentInfo attachment {};
  	attachment.imageView   = m_image_views[m_image_index];
-@@ -1123,23 +1183,24 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
- 	const bool draw_overlay    = overlay.frame != nullptr;
- 	const bool draw_attachment = draw_overlay || draw_system_overlay;
- 	vk::Extent2D picture_extent = m_extent;
--	// Optional area/box filter; bilinear preserves the established presentation path.
- 	const vk::Extent2D source_extent =
- 	    source != nullptr ? vk::Extent2D {source->image.extent.width, source->image.extent.height}
- 	                      : vk::Extent2D {};
- 	const auto picture      = PicturePlacement(m_extent);
+@@ -1262,7 +1318,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	const auto picture      = PicturePlacement(native_ultrawide, source_extent, m_extent);
  	const bool letterboxed  = picture.width != static_cast<int>(m_extent.width) ||
  	                          picture.height != static_cast<int>(m_extent.height);
 -	// FSR's HUD-less frame uses the blit; keep both pictures on the same scaling path.
 +	// HDR uses its linear-light pass. FSR's HUD-less copy matches the SDR blit path.
 +	const bool hdr_drawn = source != nullptr && HdrPolicy::UsesHdrPresent(Config::HdrEnabled(), source->hdr);
  	const bool fsr_swapchain_owner = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
- 	const auto filter_mode = PresentFilterMode();
+ 	static const auto side_mode = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_UW_16X9_SIDES");
+@@ -1278,16 +1335,17 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
  	const vk::Rect2D picture_area {{picture.x, picture.y},
  	    {static_cast<uint32_t>(picture.width), static_cast<uint32_t>(picture.height)}};
--	const bool filtered = source != nullptr && !fsr_swapchain_owner &&
-+	const bool sdr_filtered = source != nullptr && !hdr_drawn && !fsr_swapchain_owner &&
- 	    PresentFilterPolicy::UsesFilter(filter_mode, source_extent.width, source_extent.height,
- 	                                   picture_area.extent.width, picture_area.extent.height);
-+	const bool filtered = hdr_drawn || sdr_filtered;
+ 	const auto present_filter =
+-	    source != nullptr
++	    source != nullptr && !hdr_drawn
+ 	        ? ResolutionStats::EffectiveFilter(filter_mode, fsr_swapchain_owner,
+ 	                                           {source_extent.width, source_extent.height},
+ 	                                           {picture_area.extent.width, picture_area.extent.height})
+ 	        : ResolutionStats::Filter::Blit;
+-	const bool filtered = present_filter != ResolutionStats::Filter::Blit;
+-	const bool exact_copy = native_ultrawide && source != nullptr && !letterboxed &&
++	const bool sdr_filtered = present_filter != ResolutionStats::Filter::Blit;
++	const bool filtered     = hdr_drawn || sdr_filtered;
++	const bool exact_copy = native_ultrawide && source != nullptr && !hdr_drawn && !letterboxed &&
+ 	                        source_extent == m_extent && source->image.format == m_format;
  	if (fsr_swapchain_owner) {
--		Fsr::SetPresentHudless(source != nullptr ? source->hudless : 0);
-+		Fsr::SetPresentHudless(source != nullptr && !filtered ? source->hudless : 0);
+-		Fsr::SetPresentPicture(source != nullptr ? source->hudless : 0,
++		Fsr::SetPresentPicture(source != nullptr && !filtered ? source->hudless : 0,
+ 		                       native_ultrawide && source != nullptr ? picture : WindowFit::Rect {});
  	}
  
- 	if (filtered) {
-@@ -1185,10 +1246,18 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+@@ -1336,7 +1394,13 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
  	vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, write_stage,
  	                           vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1, &to_transfer);
  
@@ -858,25 +866,11 @@ index 38637f8..51d2165 100644
 +		                     OverlayPaperWhite(),
 +		                     m_hdr_output.peak > 0.0f ? m_hdr_output.peak : HdrPolicy::UndescribedPeak,
 +		                     m_hdr_output.scene_scale);
-+		picture_extent = picture_area.extent;
 +	} else if (sdr_filtered) {
  		m_filter.Record(m_window.graphic_ctx.device, vk_command, source->view, 0, source_extent,
  		                m_image_views[m_image_index], m_format, m_extent, picture_area,
- 		                filter_mode == PresentFilterPolicy::Mode::Box, letterboxed);
-+		picture_extent = picture_area.extent;
- 	} else if (source != nullptr) {
- 		if (letterboxed) {
- 			const vk::ClearColorValue black {};
-@@ -1233,7 +1302,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
- 		ResolutionStats::RecordPresent({{source_extent.width, source_extent.height},
- 		                                {picture_extent.width, picture_extent.height},
- 		                                {m_extent.width, m_extent.height},
--		                                {m_window_extent.width, m_window_extent.height}, filtered});
-+		                                {m_window_extent.width, m_window_extent.height}, sdr_filtered});
- 	}
- 
- 	// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's swapchain takes its images in the shader-read
-@@ -1288,6 +1357,11 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 		                present_filter == ResolutionStats::Filter::Box, letterboxed);
+@@ -1456,6 +1520,11 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
  		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
  		                           &to_present);
  	}
@@ -888,7 +882,7 @@ index 38637f8..51d2165 100644
  }
  
  uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
-@@ -1554,6 +1628,10 @@ void Presenter::Impl::Present() {
+@@ -1924,6 +1993,10 @@ void Presenter::Impl::Present() {
  					layer.frame->present_tick = tick;
  				}
  			}
@@ -897,10 +891,10 @@ index 38637f8..51d2165 100644
 +				swapchain.FinishCapture();
 +			}
  		}
+ 		swapchain.CaptureIfRequested(present_scheduler, layers[0].frame);
  		status = swapchain.Present();
- 		if (status == Swapchain::Status::Minimized) {
 diff --git a/tests/HdrPolicyTests.cpp b/tests/HdrPolicyTests.cpp
-index 02a3e7e..912900d 100644
+index 02a3e7eb..912900d8 100644
 --- a/tests/HdrPolicyTests.cpp
 +++ b/tests/HdrPolicyTests.cpp
 @@ -150,15 +150,10 @@ void TestMetadata() {
@@ -961,6 +955,3 @@ index 02a3e7e..912900d 100644
  	TestSpecConstant();
  	std::printf("hdr policy tests passed\n");
  	return 0;
--- 
-2.56.1.windows.2
-

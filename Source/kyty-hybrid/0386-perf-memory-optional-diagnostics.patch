@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:37:49 -0300
 Subject: [PATCH] Add optional memory counters and test the disabled hooks
 
 ---
@@ -18,12 +19,12 @@ Subject: [PATCH] Add optional memory counters and test the disabled hooks
  create mode 100644 tests/MemTrackStatsTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 886d79e..a2bf12d 100644
+index 5a179177..edb2b1c7 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -887,6 +887,10 @@ add_executable(range_set_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RangeSetTests
- target_link_libraries(range_set_tests common)
- target_include_directories(range_set_tests PRIVATE ${inc_headers})
+@@ -905,6 +905,10 @@ target_include_directories(range_set_tests PRIVATE ${inc_headers})
+ add_executable(ordered_completion_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/OrderedCompletionTests.cpp")
+ target_include_directories(ordered_completion_tests PRIVATE ${inc_headers})
  
 +add_executable(mem_track_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MemTrackStatsTests.cpp")
 +target_link_libraries(mem_track_stats_tests common)
@@ -32,25 +33,25 @@ index 886d79e..a2bf12d 100644
  add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
  	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
  	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
-@@ -1297,6 +1301,7 @@ if(BUILD_TESTING)
- 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-box-downscale-only)
+@@ -1347,6 +1351,7 @@ if(BUILD_TESTING)
  	add_test(NAME swapchain_acquire COMMAND $<TARGET_FILE:swapchain_acquire_tests>)
  	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
+ 	add_test(NAME ordered_completion COMMAND $<TARGET_FILE:ordered_completion_tests>)
 +	add_test(NAME mem_track_stats COMMAND $<TARGET_FILE:mem_track_stats_tests>)
  	add_test(NAME image_gpu_keep_device
  	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
  	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
-@@ -2539,6 +2544,7 @@ if(BUILD_TESTING)
- 		resolution_stats_tests
+@@ -2655,6 +2660,7 @@ if(BUILD_TESTING)
  		clear_register_decode_tests
  		range_set_tests
+ 		ordered_completion_tests
 +		mem_track_stats_tests
  		memory_tracker_tests
  		page_manager_tests
  		archive_file_tests
 diff --git a/src/graphics/host_gpu/memTrackStats.h b/src/graphics/host_gpu/memTrackStats.h
 new file mode 100644
-index 0000000..0c86182
+index 00000000..0c86182b
 --- /dev/null
 +++ b/src/graphics/host_gpu/memTrackStats.h
 @@ -0,0 +1,234 @@
@@ -289,7 +290,7 @@ index 0000000..0c86182
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMTRACKSTATS_H_
 diff --git a/src/graphics/host_gpu/memoryTracker.cpp b/src/graphics/host_gpu/memoryTracker.cpp
-index 62a02f9..aa4754b 100644
+index 62a02f96..aa4754b7 100644
 --- a/src/graphics/host_gpu/memoryTracker.cpp
 +++ b/src/graphics/host_gpu/memoryTracker.cpp
 @@ -261,6 +261,9 @@ bool MemoryTracker::DirtyWalkEnabled() noexcept {
@@ -333,7 +334,7 @@ index 62a02f9..aa4754b 100644
  	uint64_t remaining = size;
  	uint64_t index     = vaddr / TRACKER_REGION_SIZE;
 diff --git a/src/graphics/host_gpu/memoryTracker.h b/src/graphics/host_gpu/memoryTracker.h
-index 951df8d..baf2537 100644
+index e9a3b4ee..dc3938e7 100644
 --- a/src/graphics/host_gpu/memoryTracker.h
 +++ b/src/graphics/host_gpu/memoryTracker.h
 @@ -4,6 +4,7 @@
@@ -353,8 +354,8 @@ index 951df8d..baf2537 100644
 +		}
  		return SumRegions(vaddr, size, [](const RegionManager& manager) { return manager.Serial(); });
  	}
- 	// The same over the regions' dirtying serials (RegionManager::Dirtied): unchanged means no page
-@@ -206,6 +210,13 @@ private:
+ 	// Region objects remain allocated until the tracker is destroyed. A proof for a
+@@ -221,6 +225,13 @@ private:
  			if (fault.already_dirty) {
  				t_fault_found_dirty = true;
  			}
@@ -368,7 +369,7 @@ index 951df8d..baf2537 100644
  			MemoryStats::Count(MemoryStats::Counter::FaultAheadPages, fault.ahead_pages);
  			MemoryStats::Count(MemoryStats::Counter::HotPromotions, fault.promoted);
  		});
-@@ -236,7 +247,10 @@ public:
+@@ -251,7 +262,10 @@ public:
  		return std::exchange(t_fault_found_dirty, false);
  	}
  	// Guest frame counter for hot-page detection (any thread, once per completed guest flip).
@@ -380,7 +381,7 @@ index 951df8d..baf2537 100644
  	[[nodiscard]] uint32_t Frame() const noexcept {
  		return m_frame.load(std::memory_order_relaxed);
  	}
-@@ -302,11 +316,21 @@ public:
+@@ -317,11 +331,21 @@ public:
  		// with no CPU-dirty page in the range: their collection below would find nothing and
  		// change nothing (a region created here starts CPU-dirty and is visited).
  		const bool dirty_walk = !is_written && DirtyWalkEnabled();
@@ -403,7 +404,7 @@ index 951df8d..baf2537 100644
  			demoted += manager->CollectUpload(
  			    manager->GetCpuAddr() + offset, bytes, keep_hot, frame, m_hot_count,
 diff --git a/src/graphics/host_gpu/pageManager.cpp b/src/graphics/host_gpu/pageManager.cpp
-index c457669..744eead 100644
+index c4576695..744eeadd 100644
 --- a/src/graphics/host_gpu/pageManager.cpp
 +++ b/src/graphics/host_gpu/pageManager.cpp
 @@ -8,6 +8,7 @@
@@ -455,7 +456,7 @@ index c457669..744eead 100644
  		const auto chunk_end   = std::min(end, Common::AlignUp(chunk_begin + 1, REGION_SIZE));
  		const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index 9873b78..5c2ffd0 100644
+index 49acab08..8cadc51d 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 @@ -18,6 +18,7 @@
@@ -465,8 +466,8 @@ index 9873b78..5c2ffd0 100644
 +#include "graphics/host_gpu/memTrackStats.h"
  #include "graphics/host_gpu/readFaultDiag.h"
  #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
- #include "graphics/host_gpu/renderer/cache/textureCache.h"
-@@ -1661,6 +1662,9 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
+ #include "graphics/host_gpu/renderer/cache/bindingVictim.h"
+@@ -1767,6 +1768,9 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
  	if (!GuestRange {vaddr, size}.Valid()) {
  		EXIT("BufferCache: invalid memory-invalidation range\n");
  	}
@@ -476,17 +477,17 @@ index 9873b78..5c2ffd0 100644
  	ForgetKnownFills(vaddr, size);
  	const auto flush = [this, vaddr, size] { ReadMemory(vaddr, size, true); };
  	if (!write_fault) {
-@@ -1949,6 +1953,9 @@ private:
- } // namespace
- 
- void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool retried_write) {
+@@ -2167,6 +2171,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 	if (!is_write && TryReadCpuBytes(vaddr, cpu_bytes_verify)) {
+ 		return;
+ 	}
 +	if (MemTrackStats::Enabled()) [[unlikely]] {
 +		MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufFlushes);
 +	}
  	std::optional<ReadFaultDiagScope> diag;
  	if (ReadFaultDiag::Covers(vaddr, size) && !is_write && !GuestGpu::IsGpuThread()) {
  		diag.emplace(vaddr, m_scheduler.GetMasterSemaphore());
-@@ -3040,6 +3047,9 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
+@@ -3275,6 +3282,9 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
  	if (vaddr == 0) {
  		return NULL_BUFFER_ID;
  	}
@@ -496,7 +497,7 @@ index 9873b78..5c2ffd0 100644
  	if (!GuestRange {vaddr, size}.Valid()) {
  		EXIT("BufferCache: invalid buffer discovery request\n");
  	}
-@@ -3116,6 +3126,9 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
+@@ -3351,6 +3361,9 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
  BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
  	const CpGaps::Scope create_gap(CpGaps::Cat::BufferCreate);
  	EXIT_IF(m_scheduler.Current().IsInvalid());
@@ -506,7 +507,7 @@ index 9873b78..5c2ffd0 100644
  	const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::CreateBuffer);
  	// Read the clock only in a diagnostic run. A single slow allocation can dominate a flip.
  	const auto stamp = [] { return CpGaps::Enabled() ? HangTrace::NowNs() : uint64_t {0}; };
-@@ -3190,11 +3203,17 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+@@ -3425,11 +3438,17 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
                                      bool is_texel_buffer, BdaSyncStats* stats,
                                      const char* upload_reason) {
  	KYTY_GPU_OP_SITE("buffercache.upload");
@@ -524,7 +525,7 @@ index 9873b78..5c2ffd0 100644
  		return false;
  	}
  	// KYTY_WRITTEN_SYNC_SKIP (bufferCache.h): a range the GPU already owns entirely. (Only texel
-@@ -3449,6 +3468,15 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+@@ -3684,6 +3703,15 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
  			                          0, static_cast<uint32_t>(copies.size()), 0, total_size, size);
  		}
  		auto& command = m_scheduler.Current();
@@ -540,7 +541,7 @@ index 9873b78..5c2ffd0 100644
  		if (UploadBatchEnabled() && !late_source) {
  			// One barrier pair per flush for all queued uploads instead of one per upload. Inside
  			// an UploadBatch scope the copy waits for the scope end (or an earlier flush point).
-@@ -4117,6 +4145,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4591,6 +4619,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  		stats = &GetBindingMemoStats();
  		stats->calls++;
  	}
@@ -551,7 +552,7 @@ index 9873b78..5c2ffd0 100644
  	using LookupOutcome = BufferLookupStats::Outcome;
  	using LookupMiss    = BufferLookupStats::Miss;
  	if (BufferLookupStats::Enabled() && BufferLookupStats::KeysEnabled()) [[unlikely]] {
-@@ -4131,12 +4163,20 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4605,12 +4637,20 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  		BufferLookupStats::AddMiss(before == 0                            ? LookupMiss::NoRegion
  		                           : memo.kind == BindingMemoKind::Empty ? LookupMiss::Empty
  		                                                                  : LookupMiss::OtherKey);
@@ -572,7 +573,7 @@ index 9873b78..5c2ffd0 100644
  	} else if (const bool stream = memo.kind == BindingMemoKind::Stream;
  	           memo.guard != (stream ? m_scheduler.CurrentTick()
  	                                 : m_bda_structure_epoch.load(std::memory_order_acquire))) {
-@@ -4145,6 +4185,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4619,6 +4659,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  			stats->guard++;
  		}
  		BufferLookupStats::AddMiss(LookupMiss::Guard);
@@ -582,7 +583,7 @@ index 9873b78..5c2ffd0 100644
  	} else {
  		bool cross = false;
  		if (memo.epoch != epoch) {
-@@ -4198,6 +4241,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4674,6 +4717,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  					stats->epoch++;
  				}
  				BufferLookupStats::AddMiss(LookupMiss::Epoch);
@@ -592,7 +593,7 @@ index 9873b78..5c2ffd0 100644
  				if (!stream && m_binding_memo_cross) {
  					Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoCrossRejects);
  					m_binding_memo_totals.cross_rejects++;
-@@ -4227,11 +4273,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4704,11 +4750,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  			if (stream) {
  				Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoStreamHits);
  				m_binding_memo_totals.stream_hits++;
@@ -611,18 +612,18 @@ index 9873b78..5c2ffd0 100644
  				const BufferLookupStats::PartScope touch_scope(BufferLookupStats::Part::ReadTouch);
  				hit.first = memo.buffer;
  				if (!g_binding_memo_touch.On()) {
-@@ -4654,6 +4707,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
- 			}
- 			if (read) {
- 				m_stream_buffer.Commit();
-+				if (MemTrackStats::Enabled()) [[unlikely]] {
-+					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamCopies);
-+					MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamBytes, size);
-+				}
- 				return {&m_stream_buffer, offset};
- 			}
+@@ -5149,6 +5202,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ 			stream = decide();
  		}
-@@ -5615,6 +5672,9 @@ void BufferCache::SynchronizeBdaBuffers(const RangeSet& mapped_ranges) {
+ 		if (uint64_t offset = 0; stream && CopyToStream(vaddr, size, offset)) {
++			if (MemTrackStats::Enabled()) [[unlikely]] {
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamCopies);
++				MemTrackStats::AddUnchecked(MemTrackStats::Counter::BufStreamBytes, size);
++			}
+ 			return {&m_stream_buffer, offset};
+ 		}
+ 	}
+@@ -6114,6 +6171,9 @@ void BufferCache::SynchronizeBdaBuffers(const RangeSet& mapped_ranges) {
  	    structure == m_bda_synced_structure) {
  		BufferLookupStats::AddPart(BufferLookupStats::Part::BdaSkip, 0);
  		Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncEpochSkips);
@@ -632,7 +633,7 @@ index 9873b78..5c2ffd0 100644
  		m_bda_epoch_totals.skips++;
  		if (m_bda_epoch_verify != 0) {
  			VerifyBdaEpochSkip(mapped_ranges);
-@@ -5649,6 +5709,9 @@ void BufferCache::SynchronizeBdaBuffers(const RangeSet& mapped_ranges) {
+@@ -6148,6 +6208,9 @@ void BufferCache::SynchronizeBdaBuffers(const RangeSet& mapped_ranges) {
  	}
  	m_bda_count_uploads = false;
  	m_bda_epoch_totals.passes++;
@@ -643,7 +644,7 @@ index 9873b78..5c2ffd0 100644
  		m_bda_epoch_totals.submission_verify_passes++;
  		m_bda_epoch_totals.submission_deferred_bytes += m_bda_pass_upload_bytes - uploaded_before;
 diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
-index 217c448..1bd6f82 100644
+index fd05addf..082831db 100644
 --- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 @@ -15,6 +15,7 @@
@@ -654,8 +655,8 @@ index 217c448..1bd6f82 100644
  #include "graphics/host_gpu/renderer/cache/bufferCache.h"
  #include "graphics/host_gpu/renderer/cache/buttonPrompts.h"
  #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
-@@ -751,6 +752,9 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t resident_first
- 	                                  ? resident_first
+@@ -760,6 +761,9 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t resident_first
+ 	                                  ? std::min(resident_first, held_first)
  	                                  : 0u;
  	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, sparse_first);
 +	if (MemTrackStats::Enabled()) [[unlikely]] {
@@ -664,7 +665,7 @@ index 217c448..1bd6f82 100644
  	if (VramStats::Enabled()) {
  		if (const auto bytes = m_graphics.NativeImageBytes(m_slot_images[id].backing); bytes != 0) {
  			m_vram_creates.first++;
-@@ -1843,6 +1847,12 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
+@@ -1959,6 +1963,12 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
  	}
  
  	ImageIds result;
@@ -677,7 +678,7 @@ index 217c448..1bd6f82 100644
  	TexelImageLookup::ForEachOwnerList(m_image_page_table, address, size, [&](const ImageIds& owners) {
  		owners.ForEach([&](ImageId id) {
  			auto* image = m_slot_images.try_get(id);
-@@ -1853,11 +1863,17 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
+@@ -1969,11 +1979,17 @@ TextureCache::ImageIds TextureCache::FindImagesInRegion(uint64_t address, uint64
  				return;
  			}
  			image->query_epoch = query_epoch;
@@ -695,7 +696,7 @@ index 217c448..1bd6f82 100644
  	return result;
  }
  
-@@ -2587,6 +2603,13 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
+@@ -2703,6 +2719,13 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
  }
  
  void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
@@ -709,7 +710,7 @@ index 217c448..1bd6f82 100644
  	// Scratch buffers from the tiler stay alive until this operation's last tick (tiler.h).
  	const TileManager::ScratchHold scratch_hold(m_tiler);
  	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
-@@ -2617,11 +2640,19 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
+@@ -2733,11 +2756,19 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
  		if (!transfer.tiles.empty() && transfer.color_transform == ColorTransform::None &&
  		    m_tiler.DetileToImage(destination, source.Handle(), source_offset, image.live.size,
  		                          transfer.LinearSize(), transfer.tiles, transfer.regions)) {
@@ -729,7 +730,7 @@ index 217c448..1bd6f82 100644
  			linear = m_tiler.Detile(source.Handle(), source_offset, image.live.size,
  			                        transfer.LinearSize(), transfer.tiles, transfer.color_transform);
  		} else if (transfer.color_transform != ColorTransform::None) {
-@@ -2659,6 +2690,10 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
+@@ -2775,6 +2806,10 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
  	}
  	TileManager::Result linear {source.Handle(), source_offset, source.Size() - source_offset};
  	if (info.IsTiled()) {
@@ -740,7 +741,7 @@ index 217c448..1bd6f82 100644
  		const auto tiles = BuildDepthTiles(info);
  		linear =
  		    m_tiler.Detile(source.Handle(), source_offset, info.data.size, info.data.size, tiles);
-@@ -4125,6 +4160,9 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
+@@ -4241,6 +4276,9 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
  ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup* record) {
  	const CpGaps::Scope lookup_gap(CpGaps::Cat::ImageLookup);
  	KYTY_PROFILER_DETAIL_FUNCTION();
@@ -750,7 +751,7 @@ index 217c448..1bd6f82 100644
  	if (record != nullptr) {
  		*record = {};
  	}
-@@ -5248,6 +5286,9 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
+@@ -5378,6 +5416,9 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
  	// released (KYTY_DEFER_UNPROTECT). Constructed before the lock guard, destroyed after it.
  	const PageManager::DeferUnprotectScope defer_unprotect;
  	std::scoped_lock                       lock {m_lock};
@@ -760,7 +761,7 @@ index 217c448..1bd6f82 100644
  	InvalidateCpuAliases(address, size);
  	NotePendingWritebackCpuWrite(address, size);
  }
-@@ -6123,6 +6164,9 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+@@ -6253,6 +6294,9 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
  		return;
  	}
  	std::scoped_lock lock {m_lock};
@@ -771,10 +772,10 @@ index 217c448..1bd6f82 100644
  	// KYTY_IMAGE_EXACT_RANGE_INVALIDATE (after BryanKAdams/KytyPS5 18ec846): Sky Garden's compute
  	// passes write several tiled render-target surfaces as raw storage buffers, each exactly one
 diff --git a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
-index 8340353..39ae9eb 100644
+index 44c1d110..caadc404 100644
 --- a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
-@@ -8,6 +8,7 @@
+@@ -9,6 +9,7 @@
  #include "common/profiler.h"
  #include "graphics/host_gpu/gpuBreadcrumbs.h"
  #include "graphics/host_gpu/graphicContext.h"
@@ -782,7 +783,7 @@ index 8340353..39ae9eb 100644
  #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
  
  #include <algorithm>
-@@ -225,6 +226,10 @@ std::optional<uint64_t> UploadDma::Stage(vk::Buffer source, uint64_t source_offs
+@@ -227,6 +228,10 @@ std::optional<uint64_t> UploadDma::Stage(vk::Buffer source, uint64_t source_offs
  	}
  	Profiler::CountFrameEvent(Profiler::FrameEvent::UploadDmaCopies);
  	Profiler::CountFrameEvent(Profiler::FrameEvent::UploadDmaBytes, size);
@@ -793,7 +794,7 @@ index 8340353..39ae9eb 100644
  	std::vector<UploadHostCopy> copies;
  	if (host_copies != nullptr && !host_copies->empty()) {
  		uint64_t bytes = 0;
-@@ -411,10 +416,19 @@ void UploadDma::WaitSubmittable(uint64_t value) {
+@@ -413,10 +418,19 @@ void UploadDma::WaitSubmittable(uint64_t value) {
  	}
  	HangWatchdog::Scope wait_scope("upload-dma-submit", reinterpret_cast<uint64_t>(this), value,
  	                               submitted);
@@ -814,7 +815,7 @@ index 8340353..39ae9eb 100644
  
  void UploadDma::WaitHost(uint64_t value) {
 diff --git a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
-index fcad021..77a1778 100644
+index fcad0218..77a1778f 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
 +++ b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
 @@ -5,6 +5,7 @@
@@ -877,7 +878,7 @@ index fcad021..77a1778 100644
  
 diff --git a/tests/MemTrackStatsTests.cpp b/tests/MemTrackStatsTests.cpp
 new file mode 100644
-index 0000000..090438b
+index 00000000..090438b2
 --- /dev/null
 +++ b/tests/MemTrackStatsTests.cpp
 @@ -0,0 +1,98 @@

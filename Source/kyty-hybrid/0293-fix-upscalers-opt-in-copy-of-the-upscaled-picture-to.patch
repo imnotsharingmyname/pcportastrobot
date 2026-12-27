@@ -26,10 +26,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  create mode 100644 tests/UpscalerHistorySyncTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 6b431be..d7276f6 100644
+index 3e07530f..e8babd07 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -867,6 +867,10 @@ target_include_directories(shader_code_snapshot_tests PRIVATE ${inc_headers})
+@@ -873,6 +873,10 @@ target_include_directories(shader_code_snapshot_tests PRIVATE ${inc_headers})
  add_executable(vram_budget_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VramBudgetTests.cpp")
  target_include_directories(vram_budget_tests PRIVATE "${KYTY_SOURCE_DIR}")
  
@@ -40,15 +40,15 @@ index 6b431be..d7276f6 100644
  # Device-capability choices for AMD, Intel and older NVIDIA GPUs (graphics/host_gpu/deviceCompat.h).
  add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCompatTests.cpp")
  target_link_libraries(device_compat_tests Vulkan::Headers)
-@@ -1416,6 +1420,7 @@ if(BUILD_TESTING)
- 		ENVIRONMENT "KYTY_PIPELINE_PREFETCH=1;KYTY_DRAW_RUN=exit;KYTY_PIPELINE_COLD_SALT=128"
- 		TIMEOUT 180)
+@@ -1457,6 +1461,7 @@ if(BUILD_TESTING)
+ 	set_tests_properties(depth_draw_skip depth_draw_skip_inline depth_draw_skip_verify depth_draw_skip_off
+ 		PROPERTIES TIMEOUT 180)
  	add_test(NAME vram_budget COMMAND $<TARGET_FILE:vram_budget_tests>)
 +	add_test(NAME upscaler_history_sync COMMAND $<TARGET_FILE:upscaler_history_sync_tests>)
  	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
  	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
  	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
-@@ -2558,6 +2563,7 @@ if(BUILD_TESTING)
+@@ -2624,6 +2629,7 @@ if(BUILD_TESTING)
  		pipeline_snapshot_tests
  		pipeline_list_tests
  		vram_budget_tests
@@ -57,10 +57,10 @@ index 6b431be..d7276f6 100644
  		swapchain_acquire_tests
  		shader_precompile_tests
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 5138b4e..779ec3c 100644
+index d73421cb..be0e869c 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
-@@ -1255,6 +1255,10 @@ private:
+@@ -1261,6 +1261,10 @@ private:
  	// ASTROHYBRID_XESS (xess.h): the same pass replaced by XeSS Super Resolution.
  	[[nodiscard]] bool TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pixel,
  	                                  ImageId output);
@@ -72,10 +72,10 @@ index 5138b4e..779ec3c 100644
  	// depth, motion vectors and constants at the temporal upscale pass.
  	void NoteFrameGenCamera(const PreparedBindings& stage);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 94f3274..9ae409e 100644
+index 5421cd04..e24e0dd3 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
-@@ -4299,6 +4299,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4634,6 +4634,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		      TryXessUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)))) {
  			ResolutionStats::RecordPass(*bindings.pixel, state.color_info[0],
  			                            ResolutionStats::RequestedPath());
@@ -87,7 +87,7 @@ index 94f3274..9ae409e 100644
  			m_run_targets_kept = false;
 diff --git a/src/graphics/host_gpu/renderer/upscalerHistorySync.cpp b/src/graphics/host_gpu/renderer/upscalerHistorySync.cpp
 new file mode 100644
-index 0000000..10d6ecc
+index 00000000..10d6eccd
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/upscalerHistorySync.cpp
 @@ -0,0 +1,162 @@
@@ -255,7 +255,7 @@ index 0000000..10d6ecc
 +} // namespace Libs::Graphics
 diff --git a/src/graphics/host_gpu/renderer/upscalerHistorySync.h b/src/graphics/host_gpu/renderer/upscalerHistorySync.h
 new file mode 100644
-index 0000000..78911aa
+index 00000000..78911aae
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/upscalerHistorySync.h
 @@ -0,0 +1,96 @@
@@ -357,7 +357,7 @@ index 0000000..78911aa
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERHISTORYSYNC_H_
 diff --git a/tests/UpscalerHistorySyncTests.cpp b/tests/UpscalerHistorySyncTests.cpp
 new file mode 100644
-index 0000000..95a3787
+index 00000000..95a3787d
 --- /dev/null
 +++ b/tests/UpscalerHistorySyncTests.cpp
 @@ -0,0 +1,131 @@

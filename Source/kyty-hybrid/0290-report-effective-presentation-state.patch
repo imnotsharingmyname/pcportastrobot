@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:36:42 -0300
 Subject: [PATCH] Report the presentation in effect, not only the requested one
 
 One "Present status:" console line at the first present and whenever it
@@ -26,10 +27,10 @@ Nothing in the presentation or the frame limiter changes.
  create mode 100644 tests/PresentStatusTests.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 6b431beb5cd6da48782b55d328af539ed3f47819..e41147c8910cbd0703d682dd728653b0702bf43f 100644
+index cfbd72ee..03e1bce4 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -2764,6 +2764,14 @@ if(BUILD_TESTING)
+@@ -2825,6 +2825,14 @@ if(BUILD_TESTING)
    add_dependencies(kyty_tests latency_interval_tests)
  endif()
  
@@ -45,10 +46,10 @@ index 6b431beb5cd6da48782b55d328af539ed3f47819..e41147c8910cbd0703d682dd728653b0
  target_include_directories(upscaler_paths_tests PRIVATE src)
  if(BUILD_TESTING)
 diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
-index 9667e31b011f5e7ec318ea7d0397d203e83609eb..e22e592b0324e7d79796f2390b7f32cbd9dea458 100644
+index 91de70ba..c005f05f 100644
 --- a/src/graphics/host_gpu/renderer/frameGen.cpp
 +++ b/src/graphics/host_gpu/renderer/frameGen.cpp
-@@ -86,6 +86,12 @@ bool CameraWanted() {
+@@ -89,6 +89,12 @@ bool CameraWanted() {
  double ShownPerGameFrame() {
  	return Fsr::ShownPerGameFrame();
  }
@@ -61,7 +62,7 @@ index 9667e31b011f5e7ec318ea7d0397d203e83609eb..e22e592b0324e7d79796f2390b7f32cb
  void SetCamera(const float* constants) {
  	Fsr::SetCamera(constants);
  }
-@@ -190,6 +196,7 @@ struct State {
+@@ -196,6 +202,7 @@ struct State {
  	std::atomic<uint64_t>            tags {0}, tag_failures {0}, sleeps {0};
  	uint64_t                         presents = 0, presented_frames = 0;
  	std::atomic<double>              shown_ratio {1.0};
@@ -69,7 +70,7 @@ index 9667e31b011f5e7ec318ea7d0397d203e83609eb..e22e592b0324e7d79796f2390b7f32cb
  	int64_t                          print_ns = 0;
  	// All slDLSSGSetOptions / slDLSSGGetState calls are serialized under options_mutex (neither API
  	// is thread-safe per sl_dlss_g.h) and deferred option updates execute on the present thread.
-@@ -490,6 +497,7 @@ void OnDeviceReady() {
+@@ -518,6 +525,7 @@ void OnDeviceReady(VkDevice device) {
  	            static_cast<unsigned>(state.status), state.numFramesToGenerateMax,
  	            static_cast<int>(state.bIsDynamicMFGSupported),
  	            static_cast<int>(state.bIsVsyncSupportAvailable));
@@ -77,15 +78,15 @@ index 9667e31b011f5e7ec318ea7d0397d203e83609eb..e22e592b0324e7d79796f2390b7f32cb
  	if (state.numFramesToGenerateMax != 0 && s.frames_generated > state.numFramesToGenerateMax) {
  		std::printf("DLSS-G: %u generated frames requested, the runtime allows %u\n", s.frames_generated,
  		            state.numFramesToGenerateMax);
-@@ -767,6 +775,7 @@ void PresentEnd(uint64_t frame) {
- 		if (state_result == sl::Result::eOk) {
- 			s.presents++;
- 			s.presented_frames += state.numFramesActuallyPresented;
+@@ -806,6 +814,7 @@ void PresentEnd(uint64_t frame) {
+ 			HangTrace::CountStreaming(HangTrace::StreamingCounter::DlssgPresents);
+ 			HangTrace::CountStreaming(HangTrace::StreamingCounter::DlssgReportedFrames,
+ 			                          state.numFramesActuallyPresented);
 +			s.vsync_supported.store(state.bIsVsyncSupportAvailable == sl::Boolean::eTrue, std::memory_order_relaxed);
  			const double shown = std::max(1u, state.numFramesActuallyPresented);
  			const double old   = s.shown_ratio.load(std::memory_order_relaxed);
  			s.shown_ratio.store(old + (shown - old) * 0.1, std::memory_order_relaxed);
-@@ -794,6 +803,18 @@ double ShownPerGameFrame() {
+@@ -833,6 +842,18 @@ double ShownPerGameFrame() {
  	return Get().active.load(std::memory_order_acquire) ? Get().shown_ratio.load(std::memory_order_relaxed) : 1.0;
  }
  
@@ -105,10 +106,10 @@ index 9667e31b011f5e7ec318ea7d0397d203e83609eb..e22e592b0324e7d79796f2390b7f32cb
  	if (Fsr::CameraWanted()) {
  		return true;
 diff --git a/src/graphics/host_gpu/renderer/frameGen.h b/src/graphics/host_gpu/renderer/frameGen.h
-index 27bae97253ab9bfbed44358f0f074985c90f3128..d14be21085da0a6816d7fb582f9dd6d1ef1c8861 100644
+index 676a206c..3289eacf 100644
 --- a/src/graphics/host_gpu/renderer/frameGen.h
 +++ b/src/graphics/host_gpu/renderer/frameGen.h
-@@ -64,6 +64,10 @@ void SetWindow(void* hwnd);
+@@ -68,6 +68,10 @@ void SetWindow(void* hwnd);
  // Frames on screen per game frame, averaged over recent presents (1 when generation is off or
  // paused, e.g. the window lost focus); for the performance overlay. Any thread.
  [[nodiscard]] double ShownPerGameFrame();
@@ -120,7 +121,7 @@ index 27bae97253ab9bfbed44358f0f074985c90f3128..d14be21085da0a6816d7fb582f9dd6d1
  // Frame events (frame numbers as in lowLatency.h).
  void GuestFrameEnd(uint64_t frame);
 diff --git a/src/graphics/presentation/performanceOverlay.cpp b/src/graphics/presentation/performanceOverlay.cpp
-index a1abf4a596e9ca86082d05e0ec1479a303d1e0d0..9be0df9fc7a7e6df38ce0f6a1cd06df00ee2759c 100644
+index a1abf4a5..9be0df9f 100644
 --- a/src/graphics/presentation/performanceOverlay.cpp
 +++ b/src/graphics/presentation/performanceOverlay.cpp
 @@ -1,8 +1,8 @@
@@ -180,7 +181,7 @@ index a1abf4a596e9ca86082d05e0ec1479a303d1e0d0..9be0df9fc7a7e6df38ce0f6a1cd06df0
  		        static_cast<unsigned long long>(Total(shown, Counter::SwapchainRecreations)),
 diff --git a/src/graphics/presentation/window/presentStatus.h b/src/graphics/presentation/window/presentStatus.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..7db41918bcd2adc2f72ec9564f7d4a1a9c8887e4
+index 00000000..7db41918
 --- /dev/null
 +++ b/src/graphics/presentation/window/presentStatus.h
 @@ -0,0 +1,119 @@
@@ -304,10 +305,10 @@ index 0000000000000000000000000000000000000000..7db41918bcd2adc2f72ec9564f7d4a1a
 +
 +#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_PRESENTSTATUS_H_
 diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
-index 38637f841a226eec29b0cdeb5ac2896de396eb91..fb2c6319678a8fd9920d174671896a82103bf85d 100644
+index a00fc85e..44e1888d 100644
 --- a/src/graphics/presentation/window/swapchain.cpp
 +++ b/src/graphics/presentation/window/swapchain.cpp
-@@ -26,6 +26,7 @@
+@@ -28,6 +28,7 @@
  #include "graphics/presentation/window/swapchainAcquire.h"
  #include "graphics/presentation/window/windowInternal.h"
  #include "graphics/presentation/window/presentFilterPolicy.h"
@@ -315,7 +316,7 @@ index 38637f841a226eec29b0cdeb5ac2896de396eb91..fb2c6319678a8fd9920d174671896a82
  
  #include <algorithm>
  #include <array>
-@@ -313,6 +314,8 @@ private:
+@@ -323,6 +324,8 @@ private:
  	/// Destroys the swapchain Vulkan objects and resets all members.
  	void Destroy();
  	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer);
@@ -324,16 +325,16 @@ index 38637f841a226eec29b0cdeb5ac2896de396eb91..fb2c6319678a8fd9920d174671896a82
  
  	WindowContext&   m_window;
  	vk::SwapchainKHR m_handle = nullptr;
-@@ -342,6 +345,7 @@ private:
- 	PresentFilter                  m_filter; // KYTY_PRESENT_BOX_DOWNSCALE
+@@ -354,6 +357,7 @@ private:
+ 	PresentSideFill                m_side_fill;
  	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
  	uint32_t                       m_frame_index         = 0;
 +	PresentStatus::State           m_status; // what Create() asked for and got; ReportStatus() adds the rest
  	std::chrono::steady_clock::time_point m_next_acquire_timeout_log {};
  };
  
-@@ -440,6 +444,15 @@ static WindowFit::Rect PicturePlacement(vk::Extent2D target) {
- 	                             static_cast<int>(target.width), static_cast<int>(target.height));
+@@ -451,6 +455,15 @@ static WindowFit::Rect PicturePlacement(bool native_ultrawide, vk::Extent2D sour
+ 	    static_cast<int>(target.width), static_cast<int>(target.height));
  }
  
 +static PresentStatus::Mode StatusMode(Config::PresentMode mode) {
@@ -348,7 +349,7 @@ index 38637f841a226eec29b0cdeb5ac2896de396eb91..fb2c6319678a8fd9920d174671896a82
  /// Creates the Vulkan swapchain for the current window surface.
  /// Sets m_minimized and returns early when the window or surface extent is zero.
  /// Sets m_surface_extent_zero when the early return is due to a zero surface/drawable extent
-@@ -544,6 +557,17 @@ void Swapchain::Create() {
+@@ -562,6 +575,17 @@ void Swapchain::Create() {
  		LOGF("warning: requested present mode is unavailable; falling back to Fifo\n");
  		create_info.presentMode = vk::PresentModeKHR::eFifo;
  	}
@@ -366,8 +367,8 @@ index 38637f841a226eec29b0cdeb5ac2896de396eb91..fb2c6319678a8fd9920d174671896a82
  	create_info.clipped = VK_TRUE;
  	create_info.pNext   = LowLatency::SwapchainCreateNext(create_info.pNext);
  	// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's frame-interpolation swapchain in place of the
-@@ -1302,6 +1326,28 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
- 	return tick;
+@@ -1622,6 +1646,28 @@ void Swapchain::CaptureIfRequested(CommandScheduler& scheduler, Presenter::Frame
+ 	}
  }
  
 +void Swapchain::ReportStatus() {
@@ -395,7 +396,7 @@ index 38637f841a226eec29b0cdeb5ac2896de396eb91..fb2c6319678a8fd9920d174671896a82
  Swapchain::Status Swapchain::Present() {
  	if (m_minimized || m_handle == nullptr) {
  		return Status::Minimized;
-@@ -1358,6 +1404,7 @@ Swapchain::Status Swapchain::Present() {
+@@ -1678,6 +1724,7 @@ Swapchain::Status Swapchain::Present() {
  			return Status::SurfaceLost;
  		default: EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
  	}
@@ -404,10 +405,10 @@ index 38637f841a226eec29b0cdeb5ac2896de396eb91..fb2c6319678a8fd9920d174671896a82
  	if (m_suboptimal) {
  		m_suboptimal = false;
 diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
-index 974598ce67eeb4292b892a7084ba7ddb5f42d53e..275cf424298271e6ee2ae28dbca5b4e18e1c5b08 100644
+index f23e7506..c3717d7e 100644
 --- a/src/graphics/presentation/window/window.cpp
 +++ b/src/graphics/presentation/window/window.cpp
-@@ -553,6 +553,11 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
+@@ -579,6 +579,11 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
  			break;
  		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
  			RefitAfterFullscreen(window);
@@ -419,7 +420,7 @@ index 974598ce67eeb4292b892a7084ba7ddb5f42d53e..275cf424298271e6ee2ae28dbca5b4e1
  			break;
  		case SDL_EVENT_WINDOW_FOCUS_GAINED:
  			LOGF("Window %" PRIu32 " gained keyboard focus\n", window_event.windowID);
-@@ -572,6 +577,13 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
+@@ -598,6 +603,13 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
  	}
  }
  
@@ -433,7 +434,7 @@ index 974598ce67eeb4292b892a7084ba7ddb5f42d53e..275cf424298271e6ee2ae28dbca5b4e1
  void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
  	switch (display.type) {
  		case SDL_EVENT_DISPLAY_ORIENTATION: {
-@@ -589,6 +601,7 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
+@@ -615,6 +627,7 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
  
  			break;
  		}
@@ -441,19 +442,19 @@ index 974598ce67eeb4292b892a7084ba7ddb5f42d53e..275cf424298271e6ee2ae28dbca5b4e1
  		default:
  			LOGF("Display %" PRIu32 " got unknown event 0x%" PRIx32 "\n", display.displayID,
  			     static_cast<uint32_t>(display.type));
-@@ -1114,6 +1127,7 @@ static void WindowCreate(WindowContext& context) {
- 		context.graphic_ctx.screen_width  = static_cast<uint32_t>(pixel_width);
- 		context.graphic_ctx.screen_height = static_cast<uint32_t>(pixel_height);
+@@ -1161,6 +1174,7 @@ static void WindowCreate(WindowContext& context) {
+ 		     pixel_width, pixel_height, static_cast<double>(SDL_GetWindowDisplayScale(context.window)),
+ 		     static_cast<double>(SDL_GetWindowPixelDensity(context.window)), start_fullscreen ? 1 : 0);
  	}
 +	context.RefreshDisplayState();
  	HostInputInit(context.window);
  	InitializeSystemOverlayInput(context.window);
  	context.UpdateIcon();
 diff --git a/src/graphics/presentation/window/windowInternal.h b/src/graphics/presentation/window/windowInternal.h
-index f5b0e786f609a2a47f8a0cf324836f55a5688580..862447c501243f5ae2b8897480310a83ab5a35ea 100644
+index 04c64870..f04a1153 100644
 --- a/src/graphics/presentation/window/windowInternal.h
 +++ b/src/graphics/presentation/window/windowInternal.h
-@@ -81,6 +81,8 @@ struct WindowContext {
+@@ -96,6 +96,8 @@ struct WindowContext {
  	/// Dispatches a single SDL window event and keeps `minimized` up to date.
  	void ProcessWindowEvent(const SDL_WindowEvent& event);
  	void ProcessDisplayEvent(const SDL_DisplayEvent& event);
@@ -462,7 +463,7 @@ index f5b0e786f609a2a47f8a0cf324836f55a5688580..862447c501243f5ae2b8897480310a83
  	void ProcessEvent(double time_seconds);
  	void Run();
  
-@@ -92,6 +94,10 @@ struct WindowContext {
+@@ -107,6 +109,10 @@ struct WindowContext {
  	std::unique_ptr<Presenter>     presenter;
  	WindowLoopState                loop;
  	std::atomic_bool               minimized     = false;
@@ -475,7 +476,7 @@ index f5b0e786f609a2a47f8a0cf324836f55a5688580..862447c501243f5ae2b8897480310a83
  
 diff --git a/tests/PresentStatusTests.cpp b/tests/PresentStatusTests.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..5395cee25c2240614ac7791b33708014c827b61a
+index 00000000..5395cee2
 --- /dev/null
 +++ b/tests/PresentStatusTests.cpp
 @@ -0,0 +1,92 @@
@@ -571,6 +572,3 @@ index 0000000000000000000000000000000000000000..5395cee25c2240614ac7791b33708014
 +	std::printf("PresentStatusTests: ok\n");
 +	return 0;
 +}
--- 
-2.56.1.windows.2
-

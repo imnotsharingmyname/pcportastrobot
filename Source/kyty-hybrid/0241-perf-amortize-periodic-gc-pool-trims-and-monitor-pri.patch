@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:36:26 -0300
 Subject: [PATCH] perf(gc): amortize periodic cache/pool trims and lower
  placement monitor priority
 
@@ -17,12 +18,12 @@ Prevent periodic CP-thread eviction spikes and background monitor hitches:
  5 files changed, 61 insertions(+), 30 deletions(-)
 
 diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
-index 0498237..80175f9 100644
+index 12371dfc..1ec110b7 100644
 --- a/src/common/cpuPlacement.cpp
 +++ b/src/common/cpuPlacement.cpp
-@@ -1179,12 +1179,19 @@ void StartMonitor() {
- 		                      return VCacheWatchedLocked(state);
+@@ -1295,12 +1295,19 @@ void StartMonitor() {
  	                      }();
+ 	const bool hard_iso = GetCpuReserveMode() != CpuReserveMode::Off && HardReserveEnabled();
  	const bool repin    = maintain && RepinEnabled();
 -	const bool scan     = repin || PlacementSamplingEnabled();
 +	const bool explicit_samples = [] {
@@ -35,14 +36,14 @@ index 0498237..80175f9 100644
  	if (!maintain && !scan) {
  		return;
  	}
- 	std::thread([maintain, repin, scan] {
+ 	std::thread([maintain, hard_iso, repin, scan] {
  		Profiler::SetThreadName("CPU placement monitor");
 +		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
  		PlaceCurrentThreadCold();
  		for (uint32_t second = 1;; second++) {
  			std::this_thread::sleep_for(std::chrono::seconds(1));
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index 910194f..1b99a74 100644
+index 910194fb..1b99a749 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 @@ -5353,12 +5353,15 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
@@ -91,7 +92,7 @@ index 910194f..1b99a74 100644
  	}
  	// KYTY_VRAM_GC_BUDGET (vramBudget.h): the marks follow the budget as it is now; the collector
 diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
-index 217c448..0673521 100644
+index 217c4485..06735219 100644
 --- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 @@ -6606,8 +6606,9 @@ bool TextureCache::RunBudgetGarbageCollector(uint64_t frame) {
@@ -130,7 +131,7 @@ index 217c448..0673521 100644
  		return;
  	}
 diff --git a/src/graphics/host_gpu/renderer/image/tiler.cpp b/src/graphics/host_gpu/renderer/image/tiler.cpp
-index 1733905..6542ce4 100644
+index 1733905c..6542ce48 100644
 --- a/src/graphics/host_gpu/renderer/image/tiler.cpp
 +++ b/src/graphics/host_gpu/renderer/image/tiler.cpp
 @@ -238,20 +238,26 @@ void TileManager::TrimScratchPool() {
@@ -165,10 +166,10 @@ index 1733905..6542ce4 100644
  		VramStats::Note(VramStats::Kind::TilerScratch, true, -static_cast<int64_t>(old.capacity));
  		vmaDestroyBuffer(m_graphics.allocator, old.buffer, old.allocation);
 diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
-index 9d80933..8d9243f 100644
+index 15cf0914..39fd362d 100644
 --- a/src/graphics/host_gpu/vma.cpp
 +++ b/src/graphics/host_gpu/vma.cpp
-@@ -732,26 +732,37 @@ void GraphicContext::TrimRetiredImages() {
+@@ -768,26 +768,37 @@ void GraphicContext::TrimRetiredImages() {
  	if (idle.count() == 0 || allocator == nullptr) {
  		return;
  	}
@@ -220,6 +221,3 @@ index 9d80933..8d9243f 100644
  	}
  }
  
--- 
-2.56.1.windows.2
-
