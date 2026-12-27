@@ -274,15 +274,18 @@ class SystemAudio {
         if(SUCCEEDED(initialized))CoUninitialize();
 #endif
     }
+    // Run checks its condition with the mutex held. Changing revision without it lets the notification
+    // land between that check and the wait: the worker then sleeps for good and the destructor never joins.
+    void Signal(){{std::lock_guard lock(mutex);revision.fetch_add(1);}wake.notify_one();}
 public:
     explicit SystemAudio(const std::atomic<bool>* closed=nullptr):forced_closed(closed),thread([this](std::stop_token stop){Run(stop);}){}
-    ~SystemAudio(){thread.request_stop();revision.fetch_add(1);wake.notify_one();}
-    void Active(int value){if(active.exchange(value)!=value){revision.fetch_add(1);wake.notify_one();}}
+    ~SystemAudio(){thread.request_stop();Signal();}
+    void Active(int value){if(active.exchange(value)!=value)Signal();}
     AudioSnapshot Read(){std::lock_guard lock(mutex);return snapshot;}
-    void Volume(bool master,float value){(master?master_request:game_request).store(std::clamp(value,0.0f,1.0f));revision.fetch_add(1);wake.notify_one();}
-    void Mute(bool master,bool value){(master?master_mute_request:game_mute_request).store(value?1:0);revision.fetch_add(1);wake.notify_one();}
-    void MicrophoneVolume(float value){mic_request.store(std::clamp(value,0.0f,1.0f));revision.fetch_add(1);wake.notify_one();}
-    void MicrophoneMute(bool value){mic_mute_request.store(value?1:0);revision.fetch_add(1);wake.notify_one();}
-    void MicrophoneInput(int value){input_request.store(std::max(0,value));revision.fetch_add(1);wake.notify_one();}
+    void Volume(bool master,float value){(master?master_request:game_request).store(std::clamp(value,0.0f,1.0f));Signal();}
+    void Mute(bool master,bool value){(master?master_mute_request:game_mute_request).store(value?1:0);Signal();}
+    void MicrophoneVolume(float value){mic_request.store(std::clamp(value,0.0f,1.0f));Signal();}
+    void MicrophoneMute(bool value){mic_mute_request.store(value?1:0);Signal();}
+    void MicrophoneInput(int value){input_request.store(std::max(0,value));Signal();}
 };
 }
