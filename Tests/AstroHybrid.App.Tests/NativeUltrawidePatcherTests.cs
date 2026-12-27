@@ -89,6 +89,48 @@ namespace AstroHybrid.App.Tests
                 NativeUltrawidePatcher.BuildLightTileTables(NativeUltrawidePatcher.Standard16By9Tiers)));
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void MapCameraLimitsMeasureThe16By9ViewWidth(bool superUltrawide)
+        {
+            byte[] fixture = CreateFullNativeFixture(out int clampOffset, out _, out _, out _, out _, out _, out _, out _, out _, out _);
+            int before = FindPattern(fixture, ParseHex(MapCameraLimit));
+            Assert.True(before >= 0);
+
+            Assert.True(NativeUltrawidePatcher.Apply(fixture, superUltrawide));
+
+            // Same bytes around the instruction, and vmulss xmm1, xmm1, [rip+disp32] instead of [rax+0x288].
+            Assert.Equal(before, FindPattern(fixture, ParseHex("C4E37921C02BC5F2590D")));
+            Assert.Equal(ParseHex("4584ED7427C5F81013"), Slice(fixture, before + 14, 9));
+            // The operand is the 2D pointer clamp, which stays at 16/9 in the wide executables.
+            const int codeRaw = 0x200;
+            const long codeVa = 0x401000, rodataVa = 0x500000;
+            long nextInstruction = codeVa + (before + 14 - codeRaw);
+            Assert.Equal(rodataVa + PointerClampPrefix.Length / 2,
+                nextInstruction + BitConverter.ToInt32(fixture, before + 10));
+            Assert.Equal(16.0f / 9.0f, BitConverter.ToSingle(fixture, clampOffset));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(2)]
+        public void MapCameraLimitsAreLeftAloneWhenTheSiteIsNotUnique(int count)
+        {
+            byte[] fixture = CreateFullNativeFixture(out _, out int cam1Offset, out _, out int videoOutOffset, out _, out _,
+                out _, out _, out _, out _, mapCameraLimits: count);
+            var logs = new System.Collections.Generic.List<string>();
+
+            Assert.True(NativeUltrawidePatcher.Apply(fixture, superUltrawide: false, logs.Add));
+
+            Assert.Contains(logs, line => line.Contains("map camera limits skipped"));
+            Assert.False(ContainsBytes(fixture, ParseHex("C4E37921C02BC5F2590D")));
+            Assert.Equal(count > 0, ContainsBytes(fixture, ParseHex(MapCameraLimit)));
+            // The rest of the wide patch does not depend on it.
+            Assert.Equal(2.3888889f, BitConverter.ToSingle(fixture, cam1Offset), 4);
+            Assert.Equal(3440, BitConverter.ToInt32(fixture, videoOutOffset));
+        }
+
         [Fact]
         public void LegacyExecutableWithoutNativeSitesFallsBackToAllOccurrences()
         {
@@ -116,16 +158,38 @@ namespace AstroHybrid.App.Tests
             string fixedName = RenderResolutionPatcher.CreateFixed1080pVariant(sourcePath, aspectRatio);
             Assert.Equal(Path.GetFileNameWithoutExtension(exeName) + "-Fixed1080p.exe", fixedName);
 
+            // The game stays on its own tier 1 (#620) and that tier is the advertised size.
+            var profile = NativeUltrawidePatcher.GetProfile(superUw);
+            Assert.Equal((expectedW, expectedH), profile.Tiers[NativeUltrawidePatcher.Fixed1080pTier]);
+            Assert.Equal((expectedW, expectedH), profile.Fixed1080pSize);
+
+            // Only the tier selection changes: the size, wetness and light-tile tables already match every wide tier.
             byte[] patched = File.ReadAllBytes(Path.Combine(_runtime, fixedName));
-            byte[] expectedWidthTable = RepeatInt32(expectedW, 5);
-            byte[] expectedHeightTable = RepeatInt32(expectedH, 5);
-            byte[] expectedTable16 = NativeUltrawidePatcher.BuildTable16(
-                new[] { (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH) });
-            Assert.True(ContainsBytes(patched, expectedWidthTable));
-            Assert.True(ContainsBytes(patched, expectedHeightTable));
-            Assert.True(ContainsBytes(patched, expectedTable16));
-            Assert.True(ContainsBytes(patched, NativeUltrawidePatcher.BuildLightTileTables(
-                new[] { (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH), (expectedW, expectedH) })));
+            int selection = FindPattern(fixture, ParseHex(TierSelection));
+            byte[] expected = (byte[])fixture.Clone();
+            byte[] locked = ParseHex(TierOneSelection);
+            Buffer.BlockCopy(locked, 0, expected, selection, locked.Length);
+            Assert.Equal(expected, patched);
+            Assert.Equal(fixture, File.ReadAllBytes(sourcePath));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(2)]
+        public void Fixed1080pRejectsWideExecutablesWithoutAUniqueTierSelection(int count)
+        {
+            byte[] original = CreateFullNativeFixture(out _, out _, out _, out _, out _, out _, out _, out _, out _, out _,
+                tierSelections: count);
+            Assert.True(NativeUltrawidePatcher.Apply(original, superUltrawide: false));
+            string file = Path.Combine(_runtime, "AstroBot-Ultrawide.exe");
+            File.WriteAllBytes(file, original);
+
+            var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateFixed1080pVariant(file, 21));
+
+            Assert.Contains("render tier selection", error.Message);
+            Assert.Contains("Select Dynamic (game)", error.Message);
+            Assert.Equal(original, File.ReadAllBytes(file));
+            Assert.Single(Directory.GetFiles(_runtime));
         }
 
         [Fact]
@@ -133,7 +197,7 @@ namespace AstroHybrid.App.Tests
         {
             var (stock, _) = RenderResolutionFixture.Create();
             byte[] table = NativeUltrawidePatcher.BuildTable16(NativeUltrawidePatcher.Standard16By9Tiers);
-            byte[] original = Combine(stock, table, table);
+            byte[] original = Combine(stock, table, table, ParseHex(TierSelection));
             string file = Path.Combine(_runtime, "AstroBot-Ultrawide.exe");
             File.WriteAllBytes(file, original);
 
@@ -155,17 +219,18 @@ namespace AstroHybrid.App.Tests
             int aspectRatio, bool scaled4K, bool hasWetnessTable)
         {
             var profile = NativeUltrawidePatcher.GetProfile(aspectRatio == 32);
-            var size = scaled4K ? RenderResolutionPatcher.Scaled4KRenderSize(67, aspectRatio) : profile.Fixed1080pSize;
+            // Scaled 4K gives every tier the scaled size and locks tier 4. Fixed 1080p keeps the profile's tiers and locks tier 1.
+            var size = RenderResolutionPatcher.Scaled4KRenderSize(67, aspectRatio);
+            var tiers = scaled4K ? new[] { size, size, size, size, size } : profile.Tiers;
             var (original, expected) = RenderResolutionFixture.Create(patchedWidth: size.Width, patchedHeight: size.Height);
-            if (scaled4K)
-            {
-                original = Combine(original, ParseHex("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8"));
-                expected = Combine(expected, ParseHex("80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8"));
-            }
+            if (!scaled4K)
+                expected = WithTiers(original, tiers);
+            original = Combine(original, ParseHex(TierSelection));
+            expected = Combine(expected, ParseHex(scaled4K ? TierFourSelection : TierOneSelection));
             if (hasWetnessTable)
             {
                 original = Combine(original, NativeUltrawidePatcher.BuildTable16(NativeUltrawidePatcher.Standard16By9Tiers));
-                expected = Combine(expected, NativeUltrawidePatcher.BuildTable16(new[] { size, size, size, size, size }));
+                expected = Combine(expected, NativeUltrawidePatcher.BuildTable16(tiers));
             }
             string file = Path.Combine(_runtime, "AstroBot-Ultrawide.exe");
             File.WriteAllBytes(file, original);
@@ -306,7 +371,7 @@ namespace AstroHybrid.App.Tests
         public void LegacyWideLaunchPreservesAnamorphicPresentation()
         {
             var (stock, _) = RenderResolutionFixture.Create();
-            File.WriteAllBytes(Path.Combine(_runtime, "AstroBot-Ultrawide.exe"), stock);
+            File.WriteAllBytes(Path.Combine(_runtime, "AstroBot-Ultrawide.exe"), Combine(stock, ParseHex(TierSelection)));
             File.WriteAllText(Path.Combine(_runtime, "astrohybrid-game.json"),
                 $"{{\"TitleId\":\"PPSA21567\",\"UltrawidePatchVersion\":{NativeUltrawidePatcher.CurrentPatchVersion}}}");
 
@@ -346,6 +411,29 @@ namespace AstroHybrid.App.Tests
             Assert.Equal("0.000", env100["ASTROHYBRID_UPSCALER_LOD_BIAS"]);
         }
 
+        // Render tier selection as shipped, and with the game locked to tier 1 or 4.
+        private const string TierSelection = "80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8";
+        private const string TierOneSelection = "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8010000009039C8";
+        private const string TierFourSelection = "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8040000009039C8";
+        // World map camera limits: vmulss xmm1, xmm1, [rax+0x288] at offset +6.
+        private const string MapCameraLimit = "C4E37921C02BC5F25988880200004584ED7427C5F81013";
+        // Bytes before the 16/9 pointer clamp (VA 0x8745274).
+        private const string PointerClampPrefix = "0AD7A3BC8FC2753D00000000";
+
+        // The stock sizes of RenderResolutionFixture.Create replaced tier by tier.
+        private static byte[] WithTiers(byte[] stock, (int Width, int Height)[] tiers)
+        {
+            var result = (byte[])stock.Clone();
+            foreach (var site in NativeUltrawidePatcher.BuildTierSites(NativeUltrawidePatcher.Standard16By9Tiers, tiers))
+            {
+                int replaced = 0;
+                for (int offset; (offset = FindPattern(result, site.Signature)) >= 0; replaced++)
+                    Buffer.BlockCopy(site.Replacement, 0, result, offset, site.Replacement.Length);
+                Assert.Equal(site.ExpectedCount, replaced);
+            }
+            return result;
+        }
+
         internal static byte[] CreateNativeVariantFixture(bool superUltrawide)
         {
             byte[] fixture = CreateFullNativeFixture(out _, out _, out _, out _, out _, out _, out _, out _, out _, out _);
@@ -356,7 +444,8 @@ namespace AstroHybrid.App.Tests
         private static byte[] CreateFullNativeFixture(
             out int clampOffset, out int cam1Offset, out int cam2Offset,
             out int videoOutOffset, out int taaSharpenOffset, out int uiOffset,
-            out int inv960Offset, out int orthoDispOffset, out int slotOffset, out int expectedDisp)
+            out int inv960Offset, out int orthoDispOffset, out int slotOffset, out int expectedDisp,
+            int mapCameraLimits = 1, int tierSelections = 1)
         {
             var (tierStock, _) = RenderResolutionFixture.Create(lightTileTableCount: 0);
 
@@ -399,8 +488,13 @@ namespace AstroHybrid.App.Tests
             WriteCode(ParseHex("488B054B05F30D448BB8000500004539EF7D28"));
             WriteCode(ParseHex("488B050105F30D3998040500007D34"));
 
-            // Include the render tier selection site (Fixed4KSites) so native tier-4 lock tests exercise the real binary site.
-            WriteCode(ParseHex("80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8"));
+            // Include the render tier selection site (Fixed4KSites) so native tier lock tests exercise the real binary site.
+            for (int i = 0; i < tierSelections; i++)
+                WriteCode(ParseHex(TierSelection));
+
+            // World map camera limits (VA 0x6fb8b5f).
+            for (int i = 0; i < mapCameraLimits; i++)
+                WriteCode(ParseHex(MapCameraLimit));
 
             // Pad .elf0 to 0x200 alignment
             int elf0RawSize = ((int)codeMs.Length + 0x1FF) & ~0x1FF;
@@ -411,9 +505,9 @@ namespace AstroHybrid.App.Tests
             using var roMs = new MemoryStream();
             void WriteRo(byte[] b) => roMs.Write(b, 0, b.Length);
 
-            WriteRo(new byte[] { 0xAA, 0xBB, 0xCC, 0xDD });
+            WriteRo(ParseHex(PointerClampPrefix));
             clampOffset = elf2Raw + (int)roMs.Position;
-            WriteRo(ParseHex("398EE33F0000803F"));
+            WriteRo(ParseHex("398EE33F0000803F00000000"));
 
             int cam1Rel = (int)roMs.Position;
             WriteRo(ParseHex("FFFF7FFFFFFF7F7F00000000398EE33F0000000000000000"));

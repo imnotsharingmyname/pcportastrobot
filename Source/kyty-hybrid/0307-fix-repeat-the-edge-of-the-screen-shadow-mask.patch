@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(renderer): repeat the edge of the half-size screen shadow
+ mask
+
+Astro Bot's screen-space shadow pass (cs 0xcae1421118b2e920) writes half the render
+size into a mask that is always 1920x1080. The deferred lighting gathers that mask with
+a footprint that reaches one texel past the half-size picture. At 3840x2160 that texel
+is outside the image and clamps to the edge. At any smaller render size (native
+ultrawide, 1440p, the lower tiers) it is image memory no pass writes: 0, full shadow.
+The last row and column of the picture came out darker, and the temporal upscaler
+dragged them inwards as thin lines about 100 pixels from the bottom and right edges
+while the camera turned.
+
+After the pass, the last valid row and column of the mask are copied one texel outwards,
+which gives the lighting and the mask's own history read what clamping gives at 4K. The
+size comes from the descriptor of the half-size depth the pass reads; at 3840x2160
+nothing is copied. KYTY_SHADOW_MASK_EDGE=0 from the start restores the old behaviour
+(switched off live, the texels copied last stay in the mask).
+---
+ .../host_gpu/renderer/image/image.cpp         | 44 ++++++++++++++++
+ src/graphics/host_gpu/renderer/image/image.h  |  4 ++
+ .../host_gpu/renderer/renderCompute.cpp       | 51 +++++++++++++++++++
+ 3 files changed, 99 insertions(+)
+
+diff --git a/src/graphics/host_gpu/renderer/image/image.cpp b/src/graphics/host_gpu/renderer/image/image.cpp
+index 06af089..e384159 100644
+--- a/src/graphics/host_gpu/renderer/image/image.cpp
++++ b/src/graphics/host_gpu/renderer/image/image.cpp
+@@ -907,6 +907,50 @@ void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
+ 	        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {}, command.Identity());
+ }
+ 
++void Image::ExtendEdge(uint32_t width, uint32_t height) {
++	const auto& extent = backing.extent;
++	EXIT_IF(width == 0 || height == 0 || backing.samples != 1 ||
++	        FullAspectMask(backing.format) != vk::ImageAspectFlagBits::eColor);
++	const bool right  = width < extent.width;
++	const bool bottom = height < extent.height;
++	if (!right && !bottom) {
++		return;
++	}
++	KYTY_GPU_OP_SITE("image.extend_edge");
++	NoteContentWrite();
++	m_scheduler.EndRendering();
++	// Every source texel is inside the part and every destination outside it, so the regions of
++	// this copy within one image never overlap.
++	std::array<vk::ImageCopy, 3> copies {};
++	uint32_t                     copy_count = 0;
++	auto add = [&](uint32_t src_x, uint32_t src_y, uint32_t dst_x, uint32_t dst_y, uint32_t w,
++	               uint32_t h) {
++		auto& copy          = copies[copy_count++];
++		copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
++		copy.dstSubresource = copy.srcSubresource;
++		copy.srcOffset      = {static_cast<int32_t>(src_x), static_cast<int32_t>(src_y), 0};
++		copy.dstOffset      = {static_cast<int32_t>(dst_x), static_cast<int32_t>(dst_y), 0};
++		copy.extent         = {w, h, 1};
++	};
++	if (right) {
++		add(width - 1, 0, width, 0, 1, std::min(height, extent.height));
++	}
++	if (bottom) {
++		add(0, height - 1, 0, height, std::min(width, extent.width), 1);
++	}
++	if (right && bottom) {
++		add(width - 1, height - 1, width, height, 1, 1);
++	}
++	const auto command = m_scheduler.Current().HelperSink();
++	Transit(vk::ImageLayout::eGeneral,
++	        vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite, {},
++	        command.Identity());
++	command.copyImage(backing.image, vk::ImageLayout::eGeneral, backing.image,
++	                  vk::ImageLayout::eGeneral, copy_count, copies.data());
++	Transit(vk::ImageLayout::eGeneral,
++	        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {}, command.Identity());
++}
++
+ namespace ImageOps {
+ 
+ void Validate(const ImageInfo& info) {
+diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
+index 5194b4b..50d8660 100644
+--- a/src/graphics/host_gpu/renderer/image/image.h
++++ b/src/graphics/host_gpu/renderer/image/image.h
+@@ -121,6 +121,10 @@ public:
+ 	             const ImageSubresourceRange& destination_range);
+ 	void CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tiler);
+ 	void CopyMip(Image& source, uint32_t mip, uint32_t layer);
++	// Repeats the last column and row of the top-left width x height part one texel outwards, where
++	// the image is larger than that part (nothing otherwise): a filtered read at the part's edge then
++	// finds what clamping would have returned. Single-layer 2D color images.
++	void ExtendEdge(uint32_t width, uint32_t height);
+ 
+ 	// Native contents identity. Every recorded write to this image gives it a fresh serial
+ 	// (Image copy/upload/resolve methods here, TextureCache::MarkImageGpuModified for draws,
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index ce51121..7bb13b0 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -61,6 +61,55 @@ namespace Libs::Graphics {
+ static std::atomic<uint64_t> g_overlap_direct {0}, g_overlap_pairs {0}, g_overlap_taken {0},
+     g_overlap_indirect {0}, g_overlap_empty_indirect {0};
+ static Live::Switch g_skip_empty_indirect("KYTY_SKIP_EMPTY_INDIRECT", Live::ParseDefaultOn);
++// KYTY_SHADOW_MASK_EDGE (default 1): ExtendShadowMaskEdge. To see the old picture start with 0: when
++// it is switched off live the mask keeps the texels copied last, which no pass overwrites.
++static Live::Switch g_shadow_mask_edge("KYTY_SHADOW_MASK_EDGE", Live::ParseDefaultOn);
++
++// Astro Bot's screen-space shadow pass writes a mask at half the render size, always into a
++// 1920x1080 image, and the deferred lighting gathers it with a footprint that reaches one texel past
++// the half-size picture. At 3840x2160 that texel is past the image and clamps to the edge; at any
++// smaller render size (native ultrawide, 1440p, the lower tiers) it is image memory that no pass
++// writes, 0, which means full shadow. The last row and column of the picture then came out darker,
++// and temporal upscaling dragged them inwards as thin lines while the camera turned. The mask's
++// history read has the same reach. Repeating the edge texels once gives both what 4K gives.
++static void ExtendShadowMaskEdge(TextureCache& textures, const ShaderStageRuntime& stage,
++                                 const PreparedBindings& bindings) {
++	constexpr uint64_t ScreenShadowPass = 0xcae1421118b2e920ull;
++	const auto&        program          = *stage.program;
++	if (program.shader_hash != ScreenShadowPass || !g_shadow_mask_edge.On() ||
++	    bindings.images.size() != program.info.images.size()) {
++		return;
++	}
++	Image*   mask   = nullptr;
++	uint32_t width  = 0;
++	uint32_t height = 0;
++	for (uint32_t i = 0; i < program.info.images.size(); i++) {
++		auto* image = textures.TryGetImage(bindings.images[i].image_id);
++		if (image == nullptr || !image->backing.image) {
++			continue;
++		}
++		if (program.info.images[i].resource_class ==
++		    ShaderRecompiler::IR::ImageResourceClass::Storage) {
++			mask = image;
++		} else if (image->info.pixel_format == vk::Format::eR32Sfloat) {
++			// The half-size depth, whose descriptor has the size the pass writes.
++			const auto depth =
++			    DecodeNativeDescriptor<ShaderTextureResource>(stage.resources->images[i]);
++			width  = static_cast<uint32_t>(depth.Width5()) + 1u;
++			height = static_cast<uint32_t>(depth.Height5()) + 1u;
++		}
++	}
++	if (mask == nullptr || width == 0 || height == 0) {
++		return;
++	}
++	static std::atomic_bool logged = false;
++	if (!logged.exchange(true, std::memory_order_relaxed)) {
++		std::printf("KYTY_SHADOW_MASK_EDGE: screen shadows %ux%u in %ux%u\n", width, height,
++		            mask->backing.extent.width, mask->backing.extent.height);
++		std::fflush(stdout);
++	}
++	mask->ExtendEdge(width, height);
++}
+ static std::atomic<int64_t> g_overlap_last_print_ns {0};
+ 
+ static void PrintDispatchOverlap(bool enabled) {
+@@ -784,6 +833,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	if (program.info.bda_writes) {
+ 		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash);
+ 	}
++	ExtendShadowMaskEdge(m_context.GetTextureCache(), input_info.stage, bindings);
+ 	// A proven uniform buffer fill leaves a known value (e.g. DCC fast-clear codes). Recording
+ 	// it lets consumers skip reading the range back while nothing else writes it.
+ 	{
+@@ -992,6 +1042,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	if (program.info.bda_writes) {
+ 		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash);
+ 	}
++	ExtendShadowMaskEdge(m_context.GetTextureCache(), input_info.stage, bindings);
+ 	ResetBindings();
+ }
+ 
+-- 
+2.56.1.windows.2
+

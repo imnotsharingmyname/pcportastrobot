@@ -18,7 +18,7 @@ patch_game = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(patch_game)
 
 
-def build_elf64_fixture() -> tuple[bytearray, dict[str, int]]:
+def build_elf64_fixture(map_camera_limits: int = 1) -> tuple[bytearray, dict[str, int]]:
     """Build a minimal ELF64 binary with PT_LOAD code & rodata segments containing every 01.019.000 signature."""
     code = bytearray()
     offsets: dict[str, int] = {}
@@ -55,6 +55,8 @@ def build_elf64_fixture() -> tuple[bytearray, dict[str, int]]:
     code += patch_game._UI_ORTHO1080_SIG
     code += patch_game._FONT_MAX_WIDTH_SIG
     code += patch_game._FONT_MAX_HEIGHT_SIG
+    offsets["map_limit_rel"] = len(code)
+    code += patch_game._MAP_CAMERA_LIMIT_SIG * map_camera_limits
 
     code_off = 0x1000
     code_va = 0x400000
@@ -69,9 +71,8 @@ def build_elf64_fixture() -> tuple[bytearray, dict[str, int]]:
     ro_off = code_off + code_filesz
 
     ro = bytearray()
-    ro += b"\xAA\xBB\xCC\xDD"
-    offsets["clamp_rel"] = len(ro)
-    ro += bytes.fromhex("398EE33F0000803F")
+    offsets["clamp_rel"] = len(ro) + 12
+    ro += patch_game._POINTER_CLAMP_SIG
     offsets["cam1_rel"] = len(ro) + 12
     ro += patch_game._CAM_DEFAULT_SIG
     offsets["cam2_rel"] = len(ro) + 12
@@ -105,7 +106,9 @@ def build_elf64_fixture() -> tuple[bytearray, dict[str, int]]:
     offsets["videoout"] = code_off + offsets["videoout_rel"]
     offsets["taa_sharpen"] = code_off + offsets["taa_sharpen_rel"]
     offsets["ortho_disp"] = code_off + offsets["ortho_rel"] + 12
+    offsets["map_limit"] = code_off + offsets["map_limit_rel"]
     offsets["clamp"] = ro_off + offsets["clamp_rel"]
+    offsets["expected_map_disp"] = (ro_va + offsets["clamp_rel"]) - (code_va + offsets["map_limit_rel"] + 14)
     offsets["cam1"] = ro_off + offsets["cam1_rel"]
     offsets["cam2"] = ro_off + offsets["cam2_rel"]
     offsets["ui3556"] = ro_off + offsets["ui3556_rel"]
@@ -152,6 +155,20 @@ class NativeUltrawideLinuxTests(unittest.TestCase):
                 exp_tiles = struct.pack("<10I", *((h + 15) // 16 for _, h in tiers), *((w + 15) // 16 for w, _ in tiers))
                 self.assertIn(exp_tiles, buf)
                 self.assertNotIn(patch_game._LIGHT_TILE_TABLES_SIG, buf)
+                # The world map limits read the untouched 16/9 clamp: vmulss xmm1, xmm1, [rip+disp32].
+                limit = off["map_limit"]
+                self.assertEqual(bytes(buf[limit : limit + 10]), bytes.fromhex("C4E37921C02BC5F2590D"))
+                self.assertEqual(struct.unpack_from("<i", buf, limit + 10)[0], off["expected_map_disp"])
+                self.assertEqual(bytes(buf[limit + 14 : limit + 23]), bytes.fromhex("4584ED7427C5F81013"))
+
+    def test_map_camera_limits_need_a_unique_site(self) -> None:
+        for count in (0, 2):
+            with self.subTest(count=count):
+                buf, off = build_elf64_fixture(map_camera_limits=count)
+                self.assertTrue(patch_game.apply_native_ultrawide(buf, 21))
+                self.assertEqual(buf.count(patch_game._MAP_CAMERA_LIMIT_SIG), count)
+                # The rest of the wide patch does not depend on it.
+                self.assertEqual(struct.unpack_from("<II", buf, off["videoout"]), (3440, 1440))
 
     def test_legacy_fallback_and_cli_variants(self) -> None:
         buf, _ = build_elf64_fixture()
@@ -164,7 +181,7 @@ class NativeUltrawideLinuxTests(unittest.TestCase):
             features = json.loads((run / "features.json").read_text(encoding="utf-8"))
             self.assertTrue(features["ultrawide"])
             self.assertTrue(features["superUltrawide"])
-            self.assertEqual(features["ultrawidePatchVersion"], 5)
+            self.assertEqual(features["ultrawidePatchVersion"], 6)
             self.assertIn("AstroBot-Ultrawide", features["variants"])
             self.assertIn("AstroBot-SuperUltrawide", features["variants"])
             # 16:9 base AstroBot must remain completely untouched
