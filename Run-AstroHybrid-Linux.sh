@@ -18,8 +18,8 @@
 #   ASTROHYBRID_LSFG=2|3|4  frame generation with lsfg-vk (2x/3x/4x, default off; needs lsfg-vk 2.x)
 #   ASTROHYBRID_LSFG_FLOW   lsfg-vk flow scale 0.25..1.0 (default 0.5)
 #   ASTROHYBRID_LSFG_PERF=0 lsfg-vk quality mode (default: performance mode)
-#   ASTROHYBRID_MIN_GAME_STEP_HZ  lowest real-time game step, 7..30 (default: 7 when setup added the
-#                           physics fixes, else 30)
+#   ASTROHYBRID_MIN_GAME_STEP_HZ  lowest real-time game step, 7..30 (default: 30; lower values can crash
+#                           the game's physics)
 #   ASTROHYBRID_MAX_GAME_STEP_HZ  highest real-time game step, 60..240 (default: 240 when setup added the
 #                           physics fixes, else 120)
 set -euo pipefail
@@ -134,11 +134,12 @@ if [ -z "${ASTROHYBRID_GAME_SPEED:-}" ] && [ -f "$features" ]; then
         fi
     fi
 fi
-# Game-step range, as LauncherService does: real-time speed from 7 to 240 FPS when setup added the physics fixes
-# (without them physics break below 30 FPS and jumps above 85); otherwise kyty_gpu keeps its 30..120 range.
+# Game-step range, as LauncherService does: real-time speed from 30 to 240 FPS when setup added the physics fixes
+# (without them more jumps fail above 85 FPS); otherwise kyty_gpu keeps its 30..120 range. The floor stays at 30:
+# with 7 the physics of the game crashed in Shuriken with sparse images, which cards under 16 GB use.
 if [ -f "$features" ] \
     && grep -Eq '"PhysicsFixes"[[:space:]]*:[[:space:]]*true' "$features"; then
-    export ASTROHYBRID_MIN_GAME_STEP_HZ="${ASTROHYBRID_MIN_GAME_STEP_HZ:-7}"
+    export ASTROHYBRID_MIN_GAME_STEP_HZ="${ASTROHYBRID_MIN_GAME_STEP_HZ:-30}"
     export ASTROHYBRID_MAX_GAME_STEP_HZ="${ASTROHYBRID_MAX_GAME_STEP_HZ:-240}"
 fi
 

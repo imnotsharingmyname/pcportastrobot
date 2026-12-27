@@ -356,9 +356,9 @@ namespace AstroHybrid.App.Tests
         }
 
         [Theory]
-        [InlineData(true, "7", "240")]
+        [InlineData(true, "30", "240")]
         [InlineData(false, "30", "120")]
-        public void OnlyAnExecutableWithTheFixesGetsTheWideGameStepRange(bool fixes, string low, string high)
+        public void OnlyAnExecutableWithTheFixesGetsTheHigherGameStepCeiling(bool fixes, string low, string high)
         {
             var env = new Dictionary<string, string>();
             LauncherService.AddGameStepRange(env, fixes);

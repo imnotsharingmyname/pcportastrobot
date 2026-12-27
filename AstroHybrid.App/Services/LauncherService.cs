@@ -446,10 +446,11 @@ namespace AstroHybrid.App.Services
         // inherited from the environment never overrides the launcher's choice.
         /// <summary>The rates at which the game keeps real-time speed. Without the physics fixes in the executable that
         /// starts (Services/ForkPatches.cs) the range is 30..120: below it bridges and scarecrows disappear, and above it
-        /// more jumps fail to leave the ground (#508). With them it is 7..240.</summary>
+        /// more jumps fail to leave the ground (#508). With them it is 30..240. The floor stays at 30: with 7 the physics
+        /// of the game crashed in Shuriken with sparse images, which cards under 16 GB use.</summary>
         internal static void AddGameStepRange(Dictionary<string, string> env, bool physicsFixes)
         {
-            env["ASTROHYBRID_MIN_GAME_STEP_HZ"] = physicsFixes ? "7" : "30";
+            env["ASTROHYBRID_MIN_GAME_STEP_HZ"] = "30";
             env["ASTROHYBRID_MAX_GAME_STEP_HZ"] = physicsFixes ? "240" : "120";
         }
 
