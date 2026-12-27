@@ -11,7 +11,7 @@ tu monitor. Con el HDR apagado, la imagen es exactamente la de siempre.
    - **Automatic (when Windows HDR is on)** (recomendado): HDR solo si Windows tiene el HDR encendido en ese
      monitor. Si no, el juego sale en SDR como siempre.
    - **On**: pide HDR10 aunque Windows no informe HDR (para pantallas que lo informan mal).
-   - **Off**: siempre SDR.
+   - **Off** (así viene): siempre SDR.
 3. Debajo se ve lo que informa tu monitor: brillo pico, brillo a pantalla completa y negro. Si cambiaste algo en
    Windows con el launcher abierto, tocá **Refresh**.
 

@@ -39,9 +39,16 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void ANewInstallationKeepsHdrOffEvenWithWindowsHdrOn()
+        {
+            Assert.Equal(HdrOptions.Off, new AppSettings().HdrMode);
+            Assert.DoesNotContain(Environment(new AppSettings(), Oled(true)).Keys, name => name.StartsWith("KYTY_GPU_HDR", StringComparison.Ordinal));
+        }
+
+        [Fact]
         public void AutomaticWithWindowsHdrUsesTheDisplayValues()
         {
-            var env = Environment(new AppSettings(), Oled(true));
+            var env = Environment(new AppSettings { HdrMode = HdrOptions.Automatic }, Oled(true));
 
             Assert.Equal("auto", env["KYTY_GPU_HDR"]);
             Assert.Equal("200", env["KYTY_GPU_HDR_PAPER_WHITE"]);

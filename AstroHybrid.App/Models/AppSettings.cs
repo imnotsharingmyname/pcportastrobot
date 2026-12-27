@@ -262,8 +262,9 @@ namespace AstroHybrid.App.Models
         public bool StrictVSync { get; set; } = false;
 
         // Native HDR (Services/HdrOptions.cs): 0 automatic (when Windows HDR is on for the game's display), 1 on, 2 off.
+        // Off until the user asks for it: Automatic would change the picture of every PC with Windows HDR on after an update.
         [JsonPropertyName("hdr")]
-        public int HdrMode { get; set; } = 0;
+        public int HdrMode { get; set; } = 2;
 
         // Peak and full-screen brightness in nits from the HDR calibration; 0 = what Windows reports for the display.
         [JsonPropertyName("hdrPeak")]
