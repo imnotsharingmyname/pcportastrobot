@@ -33,7 +33,10 @@ namespace AstroHybrid.App.Services
         {
             "KYTY_GPU_WIDTH", "KYTY_GPU_HEIGHT", "KYTY_GPU_FULLSCREEN", "KYTY_GPU_PRESENT_MODE", "KYTY_GPU_HOST_MODULE",
             "KYTY_CP_PRIORITY", "KYTY_SUBMIT_WAIT_BEFORE_SIGNAL", "KYTY_HANG_WATCHDOG",
-            "KYTY_PIPELINE_LIST", "KYTY_PIPELINE_LIST_CROSS", "KYTY_PIPELINE_LIST_PREPARE"
+            "KYTY_PIPELINE_LIST", "KYTY_PIPELINE_LIST_CROSS", "KYTY_PIPELINE_LIST_PREPARE",
+            // HDR output (HdrOptions.ApplyEnvironment): the swapchain, its metadata and the present pass. Changing the
+            // brightness, or Windows HDR in Automatic, does not change what the lists build.
+            "KYTY_GPU_HDR", "KYTY_GPU_HDR_PEAK", "KYTY_GPU_HDR_FULL_FRAME", "KYTY_GPU_HDR_PAPER_WHITE", "KYTY_GPU_HDR_BLACK"
         };
 
         public static string ListPath(string runHybrid) => Path.Combine(runHybrid, "PipelineLists", "PPSA21567.kyplst");

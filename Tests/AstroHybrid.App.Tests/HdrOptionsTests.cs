@@ -64,6 +64,17 @@ namespace AstroHybrid.App.Tests
             Assert.Equal("0", env["KYTY_GPU_HDR_BLACK"]);
         }
 
+        [Fact]
+        public void HdrSettingsDoNotRepeatTheShaderPreparation()
+        {
+            var sdr = new Dictionary<string, string> { ["KYTY_UNIFORM_BUFFERS"] = "1" };
+            var hdr = new Dictionary<string, string>(sdr);
+            HdrOptions.ApplyEnvironment(hdr, HdrOptions.On, 950, 250, 180, 0.02, Oled(true));
+
+            Assert.Equal(5, hdr.Keys.Count(k => k.StartsWith("KYTY_GPU_HDR", StringComparison.Ordinal)));
+            Assert.Equal(ShaderPrep.SwitchDigest(sdr), ShaderPrep.SwitchDigest(hdr));
+        }
+
         [Theory]
         [InlineData(HdrOptions.Automatic, true, true)]
         [InlineData(HdrOptions.Automatic, false, false)]
