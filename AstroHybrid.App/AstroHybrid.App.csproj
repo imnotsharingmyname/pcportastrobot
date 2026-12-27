@@ -126,6 +126,7 @@
     <Compile Include="Services\SettingsManager.cs" />
     <Compile Include="Services\ControllerPrompts.cs" />
     <Compile Include="Services\RenderResolutionPatcher.cs" />
+    <Compile Include="Services\NativeUltrawidePatcher.cs" />
     <Compile Include="Services\GameValidator.cs" />
     <Compile Include="Services\GameSource.cs" />
     <Compile Include="Services\PackageReader.cs" />
@@ -133,10 +134,12 @@
     <Compile Include="Services\ZArchiveReader.cs" />
     <Compile Include="Services\BuildManager.cs" />
     <Compile Include="Services\HardwareDetector.cs" />
+    <Compile Include="Services\ExternalStutterAdvisor.cs" />
     <Compile Include="Services\ControllerDetector.cs" />
     <Compile Include="Services\HeadlessProcessLifetime.cs" />
     <Compile Include="Services\InstallationManager.cs" />
     <Compile Include="Services\ShaderPrep.cs" />
+    <Compile Include="Services\ShaderPrepProgress.cs" />
     <Compile Include="Services\Patch0107.cs" />
     <Compile Include="Views\ShaderPrepWindow.cs" />
     <Compile Include="Services\LauncherService.cs" />

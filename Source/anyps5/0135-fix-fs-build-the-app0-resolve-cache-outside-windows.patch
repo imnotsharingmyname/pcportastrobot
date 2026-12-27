@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(fs): build the /app0/ resolve cache outside Windows
+
+0131 declared PathFastEnabled, IsImmutableApp0Path and the resolve cache in
+the Windows-only block of General.cpp, but the shared path functions use
+them, so libc did not compile on Linux. Close the block around them. The
+Windows code does not change.
+---
+ core/libs/prx/libc/src/General.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/core/libs/prx/libc/src/General.cpp b/core/libs/prx/libc/src/General.cpp
+index 0a57900abdaf9927e6100e1a3dccd9143f48b41a..85f1b23553cdfb213ed3e9cc6f149380b3905da2 100644
+--- a/core/libs/prx/libc/src/General.cpp
++++ b/core/libs/prx/libc/src/General.cpp
+@@ -302,6 +302,7 @@ bool MatchWineLiteralNames(const std::filesystem::path& directory, std::span<Nam
+     std::move(results.begin(), results.end(), names.begin());
+     return true;
+ }
++#endif
+ 
+ bool PathFastEnabled() {
+     static const bool enabled = [] {
+@@ -337,6 +338,7 @@ App0ResolveCache& GetApp0ResolveCache() {
+     return *cache;
+ }
+ 
++#ifdef _WIN32
+ bool CaseInsensitiveDirectoryWindows(const std::filesystem::path& directory) {
+     if (PathFastEnabled()) {
+         static auto* cacheLock = new std::shared_mutex();
+-- 
+2.56.1.windows.2
+
