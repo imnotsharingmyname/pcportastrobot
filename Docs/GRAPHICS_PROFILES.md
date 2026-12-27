@@ -20,4 +20,6 @@ The measurements used PPSA21567 01.019.000. Sky Garden at 1080p internal could u
 
 The 3440 × 1440 display preset controls host presentation. The ultrawide game variant supplies the wider projection while using the game's existing render targets. Game UI is part of the composed video-out image. The PC performance overlay is drawn separately at presentation size.
 
+In the 21:9 and 32:9 game variants, the fixed 1920 × 1080 profile keeps the game on the variant's own second render tier: 2432 × 1016 in 21:9 and 2304 × 648 in 32:9. The tables of that tier stay as they are in the variant, and dynamic resolution cannot move to another one.
+
 Use the detailed Performance Overlay and F2 to inspect the actual temporal input and output, reconstruction path, video-out, and swapchain when resolution diagnostics are available. A scale sets the scene dimensions. The upscaler choice separately selects which reconstruction API the runtime requests.
