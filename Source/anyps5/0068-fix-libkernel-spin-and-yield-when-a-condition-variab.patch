@@ -1,0 +1,180 @@
+From cc5099be83cabf7d59e8c28574d049b77fd514e1 Mon Sep 17 00:00:00 2001
+From: cocoa55 <284489448+cocoa55@users.noreply.github.com>
+Date: Fri, 30 Oct 2026 22:47:35 -0400
+Subject: [PATCH 068/129] fix(libkernel): spin and yield when a condition
+ variable wait relocks its mutex
+
+FreeBSD 11.4's _mutex_cv_lock takes the mutex back through
+mutex_lock_common, so a woken waiter tries once, spins and yields by
+the mutex's counts before it blocks. The wait here called the native
+lock directly; it now goes through the same spin and yield path as
+scePthreadMutexLock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 16375634e31e44e35ff62a7ab513811d5249b292)
+---
+ .../prx/libkernel/Pthread/include/Mutex.hpp   |  3 +
+ core/libs/prx/libkernel/Pthread/src/Cond.cpp  |  5 +-
+ core/libs/prx/libkernel/Pthread/src/Mutex.cpp |  8 +++
+ core/libs/tests/GuestPthreadMutexSpin.cpp     | 58 +++++++++++++++++++
+ docs/dev/debt/libkernel.md                    |  2 +-
+ 5 files changed, 74 insertions(+), 2 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Pthread/include/Mutex.hpp b/core/libs/prx/libkernel/Pthread/include/Mutex.hpp
+index 06dac17098..9f32d35350 100644
+--- a/core/libs/prx/libkernel/Pthread/include/Mutex.hpp
++++ b/core/libs/prx/libkernel/Pthread/include/Mutex.hpp
+@@ -2,11 +2,14 @@
+ #define CORE_LIBS_PRX_LIBKERNEL_PTHREAD_MUTEX_HPP
+ 
+ #include "SceTypes.hpp"
++#include <mutex>
+ 
+ class MutexOperations {
+ public:
+     static int Timedlock(PthreadMutex* mutex, const KernelTimespec* abstime);
+     static bool IsOwned(const PthreadMutex* mutex);
++    static bool SpinAcquire(PthreadMutex mutex, std::timed_mutex& native);
++    static bool SpinAcquire(PthreadMutex mutex, std::recursive_timed_mutex& native);
+ 
+     template<typename TTry, typename TPause, typename TYield>
+     static bool SpinAcquire(int spins, int yields, TTry tryAcquire, TPause pause, TYield yield) {
+diff --git a/core/libs/prx/libkernel/Pthread/src/Cond.cpp b/core/libs/prx/libkernel/Pthread/src/Cond.cpp
+index 2a899990cb..3d20de74f8 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Cond.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Cond.cpp
+@@ -140,7 +140,10 @@ template <class TNative>
+ struct WakingLock {
+     PthreadMutex mutex;
+     TNative& native;
+-    void lock() { native.lock(); }
++    void lock() {
++        if (!MutexOperations::SpinAcquire(mutex, native))
++            native.lock();
++    }
+     void unlock() {
+         native.unlock();
+ #ifdef _WIN32
+diff --git a/core/libs/prx/libkernel/Pthread/src/Mutex.cpp b/core/libs/prx/libkernel/Pthread/src/Mutex.cpp
+index bb89ebd1e9..02af612149 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Mutex.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Mutex.cpp
+@@ -108,6 +108,14 @@ int acquireMutex(PthreadMutex mutex, TAcquire acquire, int unavailable, bool try
+ 
+ }
+ 
++bool MutexOperations::SpinAcquire(PthreadMutex mutex, std::timed_mutex& native) {
++    return spinAcquire(mutex, native);
++}
++
++bool MutexOperations::SpinAcquire(PthreadMutex mutex, std::recursive_timed_mutex& native) {
++    return spinAcquire(mutex, native);
++}
++
+ bool MutexOperations::IsOwned(const PthreadMutex* mutex) {
+     if (!mutex)
+         throw std::invalid_argument("Mutex pointer is null");
+diff --git a/core/libs/tests/GuestPthreadMutexSpin.cpp b/core/libs/tests/GuestPthreadMutexSpin.cpp
+index bb81944815..bc351d8bb8 100644
+--- a/core/libs/tests/GuestPthreadMutexSpin.cpp
++++ b/core/libs/tests/GuestPthreadMutexSpin.cpp
+@@ -1,4 +1,5 @@
+ #include "prx/libkernel/include/Api.hpp"
++#include "prx/libkernel/Pthread/include/Cond.hpp"
+ #include "prx/libkernel/Pthread/include/Mutex.hpp"
+ #include "SceTypes.hpp"
+ #include <atomic>
+@@ -8,6 +9,7 @@
+ static constexpr int SCE_OK = 0;
+ static constexpr int THREADS = 4;
+ static constexpr int ROUNDS = 2000;
++static constexpr int TURNS = 300;
+ 
+ static void Require(bool value) { if (!value) std::abort(); }
+ 
+@@ -93,6 +95,59 @@ static void CheckContention(PthreadMutexattr* attr, int type, int spins, int yie
+     Require(scePthreadMutexDestroy(&shared.mutex) == SCE_OK);
+ }
+ 
++struct Ring {
++    PthreadMutex mutex = nullptr;
++    PthreadCond cond = nullptr;
++    std::atomic<int> inside{0};
++    std::atomic<int> nextId{0};
++    int turn = 0;
++    int total = 0;
++    bool recursive = false;
++    bool timed = false;
++    bool overlapped = false;
++};
++
++static void* APS5_VABI TakeTurns(void* arg) {
++    auto& ring = *static_cast<Ring*>(arg);
++    const int id = ring.nextId.fetch_add(1);
++    for (int round = 0; round < TURNS; ++round) {
++        Require(scePthreadMutexLock(&ring.mutex) == SCE_OK);
++        if (ring.recursive)
++            Require(scePthreadMutexLock(&ring.mutex) == SCE_OK);
++        while (ring.turn % THREADS != id)
++            Require((ring.timed ? scePthreadCondTimedwait(&ring.cond, &ring.mutex, 10000000) : scePthreadCondWait(&ring.cond, &ring.mutex)) == SCE_OK);
++        if (ring.inside.fetch_add(1) != 0)
++            ring.overlapped = true;
++        ++ring.turn;
++        ++ring.total;
++        ring.inside.fetch_sub(1);
++        Require(scePthreadCondBroadcast(&ring.cond) == SCE_OK);
++        if (ring.recursive)
++            Require(scePthreadMutexUnlock(&ring.mutex) == SCE_OK);
++        Require(scePthreadMutexUnlock(&ring.mutex) == SCE_OK);
++    }
++    return nullptr;
++}
++
++static void CheckCondRelock(PthreadMutexattr* attr, int type, int spins, int yields, bool timed) {
++    Ring ring;
++    ring.recursive = type == 2;
++    ring.timed = timed;
++    Require(scePthreadMutexattrSettype(attr, type) == SCE_OK);
++    Require(scePthreadMutexInit(&ring.mutex, attr, "ring") == SCE_OK);
++    Require(scePthreadMutexSetspinloops(&ring.mutex, spins) == SCE_OK);
++    Require(scePthreadMutexSetyieldloops(&ring.mutex, yields) == SCE_OK);
++    Require(scePthreadCondInit(&ring.cond, nullptr, "ring") == SCE_OK);
++    Pthread threads[THREADS] = {};
++    for (auto& thread : threads)
++        Require(scePthreadCreate(&thread, nullptr, TakeTurns, &ring, nullptr) == SCE_OK);
++    for (auto& thread : threads)
++        Require(scePthreadJoin(thread, nullptr) == SCE_OK);
++    Require(!ring.overlapped && ring.total == THREADS * TURNS && ring.turn == THREADS * TURNS);
++    Require(scePthreadCondDestroy(&ring.cond) == SCE_OK);
++    Require(scePthreadMutexDestroy(&ring.mutex) == SCE_OK);
++}
++
+ static void CheckRecursiveRelock(PthreadMutexattr* attr) {
+     PthreadMutex mutex = nullptr;
+     Require(scePthreadMutexattrSettype(attr, 2) == SCE_OK);
+@@ -117,6 +172,9 @@ int main() {
+         CheckContention(&attr, type, 0, 4);
+         CheckContention(&attr, type, 100, 4);
+         CheckContention(&attr, type, -1, -1);
++        CheckCondRelock(&attr, type, 2000, 4, false);
++        CheckCondRelock(&attr, type, 0, 0, false);
++        CheckCondRelock(&attr, type, 2000, 4, true);
+     }
+     Require(scePthreadMutexattrDestroy(&attr) == SCE_OK);
+ }
+diff --git a/docs/dev/debt/libkernel.md b/docs/dev/debt/libkernel.md
+index 6d5641a552..35502adbfd 100644
+--- a/docs/dev/debt/libkernel.md
++++ b/docs/dev/debt/libkernel.md
+@@ -295,7 +295,7 @@
+ - [inet_ntop, inet_pton](../../../core/libs/prx/libkernel/Socket/src/AddressConversion.cpp) (libkernel) - an `AF_INET6` result of `inet_ntop` is followed by zero bytes up to `size`. In a payload process on a PS5 (firmware 12.70), the text forms, the order of the checks and this padding were measured through both exports. The padding was sampled at sizes from 3 to 65536, above 64 only at 65, 128, 256, 1024, 4096 and 65536; the sizes that were not sampled, sizes above 65536 and a title process are assumed to behave the same. Two titles (PPSA03001 at 0x249355d, PPSA07426 at 0x186d3ca) disassembled for this entry call `inet_pton` once each with the family constant 2 and test only whether the result is 0, so 1 and -1 both take the use path; what they do with `AF_INET6` is not shown.
+ - [_fstatfs](../../../core/libs/prx/libkernel/File/src/Stdio.cpp) (libkernel) reports the host volume of a file, not a console mount: block sizes, block counts, name length and the read-only, `nosuid` and `noexec` flags (on Windows only read-only, and `f_files` and `f_ffree` are 0). The type, mount names, owner, filesystem id and I/O counters are 0 or empty. Sockets, pipes and kqueues return `EINVAL`, as FreeBSD's `getvnode` does. A character device, including `/dev/random` and `/dev/urandom`, reports FreeBSD 11.4's [`devfs_statfs`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/fs/devfs/devfs_vfsops.c#L225-L237) values on every host: no flags, 512-byte blocks, 2 blocks, nothing free and a 255-byte name limit. A Windows descriptor that is none of these throws. Stremio Plus (PPSA74126) reads the free space before a download and only logs the other fields
+ - [pthread_spin_lock](../../../core/libs/prx/libkernel/Pthread/Posix/Spinlock.cpp) (libkernel) - a lock taken again by the thread that holds it throws here. On a PS5 (firmware 12.70) that call had not returned after 2 s, as FreeBSD 11.4 libthr [`thr_pspinlock.c`](https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libthr/thread/thr_pspinlock.c) spins forever
+-- [pthread_mutex_getspinloops_np, pthread_mutex_setspinloops_np, pthread_mutex_getyieldloops_np, pthread_mutex_setyieldloops_np and their scePthreadMutex counterparts](../../../core/libs/prx/libkernel/Pthread/src/Mutex.cpp) (libkernel) - unlike FreeBSD 11.4's `mutex_lock_sleep`, a condition variable wait relocks without spinning, priority-inherit and -protect mutexes spin, and a negative count spins 0 times, not until it wraps; unmeasured on the console. Measured on PS5 firmware 13.60: the defaults are 2000 spins for an adaptive mutex (type 4) and 0 otherwise, with 0 yields, for mutexes from `pthread_mutex_init` and `scePthreadMutexInit` alike, as FreeBSD 11.4's [`mutex_init_body`](https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libthr/thread/thr_mutex.c#L236-L272) sets them; every get and set, the yield setter included, returns `EINVAL` (22, or `0x80020016` from the `scePthreadMutex` calls) on a destroyed mutex without writing the output
++- [pthread_mutex_getspinloops_np, pthread_mutex_setspinloops_np, pthread_mutex_getyieldloops_np, pthread_mutex_setyieldloops_np and their scePthreadMutex counterparts](../../../core/libs/prx/libkernel/Pthread/src/Mutex.cpp) (libkernel) - unlike FreeBSD 11.4's `mutex_lock_sleep`, priority-inherit and -protect mutexes spin, and a negative count spins 0 times, not until it wraps; unmeasured on the console. Measured on PS5 firmware 13.60: the defaults are 2000 spins for an adaptive mutex (type 4) and 0 otherwise, with 0 yields, for mutexes from `pthread_mutex_init` and `scePthreadMutexInit` alike, as FreeBSD 11.4's [`mutex_init_body`](https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libthr/thread/thr_mutex.c#L236-L272) sets them; every get and set, the yield setter included, returns `EINVAL` (22, or `0x80020016` from the `scePthreadMutex` calls) on a destroyed mutex without writing the output
+ - [pthread_mutexattr_setkind_np](../../../core/libs/prx/libkernel/Pthread/Posix/Mutex.cpp) (libkernel) keeps the low 16 bits of the kind as a signed value; `pthread_mutexattr_gettype` fails with `EINVAL` only for a kind above 4, so a negative kind is returned with success, and `pthread_mutex_init` and `scePthreadMutexInit` fail with `EINVAL` for a kind outside 1 to 4 without touching the mutex. Measured in #10725 by running the firmware 13.42 `libkernel.sprx` and `libkernel_sys.sprx` in an emulator, not on a console or in a title process
+ - [pthread_cond_signalto_np, scePthreadCondSignalto](../../../core/libs/prx/libkernel/Pthread/src/Cond.cpp) (libkernel) wake every waiter of the condition variable, so the other waiters see a spurious wakeup, where a payload process on PS5 firmware 13.60 woke only the target and the other waiter of two timed out; waking one thread would need a wait per waiter in the condition variable every wait shares. A thread handle that does not exist returns `EPERM` here, where that console returned `ESRCH`. Otherwise they follow that console: a null thread returns `EINVAL` and a thread that is not waiting on the condition variable `EPERM`, which a registry of each condition variable's waiting threads answers. A thread joins it before it releases the mutex, so a caller holding that mutex wakes it; a caller that does not can find it registered before it blocks and lose the wakeup, as `scePthreadCondSignal` can
+ - [pthread_rwlockattr_gettype_np, scePthreadRwlockattrGettype](../../../core/libs/prx/libkernel/Pthread/Posix/Rwlock.cpp) (libkernel) report the type stored by `scePthreadRwlockattrSettype`, which accepts any value and which read-write locks do not apply; the console's valid types and their effect are unverified. A null or uninitialized attribute throws, as for `pthread_rwlockattr_getpshared`
+-- 
+2.56.1.windows.2
+

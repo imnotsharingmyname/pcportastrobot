@@ -1,0 +1,114 @@
+From ed2e1b3989f4c0328d07c8d82b2110d2e3b133ab Mon Sep 17 00:00:00 2001
+From: Nicolas Abosch <88494836+nicolasabosch@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 20:55:30 -0300
+Subject: [PATCH 097/129] perf(libkernel): return at once from a zero-timeout
+ semaphore or event flag wait that cannot be satisfied
+
+sceKernelWaitSema and sceKernelWaitEventFlag with a timeout of 0 enqueued a
+waiter, read the clock, ran the alertable wait and woke every other waiter on
+the way out, only to time out. A guest that polls a semaphore this way pays
+that cost on every call. After the token or pattern check fails, return
+SCE_KERNEL_ERROR_ETIMEDOUT immediately with the same results as the slow path
+(timeout stays 0, the event flag reports its pattern). The check order, the
+deleted and single-waiter errors, and the token handout are unchanged.
+
+The event flag wait's steady_clock reads that only feed the wait trace now run
+only when APS5_TRACE_WAITS is set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4d059d71b8116ff2ec5e2ff60c562b82fd4324d0)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: the GuestSemaphore.cpp test hunk targets later upstream tests and was not carried; GuestKernelErrors coverage is kept.
+---
+ .../prx/libkernel/EventFlag/src/EventFlag.cpp | 10 +++++++--
+ .../prx/libkernel/Semaphore/src/Semaphore.cpp |  5 +++++
+ core/libs/tests/GuestKernelErrors.cpp         | 22 +++++++++++++++++++
+ 3 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+index 51ad0292ff..6cef2392c6 100644
+--- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
++++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+@@ -333,6 +333,11 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         return SCE_OK;
+     }
+     if (TraceSync()) std::fprintf(stderr, "[evf] wait %p '%s' want=0x%llx mode=0x%x have=0x%llx timeout=%d caller=%p outer=%p\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode, static_cast<unsigned long long>(flag->_pattern), timeout ? static_cast<int>(*timeout) : -1, __builtin_return_address(0), static_cast<void**>(static_cast<void**>(__builtin_frame_address(0))[0])[1]);
++    if (timeout && *timeout == 0) {
++        if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), 0, true);
++        if (result_pat) *result_pat = flag->_pattern;
++        return SCE_KERNEL_ERROR_ETIMEDOUT;
++    }
+     ++flag->_waiters;
+     WaiterNode waiter;
+     waiter.bitPattern = bit_pattern;
+@@ -349,7 +354,8 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+     } waiterGuard{flag, &waiter};
+     const auto released = [&] { return waiter.outcome != WaiterNode::Outcome::Pending; };
+     bool timedOut = false;
+-    const auto waitStart = std::chrono::steady_clock::now();
++    const bool traceWaits = KernelTraceWaitEnabled();
++    const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     if (timeout) {
+         const std::uint64_t deadline = TimedWait::DeadlineNanos(*timeout);
+         timedOut = !waiter.wake.WaitUntil(lock, deadline, released);
+@@ -357,7 +363,7 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+     } else {
+         waiter.wake.Wait(lock, released);
+     }
+-    KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
++    if (traceWaits) KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
+     if (waiter.outcome == WaiterNode::Outcome::Satisfied) {
+         if (result_pat) *result_pat = waiter.resultPattern;
+         return SCE_OK;
+diff --git a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+index bde0d3401d..36a7325534 100644
+--- a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
++++ b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+@@ -108,6 +108,11 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
+   traceSyncWaitEnd(KERNEL_SEMA_OK);
+   return KERNEL_SEMA_OK;
+  }
++ if (time != nullptr && *time == 0) {
++  if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("sema", caller, 0, true);
++  traceSyncWaitEnd(SCE_KERNEL_ERROR_ETIMEDOUT);
++  return SCE_KERNEL_ERROR_ETIMEDOUT;
++ }
+  const std::uint64_t generation = sem->cancelGeneration;
+  KernelSemaWaiter waiter{need};
+  if (sem->priorityQueue && scePthreadGetprio(scePthreadSelf(), &waiter.priority) == 0) {
+diff --git a/core/libs/tests/GuestKernelErrors.cpp b/core/libs/tests/GuestKernelErrors.cpp
+index 598af1167c..0bd1a9e18e 100644
+--- a/core/libs/tests/GuestKernelErrors.cpp
++++ b/core/libs/tests/GuestKernelErrors.cpp
+@@ -393,6 +393,28 @@ int main() {
+     Require(sceKernelPollEventFlag(ef, 0x05, EVF_WAITMODE_AND, &pattern) == SCE_OK && pattern == 0x05);
+     Require(sceKernelDeleteEventFlag(ef) == SCE_OK);
+ 
++    Require(sceKernelCreateEventFlag(&ef, "zero_timeout", EVF_ATTR_MULTI, 0x05, nullptr) == SCE_OK);
++    efTimeout = 0;
++    pattern = 0xdeadbeef;
++    Require(sceKernelWaitEventFlag(ef, 0x04, EVF_WAITMODE_AND, &pattern, &efTimeout) == SCE_OK && pattern == 0x05 && efTimeout == 0);
++    efTimeout = 0;
++    pattern = 0xdeadbeef;
++    Require(sceKernelWaitEventFlag(ef, 0x08, EVF_WAITMODE_OR, &pattern, &efTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT && pattern == 0x05 && efTimeout == 0);
++    Require(APS5_Test_GetEventFlagWaiterCount(ef) == 0);
++    std::atomic<int> zeroRes{-1};
++    std::uint64_t zeroPat = 0xdeadbeef;
++    std::thread zeroWaiter([&] {
++        zeroRes = sceKernelWaitEventFlag(ef, 0x08, EVF_WAITMODE_OR, &zeroPat, nullptr);
++    });
++    WaitForEventFlagWaiters(ef, 1);
++    efTimeout = 0;
++    Require(sceKernelWaitEventFlag(ef, 0x10, EVF_WAITMODE_OR, &pattern, &efTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT && efTimeout == 0);
++    Require(APS5_Test_GetEventFlagWaiterCount(ef) == 1);
++    Require(sceKernelSetEventFlag(ef, 0x08) == SCE_OK);
++    zeroWaiter.join();
++    Require(zeroRes == SCE_OK && (zeroPat & 0x08) != 0);
++    Require(sceKernelDeleteEventFlag(ef) == SCE_OK);
++
+     Require(sceKernelCreateEventFlag(&ef, "imm_sat", EVF_ATTR_MULTI, 0x05, nullptr) == SCE_OK);
+     pattern = 0;
+     Require(sceKernelWaitEventFlag(ef, 0x01, EVF_WAITMODE_AND | EVF_WAITMODE_CLEAR_PAT, &pattern, nullptr) == SCE_OK);
+-- 
+2.56.1.windows.2
+

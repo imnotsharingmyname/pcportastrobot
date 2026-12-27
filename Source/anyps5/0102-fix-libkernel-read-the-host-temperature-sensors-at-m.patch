@@ -1,0 +1,73 @@
+From 655c5f61bbdaca69f227edb476c681690242d8dd Mon Sep 17 00:00:00 2001
+From: Plyxen <103981987+Plyxen@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 02:09:18 +0100
+Subject: [PATCH 102/129] fix(libkernel): read the host temperature sensors at
+ most once a second
+
+sceKernelGetSocSensorTemperature and sceKernelGetCpuTemperature read
+every host sensor on each call. On Windows that opens each
+\.\PhysicalDriveN for a storage temperature query and connects to WMI
+for the ACPI thermal zones, about 240 ms per call on a Windows 11
+desktop, so a title that polls them stalls for that long every time,
+and guest_thermal_sensors, which makes about 64 such calls, takes 15 to
+20 s against its 20 s timeout. Keep the last host reading for a second
+and let concurrent callers wait for that one read instead of each
+starting their own.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a5ec3cbffb69489b118f6fda53b8742b20c46d11)
+---
+ .../prx/libkernel/System/src/ThermalSensors.cpp  | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libkernel/System/src/ThermalSensors.cpp b/core/libs/prx/libkernel/System/src/ThermalSensors.cpp
+index 6339926d84..52e4649b00 100644
+--- a/core/libs/prx/libkernel/System/src/ThermalSensors.cpp
++++ b/core/libs/prx/libkernel/System/src/ThermalSensors.cpp
+@@ -5,6 +5,7 @@
+ #include "prx/libc/include/general/VabiMacros.hpp"
+ #include <algorithm>
+ #include <cctype>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -12,6 +13,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <initializer_list>
++#include <mutex>
+ #include <optional>
+ #include <stdexcept>
+ #include <string>
+@@ -245,7 +247,7 @@ int Fail(int error) {
+     return SceKernelError(error);
+ }
+ 
+-void ReadHostSensors(int celsius[3]) {
++void ReadHostSensorsNow(int celsius[3]) {
+ #ifdef _WIN32
+     celsius[2] = ReadStorageTemperature();
+     ReadAcpiThermalZones(celsius);
+@@ -256,6 +258,18 @@ void ReadHostSensors(int celsius[3]) {
+ #endif
+ }
+ 
++void ReadHostSensors(int celsius[3]) {
++    static std::mutex mutex;
++    static std::optional<std::chrono::steady_clock::time_point> readAt;
++    static int cached[3] = {-1, -1, -1};
++    const std::lock_guard lock(mutex);
++    if (!readAt || std::chrono::steady_clock::now() - *readAt >= std::chrono::seconds(1)) {
++        ReadHostSensorsNow(cached);
++        readAt = std::chrono::steady_clock::now();
++    }
++    std::copy(cached, cached + 3, celsius);
++}
++
+ }
+ 
+ extern "C" {
+-- 
+2.56.1.windows.2
+

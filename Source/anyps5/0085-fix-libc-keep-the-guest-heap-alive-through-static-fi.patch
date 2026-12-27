@@ -1,0 +1,27 @@
+From d3bbb5a58659081599999571fc4807e5238876ff Mon Sep 17 00:00:00 2001
+From: Emanuele <118837721+imellag@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 13:22:08 +0100
+Subject: [PATCH 085/129] fix(libc): keep the guest heap alive through static
+ finalization
+
+(cherry picked from commit ed7df0a7d78330c3c6f46e4c5466c4d5367a6927)
+---
+ core/libs/prx/libc/src/GuestHeap.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libc/src/GuestHeap.cpp b/core/libs/prx/libc/src/GuestHeap.cpp
+index d6d074b653..a79cecacc9 100644
+--- a/core/libs/prx/libc/src/GuestHeap.cpp
++++ b/core/libs/prx/libc/src/GuestHeap.cpp
+@@ -65,7 +65,7 @@ void shrink(std::atomic<std::size_t>& current, std::size_t bytes) {
+ class ArenaHeap {
+ public:
+     static ArenaHeap& Get() {
+-        static ArenaHeap heap;
++        static ArenaHeap& heap = *new ArenaHeap;
+         return heap;
+     }
+ 
+-- 
+2.56.1.windows.2
+

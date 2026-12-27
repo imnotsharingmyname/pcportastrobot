@@ -1,0 +1,37 @@
+From 36f86797738367ebcdca8926674b35d04fc4c676 Mon Sep 17 00:00:00 2001
+From: xXPBSXx <20614131+xXPBSXx@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 07:52:42 +0100
+Subject: [PATCH 090/129] fix(libc): make _Mtx_timedlock of a plain mutex the
+ caller owns wait for the deadline and time out
+
+The console waits until the deadline and returns 2 for a thread that
+already holds a plain mutex; AnyPS5 returned 3 (busy) at once. Sleep until
+the deadline and return the timeout, as for a mutex another thread holds.
+Recursive mutexes still count up.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+(cherry picked from commit ac24a8c693113b2cd095be26baf952fee630f8cb)
+---
+ core/libs/prx/libc/src/Threads.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/core/libs/prx/libc/src/Threads.cpp b/core/libs/prx/libc/src/Threads.cpp
+index 08292776eb..88cff1c2be 100644
+--- a/core/libs/prx/libc/src/Threads.cpp
++++ b/core/libs/prx/libc/src/Threads.cpp
+@@ -267,8 +267,10 @@ int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
+     auto* mutex = ResolveMutex(handle, "_Mtx_timedlock");
+     const auto self = std::this_thread::get_id();
+     if (mutex->owner.load(std::memory_order_acquire) == self) {
+-        if ((mutex->type & mutexRecursive) == 0)
+-            return threadBusy;
++        if ((mutex->type & mutexRecursive) == 0) {
++            std::this_thread::sleep_until(deadline);
++            return threadTimedout;
++        }
+         if (mutex->count == std::numeric_limits<int>::max())
+             throw std::overflow_error("_Mtx_timedlock: recursive lock count overflow");
+         ++mutex->count;
+-- 
+2.56.1.windows.2
+

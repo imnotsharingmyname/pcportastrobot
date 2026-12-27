@@ -1,0 +1,91 @@
+From 243e2ab9c62565e2e44842ce3ba9316b25a59161 Mon Sep 17 00:00:00 2001
+From: LeandroLP23 <leandroplacidi@gmail.com>
+Date: Sat, 21 Nov 2026 21:28:16 +0100
+Subject: [PATCH 111/129] perf(libkernel): find the next free direct-memory
+ page with memchr
+
+The first-fit search skips a used run by looking for the next free page
+flag with std::find, one byte per page. SuperTuxKart (PPSA69421)
+allocates about 1000 64 KiB blocks per second above a 1.4 GiB used
+prefix, so each call scans about 92,000 flags under the pool lock:
+about 29 us per sceKernelAllocateDirectMemory in a race on an
+i5-10600K. memchr scans the same flags and returns the same page; the
+call drops to about 10 us.
+
+MemoryPoolTest gets a case that allocates past two 1.5 GiB runs and a
+one-page hole, with and without a search end inside them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b6de80aed7fb20c0b45f4c7da2d8483aeb17c4eb)
+---
+ .../prx/libkernel/DirectMemory/MemoryPool.cpp    |  5 ++++-
+ core/libs/tests/MemoryPoolTest.cpp               | 16 ++++++++++++++++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libkernel/DirectMemory/MemoryPool.cpp b/core/libs/prx/libkernel/DirectMemory/MemoryPool.cpp
+index 6def698cca..5b7d96f3ab 100644
+--- a/core/libs/prx/libkernel/DirectMemory/MemoryPool.cpp
++++ b/core/libs/prx/libkernel/DirectMemory/MemoryPool.cpp
+@@ -4,6 +4,7 @@
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <iterator>
+ #include <map>
+ #include <mutex>
+@@ -20,6 +21,7 @@ constexpr uint64_t kPoolBytes = static_cast<uint64_t>(DIRECT_MEMORY_SIZE);
+ constexpr size_t kNumPages = static_cast<size_t>(kPoolBytes / kPage);
+ 
+ static_assert(kPage != 0 && (kPage & (kPage - 1)) == 0, "PS5_PAGE_SIZE must be a power of two");
++static_assert(sizeof(bool) == 1, "the free-page search scans the page flags as bytes");
+ static_assert(kPoolBytes % kPage == 0, "DIRECT_MEMORY_SIZE must be a multiple of PS5_PAGE_SIZE");
+ 
+ bool RoundUp(uint64_t v, uint64_t a, uint64_t& out) {
+@@ -221,7 +223,8 @@ private:
+     }
+ 
+     size_t _nextFreePage(size_t first, size_t limit) const {
+-        return static_cast<size_t>(std::find(_used + first, _used + limit, false) - _used);
++        const void* hit = std::memchr(_used + first, 0, limit - first);
++        return hit != nullptr ? static_cast<size_t>(static_cast<const bool*>(hit) - _used) : limit;
+     }
+ 
+     bool _allUsed(size_t first, size_t count) const {
+diff --git a/core/libs/tests/MemoryPoolTest.cpp b/core/libs/tests/MemoryPoolTest.cpp
+index 4134c904a7..032cd0e9d0 100644
+--- a/core/libs/tests/MemoryPoolTest.cpp
++++ b/core/libs/tests/MemoryPoolTest.cpp
+@@ -111,6 +111,21 @@ void alloc_exhaustion_and_gap_reuse() {
+     DirectMemoryFree(0, kPool);
+ }
+ 
++void alloc_past_a_long_used_run() {
++    const uint64_t prefix = 96 * 1024 * kPage;
++    int64_t a, b, c, d;
++    CHECK(DirectMemoryAlloc(0, kPool, prefix, 0, 1, &a) == 0 && a == 0);
++    CHECK(DirectMemoryAlloc(0, kPool, kPage, 0, 1, &b) == 0 && b == static_cast<int64_t>(prefix));
++    CHECK(DirectMemoryAlloc(0, kPool, prefix, 0, 1, &c) == 0 && c == static_cast<int64_t>(prefix + kPage));
++    DirectMemoryFree(b, kPage);
++    CHECK(DirectMemoryAlloc(0, kPool, 2 * kPage, 0, 1, &d) == 0 && d == static_cast<int64_t>(2 * prefix + kPage));
++    CHECK(DirectMemoryAlloc(0, static_cast<int64_t>(prefix), kPage, 0, 1, &d) == SCE_KERNEL_ERROR_EAGAIN);
++    CHECK(DirectMemoryAlloc(0, static_cast<int64_t>(2 * prefix + kPage), 2 * kPage, 0, 1, &d) == SCE_KERNEL_ERROR_EAGAIN);
++    CHECK(DirectMemoryAlloc(0, kPool, kPage, 0, 1, &d) == 0 && d == static_cast<int64_t>(prefix));
++    DirectMemoryFree(0, kPool);
++    CHECK(PoolEmpty());
++}
++
+ void free_out_of_range_is_ignored() {
+     int64_t a;
+     CHECK(DirectMemoryAlloc(0, kPool, 4 * kPage, 0, 7, &a) == 0 && a == 0);
+@@ -281,6 +296,7 @@ const Case kCases[] = {
+     {"alloc_rounding_alignment_and_clamping", alloc_rounding_alignment_and_clamping},
+     {"alloc_non_power_of_two_alignment", alloc_non_power_of_two_alignment},
+     {"alloc_exhaustion_and_gap_reuse", alloc_exhaustion_and_gap_reuse},
++    {"alloc_past_a_long_used_run", alloc_past_a_long_used_run},
+     {"free_out_of_range_is_ignored", free_out_of_range_is_ignored},
+     {"retype_out_of_range_is_ignored", retype_out_of_range_is_ignored},
+     {"free_partial_and_spanning", free_partial_and_spanning},
+-- 
+2.56.1.windows.2
+
