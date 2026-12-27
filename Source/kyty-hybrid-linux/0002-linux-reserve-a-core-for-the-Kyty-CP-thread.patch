@@ -1,4 +1,4 @@
-From 372fdde55afdaf043a806eb04bfcde26fb9f1300 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Craig <6146447+dev-kreg@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 16:31:38 -0600
 Subject: [PATCH] linux: reserve a core for the Kyty CP thread
@@ -20,7 +20,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 127 insertions(+), 4 deletions(-)
 
 diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
-index ba8f40a5..493fba21 100644
+index 1ec110b7..d2e91f9c 100644
 --- a/src/common/cpuPlacement.cpp
 +++ b/src/common/cpuPlacement.cpp
 @@ -22,6 +22,10 @@
@@ -34,7 +34,7 @@ index ba8f40a5..493fba21 100644
  #endif
  
  namespace Common {
-@@ -607,6 +611,71 @@ bool AffinityRestricted(uint64_t* process = nullptr) {
+@@ -682,6 +686,71 @@ bool AffinityRestricted(uint64_t* process = nullptr) {
  	return process_mask != system_mask;
  }
  
@@ -106,7 +106,7 @@ index ba8f40a5..493fba21 100644
  #endif
  
  struct State {
-@@ -633,6 +702,9 @@ struct State {
+@@ -720,6 +789,9 @@ struct State {
  	std::vector<ColdThread> cold;
  	// PlaceCurrentThreadGuest threads (guest pthreads and the guest main thread).
  	std::vector<ColdThread> guest;
@@ -116,7 +116,7 @@ index ba8f40a5..493fba21 100644
  #endif
  	// KYTY_VCACHE_PLACEMENT.
  	VCacheTopology                        topology;
-@@ -807,6 +879,36 @@ std::vector<uint32_t> GuestIdsLocked(const State& state) {
+@@ -1131,6 +1203,36 @@ std::vector<uint32_t> GuestIdsLocked(const State& state) {
  }
  #endif
  
@@ -153,7 +153,7 @@ index ba8f40a5..493fba21 100644
  // State mutex held: computes the layout for the current process mask and constraint and applies
  // it: the process default CPU sets (the general processors of a reservation, the hot processors
  // of the V-cache placement, or every allowed processor with only KYTY_CPU_SETS), the reserved
-@@ -817,7 +919,7 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
+@@ -1141,7 +1243,7 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
  #if defined(_WIN32)
  	state.sets = ReadCpuSets(affinity, state.external);
  #else
@@ -162,9 +162,9 @@ index ba8f40a5..493fba21 100644
  #endif
  	state.affinity = affinity;
  	PublishTopology(state.sets);
-@@ -909,11 +1011,13 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
- 	}
+@@ -1265,11 +1367,13 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
  	state.vcache_applied = state.layout.vcache;
+ 	ApplyWineReservationLocked(state);
  #else
 -	state.layout.reserved = false;
 -	state.layout.vcache   = false;
@@ -178,7 +178,7 @@ index ba8f40a5..493fba21 100644
  #endif
  	g_cp_mask.store(state.layout.reserved ? state.layout.cp_mask : 0, std::memory_order_relaxed);
  	g_recorder_mask.store(state.layout.reserved ? state.layout.recorder_mask : 0,
-@@ -955,6 +1059,19 @@ void StartMonitor() {
+@@ -1333,6 +1437,19 @@ void StartMonitor() {
  			}
  		}
  	}).detach();
@@ -198,8 +198,8 @@ index ba8f40a5..493fba21 100644
  #endif
  }
  
-@@ -1089,7 +1206,13 @@ void PlaceCurrentThread(ThreadRole role) {
- 		                role == ThreadRole::Cp ? state.layout.cp_ids : state.layout.recorder_ids);
+@@ -1494,7 +1611,13 @@ void PlaceCurrentThread(ThreadRole role) {
+ 		}
  	}
  #else
 -	(void)role;
@@ -213,6 +213,3 @@ index ba8f40a5..493fba21 100644
  #endif
  }
  
--- 
-2.56.1
-
