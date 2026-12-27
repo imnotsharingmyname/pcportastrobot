@@ -1,17 +1,36 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
-Subject: [PATCH] feat(present): fill verified 16:9 sides inside native
- ultrawide
+Subject: [PATCH] feat(present): fill verified 16:9 sides inside native ultrawide
 
+Detect and fill both flat symmetric 16:9 gutters (e.g. cyan logo screen) and
+dark-framed 16:9 menus with stray outer side bands (such as 21:9 pause stripes and
+the asymmetric 32:9 pure white right edge), replacing them cleanly without touching
+wide scenes, HDR, or FSR Frame Generation swapchains.
+
+Keep the wings black during the centered 16:9 transition wipe. With the HUD
+centered (#577's 0211) the game's black iris is drawn inside the 16:9 box and
+the scene stayed visible on both sides. A third case fills both wings black when
+the 16:9 seams are black on several rows, the scene shows just outside both
+seams, and the corners of the box are black, so the wings stay black until the
+iris opens past the seams. Pause, logos and dark scenes keep their earlier
+handling. Based on LLMLevi's prototype and RX 7900 XTX test in #578.
+
+Keep the wings black while the pause frame fades out after Restart or Leave
+Planet. The 16:9 edge darkens first, so the menu check stopped matching and the
+blue bands (and the 32:9 white right end) stayed visible for about 0.6 s. The
+bands are now recognized by their blue on every row (with the flat white right
+end in 32:9), at least four times brighter than the strip next to the seams.
+The same check covers most frames in which the menu is still being drawn. It
+allows for the gray noise that the game adds to the picture.
 ---
  CMakeLists.txt                                |   4 +
- .../shaders/gpu_video_out_side_fill.frag      |  38 +++++
- .../shaders/gpu_video_out_side_fill.vert      |  75 ++++++++++
- .../presentation/window/menuSideFill.h        |  54 +++++++
- .../presentation/window/swapchain.cpp         | 139 ++++++++++++++++--
- .../presentation/window/windowInternal.h      |  15 ++
- tests/ShaderRecompilerComputeTests.cpp        | 107 ++++++++++++++
- 7 files changed, 421 insertions(+), 11 deletions(-)
+ .../shaders/gpu_video_out_side_fill.frag      |  38 +++
+ .../shaders/gpu_video_out_side_fill.vert      | 224 +++++++++++++++
+ .../presentation/window/menuSideFill.h        |  54 ++++
+ .../presentation/window/swapchain.cpp         | 139 +++++++++-
+ .../presentation/window/windowInternal.h      |  15 +
+ tests/ShaderRecompilerComputeTests.cpp        | 262 ++++++++++++++++++
+ 7 files changed, 725 insertions(+), 11 deletions(-)
  create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.frag
  create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
  create mode 100644 src/graphics/presentation/window/menuSideFill.h
@@ -84,10 +103,10 @@ index 0000000..275a432
 +}
 diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
 new file mode 100644
-index 0000000..a90dd8c
+index 0000000..fb44339
 --- /dev/null
 +++ b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,224 @@
 +#version 450
 +
 +layout(binding = 0) uniform sampler2D source;
@@ -109,9 +128,106 @@ index 0000000..a90dd8c
 +	return texelFetch(source, ivec2(x, y), 0).rgb;
 +}
 +
++// (3) A black transition wipe drawn in the offscreen 16:9 HUD target, which native ultrawide composites
++// 1:1 into the 16:9 center (the round iris between levels): both inner 16:9 seams are pure black from
++// top to bottom and so are the four corners of the 16:9 box, while the wide scene still shows right
++// outside both seams. This holds until the opening reaches the seams, so the wings stay black and the
++// iris stays round while it opens or closes; then the wide scene returns. A cinematic letterbox, a dark
++// scene or a dark-framed menu leaves the seams lit in the middle rows or the outside dark.
++// From LLMLevi's prototype in #578, which checked the whole top and bottom rows instead of the corners.
++bool CenteredWipe(int left, int right, int height) {
++	const float black_tolerance = 4.0 / 255.0;
++	const int band = max(1, min(8, source_center.z / 8));
++	const int corner = max(2, min(height / 8, source_center.z / 8));
++	int left_scene = 0;
++	int right_scene = 0;
++	for (int row = 0; row < 9; ++row) {
++		const int y = row * (height - 1) / 8;
++		if (difference(pixel(left + 1, y), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(left + band, y), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 2, y), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - band, y), vec3(0.0)) > black_tolerance) {
++			return false;
++		}
++		left_scene += int(difference(pixel(left - 2, y), vec3(0.0)) >= 12.0 / 255.0);
++		right_scene += int(difference(pixel(right + 1, y), vec3(0.0)) >= 12.0 / 255.0);
++	}
++	if (min(left_scene, right_scene) < 4) {
++		return false;
++	}
++	for (int step = 1; step <= 4; ++step) {
++		const int d = corner * step / 4;
++		const int top = 1;
++		const int bottom = height - 2;
++		if (difference(pixel(left + d, top), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(left + d, bottom), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - d, top), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - d, bottom), vec3(0.0)) > black_tolerance) {
++			return false;
++		}
++		// The diagonal stays inside the corner a round opening reaches after the seams.
++		const int e = d / 2;
++		if (difference(pixel(left + e, top + e), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(left + e, bottom - e), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - e, top + e), vec3(0.0)) > black_tolerance ||
++		    difference(pixel(right - 1 - e, bottom - e), vec3(0.0)) > black_tolerance) {
++			return false;
++		}
++	}
++	return true;
++}
++
++// The blue of the pause bands at any step of a fade: next to no red, and green well below blue. The game adds
++// up to 18/255 of gray noise to the whole frame. It moves the three channels together, so green is compared
++// without it, and `noise` (the brightest probe of the black strip next to the seams) is allowed in the red.
++bool PauseBlue(vec3 c, float noise) {
++	const float slack = 2.0 / 255.0;
++	const float chroma = c.b - c.r;
++	return c.r <= 0.1 * c.b + noise + slack && c.g - c.r <= 0.7 * chroma + slack && chroma >= 0.6 * c.b;
++}
++
++// The pause frame while it fades to black (Restart, Leave Planet) or while its menu is drawn. The edge of the
++// 16:9 box is dark, so the frame does not look like a lit menu, but the bands stay in the outer wings and dim
++// with the frame for about 0.6 s. They keep their blue on every row up to the outer edge; in 32:9 the right
++// end is a flat white that goes out last. A dark wide scene has neither those colors on every row nor wings
++// four times brighter than the strip next to the seams (`margin`).
++bool PauseBands(int left, int right, int width, int height, float margin) {
++	const vec3 end = pixel(width - 1, height / 2);
++	const float flatness = 5.0 / 255.0 + 0.1 * end.g;
++	bool blue_end = true;
++	bool white_end = end.g >= 28.0 / 255.0;
++	float left_band = 1.0;
++	float right_band = 1.0;
++	float inner_band = 1.0;
++	for (int row = 0; row < 9; ++row) {
++		const int y = row * (height - 1) / 8;
++		const vec3 left_outer = pixel(0, y);
++		const vec3 left_inner = pixel(left / 4, y);
++		const vec3 right_outer = pixel(width - 1, y);
++		const vec3 right_middle = pixel(right + (width - right) * 3 / 4, y);
++		const vec3 right_inner = pixel(right + (width - right) * 5 / 16, y);
++		if (!PauseBlue(left_outer, margin) || !PauseBlue(left_inner, margin)) {
++			return false;
++		}
++		blue_end = blue_end && PauseBlue(right_outer, margin) && PauseBlue(right_middle, margin);
++		white_end = white_end && PauseBlue(right_inner, margin) && difference(right_outer, end) <= flatness &&
++		            difference(right_middle, end) <= flatness &&
++		            difference(right_outer, right_outer.ggg) <= flatness;
++		left_band = min(left_band, min(left_outer.b, left_inner.b));
++		right_band = min(right_band, min(right_outer.b, right_middle.b));
++		inner_band = min(inner_band, right_inner.b);
++	}
++	const float band = min(left_band, white_end ? inner_band : right_band);
++	return (white_end || blue_end) && band >= 8.0 / 255.0 && margin <= 0.25 * band;
++}
++
 +void main() {
-+	// Cull the triangle unless the frame has two matching, flat gutters and a
-+	// visible seam at both edges of the centred 16:9 content.
++	// Cull the triangle unless the frame has either:
++	//  (1) two matching, flat non-black gutters and a visible seam at both 16:9 edges (e.g. logo screen),
++	//  (2) a dark-framed 16:9 menu (e.g. pause/options) whose inner margins outside 16:9 are uniformly near-black
++	//      while stray outer bands (such as blue stripes or the 32:9 white right edge) appear further out,
++	//      also while that menu fades to black (PauseBands), or
++	//  (3) a centered 16:9 black transition wipe with the wide scene still visible outside it (CenteredWipe).
 +	gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
 +	side = gl_InstanceIndex;
 +	solid = vec4(0.0, 0.0, 0.0, 1.0);
@@ -119,47 +235,99 @@ index 0000000..a90dd8c
 +	const int left = source_center.x;
 +	const int right = left + source_center.z;
 +	const int height = source_center.w;
++	const int min_gutter = min(left, width - right);
 +	const vec3 background = pixel(0, height / 2);
-+	const float tolerance = 3.0 / 255.0;
-+	// Black bands already provide the intended cinematic presentation.
-+	if (difference(background, vec3(0.0)) <= tolerance ||
-+	    difference(background, pixel(width - 1, height / 2)) > tolerance) {
-+		return;
-+	}
-+	// Ignore the pixels immediately around the seam, where scaling or chroma
-+	// reconstruction can mix the clear and picture colors.
-+	const int gutter_inset = min(8, min(left, width - right) / 2);
++	const float tolerance = 5.0 / 255.0;
++	const int gutter_inset = min(8, min_gutter / 2);
 +	const int inset = min(4, source_center.z / 4);
 +	const int edge = side == 0 ? left : right - 1;
 +	const int direction = side == 0 ? 1 : -1;
-+	const vec3 edge_color = pixel(edge + direction * inset, height / 2);
-+	vec3 flat_color = edge_color;
++
++	bool matched_flat = difference(background, vec3(0.0)) > 2.0 / 255.0 &&
++	                    difference(background, pixel(width - 1, height / 2)) <= tolerance;
++	vec3 flat_color = vec3(0.0);
 +	bool flat_edge = true;
-+	int left_seam = 0;
-+	int right_seam = 0;
-+	for (int row = 0; row < 9; ++row) {
-+		const int y = row * (height - 1) / 8;
-+		if (difference(background, pixel(0, y)) > tolerance ||
-+		    difference(background, pixel(left / 2, y)) > tolerance ||
-+		    difference(background, pixel(left - gutter_inset, y)) > tolerance ||
-+		    difference(background, pixel(right + gutter_inset - 1, y)) > tolerance ||
-+		    difference(background, pixel((right + width) / 2, y)) > tolerance ||
-+		    difference(background, pixel(width - 1, y)) > tolerance) {
-+			return;
++	if (matched_flat) {
++		const vec3 edge_color = pixel(edge + direction * inset, height / 2);
++		flat_color = edge_color;
++		int left_seam = 0;
++		int right_seam = 0;
++		for (int row = 0; row < 9; ++row) {
++			const int y = row * (height - 1) / 8;
++			if (difference(background, pixel(0, y)) > tolerance ||
++			    difference(background, pixel(left / 2, y)) > tolerance ||
++			    difference(background, pixel(left - gutter_inset, y)) > tolerance ||
++			    difference(background, pixel(right + gutter_inset - 1, y)) > tolerance ||
++			    difference(background, pixel((right + width) / 2, y)) > tolerance ||
++			    difference(background, pixel(width - 1, y)) > tolerance) {
++				matched_flat = false;
++				break;
++			}
++			left_seam += int(difference(background, pixel(left + inset, y)) >= 12.0 / 255.0);
++			right_seam += int(difference(background, pixel(right - 1 - inset, y)) >= 12.0 / 255.0);
++			const vec3 inner_edge = pixel(edge + direction * inset, y);
++			flat_edge = flat_edge && difference(edge_color, inner_edge) <= tolerance &&
++			            difference(edge_color, pixel(edge + direction * inset * 2, y)) <= tolerance;
++			flat_color = min(flat_color, inner_edge);
 +		}
-+		left_seam += int(difference(background, pixel(left + inset, y)) >= 6.0 / 255.0);
-+		right_seam += int(difference(background, pixel(right - 1 - inset, y)) >= 6.0 / 255.0);
-+		const vec3 inner_edge = pixel(edge + direction * inset, y);
-+		flat_edge = flat_edge && difference(edge_color, inner_edge) <= tolerance &&
-+		            difference(edge_color, pixel(edge + direction * inset * 2, y)) <= tolerance;
-+		flat_color = min(flat_color, inner_edge);
++		if (min(left_seam, right_seam) < 8) {
++			matched_flat = false;
++		}
 +	}
-+	if (min(left_seam, right_seam) < 8) {
++	if (matched_flat) {
++		if (black == 0) {
++			solid = vec4(flat_color, flat_edge ? 1.0 : 0.0);
++		}
++		const vec2 corners = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
++		gl_Position = vec4(2.0 * corners - 1.0, 0.0, 1.0);
 +		return;
 +	}
-+	if (black == 0) {
-+		solid = vec4(flat_color, flat_edge ? 1.0 : 0.0);
++
++	if (min_gutter < 8) {
++		return;
 +	}
++	if (CenteredWipe(left, right, height)) {
++		solid = vec4(0.0, 0.0, 0.0, 1.0);
++		const vec2 corners = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
++		gl_Position = vec4(2.0 * corners - 1.0, 0.0, 1.0);
++		return;
++	}
++
++	// (2) Dark-framed 16:9 menu with stray outer side bands (pause/options in 21:9 and 32:9).
++	const int m0 = max(2, min(6, min_gutter / 8));
++	const int m1 = max(m0 + 1, min(12, min_gutter / 4));
++	const int m2 = max(m1 + 1, min(24, min_gutter / 2));
++	const int inner_probe = min(16, source_center.z / 4);
++	float margin = 0.0;
++	float stray_outer = 0.0;
++	int left_in = 0;
++	int right_in = 0;
++	for (int row = 0; row < 9; ++row) {
++		const int y = row * (height - 1) / 8;
++		margin = max(margin, difference(pixel(left - m0, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(left - m1, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(left - m2, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(right + m0 - 1, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(right + m1 - 1, y), vec3(0.0)));
++		margin = max(margin, difference(pixel(right + m2 - 1, y), vec3(0.0)));
++		if (margin > 20.0 / 255.0) {
++			return;
++		}
++		stray_outer = max(stray_outer, difference(pixel(0, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel(left / 4, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel(left / 2, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel(width - 1, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel(right + (width - right) * 3 / 4, y), vec3(0.0)));
++		stray_outer = max(stray_outer, difference(pixel((right + width) / 2, y), vec3(0.0)));
++		left_in += int(difference(pixel(left + inner_probe, y), vec3(0.0)) >= 18.0 / 255.0);
++		right_in += int(difference(pixel(right - 1 - inner_probe, y), vec3(0.0)) >= 18.0 / 255.0);
++	}
++	const bool lit_menu = stray_outer >= 28.0 / 255.0 && max(left_in, right_in) >= 4;
++	if (!lit_menu && !PauseBands(left, right, width, height, margin)) {
++		return;
++	}
++	// Extend the dark pause frame cleanly to black on both sides.
++	solid = vec4(0.0, 0.0, 0.0, 1.0);
 +	const vec2 corners = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
 +	gl_Position = vec4(2.0 * corners - 1.0, 0.0, 1.0);
 +}
@@ -480,10 +648,10 @@ index f5b0e78..04c6487 100644
  	SDL_Event        event {};
  	bool             need_exit = false;
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index b327bf7..4014cc1 100644
+index b327bf7..94d0306 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
-@@ -22587,6 +22587,108 @@ public:
+@@ -22587,6 +22587,263 @@ public:
              "the picture area was not filtered like a full target");
    }
  
@@ -557,6 +725,8 @@ index b327bf7..4014cc1 100644
 +      };
 +      paint(cyan, dark);
 +      expect_fill(dark, automatic);
++      frame[static_cast<u32>(plan.left_end) - 8] = 0xfff8edd0u;
++      expect_fill(dark, automatic);
 +      paint(cyan, flat);
 +      expect_fill(flat, automatic);
 +      expect_fill(dark, black);
@@ -584,6 +754,159 @@ index b327bf7..4014cc1 100644
 +              "matching 16:9 edges hid an existing ultrawide scene");
 +      paint(cyan, dark);
 +      expect_fill(dark, automatic);
++      // Dark-framed 16:9 pause menu with banded gutters and asymmetric 32:9 white right edge.
++      const u32 gutter = static_cast<u32>(plan.left_end);
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = 0; x < width; ++x) {
++          if (in_center(x)) {
++            frame[y * width + x] = flat;
++          } else if ((x < gutter && gutter - x <= gutter / 2 + 2) ||
++                     (x >= static_cast<u32>(plan.right_begin) &&
++                      x - static_cast<u32>(plan.right_begin) < gutter / 2 + 2)) {
++            frame[y * width + x] = 0xff0c0c0cu;
++          } else {
++            frame[y * width + x] = x >= static_cast<u32>(plan.right_begin) ? 0xffffffffu : 0xff883d01u;
++          }
++        }
++      }
++      expect_fill(dark, automatic);
++      expect_fill(dark, black);
++      // If one inner margin outside 16:9 has bright scene content, leave the wide frame untouched.
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 dx = 2; dx <= 8; ++dx) {
++          frame[y * width + gutter - dx] = 0xff90a0b0u;
++        }
++      }
++      Require(name, "dark-frame guard", run(frame, automatic) == frame,
++              "dark-framed pause detector modified a wide scene");
++      // The pause frame fading to black after Restart or Leave Planet: the 16:9 edge is dark already and the
++      // bands dim with the frame. Colors from captures: blue bands, and the flat white right end in 32:9.
++      // `noise` is the gray noise that the game adds to the frame (up to 18 levels at full brightness).
++      struct FadeStep {
++        u32 band_top, band_bottom, right_end, strip, noise;
++      };
++      const auto add_noise = [](u32 color, u32 level) {
++        u32 result = color & 0xff000000u;
++        for (const u32 shift : {0u, 8u, 16u}) {
++          result |= std::min(255u, ((color >> shift) & 0xffu) + level) << shift;
++        }
++        return result;
++      };
++      const auto fade_frame = [&](const FadeStep &step, u32 center) {
++        for (u32 y = 0; y < height; ++y) {
++          for (u32 x = 0; x < width; ++x) {
++            const u32 from_edge = std::min(x, width - 1 - x);
++            // In 32:9 the blue reaches further in and the white end covers the right part.
++            const bool band = from_edge < (step.right_end != 0u ? gutter * 7 / 10 : gutter / 2 - 2);
++            const u32 blue = y < height / 2 ? step.band_top : step.band_bottom;
++            const bool end = step.right_end != 0 && x > width - 1 - (gutter * 3 / 8);
++            frame[y * width + x] =
++                in_center(x) ? center
++                             : add_noise(end ? step.right_end : band ? blue : step.strip,
++                                         (x * 7 + y * 11) % (step.noise + 1));
++          }
++        }
++      };
++      const u32 dark_center = 0xff0c0c0cu;
++      for (const u32 right_end : {0u, 0xffffffffu}) {
++        const bool white = right_end != 0u;
++        if (white && gutter < 60) {
++          continue; // The probes of the black strip and of the blue next to the white end overlap.
++        }
++        for (const auto &step : {FadeStep {0xff672207u, 0xffdc6e02u, right_end, dark, 18u},
++                                 FadeStep {0xff6d280fu, 0xffa57610u, right_end, 0xff0e0804u, 4u},
++                                 FadeStep {0xff411401u, 0xff5a3500u, right_end, 0xff010101u, 8u},
++                                 FadeStep {0xff240600u, 0xff351c00u, white ? 0xffa6a5a5u : 0u, dark, 3u},
++                                 FadeStep {0xff0a0000u, 0xff130500u, white ? 0xff252525u : 0u, dark, 1u}}) {
++          fade_frame(step, dark_center);
++          expect_fill(dark, automatic);
++          expect_fill(dark, black);
++        }
++      }
++      // Dark scenes with the same black strip next to the seams keep their wings: other light colors, a band on
++      // one side only, a band that does not reach every row, and a uniformly dark blue night.
++      const auto expect_kept = [&](const char *what) {
++        Require(name, what, run(frame, automatic) == frame, "a dark wide scene lost its wings");
++      };
++      for (const u32 light : {0xff205080u, 0xff60a060u, 0xff808080u, 0xffa0a010u, 0xff80307cu, 0xffffaa78u}) {
++        fade_frame({light, light, 0u, dark, 8u}, dark_center);
++        expect_kept("dark scene lights");
++      }
++      fade_frame({0xff672207u, 0xffdc6e02u, 0u, dark, 8u}, dark_center);
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = static_cast<u32>(plan.right_begin); x < width; ++x) {
++          frame[y * width + x] = dark;
++        }
++      }
++      expect_kept("one-sided light");
++      fade_frame({0xff672207u, 0xffdc6e02u, 0u, dark, 8u}, dark_center);
++      for (u32 x = 0; x < width; ++x) {
++        frame[x] = in_center(x) ? dark_center : dark;
++      }
++      expect_kept("partial light");
++      if (gutter >= 60) {
++        fade_frame({dark, dark, 0xffc0c0c0u, dark, 8u}, dark_center);
++        expect_kept("white wall on the right");
++      }
++      fade_frame({0xff140805u, 0xff1a0a05u, 0u, 0xff0f0503u, 0u}, dark_center);
++      expect_kept("dark blue night");
++      // Black transition wipe in the centered 16:9 HUD (the iris between levels): the wings turn
++      // black at every opening size until it reaches the 16:9 seams (#578, from LLMLevi's prototype).
++      const int box_left = plan.source_center.x;
++      const int box_width = plan.source_center.width;
++      const auto scene_at = [](u32 x, u32 y) {
++        return 0xff000000u | ((0x40u + y % 64u) << 16u) | ((0x60u + x % 64u) << 8u) | 0x30u;
++      };
++      const auto iris = [&](int radius) {
++        for (u32 y = 0; y < height; ++y) {
++          for (u32 x = 0; x < width; ++x) {
++            const int dx = static_cast<int>(x) - (box_left + box_width / 2);
++            const int dy = static_cast<int>(y) - static_cast<int>(height / 2);
++            const bool open = dx * dx + dy * dy <= radius * radius;
++            frame[y * width + x] = (!in_center(x) || open) ? scene_at(x, y) : dark;
++          }
++        }
++      };
++      for (const int radius : {0, 10, 45, 60, 78}) {
++        iris(radius);
++        expect_fill(dark, automatic);
++        expect_fill(dark, black);
++      }
++      for (const int radius : {85, 120, 400}) {
++        iris(radius);
++        Require(name, "open wipe", run(frame, automatic) == frame,
++                "an opening that reached the 16:9 seams kept the wings black");
++      }
++      // A cinematic letterbox inside the 16:9 center leaves the seams lit in the middle rows.
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = 0; x < width; ++x) {
++          frame[y * width + x] = in_center(x) && (y < 16u || y >= height - 16u) ? dark : scene_at(x, y);
++        }
++      }
++      Require(name, "letterbox guard", run(frame, automatic) == frame,
++              "a letterboxed 16:9 scene was treated as a transition wipe");
++      // Black columns at both seams alone, with a lit scene in the corners.
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = 0; x < width; ++x) {
++          const bool seam_column = in_center(x) && (x < static_cast<u32>(plan.left_end) + 10u ||
++                                                    x + 10u >= static_cast<u32>(plan.right_begin));
++          frame[y * width + x] = seam_column ? dark : scene_at(x, y);
++        }
++      }
++      Require(name, "seam guard", run(frame, automatic) == frame,
++              "black columns at the 16:9 seams were treated as a transition wipe");
++      // A dark scene is not pure black, and a wipe over already dark wings needs no fill.
++      std::fill(frame.begin(), frame.end(), 0xff0a0a0au);
++      Require(name, "dark scene", run(frame, automatic) == frame, "a dark scene was filled");
++      iris(45);
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = 0; x < width; ++x) {
++          if (!in_center(x)) {
++            frame[y * width + x] = 0xff080404u;
++          }
++        }
++      }
++      Require(name, "dark wings", run(frame, automatic) == frame, "dark wings were replaced");
 +    }
 +    side_fill.Release(m_device);
 +    std::printf("[gpu]     %-32s ok\n", name);
@@ -592,7 +915,7 @@ index b327bf7..4014cc1 100644
    void CheckSamplerBorderColors() {
      constexpr const char *name = "SamplerBorderColors";
      auto &context = RuntimeRenderer();
-@@ -59361,6 +59463,11 @@ int main(int argc, char **argv) {
+@@ -59361,6 +59618,11 @@ int main(int argc, char **argv) {
      vulkan.CheckPresentBoxDownscale();
      return 0;
    }

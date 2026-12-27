@@ -75,7 +75,7 @@ namespace AstroHybrid.App.Tests
                 SuperUltrawide = true,
                 UltrawidePatchVersion = NativeUltrawidePatcher.CurrentPatchVersion
             }));
-            var settings = new AppSettings { Size = size, UltrawideSideFill = fill };
+            var settings = JsonSerializer.Deserialize<AppSettings>($"{{\"size\":{size},\"ultrawideSideFill\":{fill}}}")!;
             settings.Sanitize();
             bool superUltrawide = settings.IsSuperUltrawideSize;
             var variant = superUltrawide ? "SuperUltrawide" : "Ultrawide";
