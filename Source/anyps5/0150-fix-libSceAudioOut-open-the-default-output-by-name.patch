@@ -1,0 +1,78 @@
+From 5f349ebe7a3db7c4c2039df02672ec942fd34b0c Mon Sep 17 00:00:00 2001
+From: Gagan <gag21friendz@gmail.com>
+Date: Wed, 18 Nov 2026 01:00:03 +0530
+Subject: [PATCH 150/159] fix(libSceAudioOut): open the default output by name
+
+SDL2 moves a port opened on its default device to the new default when the
+host's default output changes, and after that move it writes a game-side
+buffer sized for the new device into a scratch buffer sized for the old one,
+corrupting the heap. Unplugging a DualSense that is the default output did this
+and crashed CUSA01709 on a random thread. Ports now open the default output by
+its name, so SDL reports the device stopped instead and the existing reopen
+picks the new default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit da42b161c713d3ffca4e09abe7f4d87d41dbeda2)
+
+AstroHybrid backport: Use the default device name in the pinned synchronous legacy open path.
+---
+ core/libs/prx/libSceAudioOut/include/AudioOutSdl.hpp | 12 ++++++++++++
+ core/libs/prx/libSceAudioOut/src/AudioOut.cpp        |  3 ++-
+ .../fix-audioout-open-default-device-by-name.md      |  5 +++++
+ 3 files changed, 19 insertions(+), 1 deletion(-)
+ create mode 100644 docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
+
+diff --git a/core/libs/prx/libSceAudioOut/include/AudioOutSdl.hpp b/core/libs/prx/libSceAudioOut/include/AudioOutSdl.hpp
+index 0d72f3578d..eb8e0f380b 100644
+--- a/core/libs/prx/libSceAudioOut/include/AudioOutSdl.hpp
++++ b/core/libs/prx/libSceAudioOut/include/AudioOutSdl.hpp
+@@ -2,6 +2,9 @@
+ #define CORE_LIBS_PRX_LIBSCEAUDIOOUT_INCLUDE_AUDIOOUTSDL_HPP
+ 
+ #include <cstring>
++#include <string>
++
++#include "SDL.h"
+ 
+ int InitializeSdlAudio_nid_no_patch();
+ bool WasapiDefaultOutputAbsent_nid_no_patch();
+@@ -10,4 +13,13 @@ inline bool SdlAudioReportsNoOutputEndpoint(const char* driver, int outputDevice
+     return outputDevices == 0 && driver != nullptr && std::strcmp(driver, "wasapi") == 0 && WasapiDefaultOutputAbsent_nid_no_patch();
+ }
+ 
++inline std::string SdlDefaultOutputDeviceName() {
++    char* name = nullptr;
++    SDL_AudioSpec spec{};
++    if (SDL_GetDefaultAudioInfo(&name, &spec, 0) != 0 || name == nullptr) return {};
++    std::string result(name);
++    SDL_free(name);
++    return result;
++}
++
+ #endif
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut.cpp
+index fe631f33d9..9a70b9f9e6 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut.cpp
+@@ -152,7 +152,8 @@ static bool openDevice(Port& port) {
+     desired.samples = static_cast<Uint16>(port.samplesNum);
+     desired.callback = nullptr;
+     SDL_AudioSpec obtained{};
+-    port.device = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
++    const auto name = SdlDefaultOutputDeviceName();
++    port.device = SDL_OpenAudioDevice(name.empty() ? nullptr : name.c_str(), 0, &desired, &obtained, 0);
+     if (port.device == 0) {
+         return false;
+     }
+diff --git a/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md b/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
+new file mode 100644
+index 0000000000..72f27241e1
+--- /dev/null
++++ b/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
+@@ -0,0 +1,5 @@
++# libSceAudioOut
++
++## change [Host output reopen]
++
++- [Host output reopen](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - the console's behaviour when a port's output disappears is not measured. Here a port opens the host's default output by its name, not as SDL's default device, so SDL never moves an open port to a new default device; a port whose host device SDL reports as stopped reopens the default output of that moment, or its controller sound card, before its next output, a host policy with no console counterpart. A port therefore stays on the device it opened while that device exists, even when the host's default output changes. When that reopen fails, the port runs as a virtual port for the rest of its life and is not retried

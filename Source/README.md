@@ -97,6 +97,11 @@ The original download used patches 0001–0027. Build the current runtime with e
   - **Rebuild all libraries together.** The patches change the layout of libkernel's `TimedWait::Condition`,
     which other libraries hold by value (libSceAvPlayer among them). Ship every `.prx` from one build; never
     mix them with libraries from an older download.
+- `0150`–`0159`: AudioOut and AudioOut2 fixes taken from AnyPS5 `main` up to
+  `ef460a3d3730ec56a7370198fa1439e9e0eb2430`. The main output is opened by name, reopened when Windows stops it or
+  changes the default device, and retried once per second while there is none. `0159` keeps a context alive while
+  another thread uses it. Same format as `0060`–`0129`: one upstream commit per patch, with its author, its
+  `(cherry picked from commit …)` line and a note on what the pinned base needed. `0152`, `0157` and `0158` are tests.
 
 ```
 git clone https://github.com/boykopovar/AnyPS5.git anyps5
