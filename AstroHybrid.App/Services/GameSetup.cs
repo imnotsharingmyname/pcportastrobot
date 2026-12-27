@@ -29,8 +29,8 @@ namespace AstroHybrid.App.Services
         public bool SuperUltrawide { get; set; }
         // Version of the ultrawide binary patch written to the variant executables (2 = native VideoOut/tiers/UI).
         public int UltrawidePatchVersion { get; set; }
-        // The delta-time physics fixes (Services/ForkPatches.cs) are in the executables; the game step may then run down
-        // to 7 FPS instead of 30 (ASTROHYBRID_MIN_GAME_STEP_HZ).
+        // The delta-time physics fixes (Services/ForkPatches.cs) are in the executables; the game step may then run up
+        // to 240 FPS instead of 120 (ASTROHYBRID_MAX_GAME_STEP_HZ).
         public bool PhysicsFixes { get; set; }
         // Guest address of the game's frame-rate block (f64 60.0, f32 1/60, u64 16666 microseconds), found by
         // those values in AstroBot.exe; 0 = not found. Passed to the engine as ASTROHYBRID_GAME_STEP_ADDR.

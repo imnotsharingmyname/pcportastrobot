@@ -271,7 +271,7 @@ Left out: KytyPS5's own Havok missing-contact-shape guard (the port has the same
 ## Turning them off
 
 `"physicsFixes": false` in the launcher's settings file takes the fixes out of the executables at the next launch, byte
-for byte, and the game step goes back to its 30 FPS floor. Each executable keeps the bytes the fixes replaced after its
+for byte, and the game step goes back to its 120 FPS ceiling. Each executable keeps the bytes the fixes replaced after its
 last section, so no copy of the game is needed. An installation from an older launcher gets the fixes the same way, one
 executable at a time, and keeps every other patch it already has.
 
