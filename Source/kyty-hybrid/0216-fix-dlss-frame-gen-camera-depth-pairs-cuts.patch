@@ -1,0 +1,299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Fix DLSS and frame generation flickering across camera cuts,
+ depth pairs, and post-TAA draws
+
+---
+ src/graphics/host_gpu/renderer/dlss.cpp       | 49 +++++++++----------
+ src/graphics/host_gpu/renderer/frameGen.cpp   | 34 +++++++++----
+ .../host_gpu/renderer/frameGenPolicy.h        | 14 ++++--
+ src/graphics/host_gpu/renderer/fsr.cpp        |  9 ++--
+ tests/FrameGenPolicyTests.cpp                 |  5 ++
+ 5 files changed, 67 insertions(+), 44 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index 7f55b66..6737008 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -237,8 +237,9 @@ struct State {
+     uint32_t render_preset = 0;
+     const char* preset_name = "default";
+     UpscalerView::ImageViewCache<vk::ImageView, vk::Image, vk::Format, vk::ImageAspectFlags> view_cache;
+-	std::array<DepthPair, 16> depth_pairs {};
+-	uint32_t depth_next = 0;
++	std::array<DepthPair, 128> depth_pairs {};
++	uint32_t                   depth_count = 0;
++	uint32_t                   depth_next  = 0;
+ 	bool     ready      = false;
+ #if KYTY_NGX
+ 	VkDevice ngx_device = nullptr;
+@@ -517,14 +518,9 @@ void RenderExecutor::TagFrameGen(CommandBuffer& buffer, PreparedBindings& pixel)
+ 	float       jitter_uv[2];
+ 	std::memcpy(jitter_uv, cb, sizeof(jitter_uv));
+ 	const uint32_t in_w = cb[6], in_h = cb[7];
+-	auto&      cache    = m_context.GetTextureCache();
+-	const auto mv_id    = pixel.images[0].image_id;
+-	ImageId    depth_id {};
+-	for (const auto& pair: s.depth_pairs) {
+-		if (pair.color == mv_id) {
+-			depth_id = pair.depth;
+-		}
+-	}
++	auto&         cache    = m_context.GetTextureCache();
++	const auto    mv_id    = pixel.images[0].image_id;
++	const ImageId depth_id = UpscalerDepthFor(mv_id);
+ 	if (!depth_id || cache.m_slot_images.try_get(depth_id) == nullptr) {
+ 		return;
+ 	}
+@@ -676,10 +672,11 @@ void RenderExecutor::NoteHudlessDraw(CommandBuffer& buffer) {
+ }
+ 
+ ImageId RenderExecutor::UpscalerDepthFor(ImageId color) const {
+-	ImageId depth {};
+-	for (const auto& pair: Get().depth_pairs) {
+-		if (pair.color == color) {
+-			depth = pair.depth;
++	const auto& s = Get();
++	ImageId     depth {};
++	for (uint32_t i = 0; i < s.depth_count; ++i) {
++		if (s.depth_pairs[i].color == color) {
++			depth = s.depth_pairs[i].depth;
+ 		}
+ 	}
+ 	return depth;
+@@ -696,16 +693,19 @@ void RenderExecutor::NoteDlssTargets(std::span<const RenderColorInfo> colors, Im
+ 			continue;
+ 		}
+ 		bool found = false;
+-		for (auto& pair: s.depth_pairs) {
+-			if (pair.color == color.image_id) {
+-				pair.depth = depth;
+-				found      = true;
++		for (uint32_t i = 0; i < s.depth_count; ++i) {
++			if (s.depth_pairs[i].color == color.image_id) {
++				s.depth_pairs[i].depth = depth;
++				found                  = true;
+ 				break;
+ 			}
+ 		}
+ 		if (!found) {
+ 			s.depth_pairs[s.depth_next] = {color.image_id, depth};
+ 			s.depth_next                = (s.depth_next + 1) % s.depth_pairs.size();
++			if (s.depth_count < s.depth_pairs.size()) {
++				++s.depth_count;
++			}
+ 		}
+ 	}
+ }
+@@ -775,15 +775,10 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	if (cb[13] == 0) {
+ 		return Fail(s, Fallback::NoMotionVectors);
+ 	}
+-	auto&      cache      = m_context.GetTextureCache();
+-	const auto mv_id      = pixel.images[0].image_id;
+-	const auto color_id   = pixel.images[1].image_id;
+-	ImageId    depth_id {};
+-	for (const auto& pair: s.depth_pairs) {
+-		if (pair.color == mv_id) {
+-			depth_id = pair.depth;
+-		}
+-	}
++	auto&         cache    = m_context.GetTextureCache();
++	const auto    mv_id    = pixel.images[0].image_id;
++	const auto    color_id = pixel.images[1].image_id;
++	const ImageId depth_id = UpscalerDepthFor(mv_id);
+ 	if (!depth_id || cache.m_slot_images.try_get(depth_id) == nullptr) {
+ 		return Fail(s, Fallback::NoDepth);
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
+index 9667e31..ffa985e 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.cpp
++++ b/src/graphics/host_gpu/renderer/frameGen.cpp
+@@ -174,12 +174,15 @@ struct State {
+ 	std::atomic<bool>     active {false};
+ 	std::atomic<uint64_t> cp_frame {0};
+ 	std::mutex            camera_mutex;
+-	bool                  camera_wanted = true;
++	std::atomic<uint64_t> camera_frame {0};
+ 	bool                  camera_valid  = false;
+ 	bool                  previous_valid = false;
++	bool                  cam_cut_reset  = true;
+ 	Mat                   projection {};   // unjittered, row-major row vectors
+ 	Mat                   view {};
+ 	Mat                   previous_view_projection {};
++	float                 previous_pos[3] {};
++	float                 previous_fwd[3] {0.0f, 0.0f, -1.0f};
+ 	uint32_t                         frames_generated = 1;
+ 	uint32_t                         mvec_width = 0, mvec_height = 0;
+ 	uint32_t                         pending_mvec_width = 0, pending_mvec_height = 0;
+@@ -431,6 +434,10 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 	    value != nullptr && std::strcmp(value, "1") == 0) {
+ 		s.dynamic_res.enabled = true;
+ 	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_CAM_CUT_RESET");
++	    value != nullptr && value[0] != '\0') {
++		s.cam_cut_reset = std::strcmp(value, "0") != 0;
++	}
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_DYNAMIC_RES_WIDTH"); value != nullptr) {
+ 		s.dynamic_res.target_w = static_cast<uint32_t>(std::max(0, std::atoi(value)));
+ 	}
+@@ -799,7 +806,8 @@ bool CameraWanted() {
+ 		return true;
+ 	}
+ 	auto& s = Get();
+-	return s.active.load(std::memory_order_acquire) && s.camera_wanted;
++	return s.active.load(std::memory_order_acquire) &&
++	       FrameGenPolicy::CameraWantedForFrame(s.camera_frame.load(std::memory_order_acquire), CurrentFrame());
+ }
+ 
+ void SetCamera(const float* c) {
+@@ -818,7 +826,7 @@ void SetCamera(const float* c) {
+ 	s.projection    = projection;
+ 	s.view          = view;
+ 	s.camera_valid  = true;
+-	s.camera_wanted = false;
++	s.camera_frame.store(CurrentFrame(), std::memory_order_release);
+ }
+ 
+ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& motion,
+@@ -900,7 +908,16 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 		const Mat view_projection = Multiply(s.view, s.projection);
+ 		Mat       inverse_view_projection = identity;
+ 		Invert(view_projection, inverse_view_projection);
+-		const bool history_valid = FrameGenPolicy::HistoryValid(s.previous_valid, previous_frame_tagged, s.camera_valid);
++		float right[3] {inverse_view[0], inverse_view[1], inverse_view[2]};
++		float up[3] {inverse_view[4], inverse_view[5], inverse_view[6]};
++		float fwd[3] {-inverse_view[8], -inverse_view[9], -inverse_view[10]};
++		UpscalerCamera::NormalizeCameraBasis(right, up, fwd);
++		const float cur_pos[3] {inverse_view[12], inverse_view[13], inverse_view[14]};
++		const bool  camera_cut =
++		    s.cam_cut_reset && s.previous_valid &&
++		    UpscalerCamera::IsCameraCut(s.previous_pos, s.previous_fwd, cur_pos, fwd);
++		const bool history_valid = FrameGenPolicy::HistoryValid(s.previous_valid, previous_frame_tagged,
++		                                                        s.camera_valid, camera_cut);
+ 		Mat        clip_to_prev  = identity;
+ 		if (history_valid) {
+ 			clip_to_prev = Multiply(inverse_view_projection, s.previous_view_projection);
+@@ -912,14 +929,10 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 		Copy(consts.clipToLensClip, identity);
+ 		Copy(consts.clipToPrevClip, clip_to_prev);
+ 		Copy(consts.prevClipToClip, prev_to_clip);
+-		float right[3] {inverse_view[0], inverse_view[1], inverse_view[2]};
+-		float up[3] {inverse_view[4], inverse_view[5], inverse_view[6]};
+-		float fwd[3] {-inverse_view[8], -inverse_view[9], -inverse_view[10]};
+-		UpscalerCamera::NormalizeCameraBasis(right, up, fwd);
+ 		consts.cameraRight = sl::float3(right[0], right[1], right[2]);
+ 		consts.cameraUp    = sl::float3(up[0], up[1], up[2]);
+ 		consts.cameraFwd   = sl::float3(fwd[0], fwd[1], fwd[2]);
+-		consts.cameraPos   = sl::float3(inverse_view[12], inverse_view[13], inverse_view[14]);
++		consts.cameraPos   = sl::float3(cur_pos[0], cur_pos[1], cur_pos[2]);
+ 		const auto planes  = UpscalerCamera::ExtractCameraPlanes(s.projection.data());
+ 		consts.cameraNear        = planes.valid ? planes.near_plane : 0.1f;
+ 		consts.cameraFar         = planes.valid ? planes.far_plane : 1000.0f;
+@@ -932,8 +945,9 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 		consts.depthInverted     = depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+ 		consts.reset             = history_valid ? sl::Boolean::eFalse : sl::Boolean::eTrue;
+ 		s.previous_view_projection = view_projection;
++		std::memcpy(s.previous_pos, cur_pos, sizeof(cur_pos));
++		std::memcpy(s.previous_fwd, fwd, sizeof(fwd));
+ 		s.previous_valid           = s.camera_valid;
+-		s.camera_wanted            = true;
+ 	}
+ 	const float jitter_sign = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_DLSS_JITTER_SIGN");
+diff --git a/src/graphics/host_gpu/renderer/frameGenPolicy.h b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+index 058b590..5945329 100644
+--- a/src/graphics/host_gpu/renderer/frameGenPolicy.h
++++ b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+@@ -115,10 +115,18 @@ struct PresentGate {
+ }
+ 
+ // The constants of a frame reset DLSS-G's history unless the previous frame was tagged too (after
+-// a loading screen, a menu or any present that was not interpolated) with a valid camera.
++// a loading screen, a menu or any present that was not interpolated), with a valid camera and no
++// camera cut between consecutive frames.
+ [[nodiscard]] inline bool HistoryValid(bool previous_camera_valid, bool previous_frame_tagged,
+-                                       bool camera_valid) noexcept {
+-	return previous_camera_valid && previous_frame_tagged && camera_valid;
++                                       bool camera_valid, bool camera_cut = false) noexcept {
++	return previous_camera_valid && previous_frame_tagged && camera_valid && !camera_cut;
++}
++
++// Camera constants are latched once per rendered frame (on the first matching 3D view draw before
++// the temporal pass) and must not be overwritten by post-TAA / UI draws in the same frame.
++[[nodiscard]] constexpr bool CameraWantedForFrame(uint64_t captured_frame,
++                                                  uint64_t current_frame) noexcept {
++	return current_frame != 0 && captured_frame != current_frame;
+ }
+ 
+ // The presented flip's frame and whether it came from the GPU (EOP) flip counter, in one word so
+diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
+index 6fccb24..bea43d5 100644
+--- a/src/graphics/host_gpu/renderer/fsr.cpp
++++ b/src/graphics/host_gpu/renderer/fsr.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/fsr.h"
+ 
+ #include "common/emulatorConfig.h"
++#include "graphics/host_gpu/renderer/frameGenPolicy.h"
+ #include "graphics/presentation/window/windowFit.h"
+ 
+ #include "graphics/host_gpu/vulkanCommon.h"
+@@ -243,7 +244,7 @@ struct State {
+ 
+ 	// Camera (camera_mutex).
+ 	std::mutex            camera_mutex;
+-	std::atomic<bool>     camera_wanted {true};
++	std::atomic<uint64_t> camera_frame {0};
+ 	bool                  camera_valid = false;
+ 	std::array<float, 16> projection {};
+ 	std::array<float, 16> view {};
+@@ -788,7 +789,6 @@ void FillCamera(Slot& slot) {
+ 			slot.camera_position[i] = -(v[12] * v[i * 4 + 0] + v[13] * v[i * 4 + 1] + v[14] * v[i * 4 + 2]);
+ 		}
+ 	}
+-	s.camera_wanted.store(true, std::memory_order_release);
+ }
+ 
+ // ---- HUD-less colour. ----
+@@ -1263,7 +1263,8 @@ uint64_t CurrentFrame() {
+ 
+ bool CameraWanted() {
+ 	auto& s = Get();
+-	return FrameGenActive() && s.camera_wanted.load(std::memory_order_acquire);
++	return FrameGenActive() &&
++	       FrameGenPolicy::CameraWantedForFrame(s.camera_frame.load(std::memory_order_acquire), CurrentFrame());
+ }
+ 
+ void SetCamera(const float* constants) {
+@@ -1281,7 +1282,7 @@ void SetCamera(const float* constants) {
+ 		std::fflush(stdout);
+ 	}
+ 	s.camera_valid = true;
+-	s.camera_wanted.store(false, std::memory_order_release);
++	s.camera_frame.store(CurrentFrame(), std::memory_order_release);
+ }
+ 
+ bool TagFrame(VkCommandBuffer cmd, const FrameGen::ImageInput& depth, const FrameGen::ImageInput& motion,
+diff --git a/tests/FrameGenPolicyTests.cpp b/tests/FrameGenPolicyTests.cpp
+index 8a004e1..5e7c042 100644
+--- a/tests/FrameGenPolicyTests.cpp
++++ b/tests/FrameGenPolicyTests.cpp
+@@ -99,9 +99,14 @@ void TestPresentGate() {
+ 
+ void TestHistoryAndPacking() {
+ 	Require(HistoryValid(true, true, true), "continuous tagged frames keep history");
++	Require(!HistoryValid(true, true, true, true), "camera cut resets history");
+ 	Require(!HistoryValid(true, false, true), "after an untagged frame the history resets");
+ 	Require(!HistoryValid(false, true, true), "without a previous camera the history resets");
+ 	Require(!HistoryValid(true, true, false), "without a camera the history resets");
++	Require(!CameraWantedForFrame(0, 0), "frame zero never requests camera");
++	Require(CameraWantedForFrame(0, 1), "first frame requests camera");
++	Require(!CameraWantedForFrame(1, 1), "post-TAA draws in the same frame do not overwrite camera");
++	Require(CameraWantedForFrame(1, 2), "next frame requests fresh camera after RenderSubmitted");
+ 	const auto packed = PackPresentFrame(123456789ull, true);
+ 	Require(PresentFrameOf(packed) == 123456789ull && PresentFromGpuFlip(packed), "GPU flip round trip");
+ 	const auto cpu = PackPresentFrame(42, false);
+-- 
+2.56.1.windows.2
+

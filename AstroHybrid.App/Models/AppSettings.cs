@@ -36,6 +36,7 @@ namespace AstroHybrid.App.Models
 
         [JsonPropertyName("presentFilter")]
         public int PresentFilter { get; set; } = 0;
+        public int UltrawideSideFill { get; set; }
 
         [JsonIgnore]
         public string PresentFilterMode => PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilter)];
@@ -257,6 +258,11 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("shaderCache")]
         public bool ShaderCache { get; set; } = true;
 
+        // Shader preparation before Play (ShaderPrep.Mode): 0 Normal, the quick default (shipped and hybrid lists);
+        // 1 Advanced, optional and longer (also the advanced list: bosses, later zones, cutscenes, late effects).
+        [JsonPropertyName("shaderPrepMode")]
+        public int ShaderPrepMode { get; set; } = 0;
+
         [JsonPropertyName("drawPrepTuning")]
         public bool DrawPrepTuning { get; set; } = true;
 
@@ -419,6 +425,7 @@ namespace AstroHybrid.App.Models
             if (FrameGenTarget < 0 || FrameGenTarget > 6) FrameGenTarget = 2;
             if (DlssQuality < 0 || DlssQuality > 3) DlssQuality = 0;
             PresentFilter = PresentationOptions.FilterIndex(PresentFilter);
+            UltrawideSideFill = PresentationOptions.SideFillIndex(UltrawideSideFill);
             DlssPreset = PresentationOptions.PresetIndex(DlssPreset);
             CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
             CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);
