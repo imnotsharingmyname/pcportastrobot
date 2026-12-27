@@ -65,6 +65,7 @@
     <Compile Include="HdrOptionsTests.cs" />
     <Compile Include="HardwareDetectorTests.cs" />
     <Compile Include="ExternalStutterAdvisorTests.cs" />
+    <Compile Include="GameInstanceTests.cs" />
     <Compile Include="XessRuntimeTests.cs" />
     <Compile Include="ControllerDetectorTests.cs" />
     <Compile Include="ControllerPromptsTests.cs" />
