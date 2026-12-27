@@ -826,7 +826,7 @@ index 442be1f..9365a6a 100644
  	void ReplaceLinkedPipeline(const GraphicsPipelineKey* key, vk::Pipeline linked,
 diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCacheFiles.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCacheFiles.h
 new file mode 100644
-index 0000000..4c13435
+index 0000000..5250605
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCacheFiles.h
 @@ -0,0 +1,104 @@
@@ -847,7 +847,7 @@ index 0000000..4c13435
 +//   <title>.bin.overflow[2...]    prepared pipelines that the earlier files do not hold
 +//   <title>.bin.gameplay[2...]    pipelines compiled while playing
 +// All of them are searched. No size decides when the next one starts: NVIDIA's cache stopped at 97,
-+// 109, 157 and 169 MB in different runs, while a new file took the same pipelines. What counts is
++// 109 and 169 MB in different runs, while a new file took the same pipelines. What counts is
 +// whether a saved file returns the pipeline.
 +constexpr uint32_t MaxDriverCacheFiles = 8; // of each kind
 +
