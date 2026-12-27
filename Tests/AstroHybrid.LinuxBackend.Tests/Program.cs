@@ -6,6 +6,11 @@ using System.Threading.Tasks;
 using AstroHybrid.App.Avalonia.Services;
 using AstroHybrid.Tests;
 
+if (args.Length >= 2 && args[0] == "--audit-install")
+{
+    return FsrProviderTests.AuditInstall(args[1]);
+}
+
 if (new AppSettings().PresentFilter != "bilinear" ||
     AstroHybrid.App.Models.PresentationOptions.Filter("area") != "area" ||
     AstroHybrid.App.Models.PresentationOptions.Filter("box") != "box" ||
@@ -97,11 +102,11 @@ if (Backend.IntroArguments(new AppSettings()).Length != 0 ||
     !Backend.IntroArguments(new AppSettings { SkipToTitle = true }).SequenceEqual(new[] { "--env", "ASTROHYBRID_SKIP_TO_TITLE", "1" }) ||
     !Backend.IntroArguments(new AppSettings { SkipIntro = true, SkipToTitle = true }).SequenceEqual(new[] { "--env", "ASTROHYBRID_SKIP_INTRO", "1" }))
     throw new Exception("Incorrect intro arguments");
-
+FsrProviderTests.Run();
 if (!OperatingSystem.IsLinux())
 {
-    Console.WriteLine("Display checks passed. Process lifecycle checks require Linux.");
-    return;
+    Console.WriteLine("Display argument and FSR provider checks passed. Process lifecycle checks require Linux.");
+    return 0;
 }
 var root = Directory.CreateTempSubdirectory("astrohybrid-backend-test-").FullName;
 try
@@ -219,7 +224,8 @@ if sys.argv[1] == "run":
     if (backend.StatusMessage != "Game exited (code 18)" || !File.ReadAllBytes(tier1Destination).SequenceEqual(patchedTier1) ||
         File.GetUnixFileMode(tier1Destination) != originalMode || !File.ReadAllBytes(originalFile).SequenceEqual(original))
         throw new Exception("Fixed 1368p did not launch the tier 1 variant: " + backend.StatusMessage);
-    FsrProviderTests.Run();
+    await FsrProviderTests.RunLinuxLaunchSeparationChecksAsync();
     Console.WriteLine("Linux backend regression checks passed.");
+    return 0;
 }
 finally { Directory.Delete(root, true); }

@@ -7,6 +7,8 @@
   <ItemGroup>
     <Compile Include="../../AstroHybrid.App.Avalonia/Services/Backend.cs" Link="Backend.cs" />
     <Compile Include="../../AstroHybrid.App.Avalonia/Services/DisplaySizes.cs" Link="DisplaySizes.cs" />
+    <Compile Include="../../AstroHybrid.App.Avalonia/Services/FsrSupport.cs" Link="FsrSupport.cs" />
+    <Compile Include="../../AstroHybrid.App.Avalonia/Services/VulkanDevices.cs" Link="VulkanDevices.cs" />
     <Compile Include="../../AstroHybrid.App/Models/WindowSizeOptions.cs" Link="WindowSizeOptions.cs" />
     <Compile Include="../../AstroHybrid.App/Models/PresentationOptions.cs" Link="PresentationOptions.cs" />
     <Compile Include="../../AstroHybrid.App/Models/CheatCatalog.cs" Link="CheatCatalog.cs" />

@@ -259,6 +259,14 @@ namespace AstroHybrid.App.Services
             }
         }
 
+        // A game of this installation that Windows still has, running or closing ("Prepare now" does not start over it).
+        public bool IsGameRunning()
+        {
+            var games = GameInstance.Find(RunHybridPath);
+            games.ForEach(game => game.Dispose());
+            return games.Count > 0;
+        }
+
         // Ends the games of this installation, for a player who asked for it, and waits until Windows confirms.
         internal void EndRunningGames()
         {
