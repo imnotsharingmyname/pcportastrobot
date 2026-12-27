@@ -1,0 +1,606 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] feat(present): fill verified 16:9 sides inside native
+ ultrawide
+
+---
+ CMakeLists.txt                                |   4 +
+ .../shaders/gpu_video_out_side_fill.frag      |  38 +++++
+ .../shaders/gpu_video_out_side_fill.vert      |  75 ++++++++++
+ .../presentation/window/menuSideFill.h        |  54 +++++++
+ .../presentation/window/swapchain.cpp         | 139 ++++++++++++++++--
+ .../presentation/window/windowInternal.h      |  15 ++
+ tests/ShaderRecompilerComputeTests.cpp        | 107 ++++++++++++++
+ 7 files changed, 421 insertions(+), 11 deletions(-)
+ create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.frag
+ create mode 100644 src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
+ create mode 100644 src/graphics/presentation/window/menuSideFill.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 76c7b49..562dcf5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -466,6 +466,8 @@ add_gpu_blit_shader(gpu_blit_depth_to_color32 gpu_blit_depth_to_color32.comp)
+ add_gpu_blit_shader(gpu_blit_color32_to_depth gpu_blit_color32_to_depth.frag)
+ add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
+ add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
++add_gpu_blit_shader(gpu_video_out_side_fill_vertex gpu_video_out_side_fill.vert)
++add_gpu_blit_shader(gpu_video_out_side_fill_fragment gpu_video_out_side_fill.frag)
+ add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
+ list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
+ 
+@@ -1292,6 +1294,8 @@ if(BUILD_TESTING)
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-pressure-retirement-only)
+ 	add_test(NAME present_box_downscale
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-box-downscale-only)
++	add_test(NAME menu_side_fill
++	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --menu-side-fill-only)
+ 	add_test(NAME swapchain_acquire COMMAND $<TARGET_FILE:swapchain_acquire_tests>)
+ 	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
+ 	add_test(NAME image_gpu_keep_device
+diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.frag b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.frag
+new file mode 100644
+index 0000000..275a432
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.frag
+@@ -0,0 +1,38 @@
++#version 450
++
++layout(binding = 0) uniform sampler2D source;
++layout(push_constant) uniform SideFill {
++	ivec4 source_center;
++	ivec4 picture;
++	ivec2 inner;
++	int   black;
++};
++layout(location = 0) flat in vec4 solid;
++layout(location = 1) flat in int side;
++layout(location = 0) out vec4 color;
++
++vec3 tap(vec2 p) {
++	const vec2 first = vec2(source_center.xy) + 0.5;
++	const vec2 last = first + vec2(source_center.zw) - 1.0;
++	return textureLod(source, clamp(p, first, last) / vec2(textureSize(source, 0)), 0.0).rgb;
++}
++
++void main() {
++	if (solid.a == 1.0) {
++		color = vec4(solid.rgb, 1.0);
++		return;
++	}
++	const float inner_x = float(side == 0 ? inner.x : inner.y);
++	const float outer_x = float(side == 0 ? picture.x : picture.x + picture.z);
++	const float fade = smoothstep(0.0, 1.0, (gl_FragCoord.x - inner_x) / (outer_x - inner_x));
++	const float edge = side == 0 ? float(source_center.x) + 0.5
++	                            : float(source_center.x + source_center.z) - 0.5;
++	const float y = (gl_FragCoord.y - float(picture.y)) * float(source_center.w) / float(picture.w);
++	const float radius = fade * min(float(source_center.w) / 20.0, 64.0);
++	const vec2 p = vec2(edge, y);
++	const vec2 inset = vec2(side == 0 ? radius : -radius, 0.0);
++	const vec2 vertical = vec2(0.0, radius);
++	const vec3 blurred = (tap(p) * 2.0 + tap(p + vertical) + tap(p - vertical) +
++	                      tap(p + inset + vertical * 0.5) + tap(p + inset - vertical * 0.5)) / 6.0;
++	color = vec4(blurred * (1.0 - 0.14 * fade), 1.0);
++}
+diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
+new file mode 100644
+index 0000000..a90dd8c
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_video_out_side_fill.vert
+@@ -0,0 +1,75 @@
++#version 450
++
++layout(binding = 0) uniform sampler2D source;
++layout(push_constant) uniform SideFill {
++	ivec4 source_center;
++	ivec4 picture;
++	ivec2 inner;
++	int   black;
++};
++layout(location = 0) flat out vec4 solid;
++layout(location = 1) flat out int side;
++
++float difference(vec3 a, vec3 b) {
++	const vec3 delta = abs(a - b);
++	return max(max(delta.r, delta.g), delta.b);
++}
++
++vec3 pixel(int x, int y) {
++	return texelFetch(source, ivec2(x, y), 0).rgb;
++}
++
++void main() {
++	// Cull the triangle unless the frame has two matching, flat gutters and a
++	// visible seam at both edges of the centred 16:9 content.
++	gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
++	side = gl_InstanceIndex;
++	solid = vec4(0.0, 0.0, 0.0, 1.0);
++	const int width = textureSize(source, 0).x;
++	const int left = source_center.x;
++	const int right = left + source_center.z;
++	const int height = source_center.w;
++	const vec3 background = pixel(0, height / 2);
++	const float tolerance = 3.0 / 255.0;
++	// Black bands already provide the intended cinematic presentation.
++	if (difference(background, vec3(0.0)) <= tolerance ||
++	    difference(background, pixel(width - 1, height / 2)) > tolerance) {
++		return;
++	}
++	// Ignore the pixels immediately around the seam, where scaling or chroma
++	// reconstruction can mix the clear and picture colors.
++	const int gutter_inset = min(8, min(left, width - right) / 2);
++	const int inset = min(4, source_center.z / 4);
++	const int edge = side == 0 ? left : right - 1;
++	const int direction = side == 0 ? 1 : -1;
++	const vec3 edge_color = pixel(edge + direction * inset, height / 2);
++	vec3 flat_color = edge_color;
++	bool flat_edge = true;
++	int left_seam = 0;
++	int right_seam = 0;
++	for (int row = 0; row < 9; ++row) {
++		const int y = row * (height - 1) / 8;
++		if (difference(background, pixel(0, y)) > tolerance ||
++		    difference(background, pixel(left / 2, y)) > tolerance ||
++		    difference(background, pixel(left - gutter_inset, y)) > tolerance ||
++		    difference(background, pixel(right + gutter_inset - 1, y)) > tolerance ||
++		    difference(background, pixel((right + width) / 2, y)) > tolerance ||
++		    difference(background, pixel(width - 1, y)) > tolerance) {
++			return;
++		}
++		left_seam += int(difference(background, pixel(left + inset, y)) >= 6.0 / 255.0);
++		right_seam += int(difference(background, pixel(right - 1 - inset, y)) >= 6.0 / 255.0);
++		const vec3 inner_edge = pixel(edge + direction * inset, y);
++		flat_edge = flat_edge && difference(edge_color, inner_edge) <= tolerance &&
++		            difference(edge_color, pixel(edge + direction * inset * 2, y)) <= tolerance;
++		flat_color = min(flat_color, inner_edge);
++	}
++	if (min(left_seam, right_seam) < 8) {
++		return;
++	}
++	if (black == 0) {
++		solid = vec4(flat_color, flat_edge ? 1.0 : 0.0);
++	}
++	const vec2 corners = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
++	gl_Position = vec4(2.0 * corners - 1.0, 0.0, 1.0);
++}
+diff --git a/src/graphics/presentation/window/menuSideFill.h b/src/graphics/presentation/window/menuSideFill.h
+new file mode 100644
+index 0000000..8bd370a
+--- /dev/null
++++ b/src/graphics/presentation/window/menuSideFill.h
+@@ -0,0 +1,54 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_MENUSIDEFILL_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_MENUSIDEFILL_H_
++
++#include "graphics/presentation/window/windowFit.h"
++
++#include <string_view>
++
++namespace Libs::Graphics::MenuSideFill {
++
++enum class Mode : int32_t { Off, Automatic, Black };
++
++constexpr Mode Parse(std::string_view value) noexcept {
++	if (value == "auto") {
++		return Mode::Automatic;
++	}
++	return value == "black" ? Mode::Black : Mode::Off;
++}
++
++struct Plan {
++	WindowFit::Rect source_center {};
++	WindowFit::Rect picture {};
++	int             left_end = 0;
++	int             right_begin = 0;
++
++	explicit operator bool() const noexcept { return source_center.width != 0; }
++};
++
++// Look for bands already inside a native ultrawide VideoOut as opposed to the
++// present letterbox. A 16:9 VideoOut keeps the normal black presentation bars.
++inline Plan ForPicture(Mode mode, bool native_ultrawide, uint32_t source_width, uint32_t source_height,
++                       uint32_t target_width, uint32_t target_height, WindowFit::Rect picture) noexcept {
++	if (mode == Mode::Off || !native_ultrawide || picture.width <= 0 || picture.height <= 0 ||
++	    !WindowFit::IsUltrawideExtent(source_width, source_height) ||
++	    !WindowFit::IsUltrawideExtent(target_width, target_height)) {
++		return {};
++	}
++	const auto center = WindowFit::Centered16By9Box(source_width, source_height);
++	const auto source_right = center.x + center.width;
++	if (center.x < 2 || source_width - source_right < 2) {
++		return {};
++	}
++	// Round away from the content. With a scaled present, preserve the
++	// pixels whose footprints straddle the boundary as well.
++	const auto left = static_cast<int>(static_cast<int64_t>(center.x) * picture.width / source_width);
++	const auto right = static_cast<int>((static_cast<int64_t>(source_right) * picture.width +
++	                                     source_width - 1) / source_width);
++	if (left == 0 || right == picture.width) {
++		return {};
++	}
++	return {center, picture, picture.x + left, picture.x + right};
++}
++
++}
++#endif
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index 728deff..a140a72 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -9,6 +9,8 @@
+ #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
+ #include "gpu_blit_shaders/gpu_video_out_downscale_spv.h"
+ #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
++#include "gpu_blit_shaders/gpu_video_out_side_fill_fragment_spv.h"
++#include "gpu_blit_shaders/gpu_video_out_side_fill_vertex_spv.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
+@@ -349,6 +351,7 @@ private:
+ 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
+ 	vk::Sampler                    m_overlay_sampler     = nullptr;
+ 	PresentFilter                  m_filter; // KYTY_PRESENT_BOX_DOWNSCALE
++	PresentSideFill                m_side_fill;
+ 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
+ 	uint32_t                       m_frame_index         = 0;
+ 	std::chrono::steady_clock::time_point m_next_acquire_timeout_log {};
+@@ -658,6 +661,7 @@ void Swapchain::Destroy() {
+ 	m_overlay_descriptors = nullptr;
+ 	m_overlay_sampler     = nullptr;
+ 	m_filter.Release(graphics.device);
++	m_side_fill.Release(graphics.device);
+ 
+ 	for (const auto semaphore: m_image_acquired) {
+ 		if (semaphore != nullptr) {
+@@ -841,8 +845,9 @@ static PresentFilterPolicy::Mode PresentFilterMode() {
+ // A pipeline that draws the fullscreen triangle with `fragment_code` into one `format` attachment.
+ static vk::Pipeline CreateFullscreenPipeline(vk::Device device, vk::PipelineLayout layout,
+                                              std::span<const uint32_t> fragment_code,
+-                                             vk::Format format) {
+-	const auto vertex   = CompileSPV(GPU_BLIT_FS_TRIANGLE_SPV, device);
++                                             vk::Format format,
++                                             std::span<const uint32_t> vertex_code = GPU_BLIT_FS_TRIANGLE_SPV) {
++	const auto vertex   = CompileSPV(vertex_code, device);
+ 	const auto fragment = CompileSPV(fragment_code, device);
+ 	std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
+ 	stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
+@@ -889,7 +894,7 @@ static vk::Pipeline CreateFullscreenPipeline(vk::Device device, vk::PipelineLayo
+ 	create.layout              = layout;
+ 	vk::Pipeline pipeline      = nullptr;
+ 	RequireVulkanSuccess(device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &pipeline),
+-	                     "create video-out downscale pipeline");
++	                     "create video-out fullscreen pipeline");
+ 	device.destroyShaderModule(fragment, nullptr);
+ 	device.destroyShaderModule(vertex, nullptr);
+ 	return pipeline;
+@@ -1002,6 +1007,95 @@ void PresentFilter::Release(vk::Device device) {
+ 	m_format      = vk::Format::eUndefined;
+ }
+ 
++void PresentSideFill::Record(vk::Device device, vk::CommandBuffer command, vk::ImageView source_view,
++                             vk::ImageView target_view, vk::Format format, const MenuSideFill::Plan& plan,
++                             MenuSideFill::Mode mode) {
++	struct Constants {
++		WindowFit::Rect source_center;
++		WindowFit::Rect picture;
++		int32_t         left_end;
++		int32_t         right_begin;
++		int32_t         black;
++	};
++	static_assert(sizeof(Constants) == 44);
++	constexpr auto stages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
++	if (m_pipeline == nullptr) {
++		vk::SamplerCreateInfo sampler {};
++		sampler.magFilter    = vk::Filter::eLinear;
++		sampler.minFilter    = vk::Filter::eLinear;
++		sampler.addressModeU = vk::SamplerAddressMode::eClampToEdge;
++		sampler.addressModeV = vk::SamplerAddressMode::eClampToEdge;
++		sampler.addressModeW = vk::SamplerAddressMode::eClampToEdge;
++		RequireVulkanSuccess(device.createSampler(&sampler, nullptr, &m_sampler),
++		                     "create video-out side fill sampler");
++		const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eCombinedImageSampler, 1, stages};
++		vk::DescriptorSetLayoutCreateInfo descriptors {};
++		descriptors.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
++		descriptors.bindingCount = 1;
++		descriptors.pBindings    = &binding;
++		RequireVulkanSuccess(device.createDescriptorSetLayout(&descriptors, nullptr, &m_descriptors),
++		                     "create video-out side fill descriptor layout");
++		const vk::PushConstantRange constants {stages, 0, sizeof(Constants)};
++		vk::PipelineLayoutCreateInfo layout {};
++		layout.setLayoutCount         = 1;
++		layout.pSetLayouts            = &m_descriptors;
++		layout.pushConstantRangeCount = 1;
++		layout.pPushConstantRanges    = &constants;
++		RequireVulkanSuccess(device.createPipelineLayout(&layout, nullptr, &m_layout),
++		                     "create video-out side fill pipeline layout");
++		m_pipeline = CreateFullscreenPipeline(device, m_layout, GPU_VIDEO_OUT_SIDE_FILL_FRAGMENT_SPV,
++		                                      format, GPU_VIDEO_OUT_SIDE_FILL_VERTEX_SPV);
++	}
++	const vk::DescriptorImageInfo image {m_sampler, source_view, vk::ImageLayout::eShaderReadOnlyOptimal};
++	vk::WriteDescriptorSet write {};
++	write.descriptorCount = 1;
++	write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
++	write.pImageInfo      = &image;
++	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_layout, 0, 1, &write);
++	const Constants constants {plan.source_center, plan.picture, plan.left_end, plan.right_begin,
++	                           mode == MenuSideFill::Mode::Black ? 1 : 0};
++	command.pushConstants(m_layout, stages, 0, sizeof(constants), &constants);
++	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_pipeline);
++
++	const auto& picture = plan.picture;
++	vk::RenderingAttachmentInfo attachment {};
++	attachment.imageView   = target_view;
++	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
++	attachment.loadOp      = vk::AttachmentLoadOp::eLoad;
++	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
++	vk::RenderingInfo rendering {};
++	rendering.renderArea           = vk::Rect2D {{picture.x, picture.y},
++	                                  {static_cast<uint32_t>(picture.width), static_cast<uint32_t>(picture.height)}};
++	rendering.layerCount           = 1;
++	rendering.colorAttachmentCount = 1;
++	rendering.pColorAttachments    = &attachment;
++	command.beginRendering(&rendering);
++	const vk::Viewport viewport {static_cast<float>(picture.x), static_cast<float>(picture.y),
++	                             static_cast<float>(picture.width), static_cast<float>(picture.height), 0.0f, 1.0f};
++	command.setViewport(0, 1, &viewport);
++	const auto height = static_cast<uint32_t>(picture.height);
++	const std::array<vk::Rect2D, 2> gutters {{
++	    {{picture.x, picture.y}, {static_cast<uint32_t>(plan.left_end - picture.x), height}},
++	    {{plan.right_begin, picture.y}, {static_cast<uint32_t>(picture.x + picture.width - plan.right_begin), height}},
++	}};
++	for (uint32_t side = 0; side < gutters.size(); ++side) {
++		command.setScissor(0, 1, &gutters[side]);
++		command.draw(3, 1, 0, side);
++	}
++	command.endRendering();
++}
++
++void PresentSideFill::Release(vk::Device device) {
++	device.destroyPipeline(m_pipeline, nullptr);
++	device.destroyPipelineLayout(m_layout, nullptr);
++	device.destroyDescriptorSetLayout(m_descriptors, nullptr);
++	device.destroySampler(m_sampler, nullptr);
++	m_pipeline    = nullptr;
++	m_layout      = nullptr;
++	m_descriptors = nullptr;
++	m_sampler     = nullptr;
++}
++
+ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer) {
+ 	auto device = m_window.graphic_ctx.device;
+ 	if (m_overlay_pipeline == nullptr) {
+@@ -1136,7 +1230,6 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	EXIT_IF(m_image_index >= m_images.size());
+ 	auto       vk_command      = command.Handle();
+ 	const bool draw_overlay    = overlay.frame != nullptr;
+-	const bool draw_attachment = draw_overlay || draw_system_overlay;
+ 	// Optional area/box filter; bilinear preserves the established presentation path.
+ 	const vk::Extent2D source_extent =
+ 	    source != nullptr ? vk::Extent2D {source->image.extent.width, source->image.extent.height}
+@@ -1147,6 +1240,16 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	                          picture.height != static_cast<int>(m_extent.height);
+ 	// FSR's HUD-less frame uses the blit; keep both pictures on the same scaling path.
+ 	const bool fsr_swapchain_owner = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
++	static const auto side_mode = [] {
++		const char* value = std::getenv("ASTROHYBRID_UW_16X9_SIDES");
++		return MenuSideFill::Parse(value != nullptr ? value : "");
++	}();
++	const auto side_plan = source != nullptr && !source->blank && !source->hdr && !m_hdr_active &&
++	                       !fsr_swapchain_owner
++	    ? MenuSideFill::ForPicture(side_mode, native_ultrawide, source_extent.width, source_extent.height,
++	                               m_extent.width, m_extent.height, picture)
++	    : MenuSideFill::Plan {};
++	const bool draw_attachment = side_plan || draw_overlay || draw_system_overlay;
+ 	const auto filter_mode = PresentFilterMode();
+ 	const vk::Rect2D picture_area {{picture.x, picture.y},
+ 	    {static_cast<uint32_t>(picture.width), static_cast<uint32_t>(picture.height)}};
+@@ -1160,7 +1263,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 		                       native_ultrawide && source != nullptr ? picture : WindowFit::Rect {});
+ 	}
+ 
+-	if (filtered) {
++	if (filtered || side_plan) {
+ 		if (source->view == nullptr) {
+ 			vk::ImageViewCreateInfo view {};
+ 			view.image            = source->image.image;
+@@ -1171,6 +1274,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 			    m_window.graphic_ctx.device.createImageView(&view, nullptr, &source->view),
+ 			    "create presentation source view");
+ 		}
++	}
++	if (filtered) {
+ 		source->Transit(vk_command, vk::ImageLayout::eShaderReadOnlyOptimal,
+ 		                vk::AccessFlagBits2::eShaderRead);
+ 	} else if (source != nullptr) {
+@@ -1289,15 +1394,27 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
+ 	                           &to_present);
+ 	if (draw_attachment) {
++		const auto continue_drawing = [&] {
++			to_present.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
++			to_present.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
++			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
++			                           vk::PipelineStageFlagBits::eColorAttachmentOutput,
++			                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0,
++			                           nullptr, 1, &to_present);
++		};
++		if (side_plan) {
++			source->Transit(vk_command, vk::ImageLayout::eShaderReadOnlyOptimal,
++			                vk::AccessFlagBits2::eShaderRead);
++			m_side_fill.Record(m_window.graphic_ctx.device, vk_command, source->view,
++			                   m_image_views[m_image_index], m_format, side_plan, side_mode);
++			if (draw_overlay || draw_system_overlay) {
++				continue_drawing();
++			}
++		}
+ 		if (draw_overlay) {
+ 			DrawOverlay(vk_command, overlay);
+ 			if (draw_system_overlay) {
+-				to_present.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+-				to_present.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+-				vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+-				                           vk::PipelineStageFlagBits::eColorAttachmentOutput,
+-				                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0,
+-				                           nullptr, 1, &to_present);
++				continue_drawing();
+ 			}
+ 		}
+ 		if (draw_system_overlay) {
+diff --git a/src/graphics/presentation/window/windowInternal.h b/src/graphics/presentation/window/windowInternal.h
+index f5b0e78..04c6487 100644
+--- a/src/graphics/presentation/window/windowInternal.h
++++ b/src/graphics/presentation/window/windowInternal.h
+@@ -6,6 +6,7 @@
+ #include "common/threads.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/presentation/window/menuSideFill.h"
+ 
+ #include <atomic>
+ #include <cstdint>
+@@ -53,6 +54,20 @@ private:
+ 	vk::Pipeline            m_pipeline    = nullptr;
+ };
+ 
++class PresentSideFill final {
++public:
++	void Record(vk::Device device, vk::CommandBuffer command, vk::ImageView source_view,
++	            vk::ImageView target_view, vk::Format format, const MenuSideFill::Plan& plan,
++	            MenuSideFill::Mode mode);
++	void Release(vk::Device device);
++
++private:
++	vk::Sampler             m_sampler     = nullptr;
++	vk::DescriptorSetLayout m_descriptors = nullptr;
++	vk::PipelineLayout      m_layout      = nullptr;
++	vk::Pipeline            m_pipeline    = nullptr;
++};
++
+ struct WindowLoopState {
+ 	SDL_Event        event {};
+ 	bool             need_exit = false;
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index b327bf7..4014cc1 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -22587,6 +22587,108 @@ public:
+             "the picture area was not filtered like a full target");
+   }
+ 
++  void CheckMenuSideFill() {
++    constexpr const char *name = "MenuSideFill";
++    namespace Side = MenuSideFill;
++    const auto automatic = Side::Parse("auto");
++    const auto black = Side::Parse("black");
++    Require(name, "settings", automatic == Side::Mode::Automatic &&
++                black == Side::Mode::Black && Side::Parse("") == Side::Mode::Off &&
++                Side::Parse("invalid") == Side::Mode::Off,
++            "invalid strings or settings selected the wrong side fill");
++    Require(name, "16:9 regression",
++            !Side::ForPicture(automatic, false, 3440, 1440, 3440, 1440, {0, 0, 3440, 1440}) &&
++                !Side::ForPicture(automatic, true, 2560, 1440, 3440, 1440, {440, 0, 2560, 1440}) &&
++                !Side::ForPicture(automatic, true, 3440, 1440, 2560, 1440, {0, 184, 2560, 1072}),
++            "16:9 VideoOut or a 16:9 display enabled side fill");
++    const auto scaled =
++        Side::ForPicture(automatic, true, 3840, 1080, 3440, 1440, {0, 236, 3440, 968});
++    Require(name, "scaled 32:9",
++            scaled && scaled.left_end == 860 && scaled.right_begin == 2580 &&
++                scaled.picture == WindowFit::Rect{0, 236, 3440, 968},
++            "32:9 projection touched the content or the outer letterbox");
++
++    constexpr u32 height = 99;
++    constexpr u32 cyan = 0xfffcedd0u;
++    constexpr u32 dark = 0xff000000u;
++    constexpr u32 flat = 0xff203080u;
++    constexpr auto pixel_format = vk::Format::eR8G8B8A8Unorm;
++    PresentSideFill side_fill;
++    for (const u32 width : {236u, 352u}) {
++      auto plan = Side::ForPicture(automatic, true, width, height, width, height,
++                                  {0, 0, static_cast<int>(width), height});
++      Require(name, "bounds", plan && plan.source_center.width == 176,
++              "wide source uses the wrong 16:9 boundary");
++      auto run = [&](const std::vector<u32> &frame, Side::Mode mode) {
++        auto source = CreateImage2D(name, width, height, pixel_format,
++                                    vk::ImageUsageFlagBits::eSampled, frame, 1,
++                                    vk::ImageLayout::eShaderReadOnlyOptimal);
++        auto target = CreateImage2D(name, width, height, pixel_format,
++                                    vk::ImageUsageFlagBits::eColorAttachment, frame, 1,
++                                    vk::ImageLayout::eColorAttachmentOptimal);
++        auto cmd = BeginCommands(name, "paint side fill");
++        side_fill.Record(m_device, cmd, source.view, target.view, pixel_format, plan, mode);
++        EndSubmitAndFree(name, "paint side fill", cmd);
++        auto result = ReadImage(name, &target);
++        DestroyImage(&target);
++        DestroyImage(&source);
++        return result;
++      };
++
++      const auto in_center = [&](u32 x) {
++        return x >= static_cast<u32>(plan.left_end) && x < static_cast<u32>(plan.right_begin);
++      };
++      std::vector<u32> frame(static_cast<size_t>(width) * height);
++      const auto paint = [&](u32 side, u32 center) {
++        for (u32 y = 0; y < height; ++y) {
++          for (u32 x = 0; x < width; ++x) {
++            frame[y * width + x] = in_center(x) ? center : side;
++          }
++        }
++        frame[(height / 2) * width + width / 2] = 0xffffffffu;
++      };
++      const auto expect_fill = [&](u32 expected, Side::Mode mode) {
++        auto output = run(frame, mode);
++        for (size_t i = 0; i < frame.size(); ++i) {
++          if (output[i] != (in_center(static_cast<u32>(i % width)) ? frame[i] : expected)) {
++            Require(name, "flat fill", false, "fill changed the center or left a wrong side color");
++          }
++        }
++      };
++      paint(cyan, dark);
++      expect_fill(dark, automatic);
++      paint(cyan, flat);
++      expect_fill(flat, automatic);
++      expect_fill(dark, black);
++      paint(dark, flat);
++      Require(name, "cinematic bars", run(frame, automatic) == frame,
++              "automatic fill replaced existing black bars");
++      // Alternating scan lines in the center distinguish a real blur from a
++      // stretched edge column. The nearest pixel still matches the edge.
++      for (u32 y = 0; y < height; ++y) {
++        for (u32 x = 0; x < width; ++x) {
++          frame[y * width + x] = in_center(x) ? (y % 2u ? 0xff808080u : flat) : cyan;
++        }
++      }
++      auto output = run(frame, automatic);
++      constexpr u32 row = height / 2;
++      const u32 boundary = row * width + static_cast<u32>(plan.left_end);
++      Require(name, "edge and blur", output[boundary - 1] == frame[boundary] &&
++                  output[row * width] != frame[boundary] && output[row * width] != cyan,
++              "the blurred gutters did not follow the edge");
++      for (u32 y = 0; y < height; ++y) {
++        frame[y * width] = (y % 2u ? dark : flat);
++        frame[(y + 1) * width - 1] = cyan;
++      }
++      Require(name, "wide scene", run(frame, black) == frame,
++              "matching 16:9 edges hid an existing ultrawide scene");
++      paint(cyan, dark);
++      expect_fill(dark, automatic);
++    }
++    side_fill.Release(m_device);
++    std::printf("[gpu]     %-32s ok\n", name);
++  }
++
+   void CheckSamplerBorderColors() {
+     constexpr const char *name = "SamplerBorderColors";
+     auto &context = RuntimeRenderer();
+@@ -59361,6 +59463,11 @@ int main(int argc, char **argv) {
+     vulkan.CheckPresentBoxDownscale();
+     return 0;
+   }
++  if (argc == 2 && std::strcmp(argv[1], "--menu-side-fill-only") == 0) {
++    VulkanHarness vulkan;
++    vulkan.CheckMenuSideFill();
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--sampler-border-only") == 0) {
+     CheckImageSamplerSpecialization();
+     VulkanHarness vulkan;

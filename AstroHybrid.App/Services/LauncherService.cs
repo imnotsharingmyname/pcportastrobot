@@ -23,6 +23,8 @@ namespace AstroHybrid.App.Services
             _settingsManager = new SettingsManager(rootDirectory);
         }
 
+        public string RootDirectory => _rootDirectory;
+
         private void AppendDebugLog(string message)
         {
             try
@@ -66,15 +68,23 @@ namespace AstroHybrid.App.Services
             var selectedGpuName = hardware?.SelectedGpu?.Name;
             var envVars = await Task.Run(() => BuildEnvironmentVariables(launchSettings, selectedGpuName, hardware?.SelectedGpu?.Vendor));
 
-            if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))))
+            // Shader preparation (Advanced page, "Shader preparation"): Play runs what the chosen mode still lacks.
+            var prepMode = ShaderPrep.EffectiveMode(ShaderPrep.ModeFromSetting(launchSettings.ShaderPrepMode), envVars);
+            if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars), prepMode)))
             {
                 bool proceed = true;
                 var app = Application.Current;
                 if (app?.Dispatcher != null)
                 {
-                    proceed = app.Dispatcher.Invoke(() => ShaderPrepWindow.PrepareBeforePlay(this, envVars));
+                    proceed = app.Dispatcher.Invoke(() => ShaderPrepWindow.PrepareBeforePlay(this, envVars, prepMode));
                 }
                 if (!proceed) return 0;
+                // Only the normal lists decide whether this run is prepared: a pending or failed advanced list leaves it so.
+                if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))) &&
+                    ShaderPrep.SkipDrawsWhileUnprepared(envVars))
+                {
+                    AppendDebugLog($"Shader preparation not finished: this run skips the draws of slow pipeline builds (KYTY_PIPELINE_SKIP={ShaderPrep.SkipWhileUnpreparedValue}).");
+                }
             }
 
             var psi = new ProcessStartInfo
@@ -125,34 +135,120 @@ namespace AstroHybrid.App.Services
             return await tcs.Task;
         }
 
-        public async Task<ShaderPrep.Result> PrepareShadersAsync(Dictionary<string, string> variables, IProgress<string>? status, CancellationToken ct)
+        // AstroHybrid.exe --prepare-shaders: the preparation Play would start, without a window. Null when the caches are
+        // already prepared for these settings (unless forced).
+        // mode: null for the saved choice (ASTROHYBRID_SHADER_PREP_MODE overrides it). force prepares every list of the
+        // mode again; retryFailed runs an advanced list that failed before.
+        public async Task<ShaderPrep.Result?> PrepareShadersIfNeededAsync(AppSettings settings, HardwareInfo? hardware, bool force,
+            ShaderPrepProgress? tracker, Func<TimeSpan>? clock, IProgress<string>? status, CancellationToken ct,
+            ShaderPrep.Mode? mode = null, bool retryFailed = false)
+        {
+            var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+            var envVars = await Task.Run(() => BuildEnvironmentVariables(settings, hardware?.SelectedGpu?.Name, hardware?.SelectedGpu?.Vendor));
+            var prepMode = mode ?? ShaderPrep.EffectiveMode(ShaderPrep.ModeFromSetting(settings.ShaderPrepMode), envVars);
+            if (!force && !await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars), prepMode, retryFailed)))
+                return null;
+            return await PrepareShadersAsync(envVars, status, ct, tracker, clock, prepMode, force || retryFailed, force);
+        }
+
+        // The environment Play would use, for the Advanced page (state line) and its Prepare now button.
+        public Task<Dictionary<string, string>> PreparationVariablesAsync(AppSettings settings, HardwareInfo? hardware) =>
+            Task.Run(() => BuildEnvironmentVariables(settings, hardware?.SelectedGpu?.Name, hardware?.SelectedGpu?.Vendor));
+
+        // The Advanced page's line about the shader preparation in the chosen mode (reads files and the batch file's
+        // environment, about a second).
+        public async Task<string> DescribeShaderPreparationAsync(AppSettings settings, HardwareInfo? hardware)
+        {
+            var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+            var envVars = await PreparationVariablesAsync(settings, hardware);
+            var mode = ShaderPrep.EffectiveMode(ShaderPrep.ModeFromSetting(settings.ShaderPrepMode), envVars);
+            return await Task.Run(() => ShaderPrep.Describe(runHybridPath, envVars, ReadLaunchEnvironment(envVars), mode));
+        }
+
+        public async Task<IReadOnlyList<string>> PendingShaderPassesAsync(Dictionary<string, string> variables, ShaderPrep.Mode mode, bool retryFailed)
+        {
+            var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
+            return await Task.Run(() => ShaderPrep.PendingPasses(runHybridPath, variables, ReadLaunchEnvironment(variables), mode, retryFailed));
+        }
+
+        public async Task<ShaderPrep.Result> PrepareShadersAsync(Dictionary<string, string> variables, IProgress<string>? status, CancellationToken ct,
+            ShaderPrepProgress? tracker = null, Func<TimeSpan>? clock = null, ShaderPrep.Mode mode = ShaderPrep.Mode.Normal,
+            bool retryFailed = false, bool everyList = false)
         {
             var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
             var exePath = ShaderPrep.ExecutablePath(runHybridPath, variables);
             var launchEnvironment = await Task.Run(() => ReadLaunchEnvironment(variables));
-            var lists = ShaderPrep.ListSettings(runHybridPath);
-            if (exePath == null || lists.Count == 0)
+            if (exePath == null || ShaderPrep.ListSettings(runHybridPath, ShaderPrep.Mode.Normal).Count == 0)
                 return ShaderPrep.Result.NoList;
+            // What this mode still lacks for these settings (ShaderPrep.PendingPasses): every list after a change of
+            // renderer, lists, executable, GPU, driver or codegen switches; only the advanced list when the normal ones
+            // are prepared (from Normal to Advanced). everyList (--prepare-shaders --force) runs them all.
+            var lists = everyList ? ShaderPrep.ListSettings(runHybridPath, mode)
+                                  : await Task.Run(() => ShaderPrep.PendingPasses(runHybridPath, variables, launchEnvironment, mode, retryFailed));
+            if (lists.Count == 0) return ShaderPrep.Result.Done;
 
-            // One helper run per list (the shipped list, then a hybrid-recorded one, ShaderPrep.ListSettings); the
-            // program and driver caches build up across the runs. The marker is written once every list is prepared.
-            // A failed run (the helper can end before it saves its caches) does not skip the next list: each
-            // run saves its own caches. Without the marker the next start prepares again.
+            // The helper's output, for support: Logs\shader-prep.log (one preparation, all its passes).
+            var logPath = Path.Combine(_rootDirectory, "Logs", ShaderPrep.LogFile);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+                File.WriteAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] shader preparation ({ShaderPrep.ModeName(mode)}): " +
+                    $"{lists.Count} pass(es): {string.Join(", ", lists)}; {Path.GetFileName(exePath)}\n");
+            }
+            catch { }
+            var started = Stopwatch.StartNew();
+            clock ??= () => started.Elapsed;
+
+            // One helper run per list (the shipped list, then a hybrid-recorded one, then the advanced list); the
+            // program and driver caches build up across the runs. The marker is written once every normal list is
+            // prepared, and each pass is recorded in the coverage file (ShaderPrep.RecordPass). A failed run (the
+            // helper can end before it saves its caches) does not skip the next normal list: each run saves its own
+            // caches. Without the marker the next start prepares again, and resumes: the helper saves its caches
+            // every 30 s while it builds and skips what a saved cache already holds. The advanced list runs only
+            // after the normal ones succeeded; its failure is recorded and leaves the normal preparation in use.
             var prepared = 0;
+            var normalPasses = 0;
             var failed = false;
+            var advancedFailed = false;
             for (var pass = 0; pass < lists.Count; pass++)
             {
-                var passStatus = lists.Count == 1 || status == null ? status : new PassProgress(status, pass + 1, lists.Count);
-                var result = await RunShaderPrepPassAsync(runHybridPath, exePath, lists[pass], variables, launchEnvironment, passStatus, ct);
-                if (result == ShaderPrep.Result.Cancelled) return result;
-                if (result == ShaderPrep.Result.Failed) failed = true;
-                else if (result == ShaderPrep.Result.Done) prepared++;
-                else AppendDebugLog($"Shader preparation: {lists[pass]} is not a usable pipeline list for this game; skipped.");
+                var list = lists[pass];
+                var advanced = string.Equals(list, ShaderPrep.AdvancedListSetting, StringComparison.OrdinalIgnoreCase);
+                if (advanced && (failed || (normalPasses > 0 && prepared == 0))) break;
+                if (!advanced) normalPasses++;
+                if (tracker != null) lock (tracker) tracker.StartPass(pass, clock());
+                var passStatus = lists.Count == 1 || status == null || tracker != null ? status : new PassProgress(status, pass + 1, lists.Count);
+                var summary = new ShaderPrep.PassSummary();
+                var result = await RunShaderPrepPassAsync(runHybridPath, exePath, list, variables, launchEnvironment, passStatus, ct,
+                    tracker, clock, logPath, summary);
+                if (result == ShaderPrep.Result.Cancelled)
+                {
+                    AppendDebugLog($"Shader preparation stopped during {list} after {started.Elapsed.TotalSeconds:0} s; what was saved is kept.");
+                    return result;
+                }
+                if (result == ShaderPrep.Result.Done)
+                {
+                    ShaderPrep.RecordPass(runHybridPath, variables, launchEnvironment, list, ShaderPrep.CoverageStatus.Done, summary,
+                        summary.ExitCode is int code && code != 0 ? $"helper exit {code} after its done line" : "");
+                    if (!advanced) prepared++;
+                    continue;
+                }
+                var detail = result == ShaderPrep.Result.NoList ? "not a usable pipeline list for this game"
+                           : $"helper exit {summary.ExitCode?.ToString() ?? "unknown"} before its done line";
+                ShaderPrep.RecordPass(runHybridPath, variables, launchEnvironment, list, ShaderPrep.CoverageStatus.Failed, summary, detail);
+                AppendDebugLog($"Shader preparation: {list}: {detail}.");
+                if (advanced) advancedFailed = true;
+                else if (result == ShaderPrep.Result.Failed) failed = true;
             }
+            AppendDebugLog($"Shader preparation ({ShaderPrep.ModeName(mode)}): {lists.Count} pass(es) in {started.Elapsed.TotalSeconds:0} s" +
+                $"{(failed ? ", a normal list failed" : "")}{(advancedFailed ? ", the advanced list failed" : "")}.");
             if (failed) return ShaderPrep.Result.Failed;
-            if (prepared == 0) return ShaderPrep.Result.NoList;
-            ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
-            return ShaderPrep.Result.Done;
+            if (normalPasses > 0)
+            {
+                if (prepared == 0) return ShaderPrep.Result.NoList;
+                ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
+            }
+            return advancedFailed ? ShaderPrep.Result.AdvancedFailed : ShaderPrep.Result.Done;
         }
 
         // "(2 of 2)" after each step of a preparation pass, reported synchronously.
@@ -167,7 +263,8 @@ namespace AstroHybrid.App.Services
 
         // One run of the preparation helper for the list KYTY_PIPELINE_LIST names.
         private async Task<ShaderPrep.Result> RunShaderPrepPassAsync(string runHybridPath, string exePath, string listSetting,
-            Dictionary<string, string> variables, Dictionary<string, string>? launchEnvironment, IProgress<string>? status, CancellationToken ct)
+            Dictionary<string, string> variables, Dictionary<string, string>? launchEnvironment, IProgress<string>? status, CancellationToken ct,
+            ShaderPrepProgress? tracker = null, Func<TimeSpan>? clock = null, string? logPath = null, ShaderPrep.PassSummary? summary = null)
         {
             var psi = new ProcessStartInfo
             {
@@ -214,11 +311,32 @@ namespace AstroHybrid.App.Services
             using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             var sawDone = false;
             var sawNoList = false;
+            var logLock = new object();
             process.OutputDataReceived += (s, e) =>
             {
                 if (string.IsNullOrEmpty(e.Data)) return;
-                var step = ShaderPrep.Step(e.Data);
-                if (step != null) status?.Report(step);
+                if (summary != null) lock (summary) summary.Update(e.Data);
+                if (logPath != null && ShaderPrep.IsLogged(e.Data))
+                {
+                    lock (logLock)
+                    {
+                        try { File.AppendAllText(logPath, e.Data + "\n"); } catch { }
+                    }
+                }
+                if (tracker != null)
+                {
+                    string? text = null;
+                    lock (tracker)
+                    {
+                        if (tracker.Update(e.Data, clock?.Invoke() ?? TimeSpan.Zero)) text = tracker.Status;
+                    }
+                    if (text != null) status?.Report(text);
+                }
+                else
+                {
+                    var step = ShaderPrep.Step(e.Data);
+                    if (step != null) status?.Report(step);
+                }
                 if (ShaderPrep.IsDone(e.Data)) sawDone = true;
                 if (ShaderPrep.IsNoList(e.Data)) sawNoList = true;
             };
@@ -233,6 +351,7 @@ namespace AstroHybrid.App.Services
                 await Task.Run(() => process.WaitForExit());
             }
             if (ct.IsCancellationRequested) return ShaderPrep.Result.Cancelled;
+            if (summary != null) summary.ExitCode = process.ExitCode;
             if (sawNoList) return ShaderPrep.Result.NoList;
             if (sawDone)
             {
@@ -486,18 +605,33 @@ namespace AstroHybrid.App.Services
             bool useSuperUltrawide = settings.IsSuperUltrawideSize;
             var candidates = useUltrawide && useSuperUltrawide
                 ? (settings.Lighting == 0
-                    ? new[] { "AstroBot-NonRT-SuperUltrawide-SoftAssert.exe", "AstroBot-NonRT-SuperUltrawide.exe", "AstroBot-SuperUltrawide.exe", "AstroBot-NonRT-SoftAssert.exe", "AstroBot-NonRT.exe", "AstroBot.exe" }
-                    : new[] { "AstroBot-SuperUltrawide.exe", "AstroBot.exe" })
+                    ? new[] { "AstroBot-NonRT-SuperUltrawide-SoftAssert.exe", "AstroBot-NonRT-SuperUltrawide.exe", "AstroBot-SuperUltrawide.exe" }
+                    : new[] { "AstroBot-SuperUltrawide.exe" })
                 : useUltrawide
                 ? (settings.Lighting == 0
-                    ? new[] { "AstroBot-NonRT-Ultrawide-SoftAssert.exe", "AstroBot-NonRT-Ultrawide.exe", "AstroBot-Ultrawide.exe", "AstroBot-NonRT-SoftAssert.exe", "AstroBot-NonRT.exe", "AstroBot.exe" }
-                    : new[] { "AstroBot-Ultrawide.exe", "AstroBot.exe" })
+                    ? new[] { "AstroBot-NonRT-Ultrawide-SoftAssert.exe", "AstroBot-NonRT-Ultrawide.exe", "AstroBot-Ultrawide.exe" }
+                    : new[] { "AstroBot-Ultrawide.exe" })
                 : (settings.Lighting == 0
                     ? new[] { "AstroBot-NonRT-SoftAssert.exe", "AstroBot-NonRT.exe", "AstroBot.exe" }
                     : new[] { "AstroBot.exe" });
 
-            if (!File.Exists(Path.Combine(runHybrid, candidates[0])))
+            bool needsWideUpgrade = useUltrawide &&
+                (features == null || features.UltrawidePatchVersion < NativeUltrawidePatcher.CurrentPatchVersion);
+            if (needsWideUpgrade || !File.Exists(Path.Combine(runHybrid, candidates[0])))
                 new GameSetup(_rootDirectory).EnsureVariantExecutables();
+
+            if (useUltrawide || (settings.Lighting >= 0 && settings.Lighting <= 1))
+            {
+                var chosen = candidates.FirstOrDefault(candidate => File.Exists(Path.Combine(runHybrid, candidate)));
+                if (useUltrawide && chosen == null)
+                {
+                    var aspect = useSuperUltrawide ? "32:9" : "21:9";
+                    throw new FileNotFoundException(
+                        $"The {aspect} game executable is missing. Run Setup again or select a 16:9 resolution.",
+                        Path.Combine(runHybrid, candidates[0]));
+                }
+                env["ASTROHYBRID_EXE"] = chosen ?? "AstroBot.exe";
+            }
 
             // Bigger worker command buffers (#159): an install set up by 1.1.0 - 1.2.5 has 8 MiB, which
             // ran out in booster_construction. Raised to 16 MiB once per executable; a failure here only
@@ -518,29 +652,26 @@ namespace AstroHybrid.App.Services
                 AppendDebugLog($"command buffer upgrade skipped: {ex.Message}");
             }
 
-            if (settings.Lighting >= 0 && settings.Lighting <= 1)
-            {
-                string chosen = "AstroBot.exe";
-                foreach (var candidate in candidates)
-                {
-                    if (File.Exists(Path.Combine(runHybrid, candidate)))
-                    {
-                        chosen = candidate;
-                        break;
-                    }
-                }
-                env["ASTROHYBRID_EXE"] = chosen;
-            }
-
+            int effectiveAspectRatio = useSuperUltrawide ? 32 : useUltrawide ? 21 : 16;
             if (settings.Fixed4K || settings.Fixed1080p)
             {
                 var source = env.TryGetValue("ASTROHYBRID_EXE", out string chosen) ? chosen : "AstroBot.exe";
                 string path = Path.Combine(runHybrid, source);
                 env["ASTROHYBRID_EXE"] = settings.Fixed4K
-                    ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
-                    : RenderResolutionPatcher.CreateFixed1080pVariant(path);
+                    ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent, effectiveAspectRatio)
+                    : RenderResolutionPatcher.CreateFixed1080pVariant(path, effectiveAspectRatio);
             }
-
+            else if (useUltrawide)
+            {
+                var source = env.TryGetValue("ASTROHYBRID_EXE", out string chosen) ? chosen : "AstroBot.exe";
+                string path = Path.Combine(runHybrid, source);
+                int defaultScale = RenderResolutionPatcher.DefaultUltrawideRenderScalePercent(settings.Upscale, settings.DlssQuality);
+                var nativeVariant = RenderResolutionPatcher.TryCreateUltrawideNativeVariant(path, defaultScale, effectiveAspectRatio);
+                if (nativeVariant != null)
+                {
+                    env["ASTROHYBRID_EXE"] = nativeVariant;
+                }
+            }
             // FPS limit
             var fpsValues = new[] { "30", "35", "45", "50", "55", "60", "unlimited" };
             if (settings.Fps >= 0 && settings.Fps < fpsValues.Length)
@@ -549,6 +680,13 @@ namespace AstroHybrid.App.Services
             }
 
             AddDisplayEnvironment(env, settings);
+            bool nativeUltrawide = useUltrawide &&
+                NativeUltrawidePatcher.HasNativeVideoOut(Path.Combine(runHybrid, env["ASTROHYBRID_EXE"]), effectiveAspectRatio);
+            if (nativeUltrawide)
+            {
+                env["ASTROHYBRID_NATIVE_ULTRAWIDE"] = "1";
+                env[PresentationOptions.SideFillVariable] = PresentationOptions.SideFill(settings.UltrawideSideFill);
+            }
 
             // Game speed
             // Real-time game speed when enabled and supported by this game version.
@@ -627,6 +765,12 @@ namespace AstroHybrid.App.Services
                 var dlssQuality = new[] { "quality", "balanced", "performance", "dlaa" };
                 if (settings.DlssQuality > 0 && settings.DlssQuality < dlssQuality.Length)
                     env["ASTROHYBRID_DLSS_QUALITY"] = dlssQuality[settings.DlssQuality];
+            }
+            if (nativeUltrawide && settings.Fixed4K && (settings.Upscale == 1 || settings.Upscale == 2 || settings.Upscale == 3))
+            {
+                double ratio = Math.Min(100, Math.Max(50, settings.RenderScalePercent)) / 100.0;
+                double lodBias = ratio >= 0.999 ? 0.0 : Math.Log(ratio, 2.0);
+                env["ASTROHYBRID_UPSCALER_LOD_BIAS"] = lodBias.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
             }
 
             // AMD FSR frame generation (2x, any graphics card; the same AMD FSR SDK 2.4 loader plus
@@ -741,6 +885,11 @@ namespace AstroHybrid.App.Services
             // renderer falls back to FIFO when a driver offers no mailbox mode. It also applies with DLSS Frame
             // Generation: the generated frames go through the same swapchain (#15).
             env["KYTY_GPU_PRESENT_MODE"] = settings.VSync ? (settings.StrictVSync ? "Fifo" : "Mailbox") : "Immediate";
+            // Kyty 0280: show a Mailbox frame as soon as it is ready instead of at the next tick of a fixed 60 Hz
+            // clock, which held a 17 ms frame until 33 ms and kept VSync at 60 FPS on faster displays. Not with
+            // frame generation, whose own pacing was tuned on that clock.
+            bool mailboxFreeFlips = settings.VSync && !settings.StrictVSync && !dlssFrameGen && !fsrFrameGen;
+            env["KYTY_MAILBOX_FREE_FLIPS"] = mailboxFreeFlips ? "1" : "0";
             env["ASTROHYBRID_CONTROL_CENTRE_KEY"] = string.IsNullOrWhiteSpace(settings.ControlCentreKey) ? "F9" : settings.ControlCentreKey.Trim();
             var centreButtons = new[] { "guide", "touchpad", "back", "start" };
             var centreButton = (settings.ControlCentreButton ?? "guide").Trim().ToLowerInvariant();

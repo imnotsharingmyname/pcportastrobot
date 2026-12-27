@@ -80,9 +80,12 @@ namespace AstroHybrid.App.Tests
             presentation["KYTY_GPU_WIDTH"] = "3440";
             presentation["KYTY_GPU_HEIGHT"] = "1440";
             presentation["KYTY_GPU_PRESENT_MODE"] = "Mailbox";
+            presentation["KYTY_MAILBOX_FREE_FLIPS"] = "1";
             presentation["KYTY_GPU_FULLSCREEN"] = "1";
             presentation["KYTY_CP_PRIORITY"] = "1";
             presentation["KYTY_SUBMIT_WAIT_BEFORE_SIGNAL"] = "1";
+            presentation["KYTY_DRAW_PREP_VIEWS"] = "1";
+            presentation["KYTY_READ_FAULT_CPU_BYTES"] = "1";
             presentation["ASTROHYBRID_FPS_LIMIT"] = "120";
             presentation["Path"] = @"C:\Other";
             Assert.False(ShaderPrep.Needed(_root, settings, presentation));
@@ -106,6 +109,19 @@ namespace AstroHybrid.App.Tests
             var lower = new Dictionary<string, string> { ["kyty_native_fminmax"] = "1", ["kyty_uniform_buffers"] = "1" };
             Assert.Equal(ShaderPrep.SwitchDigest(upper), ShaderPrep.SwitchDigest(lower));
             Assert.NotEqual(ShaderPrep.SwitchDigest(upper), ShaderPrep.SwitchDigest(new Dictionary<string, string> { ["KYTY_UNIFORM_BUFFERS"] = "1" }));
+        }
+
+        [Fact]
+        public void UnpreparedRunsSkipDrawsUnlessThePlayerChose()
+        {
+            var variables = new Dictionary<string, string> { ["KYTY_UNIFORM_BUFFERS"] = "1" };
+            var digest = ShaderPrep.SwitchDigest(variables);
+            Assert.True(ShaderPrep.SkipDrawsWhileUnprepared(variables));
+            Assert.Equal(ShaderPrep.SkipWhileUnpreparedValue, variables[ShaderPrep.SkipSwitch]);   // =auto: Kyty 0215 turns =1 off with fast-first
+            Assert.Equal(digest, ShaderPrep.SwitchDigest(variables));   // runtime only: the marker stays valid
+            var chosen = new Dictionary<string, string> { [ShaderPrep.SkipSwitch] = "0" };
+            Assert.False(ShaderPrep.SkipDrawsWhileUnprepared(chosen));
+            Assert.Equal("0", chosen[ShaderPrep.SkipSwitch]);
         }
 
         [Fact]
@@ -206,6 +222,345 @@ namespace AstroHybrid.App.Tests
             Assert.False(ShaderPrep.Needed(_root, settings));
             File.AppendAllText(ShaderPrep.HybridListPath(_root), " updated");
             Assert.True(ShaderPrep.Needed(_root, settings));        // and so does an updated one
+        }
+
+        [Fact]
+        public void RendererListAndPresetChangesInvalidateMarker()
+        {
+            var settings = Variables();
+            File.WriteAllText(Path.Combine(_root, "kyty_gpu.dll"), "renderer");
+            File.WriteAllText(Path.Combine(_root, "u59-preset.json"), "{}");
+            ShaderPrep.MarkDone(_root, settings);
+            Assert.False(ShaderPrep.Needed(_root, settings));
+            File.AppendAllText(Path.Combine(_root, "kyty_gpu.dll"), " new build");
+            Assert.True(ShaderPrep.Needed(_root, settings));         // another Kyty version
+            ShaderPrep.MarkDone(_root, settings);
+            File.AppendAllText(ShaderPrep.ListPath(_root), " more pipelines");
+            Assert.True(ShaderPrep.Needed(_root, settings));         // another list
+            ShaderPrep.MarkDone(_root, settings);
+            File.WriteAllText(Path.Combine(_root, "u59-preset.json"), "{\"KYTY_X\": \"1\"}");
+            Assert.True(ShaderPrep.Needed(_root, settings));         // other default switches
+            ShaderPrep.MarkDone(_root, settings);
+            Assert.False(ShaderPrep.Needed(_root, settings));
+            // Files that are not inputs of the preparation never invalidate it.
+            File.WriteAllText(Path.Combine(_root, "_PipelineCache", "PPSA21567.programs.bin"), "programs");
+            File.WriteAllText(Path.Combine(_root, "unrelated.txt"), "x");
+            Assert.False(ShaderPrep.Needed(_root, settings));
+        }
+
+        [Fact]
+        public void LostOrDiscardedDriverCachePreparesAgain()
+        {
+            var settings = Variables();
+            var cache = Path.Combine(_root, "_PipelineCache", ShaderPrep.DriverCacheFile);
+            Directory.CreateDirectory(Path.GetDirectoryName(cache)!);
+            File.WriteAllBytes(cache, new byte[4000]);
+            ShaderPrep.MarkDone(_root, settings);
+            Assert.False(ShaderPrep.Needed(_root, settings));
+            File.WriteAllBytes(cache, new byte[6000]);               // the game added pipelines: still prepared
+            Assert.False(ShaderPrep.Needed(_root, settings));
+            File.WriteAllBytes(cache, new byte[300]);                // Kyty rejected the file and started over
+            Assert.True(ShaderPrep.Needed(_root, settings));
+            ShaderPrep.MarkDone(_root, settings);
+            Assert.False(ShaderPrep.Needed(_root, settings));
+            File.Delete(cache);                                      // deleted by hand or by a cleanup tool
+            Assert.True(ShaderPrep.Needed(_root, settings));
+        }
+
+        [Fact]
+        public void DamagedMarkerPreparesAgainAndOldMarkerStaysValid()
+        {
+            var settings = Variables();
+            ShaderPrep.MarkDone(_root, settings);
+            var marker = Path.Combine(_root, "_PipelineCache", "astrohybrid-prepared.txt");
+            var key = File.ReadAllLines(marker)[0];
+            File.WriteAllText(marker, key.Substring(0, key.Length / 2)); // cut short
+            Assert.True(ShaderPrep.Needed(_root, settings));
+            File.WriteAllText(marker, "");
+            Assert.True(ShaderPrep.Needed(_root, settings));
+            File.WriteAllText(marker, key);                          // a marker of 1.2.41 (no cache size line)
+            Assert.False(ShaderPrep.Needed(_root, settings));
+            Assert.False(File.Exists(marker + ".tmp"));
+        }
+
+        [Fact]
+        public void ProgressFollowsShaderAndPipelineLinesAcrossPasses()
+        {
+            var progress = new ShaderPrepProgress(2);
+            var t = TimeSpan.Zero;
+            progress.StartPass(0, t);
+            Assert.Equal(0.0, progress.Fraction);
+            Assert.Null(progress.Remaining(TimeSpan.FromSeconds(1)));
+            Assert.True(progress.Update("Shader precompile: replaying 200 permutations of 190 sources on 14 threads", t));
+            Assert.Contains("0 of 200", progress.Status);
+            Assert.True(progress.Update("Shader precompile: 100/200 (50%): 100 compiled, 0 present, 0 skipped, 0 failed, 1.0 s", t));
+            Assert.InRange(progress.Fraction, 0.06, 0.08);           // half of the shaders: 1/12 of the first pass (weight 1 of 1.2)
+            Assert.True(progress.Update("Pipeline list: 1000 pipelines queued for the replay (driver cache limit 448 MB)", t));
+            Assert.True(progress.Update("Shader precompile: done, 200/200: 200 compiled, 0 present, 0 skipped, 0 failed, 2.0 s", t));
+            Assert.True(progress.Update("Pipeline replay: 500/1000 (50%): 450 built, 50 known, 0 not published, 0 failed, 20.0 s",
+                TimeSpan.FromSeconds(30)));
+            Assert.Contains("500 of 1000", progress.Status);
+            Assert.Contains("pass 1 of 2", progress.Status);
+            Assert.InRange(progress.Fraction, 0.47, 0.50);           // (1/6 + 5/6 * 1/2) / 1.2
+            var left = progress.Remaining(TimeSpan.FromSeconds(30));
+            Assert.NotNull(left);
+            // 7/12 of the pass took 30 s: about 21 s left in it, then a later pass of a fifth of ~51 s.
+            Assert.InRange(left!.Value.TotalSeconds, 28, 36);
+            Assert.False(progress.Update("Pipelines 10s: gfx 0 (hit 0, fast 0, full 0, other 0)", t));
+            Assert.True(progress.Update("Pipeline journal: replay done after 40.0 s: 1000 built", TimeSpan.FromSeconds(45)));
+            Assert.True(progress.Update("Prepare shaders: done in 50.0 s (shaders 2.0 s, pipelines and saving 48.0 s)", TimeSpan.FromSeconds(50)));
+            Assert.Equal(1.0 / 1.2, progress.Fraction, 3);
+            progress.StartPass(1, TimeSpan.FromSeconds(52));
+            Assert.Equal(1.0 / 1.2, progress.Fraction, 3);
+            var second = progress.Remaining(TimeSpan.FromSeconds(55));
+            Assert.NotNull(second);                                  // a fifth of the first pass's 50 s, 3 s of it gone
+            Assert.InRange(second!.Value.TotalSeconds, 5, 9);
+            progress.Update("Prepare shaders: done in 30.0 s (...)", TimeSpan.FromSeconds(82));
+            Assert.Equal(1.0, progress.Fraction, 3);
+            Assert.Equal(TimeSpan.Zero, progress.Remaining(TimeSpan.FromSeconds(82)));
+        }
+
+        [Fact]
+        public void RemainingTimeIsWordedForPeople()
+        {
+            Assert.Equal("estimating time left...", ShaderPrepProgress.FormatRemaining(null));
+            Assert.Equal("less than a minute left", ShaderPrepProgress.FormatRemaining(TimeSpan.FromSeconds(42)));
+            Assert.Equal("about 3:05 left", ShaderPrepProgress.FormatRemaining(TimeSpan.FromSeconds(185)));
+            Assert.Equal("about 12 min left", ShaderPrepProgress.FormatRemaining(TimeSpan.FromMinutes(12.2)));
+        }
+
+        [Fact]
+        public void PreparationLogKeepsOnlyPreparationLines()
+        {
+            Assert.True(ShaderPrep.IsLogged("Pipeline replay: 1/2 (50%): 1 built"));
+            Assert.True(ShaderPrep.IsLogged("Prepare shaders: done in 1.0 s"));
+            Assert.True(ShaderPrep.IsLogged("Vulkan pipeline cache: loaded 12.00 MB from _PipelineCache\\PPSA21567.bin"));
+            Assert.False(ShaderPrep.IsLogged("[Kyty] audio: 48000 Hz"));
+        }
+
+        // Advanced shader preparation (ShaderPrep.Mode): the advanced list after the normal ones, reused coverage,
+        // invalidation, a missing or failed advanced list, the saved choice and the progress weights.
+
+        private void WithLists()
+        {
+            File.WriteAllText(ShaderPrep.HybridListPath(_root), "hybrid");
+            File.WriteAllText(ShaderPrep.AdvancedListPath(_root), "advanced");
+        }
+
+        private static readonly string Advanced = Path.Combine("PipelineLists", ShaderPrep.AdvancedListFile);
+
+        [Fact]
+        public void AdvancedModeAddsTheAdvancedListAfterTheNormalOnes()
+        {
+            WithLists();
+            var hybrid = Path.Combine("PipelineLists", ShaderPrep.HybridListFile);
+            Assert.Equal(new[] { "1", hybrid }, ShaderPrep.ListSettings(_root));
+            Assert.Equal(new[] { "1", hybrid }, ShaderPrep.ListSettings(_root, ShaderPrep.Mode.Normal));
+            Assert.Equal(new[] { "1", hybrid, Advanced }, ShaderPrep.ListSettings(_root, ShaderPrep.Mode.Advanced));
+            Assert.Equal(Advanced, ShaderPrep.AdvancedListSetting);
+            // Nothing prepared: the normal lists first, then the advanced one.
+            Assert.Equal(new[] { "1", hybrid }, ShaderPrep.PendingPasses(_root, Variables(), null, ShaderPrep.Mode.Normal));
+            Assert.Equal(new[] { "1", hybrid, Advanced }, ShaderPrep.PendingPasses(_root, Variables(), null, ShaderPrep.Mode.Advanced));
+        }
+
+        [Fact]
+        public void FromNormalToAdvancedOnlyTheAdvancedListRuns()
+        {
+            WithLists();
+            var settings = Variables();
+            ShaderPrep.MarkDone(_root, settings);                   // Normal finished
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Normal));
+            Assert.Equal(new[] { Advanced }, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced));
+            var summary = new ShaderPrep.PassSummary();
+            summary.Update("Shader precompile: done, 40/40: 12 compiled, 28 present, 0 skipped, 0 failed, 1.0 s");
+            summary.Update("Pipeline replay: 900/900 (100%): 350 built, 550 known, 0 not published, 0 failed, 30.0 s");
+            summary.Update("Prepare shaders: done in 41.5 s (shaders 1.0 s, pipelines and saving 40.5 s)");
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, summary);
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Normal));   // back to Normal: nothing to do
+            var record = Assert.Single(ShaderPrep.ReadCoverage(_root, settings, null));
+            Assert.Equal(Advanced, record.List);
+            Assert.Equal(ShaderPrep.CoverageStatus.Done, record.Status);
+            Assert.Equal(40, record.Shaders);
+            Assert.Equal(900, record.Pipelines);
+            Assert.Equal(350, record.Built);
+            Assert.Equal(550, record.Known);
+            Assert.Equal(41.5, record.Seconds, 1);
+            Assert.Contains("350 pipelines beyond Normal", ShaderPrep.Describe(_root, settings, null, ShaderPrep.Mode.Advanced));
+        }
+
+        [Fact]
+        public void AdvancedCoverageFollowsTheListTheRendererAndTheSettings()
+        {
+            WithLists();
+            var settings = Variables();
+            File.WriteAllText(Path.Combine(_root, "kyty_gpu.dll"), "renderer");
+            ShaderPrep.MarkDone(_root, settings);
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));
+            File.AppendAllText(ShaderPrep.AdvancedListPath(_root), " more stretches");
+            Assert.Equal(new[] { Advanced }, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced));
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Normal));  // a new advanced list leaves Normal alone
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));
+            // Another renderer, GPU or executable: every list again, the advanced one included.
+            File.AppendAllText(Path.Combine(_root, "kyty_gpu.dll"), " new build");
+            Assert.Equal(3, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced).Count);
+            ShaderPrep.MarkDone(_root, settings);
+            Assert.Equal(new[] { Advanced }, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced));
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);
+            Assert.Equal(3, ShaderPrep.PendingPasses(_root, Variables("GPU-B"), null, ShaderPrep.Mode.Advanced).Count);
+            Assert.Equal(3, ShaderPrep.PendingPasses(_root, Variables(exe: "AstroBot-NonRT-SoftAssert.exe"), null, ShaderPrep.Mode.Advanced).Count);
+            // A codegen switch of the game's environment as well; a presentation setting does not.
+            var environment = LaunchEnvironment();
+            ShaderPrep.MarkDone(_root, settings, environment);
+            ShaderPrep.RecordPass(_root, settings, environment, Advanced, ShaderPrep.CoverageStatus.Done, null);
+            Assert.False(ShaderPrep.Needed(_root, settings, environment, ShaderPrep.Mode.Advanced));
+            environment["KYTY_GPU_WIDTH"] = "3440";
+            Assert.False(ShaderPrep.Needed(_root, settings, environment, ShaderPrep.Mode.Advanced));
+            environment["KYTY_UNIFORM_BUFFERS"] = "0";
+            Assert.True(ShaderPrep.Needed(_root, settings, environment, ShaderPrep.Mode.Advanced));
+        }
+
+        [Fact]
+        public void LostDriverCachePreparesEveryListAgain()
+        {
+            WithLists();
+            var settings = Variables();
+            var cache = Path.Combine(_root, "_PipelineCache", ShaderPrep.DriverCacheFile);
+            Directory.CreateDirectory(Path.GetDirectoryName(cache)!);
+            File.WriteAllBytes(cache, new byte[4000]);
+            ShaderPrep.MarkDone(_root, settings);
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));
+            File.WriteAllBytes(cache, new byte[300]);
+            Assert.Equal(3, ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced).Count);
+        }
+
+        [Fact]
+        public void FailedAdvancedListLeavesNormalInUseUntilPrepareNow()
+        {
+            WithLists();
+            var settings = Variables();
+            ShaderPrep.MarkDone(_root, settings);
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Failed, null, "helper exit -1073740791 before its done line");
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));            // Play is not held up again
+            Assert.True(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced, retryFailed: true)); // Prepare now retries
+            var state = ShaderPrep.Describe(_root, settings, null, ShaderPrep.Mode.Advanced);
+            Assert.Contains("Advanced list failed", state);
+            Assert.Contains("-1073740791", state);
+            Assert.Contains("Normal preparation is complete and in use", state);
+            File.AppendAllText(ShaderPrep.AdvancedListPath(_root), " fixed");
+            Assert.True(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));             // a new list is tried at Play
+        }
+
+        [Fact]
+        public void MissingAdvancedListUsesTheNormalPreparation()
+        {
+            File.WriteAllText(ShaderPrep.HybridListPath(_root), "hybrid");
+            var settings = Variables();
+            Assert.Equal(ShaderPrep.ListSettings(_root, ShaderPrep.Mode.Normal), ShaderPrep.ListSettings(_root, ShaderPrep.Mode.Advanced));
+            ShaderPrep.MarkDone(_root, settings);
+            Assert.False(ShaderPrep.Needed(_root, settings, null, ShaderPrep.Mode.Advanced));
+            var state = ShaderPrep.Describe(_root, settings, null, ShaderPrep.Mode.Advanced);
+            Assert.Contains("Advanced list not found", state);
+            Assert.Contains("Normal preparation is in use", state);
+            Assert.DoesNotContain("not found", ShaderPrep.Describe(_root, settings, null, ShaderPrep.Mode.Normal));
+        }
+
+        [Fact]
+        public void UnpreparedStateNamesTheModeAndDisabledCacheSaysSo()
+        {
+            WithLists();
+            var settings = Variables();
+            Assert.Contains("runs the Advanced preparation first: 3 list(s)", ShaderPrep.Describe(_root, settings, null, ShaderPrep.Mode.Advanced));
+            Assert.Contains("runs the Normal preparation first: 2 list(s)", ShaderPrep.Describe(_root, settings, null, ShaderPrep.Mode.Normal));
+            settings["ASTROHYBRID_SHADER_CACHE"] = "0";
+            Assert.Empty(ShaderPrep.PendingPasses(_root, settings, null, ShaderPrep.Mode.Advanced));
+            Assert.Contains("off", ShaderPrep.Describe(_root, settings, null, ShaderPrep.Mode.Advanced));
+        }
+
+        [Fact]
+        public void CoverageRecordStartsOverWithOtherSettings()
+        {
+            WithLists();
+            var settings = Variables();
+            ShaderPrep.RecordPass(_root, settings, null, "1", ShaderPrep.CoverageStatus.Done, null);
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Failed, null, "x");
+            ShaderPrep.RecordPass(_root, settings, null, Advanced, ShaderPrep.CoverageStatus.Done, null);   // replaces the failed one
+            var records = ShaderPrep.ReadCoverage(_root, settings, null);
+            Assert.Equal(2, records.Count);
+            Assert.Equal(ShaderPrep.CoverageStatus.Done, records[1].Status);
+            Assert.Empty(ShaderPrep.ReadCoverage(_root, Variables("GPU-B"), null));
+            ShaderPrep.RecordPass(_root, Variables("GPU-B"), null, "1", ShaderPrep.CoverageStatus.Done, null);
+            Assert.Empty(ShaderPrep.ReadCoverage(_root, settings, null));
+            Assert.Single(ShaderPrep.ReadCoverage(_root, Variables("GPU-B"), null));
+            Assert.False(File.Exists(Path.Combine(_root, "_PipelineCache", ShaderPrep.CoverageFile + ".tmp")));
+        }
+
+        [Fact]
+        public void ModeComesFromTheSavedChoiceOrTheVariable()
+        {
+            Assert.Equal(ShaderPrep.Mode.Normal, ShaderPrep.ModeFromSetting(0));
+            Assert.Equal(ShaderPrep.Mode.Advanced, ShaderPrep.ModeFromSetting(1));
+            Assert.Equal(ShaderPrep.Mode.Normal, ShaderPrep.ModeFromSetting(7));
+            var variables = Variables();
+            Assert.Equal(ShaderPrep.Mode.Advanced, ShaderPrep.EffectiveMode(ShaderPrep.Mode.Advanced, variables));
+            variables[ShaderPrep.ModeVariable] = "normal";
+            Assert.Equal(ShaderPrep.Mode.Normal, ShaderPrep.EffectiveMode(ShaderPrep.Mode.Advanced, variables));
+            variables[ShaderPrep.ModeVariable] = "ADVANCED";
+            Assert.Equal(ShaderPrep.Mode.Advanced, ShaderPrep.EffectiveMode(ShaderPrep.Mode.Normal, variables));
+            variables[ShaderPrep.ModeVariable] = "other";
+            Assert.Equal(ShaderPrep.Mode.Normal, ShaderPrep.EffectiveMode(ShaderPrep.Mode.Normal, variables));
+        }
+
+        [Fact]
+        public void ChosenModeIsKeptWhenTheLauncherOpensAgain()
+        {
+            var settings = new SettingsManager(_root).Load();
+            Assert.Equal(0, settings.ShaderPrepMode);                // Normal is the default
+            settings.ShaderPrepMode = 1;
+            new SettingsManager(_root).Save(settings);
+            Assert.Equal(1, new SettingsManager(_root).Load().ShaderPrepMode);
+            Assert.Contains("\"shaderPrepMode\": 1", File.ReadAllText(new SettingsManager(_root).GetSettingsPath()));
+        }
+
+        [Fact]
+        public void PassSummaryReadsTheHelperLines()
+        {
+            var summary = new ShaderPrep.PassSummary();
+            summary.Update("Shader precompile: replaying 772 permutations of 727 sources on 14 threads");
+            summary.Update("Shader precompile: done, 772/772: 772 compiled, 0 present, 0 skipped, 0 failed, 9.5 s");
+            summary.Update("Pipeline replay: 379/1510 (25%): 379 built, 0 known, 0 not published, 0 failed, 5.0 s");
+            summary.Update("Pipeline replay: 1510/1510 (100%): 1200 built, 300 known, 0 not published, 10 failed, 20.0 s");
+            summary.Update("Prepare shaders: done in 33.2 s (shaders 9.5 s, pipelines and saving 23.7 s)");
+            Assert.Equal(772, summary.Shaders);
+            Assert.Equal(1510, summary.Pipelines);
+            Assert.Equal(1200, summary.Built);
+            Assert.Equal(300, summary.Known);
+            Assert.Equal(10, summary.Failed);
+            Assert.Equal(33.2, summary.Seconds, 1);
+        }
+
+        [Fact]
+        public void AdvancedPassWeighsMoreThanALaterNormalList()
+        {
+            var normal = ShaderPrepProgress.WeightsFor(new[] { "1", Path.Combine("PipelineLists", ShaderPrep.HybridListFile) });
+            Assert.Equal(new[] { 1.0, 0.2 }, normal);
+            var all = ShaderPrepProgress.WeightsFor(new[] { "1", Path.Combine("PipelineLists", ShaderPrep.HybridListFile), Advanced });
+            Assert.Equal(new[] { 1.0, 0.2, ShaderPrepProgress.AdvancedPassShare }, all);
+            Assert.Equal(new[] { 1.0 }, ShaderPrepProgress.WeightsFor(new[] { Advanced }));  // alone after Normal: the whole bar
+            var progress = new ShaderPrepProgress(all);
+            progress.StartPass(0, TimeSpan.Zero);
+            progress.Update("Prepare shaders: done in 60.0 s (...)", TimeSpan.FromSeconds(60));
+            Assert.Equal(1.0 / (1.2 + ShaderPrepProgress.AdvancedPassShare), progress.Fraction, 3);
+            progress.StartPass(1, TimeSpan.FromSeconds(60));
+            progress.Update("Prepare shaders: done in 12.0 s (...)", TimeSpan.FromSeconds(72));
+            progress.StartPass(2, TimeSpan.FromSeconds(72));
+            Assert.Contains("pass 3 of 3", progress.Status);
+            var left = progress.Remaining(TimeSpan.FromSeconds(73));
+            Assert.NotNull(left);                                    // 72 s for weight 1.2: about 30 s for the advanced half
+            Assert.InRange(left!.Value.TotalSeconds, 25, 35);
         }
 
         public void Dispose() => Directory.Delete(_root, recursive: true);
