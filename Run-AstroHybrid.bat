@@ -101,6 +101,11 @@ if "%ASTROHYBRID_PRINT_ENV%"=="1" (
   set
   exit /b 0
 )
+if not exist "%ROOT%Build\RunHybrid\%ASTROHYBRID_EXE%" (
+  echo Selected executable Build\RunHybrid\%ASTROHYBRID_EXE% was not found next to this script.
+  echo Check ASTROHYBRID_EXE or run setup / rebuild Build\RunHybrid before starting the game.
+  exit /b 1
+)
 if not exist "%ROOT%Logs" mkdir "%ROOT%Logs"
 set "ASTROHYBRID_EXTRA_ARGS="
 rem -title skips the Sony and PlayStation Studios intro and stops at the title screen (Hakirus, #620);
@@ -115,5 +120,5 @@ rem Set to 32 (sharing violation) first, that case returns 32; a started game re
 "%ComSpec%" /d /c exit 32
 start "" /b /wait /%ASTROHYBRID_PRIORITY% "%ROOT%Build\RunHybrid\%ASTROHYBRID_EXE%" %ASTROHYBRID_EXTRA_ARGS% %* 1>"%ROOT%Logs\hybrid-run.out.log" 2>"%ROOT%Logs\hybrid-run.err.log"
 set CODE=%ERRORLEVEL%
-echo AstroBot.exe exited with %CODE%
+echo %ASTROHYBRID_EXE% exited with %CODE%
 exit /b %CODE%
