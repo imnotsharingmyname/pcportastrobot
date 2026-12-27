@@ -60,6 +60,8 @@ namespace AstroHybrid.App.Services
 
             // Auto-heal any 01.007.000 AstroBot-NonRT*.exe created by v1.2.15-1.2.22 with the shifted .ahpat header.
             Patch0107.RepairCorruptedHeaderIfNeeded(runHybridPath);
+            // #526: back up the saves and keep a slot played with -skipIntro from reading as "NEW GAME" on the title.
+            SaveGuard.Protect(runHybridPath, AppendDebugLog);
 
             // Save settings before launch
             settings.LastLaunched = DateTime.Now;
@@ -498,6 +500,8 @@ namespace AstroHybrid.App.Services
 
             // Auto-heal any 01.007.000 AstroBot-NonRT*.exe created by v1.2.15-1.2.22 with the shifted .ahpat header.
             Patch0107.RepairCorruptedHeaderIfNeeded(runHybridPath);
+            // #526: back up the saves and keep a slot played with -skipIntro from reading as "NEW GAME" on the title.
+            SaveGuard.Protect(runHybridPath, AppendDebugLog);
 
             settings.LastLaunched = DateTime.Now;
             _settingsManager.Save(settings);
@@ -553,6 +557,8 @@ namespace AstroHybrid.App.Services
 
             // Auto-heal any 01.007.000 AstroBot-NonRT*.exe created by v1.2.15-1.2.22 with the shifted .ahpat header.
             Patch0107.RepairCorruptedHeaderIfNeeded(runHybridPath);
+            // #526: back up the saves and keep a slot played with -skipIntro from reading as "NEW GAME" on the title.
+            SaveGuard.Protect(runHybridPath, AppendDebugLog);
 
             settings.LastLaunched = DateTime.Now;
             _settingsManager.Save(settings);

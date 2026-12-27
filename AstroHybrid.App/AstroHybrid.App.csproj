@@ -142,6 +142,7 @@
     <Compile Include="Services\ShaderPrep.cs" />
     <Compile Include="Services\ShaderPrepProgress.cs" />
     <Compile Include="Services\Patch0107.cs" />
+    <Compile Include="Services\SaveGuard.cs" />
     <Compile Include="Views\ShaderPrepWindow.cs" />
     <Compile Include="Services\LauncherService.cs" />
     <Compile Include="Services\HdrOptions.cs" />
