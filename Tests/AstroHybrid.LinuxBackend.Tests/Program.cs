@@ -87,15 +87,18 @@ if (!AstroHybrid.App.Services.RenderProfiles.Labels.SequenceEqual(new[] { "Dynam
     AstroHybrid.App.Services.RenderProfiles.Index(fixed1080p: true, fixed1368p: true, fixed4K: false) != AstroHybrid.App.Services.RenderProfiles.Fixed1368p ||
     AstroHybrid.App.Services.RenderProfiles.Index(fixed1080p: false, fixed1368p: true, fixed4K: true) != AstroHybrid.App.Services.RenderProfiles.Fixed4K)
     throw new Exception("Render profile list or launch order changed");
+// 1920 x 1200 (#625) is the window; the picture the renderer keeps in shape is 16:9.
+var sixteenByTen = Backend.DisplayArguments(new AppSettings { Width = 1920, Height = 1200 });
+if (sixteenByTen[2] != "1920" || sixteenByTen[5] != "1080") throw new Exception("16:10 would stretch the picture");
+DisplaySizeTests.Check();
 if (!OperatingSystem.IsLinux())
 {
-    Console.WriteLine("Display argument checks passed. Process lifecycle checks require Linux.");
+    Console.WriteLine("Display checks passed. Process lifecycle checks require Linux.");
     return;
 }
 var root = Directory.CreateTempSubdirectory("astrohybrid-backend-test-").FullName;
 try
 {
-    DisplaySizeTests.Check();
     var scripts = Path.Combine(root, "Tools", "linux");
     Directory.CreateDirectory(scripts);
     var backend = new Backend(root);
