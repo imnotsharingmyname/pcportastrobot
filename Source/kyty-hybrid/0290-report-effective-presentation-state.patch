@@ -1,0 +1,576 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Report the presentation in effect, not only the requested one
+
+One "Present status:" console line at the first present and whenever it
+changes: the requested and effective present mode, the modes offered,
+fullscreen or windowed, the display's refresh rate, the game's virtual
+vblank, the frame rate limit, VSync and frame generation. VSync reads as
+not supported while DLSS-G runs and its runtime reports no VSync support
+(Vulkan, #628). The detailed overlay shows the same instead of the
+requested mode, plus the frames shown per game frame (#627).
+
+Nothing in the presentation or the frame limiter changes.
+---
+ CMakeLists.txt                                |   8 ++
+ src/graphics/host_gpu/renderer/frameGen.cpp   |  21 ++++
+ src/graphics/host_gpu/renderer/frameGen.h     |   4 +
+ .../presentation/performanceOverlay.cpp       |  26 ++--
+ .../presentation/window/presentStatus.h       | 119 ++++++++++++++++++
+ .../presentation/window/swapchain.cpp         |  47 +++++++
+ src/graphics/presentation/window/window.cpp   |  14 +++
+ .../presentation/window/windowInternal.h      |   6 +
+ tests/PresentStatusTests.cpp                  |  92 ++++++++++++++
+ 9 files changed, 324 insertions(+), 13 deletions(-)
+ create mode 100644 src/graphics/presentation/window/presentStatus.h
+ create mode 100644 tests/PresentStatusTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431beb5cd6da48782b55d328af539ed3f47819..e41147c8910cbd0703d682dd728653b0702bf43f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2764,6 +2764,14 @@ if(BUILD_TESTING)
+   add_dependencies(kyty_tests latency_interval_tests)
+ endif()
+ 
++# What presents, as opposed to what was requested (tearing and pacing reports).
++add_executable(present_status_tests EXCLUDE_FROM_ALL tests/PresentStatusTests.cpp)
++target_include_directories(present_status_tests PRIVATE src)
++if(BUILD_TESTING)
++  add_test(NAME present_status COMMAND present_status_tests)
++  add_dependencies(kyty_tests present_status_tests)
++endif()
++
+ add_executable(upscaler_paths_tests EXCLUDE_FROM_ALL tests/UpscalerPathsTests.cpp)
+ target_include_directories(upscaler_paths_tests PRIVATE src)
+ if(BUILD_TESTING)
+diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
+index 9667e31b011f5e7ec318ea7d0397d203e83609eb..e22e592b0324e7d79796f2390b7f32cbd9dea458 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.cpp
++++ b/src/graphics/host_gpu/renderer/frameGen.cpp
+@@ -86,6 +86,12 @@ bool CameraWanted() {
+ double ShownPerGameFrame() {
+ 	return Fsr::ShownPerGameFrame();
+ }
++uint32_t RequestedMultiplier() {
++	return Fsr::FrameGenActive() ? 2 : 0;
++}
++bool VsyncSupported() {
++	return true;
++}
+ void SetCamera(const float* constants) {
+ 	Fsr::SetCamera(constants);
+ }
+@@ -190,6 +196,7 @@ struct State {
+ 	std::atomic<uint64_t>            tags {0}, tag_failures {0}, sleeps {0};
+ 	uint64_t                         presents = 0, presented_frames = 0;
+ 	std::atomic<double>              shown_ratio {1.0};
++	std::atomic<bool>                vsync_supported {false}; // DLSSGState::bIsVsyncSupportAvailable
+ 	int64_t                          print_ns = 0;
+ 	// All slDLSSGSetOptions / slDLSSGGetState calls are serialized under options_mutex (neither API
+ 	// is thread-safe per sl_dlss_g.h) and deferred option updates execute on the present thread.
+@@ -490,6 +497,7 @@ void OnDeviceReady() {
+ 	            static_cast<unsigned>(state.status), state.numFramesToGenerateMax,
+ 	            static_cast<int>(state.bIsDynamicMFGSupported),
+ 	            static_cast<int>(state.bIsVsyncSupportAvailable));
++	s.vsync_supported.store(state.bIsVsyncSupportAvailable == sl::Boolean::eTrue, std::memory_order_relaxed);
+ 	if (state.numFramesToGenerateMax != 0 && s.frames_generated > state.numFramesToGenerateMax) {
+ 		std::printf("DLSS-G: %u generated frames requested, the runtime allows %u\n", s.frames_generated,
+ 		            state.numFramesToGenerateMax);
+@@ -767,6 +775,7 @@ void PresentEnd(uint64_t frame) {
+ 		if (state_result == sl::Result::eOk) {
+ 			s.presents++;
+ 			s.presented_frames += state.numFramesActuallyPresented;
++			s.vsync_supported.store(state.bIsVsyncSupportAvailable == sl::Boolean::eTrue, std::memory_order_relaxed);
+ 			const double shown = std::max(1u, state.numFramesActuallyPresented);
+ 			const double old   = s.shown_ratio.load(std::memory_order_relaxed);
+ 			s.shown_ratio.store(old + (shown - old) * 0.1, std::memory_order_relaxed);
+@@ -794,6 +803,18 @@ double ShownPerGameFrame() {
+ 	return Get().active.load(std::memory_order_acquire) ? Get().shown_ratio.load(std::memory_order_relaxed) : 1.0;
+ }
+ 
++uint32_t RequestedMultiplier() {
++	if (Fsr::FrameGenActive()) {
++		return 2;
++	}
++	// Both are fixed before active is set.
++	return Get().active.load(std::memory_order_acquire) && Get().target_fps == 0 ? Get().fit.requested + 1 : 0;
++}
++
++bool VsyncSupported() {
++	return Fsr::FrameGenActive() || Get().vsync_supported.load(std::memory_order_relaxed);
++}
++
+ bool CameraWanted() {
+ 	if (Fsr::CameraWanted()) {
+ 		return true;
+diff --git a/src/graphics/host_gpu/renderer/frameGen.h b/src/graphics/host_gpu/renderer/frameGen.h
+index 27bae97253ab9bfbed44358f0f074985c90f3128..d14be21085da0a6816d7fb582f9dd6d1ef1c8861 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.h
++++ b/src/graphics/host_gpu/renderer/frameGen.h
+@@ -64,6 +64,10 @@ void SetWindow(void* hwnd);
+ // Frames on screen per game frame, averaged over recent presents (1 when generation is off or
+ // paused, e.g. the window lost focus); for the performance overlay. Any thread.
+ [[nodiscard]] double ShownPerGameFrame();
++// For presentStatus.h, next to ShownPerGameFrame: the frames on screen asked for per game frame (0: adaptive,
++// or not running), and whether the active generator's runtime can present with VSync.
++[[nodiscard]] uint32_t RequestedMultiplier();
++[[nodiscard]] bool     VsyncSupported();
+ 
+ // Frame events (frame numbers as in lowLatency.h).
+ void GuestFrameEnd(uint64_t frame);
+diff --git a/src/graphics/presentation/performanceOverlay.cpp b/src/graphics/presentation/performanceOverlay.cpp
+index a1abf4a596e9ca86082d05e0ec1479a303d1e0d0..9be0df9fc7a7e6df38ce0f6a1cd06df00ee2759c 100644
+--- a/src/graphics/presentation/performanceOverlay.cpp
++++ b/src/graphics/presentation/performanceOverlay.cpp
+@@ -1,8 +1,8 @@
+ #include "graphics/presentation/performanceOverlay.h"
+ #include "graphics/presentation/videoOut.h"
++#include "graphics/presentation/window/presentStatus.h"
+ 
+ #include "common/debugCounters.h"
+-#include "common/emulatorConfig.h"
+ #include "common/hostStats.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+@@ -285,15 +285,6 @@ ImU32 ThermalColor(Common::ThermalPressure thermal) {
+ 	return NEUTRAL;
+ }
+ 
+-const char* PresentModeName(Config::PresentMode mode) {
+-	switch (mode) {
+-		case Config::PresentMode::Fifo: return "FIFO";
+-		case Config::PresentMode::Mailbox: return "Mailbox";
+-		case Config::PresentMode::Immediate: return "Immediate";
+-	}
+-	return "?";
+-}
+-
+ double Rate(const Snapshot& shown, Counter counter) {
+ 	return shown.rates[static_cast<size_t>(counter)];
+ }
+@@ -535,8 +526,17 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
+ 		const auto video_out = resolution.present.video_out;
+ 		Row("Guest video-out", video_out.Valid() ? Fmt("%ux%u", video_out.width, video_out.height)
+ 		                                         : std::string("Waiting for a flip"));
+-		Row("Swapchain", Fmt("%ux%u  %s  %u Hz", extent.width, extent.height,
+-		                     PresentModeName(Config::GetPresentMode()), Config::GetVblankFrequency()));
++		const auto& present = PresentStatus::Shown();
++		Row("Swapchain", Fmt("%ux%u  %s", extent.width, extent.height, PresentStatus::ModeText(present).c_str()),
++		    present.used != present.requested ? std::optional(MEDIUM) : std::nullopt);
++		Row("Window", PresentStatus::DisplayText(present));
++		if (present.generator != PresentStatus::Generator::None) {
++			Row("Frame generation", PresentStatus::GeneratorText(present) +
++			                            Fmt(", %.2f shown per game frame", FrameGen::ShownPerGameFrame()));
++			if (PresentStatus::GeneratorIgnoresVsync(present)) {
++				Row("VSync", "not supported by the generator", MEDIUM);
++			}
++		}
+ 		if (resolution.present.picture.Valid() && resolution.present.picture != resolution.present.swapchain) {
+ 			const auto picture = resolution.present.picture;
+ 			Row("Presented image", Fmt("%ux%u", picture.width, picture.height));
+@@ -561,7 +561,7 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
+ 		const auto rejected = Rate(shown, Counter::FlipsRejected);
+ 		Row("Flip queue full", Fmt("%.0f/s", rejected), rejected > 0.0 ? BAD : GOOD);
+ 		const auto late = Rate(shown, Counter::LateVblanks);
+-		Row("Late vblanks", Fmt("%.0f/s", late), LevelColor(late, 1.0, 10.0));
++		Row("Late vblanks", Fmt("%.0f/s of %u", late, present.vblank_hz), LevelColor(late, 1.0, 10.0));
+ 		Row("Swapchain rebuilds",
+ 		    Fmt("%llu  (dropped %llu)",
+ 		        static_cast<unsigned long long>(Total(shown, Counter::SwapchainRecreations)),
+diff --git a/src/graphics/presentation/window/presentStatus.h b/src/graphics/presentation/window/presentStatus.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7db41918bcd2adc2f72ec9564f7d4a1a9c8887e4
+--- /dev/null
++++ b/src/graphics/presentation/window/presentStatus.h
+@@ -0,0 +1,119 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_PRESENTSTATUS_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_PRESENTSTATUS_H_
++
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++// How frames reach the screen, as it is and not only as it was asked for: one "Present status:" console line
++// at the first present and again whenever any of it changes, and rows in the detailed overlay. Tearing and
++// pacing reports depend on it: a present mode the driver lacks becomes FIFO, and a frame generator presents
++// the swapchain itself. Variable refresh (G-Sync, FreeSync) is not in Vulkan's reach and is not listed.
++namespace Libs::Graphics::PresentStatus {
++
++enum class Mode : uint8_t { Fifo, Mailbox, Immediate };
++enum class Generator : uint8_t { None, NotRunning, DlssG, Fsr };
++
++[[nodiscard]] constexpr uint8_t Bit(Mode mode) noexcept {
++	return static_cast<uint8_t>(1u << static_cast<uint8_t>(mode));
++}
++
++struct State {
++	Mode        requested  = Mode::Fifo;
++	Mode        used       = Mode::Fifo;
++	uint8_t     offered    = 0; // Bit() of each mode the surface offers
++	uint32_t    width      = 0; // swapchain
++	uint32_t    height     = 0;
++	bool        fullscreen = false;
++	bool        own_mode   = false; // fullscreen in a display mode of its own instead of the desktop's
++	float       display_hz = 0.0f;  // 0: unknown
++	uint32_t    vblank_hz  = 0;     // the console's virtual vblank, not the display's
++	const char* fps_limit  = nullptr; // a static text; nullptr: none
++	Generator   generator  = Generator::None;
++	uint32_t    multiplier = 0;     // frames on screen asked for per game frame; 0: adaptive
++	bool        generator_vsync = true; // the generator's runtime can present with VSync
++
++	bool operator==(const State&) const = default;
++};
++
++[[nodiscard]] constexpr const char* Name(Mode mode) noexcept {
++	switch (mode) {
++		case Mode::Fifo: return "FIFO";
++		case Mode::Mailbox: return "Mailbox";
++		case Mode::Immediate: return "Immediate";
++	}
++	return "?";
++}
++
++[[nodiscard]] constexpr const char* Name(Generator generator) noexcept {
++	switch (generator) {
++		case Generator::None: return "off";
++		case Generator::NotRunning: return "requested, not running";
++		case Generator::DlssG: return "DLSS-G";
++		case Generator::Fsr: return "FSR";
++	}
++	return "?";
++}
++
++// "Mailbox", or "FIFO (Immediate requested, not offered)".
++[[nodiscard]] inline std::string ModeText(const State& state) {
++	std::string text = Name(state.used);
++	if (state.used != state.requested) {
++		text += std::string(" (") + Name(state.requested) + " requested, not offered)";
++	}
++	return text;
++}
++
++[[nodiscard]] inline std::string GeneratorText(const State& state) {
++	std::string text = Name(state.generator);
++	if (state.generator == Generator::DlssG || state.generator == Generator::Fsr) {
++		text += state.multiplier == 0 ? std::string(" adaptive") : " " + std::to_string(state.multiplier) + "x";
++	}
++	return text;
++}
++
++// VSync was asked for (a mode without tearing is in use), but the generator's presents do not follow it.
++[[nodiscard]] constexpr bool GeneratorIgnoresVsync(const State& state) noexcept {
++	return state.used != Mode::Immediate && !state.generator_vsync &&
++	       (state.generator == Generator::DlssG || state.generator == Generator::Fsr);
++}
++
++[[nodiscard]] constexpr const char* VsyncText(const State& state) noexcept {
++	return state.used == Mode::Immediate    ? "off"
++	       : GeneratorIgnoresVsync(state) ? "not supported by the frame generator: frames can tear while it generates"
++	                                      : "on";
++}
++
++[[nodiscard]] inline std::string DisplayText(const State& state) {
++	std::string text = !state.fullscreen ? "windowed" : state.own_mode ? "fullscreen (own display mode)" : "fullscreen (desktop mode)";
++	char        hz[32];
++	if (state.display_hz > 0.0f) {
++		std::snprintf(hz, sizeof(hz), ", display %.2f Hz", static_cast<double>(state.display_hz));
++		text += hz;
++	}
++	return text;
++}
++
++[[nodiscard]] inline std::string Line(const State& state) {
++	std::string offered;
++	for (const auto mode: {Mode::Fifo, Mode::Mailbox, Mode::Immediate}) {
++		if ((state.offered & Bit(mode)) != 0) {
++			offered += std::string(offered.empty() ? "" : ", ") + Name(mode);
++		}
++	}
++	return "Present status: " + ModeText(state) + ", offered " + (offered.empty() ? "none" : offered) + " | " +
++	       std::to_string(state.width) + "x" + std::to_string(state.height) + " " + DisplayText(state) +
++	       ", game vblank " + std::to_string(state.vblank_hz) + " Hz, FPS limit " +
++	       (state.fps_limit != nullptr ? state.fps_limit : "none") + " | VSync " + VsyncText(state) +
++	       " | frame generation " + GeneratorText(state) + "\n";
++}
++
++// The state last reported. Present thread only, which also draws the overlay.
++[[nodiscard]] inline State& Shown() {
++	static State state;
++	return state;
++}
++
++} // namespace Libs::Graphics::PresentStatus
++
++#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_PRESENTSTATUS_H_
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index 38637f841a226eec29b0cdeb5ac2896de396eb91..fb2c6319678a8fd9920d174671896a82103bf85d 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -26,6 +26,7 @@
+ #include "graphics/presentation/window/swapchainAcquire.h"
+ #include "graphics/presentation/window/windowInternal.h"
+ #include "graphics/presentation/window/presentFilterPolicy.h"
++#include "graphics/presentation/window/presentStatus.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -313,6 +314,8 @@ private:
+ 	/// Destroys the swapchain Vulkan objects and resets all members.
+ 	void Destroy();
+ 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer);
++	/// Prints the "Present status:" line (presentStatus.h) when anything in it changed.
++	void ReportStatus();
+ 
+ 	WindowContext&   m_window;
+ 	vk::SwapchainKHR m_handle = nullptr;
+@@ -342,6 +345,7 @@ private:
+ 	PresentFilter                  m_filter; // KYTY_PRESENT_BOX_DOWNSCALE
+ 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
+ 	uint32_t                       m_frame_index         = 0;
++	PresentStatus::State           m_status; // what Create() asked for and got; ReportStatus() adds the rest
+ 	std::chrono::steady_clock::time_point m_next_acquire_timeout_log {};
+ };
+ 
+@@ -440,6 +444,15 @@ static WindowFit::Rect PicturePlacement(vk::Extent2D target) {
+ 	                             static_cast<int>(target.width), static_cast<int>(target.height));
+ }
+ 
++static PresentStatus::Mode StatusMode(Config::PresentMode mode) {
++	switch (mode) {
++		case Config::PresentMode::Mailbox: return PresentStatus::Mode::Mailbox;
++		case Config::PresentMode::Immediate: return PresentStatus::Mode::Immediate;
++		case Config::PresentMode::Fifo: break;
++	}
++	return PresentStatus::Mode::Fifo;
++}
++
+ /// Creates the Vulkan swapchain for the current window surface.
+ /// Sets m_minimized and returns early when the window or surface extent is zero.
+ /// Sets m_surface_extent_zero when the early return is due to a zero surface/drawable extent
+@@ -544,6 +557,17 @@ void Swapchain::Create() {
+ 		LOGF("warning: requested present mode is unavailable; falling back to Fifo\n");
+ 		create_info.presentMode = vk::PresentModeKHR::eFifo;
+ 	}
++	m_status.requested = StatusMode(Config::GetPresentMode());
++	m_status.used      = create_info.presentMode == vk::PresentModeKHR::eFifo ? PresentStatus::Mode::Fifo : m_status.requested;
++	m_status.offered   = 0;
++	for (const auto mode: surface.present_modes) {
++		switch (mode) {
++			case vk::PresentModeKHR::eFifo: m_status.offered |= PresentStatus::Bit(PresentStatus::Mode::Fifo); break;
++			case vk::PresentModeKHR::eMailbox: m_status.offered |= PresentStatus::Bit(PresentStatus::Mode::Mailbox); break;
++			case vk::PresentModeKHR::eImmediate: m_status.offered |= PresentStatus::Bit(PresentStatus::Mode::Immediate); break;
++			default: break;
++		}
++	}
+ 	create_info.clipped = VK_TRUE;
+ 	create_info.pNext   = LowLatency::SwapchainCreateNext(create_info.pNext);
+ 	// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's frame-interpolation swapchain in place of the
+@@ -1302,6 +1326,28 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+ 	return tick;
+ }
+ 
++void Swapchain::ReportStatus() {
++	auto state            = m_status;
++	state.width           = m_extent.width;
++	state.height          = m_extent.height;
++	state.fullscreen      = m_window.fullscreen.load(std::memory_order_relaxed);
++	state.own_mode        = m_window.own_mode.load(std::memory_order_relaxed);
++	state.display_hz      = m_window.display_hz.load(std::memory_order_relaxed);
++	state.vblank_hz       = Config::GetVblankFrequency();
++	state.fps_limit       = VideoOut::FrameLimitLabel();
++	state.generator       = !FrameGen::Requested()     ? PresentStatus::Generator::None
++	                        : !FrameGen::Active()      ? PresentStatus::Generator::NotRunning
++	                        : Fsr::FrameGenActive()    ? PresentStatus::Generator::Fsr
++	                                                   : PresentStatus::Generator::DlssG;
++	state.multiplier      = FrameGen::RequestedMultiplier();
++	state.generator_vsync = FrameGen::VsyncSupported();
++	if (state == PresentStatus::Shown()) {
++		return;
++	}
++	PresentStatus::Shown() = state;
++	Log::WriteToConsoleAndLog(PresentStatus::Line(state));
++}
++
+ Swapchain::Status Swapchain::Present() {
+ 	if (m_minimized || m_handle == nullptr) {
+ 		return Status::Minimized;
+@@ -1358,6 +1404,7 @@ Swapchain::Status Swapchain::Present() {
+ 			return Status::SurfaceLost;
+ 		default: EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
+ 	}
++	ReportStatus();
+ 	m_frame_index = (m_frame_index + 1u) % static_cast<uint32_t>(m_images.size());
+ 	if (m_suboptimal) {
+ 		m_suboptimal = false;
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index 974598ce67eeb4292b892a7084ba7ddb5f42d53e..275cf424298271e6ee2ae28dbca5b4e18e1c5b08 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -553,6 +553,11 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
+ 			break;
+ 		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+ 			RefitAfterFullscreen(window);
++			RefreshDisplayState();
++			break;
++		case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
++		case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
++			RefreshDisplayState();
+ 			break;
+ 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
+ 			LOGF("Window %" PRIu32 " gained keyboard focus\n", window_event.windowID);
+@@ -572,6 +577,13 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
+ 	}
+ }
+ 
++void WindowContext::RefreshDisplayState() {
++	const auto* mode = SDL_GetCurrentDisplayMode(WindowDisplay(window));
++	fullscreen.store((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0, std::memory_order_relaxed);
++	own_mode.store(SDL_GetWindowFullscreenMode(window) != nullptr, std::memory_order_relaxed);
++	display_hz.store(mode != nullptr ? mode->refresh_rate : 0.0f, std::memory_order_relaxed);
++}
++
+ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
+ 	switch (display.type) {
+ 		case SDL_EVENT_DISPLAY_ORIENTATION: {
+@@ -589,6 +601,7 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
+ 
+ 			break;
+ 		}
++		case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED: RefreshDisplayState(); break;
+ 		default:
+ 			LOGF("Display %" PRIu32 " got unknown event 0x%" PRIx32 "\n", display.displayID,
+ 			     static_cast<uint32_t>(display.type));
+@@ -1114,6 +1127,7 @@ static void WindowCreate(WindowContext& context) {
+ 		context.graphic_ctx.screen_width  = static_cast<uint32_t>(pixel_width);
+ 		context.graphic_ctx.screen_height = static_cast<uint32_t>(pixel_height);
+ 	}
++	context.RefreshDisplayState();
+ 	HostInputInit(context.window);
+ 	InitializeSystemOverlayInput(context.window);
+ 	context.UpdateIcon();
+diff --git a/src/graphics/presentation/window/windowInternal.h b/src/graphics/presentation/window/windowInternal.h
+index f5b0e786f609a2a47f8a0cf324836f55a5688580..862447c501243f5ae2b8897480310a83ab5a35ea 100644
+--- a/src/graphics/presentation/window/windowInternal.h
++++ b/src/graphics/presentation/window/windowInternal.h
+@@ -81,6 +81,8 @@ struct WindowContext {
+ 	/// Dispatches a single SDL window event and keeps `minimized` up to date.
+ 	void ProcessWindowEvent(const SDL_WindowEvent& event);
+ 	void ProcessDisplayEvent(const SDL_DisplayEvent& event);
++	/// Reads fullscreen, own_mode and display_hz from SDL (the window's thread).
++	void RefreshDisplayState();
+ 	void ProcessEvent(double time_seconds);
+ 	void Run();
+ 
+@@ -92,6 +94,10 @@ struct WindowContext {
+ 	std::unique_ptr<Presenter>     presenter;
+ 	WindowLoopState                loop;
+ 	std::atomic_bool               minimized     = false;
++	// How the window is on its display (presentStatus.h). Written by the window's thread, read by the present thread.
++	std::atomic_bool               fullscreen    = false;
++	std::atomic_bool               own_mode      = false;
++	std::atomic<float>             display_hz    = 0.0f;
+ 
+ 	Common::Mutex mutex;
+ 
+diff --git a/tests/PresentStatusTests.cpp b/tests/PresentStatusTests.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5395cee25c2240614ac7791b33708014c827b61a
+--- /dev/null
++++ b/tests/PresentStatusTests.cpp
+@@ -0,0 +1,92 @@
++#include "graphics/presentation/window/presentStatus.h"
++
++#include <cstdio>
++#include <string>
++
++using namespace Libs::Graphics::PresentStatus;
++
++namespace {
++
++int g_failures = 0;
++
++void Expect(const std::string& actual, const std::string& expected) {
++	if (actual != expected) {
++		std::fprintf(stderr, "PresentStatusTests: got\n  %s\nexpected\n  %s\n", actual.c_str(), expected.c_str());
++		g_failures++;
++	}
++}
++
++void Expect(bool condition, const char* what) {
++	if (!condition) {
++		std::fprintf(stderr, "PresentStatusTests: %s\n", what);
++		g_failures++;
++	}
++}
++
++} // namespace
++
++int main() {
++	State state;
++	state.requested  = Mode::Mailbox;
++	state.used       = Mode::Mailbox;
++	state.offered    = Bit(Mode::Fifo) | Bit(Mode::Mailbox) | Bit(Mode::Immediate);
++	state.width      = 3440;
++	state.height     = 1440;
++	state.fullscreen = true;
++	state.display_hz = 239.984f;
++	state.vblank_hz  = 60;
++	Expect(Line(state), "Present status: Mailbox, offered FIFO, Mailbox, Immediate | 3440x1440 fullscreen (desktop mode), "
++	                    "display 239.98 Hz, game vblank 60 Hz, FPS limit none | VSync on | frame generation off\n");
++
++	// A mode the driver lacks: what runs and what was asked for.
++	State fallback      = state;
++	fallback.requested  = Mode::Immediate;
++	fallback.used       = Mode::Fifo;
++	fallback.offered    = Bit(Mode::Fifo);
++	fallback.fullscreen = false;
++	fallback.display_hz = 0.0f;
++	fallback.fps_limit  = "30 FPS";
++	Expect(Line(fallback), "Present status: FIFO (Immediate requested, not offered), offered FIFO | 3440x1440 windowed, "
++	                       "game vblank 60 Hz, FPS limit 30 FPS | VSync on | frame generation off\n");
++
++	// Issue #628: strict VSync with DLSS-G, whose Vulkan runtime reports no VSync support.
++	State dlssg           = state;
++	dlssg.requested       = Mode::Fifo;
++	dlssg.used            = Mode::Fifo;
++	dlssg.generator       = Generator::DlssG;
++	dlssg.multiplier      = 2;
++	dlssg.generator_vsync = false;
++	Expect(GeneratorIgnoresVsync(dlssg), "DLSS-G without VSync support should be reported");
++	Expect(GeneratorText(dlssg), "DLSS-G 2x");
++	Expect(std::string(VsyncText(dlssg)).find("not supported") == 0, "VSync must not read as on");
++	dlssg.multiplier = 0;
++	Expect(GeneratorText(dlssg), "DLSS-G adaptive");
++
++	// The generator's lack of VSync says nothing with VSync off, with no generator, or when it never started.
++	State other = dlssg;
++	other.used  = Mode::Immediate;
++	Expect(!GeneratorIgnoresVsync(other) && std::string(VsyncText(other)) == "off", "Immediate is VSync off");
++	for (const auto generator: {Generator::None, Generator::NotRunning}) {
++		other           = dlssg;
++		other.generator = generator;
++		Expect(!GeneratorIgnoresVsync(other) && std::string(VsyncText(other)) == "on", "no generator presents: VSync on");
++	}
++	other.generator       = Generator::Fsr;
++	other.multiplier      = 2;
++	other.generator_vsync = true;
++	Expect(!GeneratorIgnoresVsync(other), "FSR presents with the swapchain's mode");
++	Expect(GeneratorText(other), "FSR 2x");
++
++	// Every change is a new line; the same state is not.
++	Expect(state == State(state), "equal states should not be reported twice");
++	other          = state;
++	other.own_mode = true;
++	Expect(!(other == state) && DisplayText(other) == "fullscreen (own display mode), display 239.98 Hz",
++	       "a display mode change should be reported");
++
++	if (g_failures != 0) {
++		return 1;
++	}
++	std::printf("PresentStatusTests: ok\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
