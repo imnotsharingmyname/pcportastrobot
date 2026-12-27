@@ -1218,6 +1218,11 @@ namespace AstroHybrid.App.Services
             env["ASTROHYBRID_COMMIT_EPOCH_FASTPATH"] = "read";
             env["KYTY_BUFFER_RANGE_FIXES"] = "1";
             env["APS5_SAVEDATA_TRANSFER_FALLBACK"] = "1";
+            var mimalloc = Environment.GetEnvironmentVariable("ASTROHYBRID_MIMALLOC");
+            if (string.Equals(mimalloc, "1", StringComparison.Ordinal))
+                env["APS5_MIMALLOC"] = "1";
+            else if (string.Equals(mimalloc, "0", StringComparison.Ordinal))
+                env["APS5_MIMALLOC"] = string.Empty;
 
             // Native HDR: only when it is on, or automatic with Windows HDR on for the game's display. Otherwise
             // none of the renderer's HDR variables is written and the game runs in SDR exactly as before.

@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Make the event flag registry shards optional
+
+---
+ core/libs/prx/libkernel/CMakeLists.txt        |  6 +-
+ .../prx/libkernel/EventFlag/src/EventFlag.cpp | 84 +++++++++++++++----
+ core/libs/tests/GuestKernelErrors.cpp         | 21 +++++
+ 3 files changed, 92 insertions(+), 19 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index 18b06c14f8..108cabc04d 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -1502,9 +1502,11 @@ if(BUILD_TESTING)
+     target_link_libraries(guest_kernel_error_tests PRIVATE libkernel libc)
+     configure_windows_unwind(guest_kernel_error_tests)
+     add_test(NAME guest_kernel_errors COMMAND guest_kernel_error_tests)
+-    set_tests_properties(guest_kernel_errors PROPERTIES TIMEOUT 20)
++    add_test(NAME guest_kernel_errors_sharded COMMAND guest_kernel_error_tests)
++    set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded PROPERTIES TIMEOUT 20)
++    set_tests_properties(guest_kernel_errors_sharded PROPERTIES ENVIRONMENT "APS5_EVENT_FLAG_SHARDING=1")
+     if(WIN32)
+-        set_tests_properties(guest_kernel_errors PROPERTIES ENVIRONMENT_MODIFICATION
++        set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
+     add_test_executable(guest_getrlimit_tests ${LIBS_INCLUDE_DIR}/tests/GuestGetrlimit.cpp)
+diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+index 65ae972430..8bc83e1dbf 100644
+--- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
++++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+@@ -6,6 +6,7 @@
+ #include "prx/libc/include/General.hpp"
+ #include "prx/libkernel/Time/include/Time.hpp"
+ #include "prx/libkernel/Time/include/TimedWait.hpp"
++#include <array>
+ #include <chrono>
+ #include <memory>
+ #include <mutex>
+@@ -97,27 +98,72 @@ struct EventFlagHandle {
+     bool opened = false;
+ };
+ 
+-std::shared_mutex eventFlagRegistryMutex;
+-std::unordered_map<KernelEventFlag, std::shared_ptr<EventFlagHandle>> eventFlagRegistry;
++struct alignas(64) EventFlagRegistry {
++    std::shared_mutex mutex;
++    std::unordered_map<KernelEventFlag, std::shared_ptr<EventFlagHandle>> entries;
++};
++
++EventFlagRegistry legacyRegistry;
++
++bool ShardingEnabled() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("APS5_EVENT_FLAG_SHARDING");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
++EventFlagRegistry& RegistryFor(KernelEventFlag handle) {
++    if (!ShardingEnabled()) return legacyRegistry;
++    static std::array<EventFlagRegistry, 64> shards;
++    const auto hash = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle)) *
++                       0x9E3779B97F4A7C15ULL) >> 58;
++    return shards[hash];
++}
++
++EventFlagRegistry& NamedRegistry() {
++    if (!ShardingEnabled()) return legacyRegistry;
++    static EventFlagRegistry sharedOwners;
++    return sharedOwners;
++}
+ 
+ std::shared_ptr<EventFlagHandle> ResolveEventFlag(KernelEventFlag handle) {
+     if (!handle) return {};
+-    std::shared_lock lock(eventFlagRegistryMutex);
+-    const auto it = eventFlagRegistry.find(handle);
+-    return it == eventFlagRegistry.end() ? std::shared_ptr<EventFlagHandle>{} : it->second;
++    auto& registry = RegistryFor(handle);
++    std::shared_lock lock(registry.mutex);
++    const auto it = registry.entries.find(handle);
++    return it == registry.entries.end() ? std::shared_ptr<EventFlagHandle>{} : it->second;
+ }
+ 
+-KernelEventFlag RegisterEventFlag(const std::shared_ptr<EventFlagHandle>& entry) {
++// Name operations hold the name lock before taking a distinct handle shard.
++KernelEventFlag RegisterEventFlag(const std::shared_ptr<EventFlagHandle>& entry,
++                                  EventFlagRegistry* names = nullptr) {
+     const auto handle = reinterpret_cast<KernelEventFlag>(entry.get());
+-    eventFlagRegistry.emplace(handle, entry);
++    auto& registry = RegistryFor(handle);
++    std::unique_lock lock(registry.mutex, std::defer_lock);
++    if (&registry != names) lock.lock();
++    registry.entries.emplace(handle, entry);
++    if (names && names != &registry && !entry->opened) {
++        try {
++            names->entries.emplace(handle, entry);
++        } catch (...) {
++            registry.entries.erase(handle);
++            throw;
++        }
++    }
+     return handle;
+ }
+ 
+ bool RetireEventFlag(KernelEventFlag handle, const std::shared_ptr<EventFlagHandle>& owner) {
+-    std::unique_lock lock(eventFlagRegistryMutex);
+-    const auto it = eventFlagRegistry.find(handle);
+-    if (it == eventFlagRegistry.end() || it->second != owner) return false;
+-    eventFlagRegistry.erase(it);
++    auto& registry = RegistryFor(handle);
++    auto& names = NamedRegistry();
++    std::unique_lock nameLock(names.mutex, std::defer_lock);
++    if (&names != &registry && !owner->opened && owner->flag->_shared) nameLock.lock();
++    std::unique_lock lock(registry.mutex);
++    const auto it = registry.entries.find(handle);
++    if (it == registry.entries.end() || it->second != owner) return false;
++    registry.entries.erase(it);
++    if (nameLock.owns_lock()) names.entries.erase(handle);
+     return true;
+ }
+ 
+@@ -162,15 +208,18 @@ int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, ui
+         flag->_multipleWaiters = (attr & EVF_ATTR_MULTI) != 0;
+         flag->_shared = (attr & EVF_ATTR_SHARED) != 0;
+         auto entry = std::make_shared<EventFlagHandle>(EventFlagHandle{flag, false});
+-        std::unique_lock lock(eventFlagRegistryMutex);
+         if (flag->_shared) {
+-            for (const auto& [other, otherEntry] : eventFlagRegistry) {
++            auto& names = NamedRegistry();
++            std::unique_lock lock(names.mutex);
++            for (const auto& [other, otherEntry] : names.entries) {
+                 if (otherEntry->opened || !otherEntry->flag->_shared) continue;
+                 std::lock_guard flagLock(otherEntry->flag->_mutex);
+                 if (!otherEntry->flag->_deleted && otherEntry->flag->_name == flag->_name) return SCE_KERNEL_ERROR_EPERM;
+             }
++            handle = RegisterEventFlag(entry, &names);
++        } else {
++            handle = RegisterEventFlag(entry);
+         }
+-        handle = RegisterEventFlag(entry);
+     } catch (const std::bad_alloc&) {
+         return SCE_KERNEL_ERROR_ENOMEM;
+     }
+@@ -183,9 +232,10 @@ int APS5_VABI sceKernelOpenEventFlag(KernelEventFlag* ef, const char* name) {
+     if (!name) return SCE_KERNEL_ERROR_EFAULT;
+     if (std::strlen(name) >= EVF_NAME_CAPACITY) return SCE_KERNEL_ERROR_ENAMETOOLONG;
+     try {
+-        std::unique_lock lock(eventFlagRegistryMutex);
++        auto& names = NamedRegistry();
++        std::unique_lock lock(names.mutex);
+         std::shared_ptr<KernelEventFlagPrivate> target;
+-        for (const auto& [handle, entry] : eventFlagRegistry) {
++        for (const auto& [handle, entry] : names.entries) {
+             if (entry->opened || !entry->flag->_shared) continue;
+             std::lock_guard flagLock(entry->flag->_mutex);
+             if (entry->flag->_deleted || entry->flag->_name != name) continue;
+@@ -194,7 +244,7 @@ int APS5_VABI sceKernelOpenEventFlag(KernelEventFlag* ef, const char* name) {
+         }
+         if (!target) return SCE_KERNEL_ERROR_ESRCH;
+         if (!ef) return SCE_KERNEL_ERROR_EFAULT;
+-        *ef = RegisterEventFlag(std::make_shared<EventFlagHandle>(EventFlagHandle{std::move(target), true}));
++        *ef = RegisterEventFlag(std::make_shared<EventFlagHandle>(EventFlagHandle{std::move(target), true}), &names);
+     } catch (const std::bad_alloc&) {
+         return SCE_KERNEL_ERROR_ENOMEM;
+     }
+diff --git a/core/libs/tests/GuestKernelErrors.cpp b/core/libs/tests/GuestKernelErrors.cpp
+index 598af1167c..98f0ae7ffd 100644
+--- a/core/libs/tests/GuestKernelErrors.cpp
++++ b/core/libs/tests/GuestKernelErrors.cpp
+@@ -10,7 +10,9 @@
+ #include <cstdlib>
+ #include <limits>
+ #include <stdexcept>
++#include <string>
+ #include <thread>
++#include <vector>
+ 
+ extern "C" {
+ 
+@@ -233,6 +235,25 @@ int main() {
+     Require(sceKernelOpenEventFlag(&opened, "SceShellCoreUtilAppFocus") == SCE_KERNEL_ERROR_ESRCH && opened == nullptr);
+     Require(sceKernelCloseEventFlag(nullptr) == SCE_KERNEL_ERROR_ESRCH);
+ 
++    // Concurrent register, name lookup, close and retire exercise both indexes.
++    std::vector<std::thread> registryWorkers;
++    for (int i = 0; i < 8; ++i) {
++        registryWorkers.emplace_back([i] {
++            const auto name = std::string("test_registry_") + std::to_string(i);
++            for (int iteration = 0; iteration < 32; ++iteration) {
++                KernelEventFlag owner = nullptr, handle = nullptr;
++                Require(sceKernelCreateEventFlag(&owner, name.c_str(), EVF_ATTR_SHARED | EVF_ATTR_MULTI,
++                                                 1, nullptr) == SCE_OK);
++                Require(sceKernelOpenEventFlag(&handle, name.c_str()) == SCE_OK);
++                Require(sceKernelPollEventFlag(handle, 1, EVF_WAITMODE_OR, nullptr) == SCE_OK);
++                Require(sceKernelCloseEventFlag(handle) == SCE_OK);
++                Require(sceKernelDeleteEventFlag(owner) == SCE_OK);
++                Require(sceKernelOpenEventFlag(&handle, name.c_str()) == SCE_KERNEL_ERROR_ESRCH);
++            }
++        });
++    }
++    for (auto& worker : registryWorkers) worker.join();
++
+     KernelEventFlag plain = nullptr;
+     Require(sceKernelCreateEventFlag(&plain, "test_open", EVF_ATTR_MULTI, 0x01, nullptr) == SCE_OK);
+     Require(sceKernelOpenEventFlag(&opened, "test_open") == SCE_KERNEL_ERROR_ESRCH && opened == nullptr);

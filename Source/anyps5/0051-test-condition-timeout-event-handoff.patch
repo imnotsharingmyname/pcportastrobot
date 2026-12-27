@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Exercise timeout and event reuse before Windows condition
+ delivery
+
+---
+ core/libs/prx/libkernel/CMakeLists.txt     | 11 ++++
+ core/libs/prx/libkernel/Time/TimedWait.cpp | 14 ++++
+ core/libs/tests/GuestConditionHandoff.cpp  | 77 ++++++++++++++++++++++
+ 3 files changed, 102 insertions(+)
+ create mode 100644 core/libs/tests/GuestConditionHandoff.cpp
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index fc0028ebd4..18b06c14f8 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -1001,6 +1001,17 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_pthread_cond_contention_coarse PROPERTIES TIMEOUT 30 ENVIRONMENT "APS5_COARSE_TIMED_WAITS=1")
+         set_tests_properties(guest_pthread_cond_contention guest_pthread_cond_contention_coarse PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
++
++        add_test_executable(guest_condition_handoff_tests
++            ${LIBS_INCLUDE_DIR}/tests/GuestConditionHandoff.cpp
++            ${CMAKE_CURRENT_SOURCE_DIR}/Time/TimedWait.cpp)
++        target_include_directories(guest_condition_handoff_tests PRIVATE ${LIBS_INCLUDE_DIR})
++        target_compile_definitions(guest_condition_handoff_tests PRIVATE APS5_TEST_CONDITION_HANDOFF)
++        target_link_libraries(guest_condition_handoff_tests PRIVATE libc)
++        add_test(NAME guest_condition_handoff COMMAND guest_condition_handoff_tests)
++        set_tests_properties(guest_condition_handoff PROPERTIES TIMEOUT 10
++            ENVIRONMENT_MODIFICATION
++            "APS5_COARSE_TIMED_WAITS=unset:;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+     endif()
+     add_test_executable(guest_pthread_cancel_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadCancel.cpp)
+     target_include_directories(guest_pthread_cancel_tests PRIVATE ${LIBS_INCLUDE_DIR})
+diff --git a/core/libs/prx/libkernel/Time/TimedWait.cpp b/core/libs/prx/libkernel/Time/TimedWait.cpp
+index 06efb93ddd..ce2f79c334 100644
+--- a/core/libs/prx/libkernel/Time/TimedWait.cpp
++++ b/core/libs/prx/libkernel/Time/TimedWait.cpp
+@@ -19,6 +19,11 @@
+ 
+ namespace TimedWait {
+ 
++#if defined(APS5_TEST_CONDITION_HANDOFF)
++void TestBeforeConditionEvent(std::mutex& queueLock);
++void TestAfterConditionTimeout();
++#endif
++
+ namespace {
+ 
+ constexpr std::uint64_t SHORT_SLEEP_NANOS = 50000ULL;
+@@ -254,6 +259,9 @@ void Condition::waitSignal(Waiter* waiter) {
+ bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
+     bool signaled = WaitEventUntil(waiter, deadlineNanos);
+     if (!signaled) {
++#if defined(APS5_TEST_CONDITION_HANDOFF)
++        TestAfterConditionTimeout();
++#endif
+         std::lock_guard lock(queueLock);
+         if (waiter->queued) {
+             unlink(waiter);
+@@ -278,6 +286,9 @@ void Condition::NotifyOne() {
+     unlink(waiter);
+     // Keep delivery under queueLock. A timed-out waiter observes queued=false
+     // under this lock before reusing/destroying its per-thread event handle.
++#if defined(APS5_TEST_CONDITION_HANDOFF)
++    TestBeforeConditionEvent(queueLock);
++#endif
+     SetEvent(waiter->event);
+ }
+ 
+@@ -290,6 +301,9 @@ void Condition::NotifyAll() {
+     std::lock_guard lock(queueLock);
+     while (Waiter* waiter = std::atomic_ref<Waiter*>(head).load(std::memory_order_relaxed)) {
+         unlink(waiter);
++#if defined(APS5_TEST_CONDITION_HANDOFF)
++        TestBeforeConditionEvent(queueLock);
++#endif
+         SetEvent(waiter->event);
+     }
+ }
+diff --git a/core/libs/tests/GuestConditionHandoff.cpp b/core/libs/tests/GuestConditionHandoff.cpp
+new file mode 100644
+index 0000000000..0e1f9ed4f2
+--- /dev/null
++++ b/core/libs/tests/GuestConditionHandoff.cpp
+@@ -0,0 +1,77 @@
++#include "prx/libkernel/Time/include/TimedWait.hpp"
++
++#include <cstdlib>
++#include <latch>
++#include <thread>
++
++namespace {
++struct Handoff {
++    std::latch queued{1};
++    std::latch beforeSetEvent{1};
++    std::latch expired{1};
++    std::latch nextQueued{1};
++    std::mutex* notifierLock = nullptr;
++    bool firstTimeout = true;
++    bool unlockedBeforeDelivery = false;
++};
++
++Handoff* current;
++
++// WaitUntil calls unlock after the waiter is linked into the condition.
++struct QueueBarrier {
++    std::latch& queued;
++    std::latch& proceed;
++
++    void lock() {}
++    void unlock() {
++        queued.count_down();
++        proceed.wait();
++    }
++};
++
++void CheckHandoff(bool broadcast) {
++    Handoff race;
++    current = &race;
++    TimedWait::Condition first;
++    TimedWait::Condition next;
++    std::latch alwaysReady{0};
++    std::thread notifier([&] {
++        race.queued.wait();
++        if (broadcast) first.NotifyAll();
++        else first.NotifyOne();
++    });
++    QueueBarrier firstLock{race.queued, race.beforeSetEvent};
++    const bool firstWasSignaled = first.WaitUntil(firstLock, TimedWait::NowNanos());
++    QueueBarrier nextLock{race.nextQueued, alwaysReady};
++    const bool nextWasSignaled = next.WaitUntil(nextLock, TimedWait::DeadlineNanos(100000));
++    notifier.join();
++    if (!firstWasSignaled || nextWasSignaled || race.unlockedBeforeDelivery) std::abort();
++}
++}
++
++namespace TimedWait {
++void TestBeforeConditionEvent(std::mutex& queueLock) {
++    current->notifierLock = &queueLock;
++    current->beforeSetEvent.count_down();
++    current->expired.wait();
++    if (current->unlockedBeforeDelivery) current->nextQueued.wait();
++}
++
++void TestAfterConditionTimeout() {
++    if (!current->firstTimeout) return;
++    current->firstTimeout = false;
++    // If the notifier unlocked first, let the waiter reuse its event before
++    // the old notification is delivered. A second wait must never get it.
++    if (current->notifierLock->try_lock()) {
++        current->unlockedBeforeDelivery = true;
++        current->notifierLock->unlock();
++    }
++    current->expired.count_down();
++}
++}
++
++int main() {
++    if (TimedWait::Coarse()) std::abort();
++    CheckHandoff(false);
++    CheckHandoff(true);
++}
