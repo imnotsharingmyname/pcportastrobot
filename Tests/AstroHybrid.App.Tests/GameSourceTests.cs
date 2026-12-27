@@ -38,5 +38,28 @@ namespace AstroHybrid.App.Tests
                 if (Directory.Exists(root)) Directory.Delete(root, true);
             }
         }
+
+        [Theory]
+        [InlineData(@"C:\Games\PPSA21567", @"C:\Games\PPSA21567\")]
+        [InlineData(@"C:\Games\PPSA21567", @"c:\games\ppsa21567/")]
+        [InlineData(@"C:\", @"c:\")]
+        [InlineData(@"C:\", @"C:/")]
+        [InlineData(@"\\server\share", @"\\server\share\")]
+        [InlineData(@"\\server\share\", @"\\SERVER\SHARE")]
+        [InlineData(@"\\server\share\Games\PPSA21567", @"\\server\share\Games\PPSA21567\")]
+        public void SamePathIgnoresTrailingSeparatorWhilePreservingRootsAndCaseInsensitivity(string left, string right)
+        {
+            Assert.True(GameSource.SamePath(left, right));
+        }
+
+        [Theory]
+        [InlineData(@"C:\Games\PPSA21567", @"C:\Games\PPSA21568")]
+        [InlineData(@"C:\Games\PPSA21567\", @"C:\Games\PPSA21568\")]
+        [InlineData(@"C:\", @"D:\")]
+        [InlineData(@"\\server\share", @"\\server\other")]
+        public void SamePathDistinguishesDifferentFoldersAndRoots(string left, string right)
+        {
+            Assert.False(GameSource.SamePath(left, right));
+        }
     }
 }
