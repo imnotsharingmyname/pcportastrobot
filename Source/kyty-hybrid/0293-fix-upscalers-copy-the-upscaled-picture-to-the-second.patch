@@ -1,16 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
 Date: Sun, 27 Dec 2026 06:17:13 -0300
-Subject: [PATCH] fix(upscalers): opt-in copy of the upscaled picture to the
- second history target
+Subject: [PATCH] fix(upscalers): copy the upscaled picture to the second
+ history target
 
 Astro Bot's temporal pass (2936e5eca99d75e7) writes two pictures. The second
 one is read on the next frame by the half-size reflection and indirect light
 pass (5f199a665bd14f0f). When DLSS, FSR or XeSS replaces that pass only the
-first picture is written, so the second keeps an old frame (#281).
+first picture is written, so the second keeps an old frame (#281), or stays
+black when the game's own pass never ran: Astro's reflection on shiny floors
+is then a black shape.
 
-ASTROHYBRID_UPSCALER_SYNC_HISTORY=1 (off by default, live) copies the first
-into the second after the upscaler ran.
+Copy the first into the second after the upscaler ran, as the game's shader
+writes the same colour to both. ASTROHYBRID_UPSCALER_SYNC_HISTORY=0 (live)
+turns it off.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
@@ -110,10 +113,10 @@ index 00000000..10d6eccd
 +
 +namespace {
 +
-+// Opt-in live switch (default off) so gameplay A/B can toggle secondary history target sync
++// Live switch (default on; 0 turns it off) so gameplay A/B can toggle secondary history target sync
 +// in-process via KYTY_LIVE_FILE without restarting.
 +static Live::Switch g_upscaler_sync_history("ASTROHYBRID_UPSCALER_SYNC_HISTORY",
-+                                            Live::ParseDefaultOff);
++                                            Live::ParseDefaultOn);
 +
 +struct Telemetry {
 +	std::atomic<uint64_t> copies {0};
@@ -264,14 +267,14 @@ index 00000000..78911aae
 +
 +#include <cstdint>
 +
-+// ASTROHYBRID_UPSCALER_SYNC_HISTORY=1 (live switch, default 0 / off):
++// ASTROHYBRID_UPSCALER_SYNC_HISTORY (live switch, default on; 0 turns it off):
 +// Astro Bot's temporal upscale pass (2936e5eca99d75e7) writes two R16G16B16A16Sfloat colour
 +// attachments: color_info[0] (primary upscaled output) and color_info[1] (ping-pong history buffer
 +// sampled on the next frame by downstream screen-space reflection / radiance compute 5f199a665bd14f0f
 +// and by the native TAA shader on any fallback frame).
 +//
 +// When DLSS, FSR or XeSS replaces the draw, only color_info[0] receives the upscaled image and the
-+// draw returns early, leaving color_info[1] stale and alternating across frames (#281). When enabled,
++// draw returns early, leaving color_info[1] stale (#281) or black if the game's pass never ran. Here
 +// this helper synchronises color_info[0] into color_info[1] via an image copy (matching format and
 +// extent) or linear blit, and commits the GPU write so subsequent readers observe the current frame.
 +namespace Libs::Graphics::UpscalerHistorySync {
