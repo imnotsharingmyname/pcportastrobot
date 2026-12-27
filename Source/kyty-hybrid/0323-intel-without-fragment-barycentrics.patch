@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid-contributors <noreply@localhost>
+Subject: [PATCH] fix(intel): keep fragment barycentrics out of shaders on
+ Intel GPUs without them
+
+Intel's Windows driver for Arc A-series has no VK_KHR_fragment_shader_barycentric, but Kyty still gave
+it pixel shaders that declare FragmentBarycentricKHR. That is invalid there; two reports crash inside
+igc64 at title_controller_ship, where the first shader with PerVertexKHR inputs is built.
+
+Workaround: on Intel without the feature no shader uses it. Raw vertex reads (V_INTERP_MOV) take the
+interpolated parameter and I/J read as data are the triangle's center. The game unpacks 16-bit fields
+from raw vertices and interpolates them itself, so some materials show dark speckles.
+
+KYTY_PS_BARYCENTRIC=auto|native|avoid selects it by hand. Other vendors keep their shaders.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/EXPERIMENTAL.md                          |  8 +++
+ src/graphics/host_gpu/deviceCompat.h          |  1 +
+ .../presentation/window/vulkanWindow.cpp      | 10 ++++
+ .../shader/recompiler/CodegenFingerprint.cpp  |  4 ++
+ .../shader/recompiler/CodegenOptions.cpp      | 27 +++++++++
+ .../shader/recompiler/CodegenOptions.h        | 26 ++++++++
+ .../backend/spirv/spirvEmitterFlow.cpp        |  3 +
+ src/graphics/shader/recompiler/ir/ShaderIR.h  | 13 ++++
+ .../ir/passes/ShaderInfoCollection.cpp        | 14 +++--
+ src/graphics/shader/shaderPixelParameter.cpp  |  5 +-
+ tests/shaderCfgTests.cpp                      | 59 +++++++++++++++++++
+ 11 files changed, 164 insertions(+), 6 deletions(-)
+
+diff --git a/docs/EXPERIMENTAL.md b/docs/EXPERIMENTAL.md
+index 52bc779..ea42240 100644
+--- a/docs/EXPERIMENTAL.md
++++ b/docs/EXPERIMENTAL.md
+@@ -338,6 +338,14 @@ palettes into this buffer; when the thread falls a frame behind, one buffer take
+ 11.5 MiB in speedrun_inflator, where 7 MiB ran full on every boot). On dual-CCD X3D processors the game's threads now
+ also use the second CCD (`KYTY_VCACHE_GUEST=all`, default; `hot` keeps them on the V-cache CCD as in int19.3-int20).
+ 
++## Intel Arc: crashes inside `igc64.dll`
++
++Intel's Windows driver for Arc A-series does not offer `fragmentShaderBarycentric` (the console prints a warning). Most of
++the game's pixel shaders need it. On an Intel GPU without it, Kyty now leaves it out of those shaders and prints "pixel
++shaders avoid fragment barycentrics". This is a workaround: some materials show dark speckles, such as the monkeys on the
++title screen and sand. `KYTY_PS_BARYCENTRIC=native` restores the old shaders for a comparison, and `avoid` turns the
++workaround on for any GPU.
++
+ ## Caveats
+ 
+ - Program caches are reused only from a build with the same shader translation. Otherwise the first launch of each
+diff --git a/src/graphics/host_gpu/deviceCompat.h b/src/graphics/host_gpu/deviceCompat.h
+index c654e80..e92fc1e 100644
+--- a/src/graphics/host_gpu/deviceCompat.h
++++ b/src/graphics/host_gpu/deviceCompat.h
+@@ -164,6 +164,7 @@ enum class NvidiaArchitecture : uint8_t {
+ };
+ 
+ constexpr uint32_t NvidiaVendorId = 0x10deu;
++constexpr uint32_t IntelVendorId  = 0x8086u;
+ 
+ constexpr NvidiaArchitecture GuessNvidiaArchitecture(uint32_t vendor_id, uint32_t device_id) {
+ 	if (vendor_id != NvidiaVendorId) {
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index ae14f4f..96833f2 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -985,6 +985,16 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		    "WARNING: Your GPU is not fully supported (fragmentShaderBarycentric is unavailable). "
+ 		    "Some games may render incorrectly or crash.\n");
+ 	}
++	// Intel only: its compiler gets no shader with the missing capability (KYTY_PS_BARYCENTRIC). The
++	// other GPUs without the extension keep the behavior they were tested with.
++	ShaderRecompiler::SetHostPixelBarycentricsMissing(
++	    !barycentric_supported &&
++	    physical_device.getProperties().vendorID == DeviceCompat::IntelVendorId);
++	if (ShaderRecompiler::AvoidPixelBarycentrics()) {
++		Log::WriteToConsoleAndLog(
++		    "Vulkan: pixel shaders avoid fragment barycentrics (KYTY_PS_BARYCENTRIC); some "
++		    "materials show dark speckles\n");
++	}
+ 	graphics.color_write_enable_enabled =
+ 	    color_write_extension && supported_color_write.colorWriteEnable == VK_TRUE;
+ 	graphics.depth_clip_enable_enabled =
+diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+index adee115..7b83f22 100644
+--- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp
++++ b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+@@ -138,6 +138,10 @@ std::vector<uint8_t> CodegenFingerprint() {
+ 	if (options.uniform_buffers && GetHostUniformBufferRobust()) {
+ 		b.Text("uniform_buffers");
+ 	}
++	if (AvoidPixelBarycentrics()) {
++		b.Text("ps_barycentric_avoid");
++		b.U8(GetHostPixelBarycentricsMissing() ? 1u : 0u);
++	}
+ 	if (options.lane_local) {
+ 		b.Text("lane_local");
+ 		b.U8(GetHostComputeSubgroups32() ? 1u : 0u);
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.cpp b/src/graphics/shader/recompiler/CodegenOptions.cpp
+index 6cd6a76..bcb755d 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.cpp
++++ b/src/graphics/shader/recompiler/CodegenOptions.cpp
+@@ -134,6 +134,11 @@ CodegenOptions FromEnvironment() {
+ 		options.lds_limit_override = static_cast<uint32_t>(std::strtoul(limit, nullptr, 0));
+ 	}
+ 	options.ps_per_vertex = EnvFlag("KYTY_PS_PER_VERTEX", options.ps_per_vertex);
++	if (const auto* mode = std::getenv("KYTY_PS_BARYCENTRIC"); mode != nullptr && mode[0] != '\0') {
++		options.ps_barycentric = std::strcmp(mode, "native") == 0    ? PixelBarycentrics::Native
++		                         : std::strcmp(mode, "avoid") == 0 ? PixelBarycentrics::Avoid
++		                                                             : PixelBarycentrics::Auto;
++	}
+ 	options.clip_guard    = EnvFlag("KYTY_CLIP_GUARD", options.clip_guard);
+ 	if (const auto* mode = std::getenv("KYTY_MAD_MODE"); mode != nullptr) {
+ 		if (std::strcmp(mode, "exact") == 0) {
+@@ -178,6 +183,28 @@ bool GetHostUniformBufferRobust() {
+ 	return g_host_uniform_buffer_robust.load(std::memory_order_relaxed);
+ }
+ 
++namespace {
++std::atomic<bool> g_host_pixel_barycentrics_missing {false};
++} // namespace
++
++void SetHostPixelBarycentricsMissing(bool missing) {
++	g_host_pixel_barycentrics_missing.store(missing, std::memory_order_relaxed);
++}
++
++bool GetHostPixelBarycentricsMissing() {
++	return g_host_pixel_barycentrics_missing.load(std::memory_order_relaxed);
++}
++
++bool AvoidPixelBarycentrics() {
++	const auto mode = Storage().ps_barycentric;
++	return mode == PixelBarycentrics::Avoid ||
++	       (mode == PixelBarycentrics::Auto && GetHostPixelBarycentricsMissing());
++}
++
++bool PixelRawVertexInputs() {
++	return Storage().ps_per_vertex && !AvoidPixelBarycentrics();
++}
++
+ const CodegenOptions& GetCodegenOptions() {
+ 	return Storage();
+ }
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
+index 1d71d48..c964c5c 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.h
++++ b/src/graphics/shader/recompiler/CodegenOptions.h
+@@ -57,6 +57,17 @@ enum class LdsWaitcntBarrier : uint8_t {
+ 	Workgroup,
+ };
+ 
++// Whether pixel shaders use VK_KHR_fragment_shader_barycentric (KYTY_PS_BARYCENTRIC).
++enum class PixelBarycentrics : uint8_t {
++	// Avoid when the device layer asked for it (SetHostPixelBarycentricsMissing), else Native.
++	Auto,
++	// PerVertexKHR inputs and BaryCoordKHR.
++	Native,
++	// Neither, at the cost of wrong values: a raw vertex read takes the interpolated parameter, and
++	// I/J read as data are the triangle's center.
++	Avoid,
++};
++
+ // Where a compute shader's LDS lives (KYTY_LDS_DEVICE_BUFFER, PlanComputeLds).
+ enum class LdsDeviceBuffer : uint8_t {
+ 	// Workgroup memory only; an allocation above the device limit is clamped to it (int16.1 and
+@@ -375,6 +386,13 @@ struct CodegenOptions {
+ 	// inputs and fragment barycentrics. Wrong values in those shaders; for a driver that crashes
+ 	// compiling per-vertex inputs (two RX 6900 XT crashes in the same VS/PS pair, AMD test 2).
+ 	bool ps_per_vertex = true;
++	// KYTY_PS_BARYCENTRIC=auto|native|avoid (default auto), see PixelBarycentrics. Intel's Windows
++	// driver for Arc A-series has no VK_KHR_fragment_shader_barycentric, and a pixel shader that
++	// declares the capability anyway is invalid there. Astro Bot needs it in four of five pipelines:
++	// its shaders read the three vertices (V_INTERP_MOV), unpack 16-bit fields and interpolate them
++	// with I/J. "avoid" keeps the driver away from those shaders but their packed fields are wrong
++	// (dark speckles on some materials). KYTY_PS_PER_VERTEX=0 alone still uses BaryCoordKHR.
++	PixelBarycentrics ps_barycentric = PixelBarycentrics::Auto;
+ 	// KYTY_CLIP_GUARD=0 (AMD test 3 diagnostic, default on): vertex shaders do not reserve a clip
+ 	// plane for the zero-position cull (the "emitted zero-position clip guard").
+ 	bool clip_guard = true;
+@@ -418,6 +436,14 @@ void               SetHostComputeSubgroups32(bool fixed_32);
+ // Spirv::SetHostBufferRobustness for IR::UniformBufferResources).
+ void               SetHostUniformBufferRobust(bool robust);
+ [[nodiscard]] bool GetHostUniformBufferRobust();
++// KYTY_PS_BARYCENTRIC=auto: the device layer found no fragment barycentrics on a driver that must
++// not see them (set once, before the first shader; false until then).
++void               SetHostPixelBarycentricsMissing(bool missing);
++[[nodiscard]] bool GetHostPixelBarycentricsMissing();
++// True when pixel shaders must use neither PerVertexKHR inputs nor BaryCoordKHR.
++[[nodiscard]] bool AvoidPixelBarycentrics();
++// True when a pixel shader may read raw vertex attributes (KYTY_PS_PER_VERTEX, KYTY_PS_BARYCENTRIC).
++[[nodiscard]] bool PixelRawVertexInputs();
+ // Test hook: replaces the options for subsequent compilations. Not thread-safe; call it only
+ // while no shader is being compiled.
+ void SetCodegenOptions(const CodegenOptions& options);
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
+index 5481ab2..4b7eebf 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
+@@ -25,6 +25,9 @@ bool UserDataDwordIndex(const EmitterState& state, IR::ScalarReg reg, uint32_t&
+ }
+ 
+ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t component) {
++	if (IR::IsBarycentricInput(kind) && AvoidPixelBarycentrics()) {
++		return ConstantU32(state, std::bit_cast<uint32_t>(1.0f / 3.0f));
++	}
+ 	if (kind == IR::StageInputKind::LocalInvocationIndex) {
+ 		return EmitLocalInvocationIndex(state);
+ 	}
+diff --git a/src/graphics/shader/recompiler/ir/ShaderIR.h b/src/graphics/shader/recompiler/ir/ShaderIR.h
+index c6b1dbc..c9a1bbf 100644
+--- a/src/graphics/shader/recompiler/ir/ShaderIR.h
++++ b/src/graphics/shader/recompiler/ir/ShaderIR.h
+@@ -354,6 +354,19 @@ inline PositionExportComponent DecodePositionExportComponent(uint32_t control,
+ 	return result;
+ }
+ 
++// An I/J pair of the pixel stage.
++[[nodiscard]] constexpr bool IsBarycentricInput(StageInputKind kind) {
++	switch (kind) {
++		case StageInputKind::BaryCoordSmooth:
++		case StageInputKind::BaryCoordSmoothCentroid:
++		case StageInputKind::BaryCoordSmoothSample:
++		case StageInputKind::BaryCoordNoPerspective:
++		case StageInputKind::BaryCoordNoPerspectiveCentroid:
++		case StageInputKind::BaryCoordNoPerspectiveSample: return true;
++		default: return false;
++	}
++}
++
+ struct StageInput {
+ 	StageInputKind kind            = StageInputKind::VertexIndex;
+ 	uint32_t       location        = 0;
+diff --git a/src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp b/src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp
+index 94d91b1..b0751d5 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp
+@@ -235,17 +235,20 @@ void CollectPixelInputs(const Program& program, const ShaderPixelInputInfo* pixe
+ 				used[inst.Arg(0).U32()] = true;
+ 				interpolated[inst.Arg(0).U32()] = true;
+ 			} else if (inst.GetOpcode() == ValueOpcode::GetAttributeF16) {
+-				// Packed halves cannot be interpolated by the host: smooth inputs read raw vertices.
++				// Packed halves cannot be interpolated by the host: smooth inputs read raw vertices
++				// (KYTY_PS_BARYCENTRIC=avoid cannot, and gets a wrong value).
+ 				const auto input = inst.Arg(0).U32();
+ 				used[input]       = true;
+-				per_vertex[input] = per_vertex[input] || !ShaderPixelParameterIsFlat(*pixel, input);
++				per_vertex[input] =
++				    !AvoidPixelBarycentrics() &&
++				    (per_vertex[input] || !ShaderPixelParameterIsFlat(*pixel, input));
+ 			} else if (inst.GetOpcode() == ValueOpcode::GetInterpolationParameter) {
+ 				const auto input = inst.Arg(0).U32();
+ 				const auto mode  = inst.Arg(2).U32();
+ 				used[input] = true;
+ 				// KYTY_PS_PER_VERTEX=0: no raw-vertex inputs (the reads take the interpolated value).
+ 				per_vertex[input] =
+-				    GetCodegenOptions().ps_per_vertex &&
++				    PixelRawVertexInputs() &&
+ 				    (per_vertex[input] || mode < 2u || !ShaderPixelParameterIsFlat(*pixel, input));
+ 			}
+ 		}
+@@ -254,7 +257,7 @@ void CollectPixelInputs(const Program& program, const ShaderPixelInputInfo* pixe
+ 	// Rectangle expansion alone supplies separate flat and smooth outputs, and so does
+ 	// KYTY_PS_PER_VERTEX=0 (no raw-vertex inputs; ShaderPixelParameterLocation).
+ 	const bool shared_slots = pixel->parameter_mode != ShaderPixelParameterMode::Rectangle &&
+-	                          GetCodegenOptions().ps_per_vertex;
++	                          PixelRawVertexInputs();
+ 	for (uint32_t input = 0; input < pixel->input_num; input++) {
+ 		for (uint32_t alias = 0; alias < pixel->input_num; alias++) {
+ 			const bool same_mode = ShaderPixelParameterIsFlat(*pixel, input) ==
+@@ -310,6 +313,9 @@ void CollectBuiltinInputs(const Program& program, ShaderInfo& info) {
+ 				continue;
+ 			}
+ 			const auto kind = static_cast<StageInputKind>(inst.Arg(0).U32());
++			if (IsBarycentricInput(kind) && AvoidPixelBarycentrics()) {
++				continue; // a constant (EmitBuiltinU32)
++			}
+ 			switch (kind) {
+ 				case StageInputKind::VertexIndex:
+ 					AddInput(info, kind, 0, 1, "gl_VertexIndex");
+diff --git a/src/graphics/shader/shaderPixelParameter.cpp b/src/graphics/shader/shaderPixelParameter.cpp
+index b8da19c..b9d18f4 100644
+--- a/src/graphics/shader/shaderPixelParameter.cpp
++++ b/src/graphics/shader/shaderPixelParameter.cpp
+@@ -43,10 +43,11 @@ uint32_t ShaderPixelParameterMappedLocation(const ShaderPixelInputInfo& info, ui
+ uint32_t ShaderPixelParameterLocation(const ShaderPixelInputInfo& info,
+                                       std::span<const uint32_t> active_inputs, uint32_t input) {
+ 	// Outside rectangle lists, flat and smooth aliases of one vertex export read raw vertices at
+-	// its location (ShaderInfoCollection). KYTY_PS_PER_VERTEX=0 has no raw-vertex inputs, so
++	// its location (ShaderInfoCollection). KYTY_PS_PER_VERTEX=0 and
++	// KYTY_PS_BARYCENTRIC=avoid have no raw-vertex inputs, so
+ 	// differing aliases keep separate locations there as rectangles do.
+ 	if (info.parameter_mode != ShaderPixelParameterMode::Rectangle &&
+-	    ShaderRecompiler::GetCodegenOptions().ps_per_vertex) {
++	    ShaderRecompiler::PixelRawVertexInputs()) {
+ 		return ShaderPixelParameterMappedLocation(info, input);
+ 	}
+ 	std::array<bool, 32> used_locations {};
+diff --git a/tests/shaderCfgTests.cpp b/tests/shaderCfgTests.cpp
+index ec1d94d..de50f2c 100644
+--- a/tests/shaderCfgTests.cpp
++++ b/tests/shaderCfgTests.cpp
+@@ -9,6 +9,7 @@
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+ #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
++#include "graphics/shader/recompiler/CodegenFingerprint.h"
+ #include "graphics/shader/recompiler/CodegenOptions.h"
+ #include "graphics/shader/recompiler/ShaderRecompiler.h"
+ #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+@@ -6952,6 +6953,62 @@ void TestPixelAncillaryLayerInput() {
+ #endif
+ }
+ 
++// KYTY_PS_BARYCENTRIC=avoid: no pixel shader declares FragmentBarycentricKHR, whether it reads raw
++// vertices (V_INTERP_MOV), packed halves (V_INTERP_P2_F16) or the I/J pair as data.
++void TestPixelBarycentricAvoidance() {
++  const auto saved = ShaderRecompiler::GetCodegenOptions();
++  struct Restore {
++    const ShaderRecompiler::CodegenOptions &options;
++    ~Restore() { ShaderRecompiler::SetCodegenOptions(options); }
++  } restore{saved};
++  const auto set_mode = [&](ShaderRecompiler::PixelBarycentrics mode) {
++    auto options = saved;
++    options.ps_barycentric = mode;
++    ShaderRecompiler::SetCodegenOptions(options);
++  };
++  const uint32_t pixel_shader[] = {
++      // v_interp_p2_f16 v4, v1, attr2.x (low half)
++      (0x35u << 26u) | (0x35au << 16u) | 4u, 2u | ((256u + 1u) << 9u),
++      EncodeVop1(0x0b, 4, 260),    // v_cvt_f32_f16 v4, v4
++      EncodeVintrp(2, 5, 1, 0, 0), // v_interp_mov v5, p10, attr1.x
++      EncodeExp0(0x00, 0xf),
++      EncodeExp1(4, 5, 0, 1),      // v0/v1: the I/J pair read as data
++      0xbf810000u,
++  };
++  ShaderPixelInputInfo pixel{};
++  pixel.input_num = 3;
++  pixel.ps_perspective_center_vgpr = 0;
++  pixel.ps_system_input_base = 2;
++  SetIdentityInterpolatorSettings(&pixel);
++  auto pixel_options = MakeCompileOptions(ShaderType::Pixel);
++  pixel_options.input_info.pixel = &pixel;
++
++  set_mode(ShaderRecompiler::PixelBarycentrics::Native);
++  const auto native_fingerprint = ShaderRecompiler::CodegenFingerprint();
++  const auto native = RecompileForTest(pixel_shader, pixel_options);
++  Check(SpirvContainsCapability(native.spirv, 5284u) &&
++            SpirvHasDecorationValueWithDecoration(native.spirv, 30u, 1u, 5285u) &&
++            SpirvHasDecorationValueWithDecoration(native.spirv, 30u, 2u, 5285u),
++        "the pixel shader did not read raw vertices natively");
++
++  set_mode(ShaderRecompiler::PixelBarycentrics::Avoid);
++  Check(ShaderRecompiler::CodegenFingerprint() != native_fingerprint,
++        "avoiding barycentrics did not change the codegen fingerprint");
++  const auto avoided = RecompileForTest(pixel_shader, pixel_options);
++  Check(!SpirvContainsCapability(avoided.spirv, 5284u) &&
++            !SpirvHasDecorationValue(avoided.spirv, 11u, 5286u) &&
++            !SpirvHasDecorationValueWithDecoration(avoided.spirv, 30u, 1u, 5285u) &&
++            !SpirvHasDecorationValueWithDecoration(avoided.spirv, 30u, 2u, 5285u) &&
++            SpirvHasDecorationValue(avoided.spirv, 30u, 1u) &&
++            SpirvHasDecorationValue(avoided.spirv, 30u, 2u),
++        "the pixel shader still used fragment barycentrics");
++  CheckSpirvBinaryValidates(avoided.spirv);
++
++  set_mode(ShaderRecompiler::PixelBarycentrics::Auto);
++  Check(ShaderRecompiler::CodegenFingerprint() == native_fingerprint,
++        "a device with fragment barycentrics got other shaders");
++}
++
+ void TestGraphicsCreateInterpolantMapping() {
+   ShaderRegister regs[32] = {};
+ 
+@@ -15873,6 +15930,7 @@ int main(int argc, char **argv) {
+   if (argc == 2 && std::strcmp(argv[1], "--pixel-interface-only") == 0) {
+     TestOrdinaryVertexPixelAliases();
+     TestVertexPixelAliasLinkingAndValues();
++    TestPixelBarycentricAvoidance();
+     std::printf("shader_cfg --pixel-interface-only: ok\n");
+     return 0;
+   }
+@@ -16112,6 +16170,7 @@ int main(int argc, char **argv) {
+   TestNewShaderRecompilerNativeBindingPlan();
+   TestNewShaderRecompilerStageInputInfo();
+   TestCustomVintrpMovTranslation();
++  TestPixelBarycentricAvoidance();
+   TestPerspectiveCentroidInputs();
+   TestPerspectiveSampleInputs();
+   TestGraphicsCreateInterpolantMapping();
