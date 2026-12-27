@@ -80,6 +80,7 @@
     <Compile Include="ForkPatchesTests.cs" />
     <Compile Include="ControllerSettingsViewModelTests.cs" />
     <Compile Include="SystemFontsDiagnosticTests.cs" />
+    <Compile Include="IntroOptionsTests.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\AstroHybrid.App\AstroHybrid.App.csproj">

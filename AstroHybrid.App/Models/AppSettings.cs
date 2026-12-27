@@ -313,8 +313,14 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("padMotion")]
         public bool MotionControls { get; set; } = true;
 
+        // -skipIntro: skips the intro videos, the title screen and the save selection, and starts on the world map.
         [JsonPropertyName("skipIntro")]
         public bool SkipIntro { get; set; } = false;
+
+        // -title: skips the Sony and PlayStation Studios intro and stops at the title screen (Hakirus, #620).
+        // Not used while SkipIntro is on.
+        [JsonPropertyName("skipToTitle")]
+        public bool SkipToTitle { get; set; } = false;
 
         // Restore #242: null selects the vendor-specific default, while an explicit override
         // survives adapter changes. The asynchronous dependency path can freeze RTX 50 with HAGS.

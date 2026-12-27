@@ -91,6 +91,13 @@ if (!AstroHybrid.App.Services.RenderProfiles.Labels.SequenceEqual(new[] { "Dynam
 var sixteenByTen = Backend.DisplayArguments(new AppSettings { Width = 1920, Height = 1200 });
 if (sixteenByTen[2] != "1920" || sixteenByTen[5] != "1080") throw new Exception("16:10 would stretch the picture");
 DisplaySizeTests.Check();
+// The intro options reach astrohybrid.py as the variables Run-AstroHybrid.bat reads on Windows.
+if (Backend.IntroArguments(new AppSettings()).Length != 0 ||
+    !Backend.IntroArguments(new AppSettings { SkipIntro = true }).SequenceEqual(new[] { "--env", "ASTROHYBRID_SKIP_INTRO", "1" }) ||
+    !Backend.IntroArguments(new AppSettings { SkipToTitle = true }).SequenceEqual(new[] { "--env", "ASTROHYBRID_SKIP_TO_TITLE", "1" }) ||
+    !Backend.IntroArguments(new AppSettings { SkipIntro = true, SkipToTitle = true }).SequenceEqual(new[] { "--env", "ASTROHYBRID_SKIP_INTRO", "1" }))
+    throw new Exception("Incorrect intro arguments");
+
 if (!OperatingSystem.IsLinux())
 {
     Console.WriteLine("Display checks passed. Process lifecycle checks require Linux.");
@@ -112,7 +119,7 @@ try
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");
     // "TriggerState" was a checkbox until 1.2.41: a saved "off" must not take L2/R2 away from the game (#534).
     var settings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>("{\"TriggerState\":false}")!;
-    settings.GamePath = root; settings.DirectAudio = false; settings.DsSpeakerVolume = 35; settings.Fixed1080p = true; settings.WindowSize = 3; settings.ControlCentreButton = "touchpad"; settings.PresentFilter = "area";
+    settings.GamePath = root; settings.DirectAudio = false; settings.DsSpeakerVolume = 35; settings.Fixed1080p = true; settings.WindowSize = 3; settings.ControlCentreButton = "touchpad"; settings.PresentFilter = "area"; settings.SkipToTitle = true;
     backend.StartGame(settings);
     if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
         throw new Exception("An unsupported game executable should report the fixed resolution mismatch");
@@ -154,6 +161,8 @@ if sys.argv[1] == "run":
     assert sys.argv[sys.argv.index("APS5_PAD_TRIGGER_STATE")+1] == "1"
     assert sys.argv[sys.argv.index("ASTROHYBRID_PAD_MOTION")+1] == "1"
     assert sys.argv[sys.argv.index("ASTROHYBRID_CONTROL_CENTRE_BUTTON")+1] == "touchpad"
+    assert sys.argv[sys.argv.index("ASTROHYBRID_SKIP_TO_TITLE")+1] == "1"
+    assert "ASTROHYBRID_SKIP_INTRO" not in sys.argv
     print("final stdout", flush=True)
     print("final stderr", file=sys.stderr, flush=True)
     sys.exit(17)
