@@ -341,6 +341,7 @@ namespace AstroHybrid.App.Services
                 case "NVIDIA":
                     if (gpu.RtxSeries >= 20 ||
                         Regex.IsMatch(n, @"\bgtx\s*16\d{2}\b") ||
+                        Regex.IsMatch(n, @"\bmx\s*(?:45|55|57)0\b") || // Turing (TU117) and Ampere
                         Regex.IsMatch(n, @"\b(?:quadro\s+|nvidia\s+)t\d{3,4}\b") ||
                         n.Contains("titan rtx"))
                     {
@@ -348,7 +349,7 @@ namespace AstroHybrid.App.Services
                     }
                     else if (Regex.IsMatch(n, @"\bgtx\s*(?:10\d{2}|[4-9]\d{2})\b") ||
                              Regex.IsMatch(n, @"\bgt\s*(?:10\d{2}|[2-9]\d{2})\b") ||
-                             Regex.IsMatch(n, @"\bmx\s*[1-4]\d{2}\b") ||
+                             Regex.IsMatch(n, @"\bmx\s*[1-3]\d{2}\b") ||
                              Regex.IsMatch(n, @"\bquadro\s*[pmk]\d{3,4}\b") ||
                              Regex.IsMatch(n, @"\btitan\s*(?:x|xp|v)\b"))
                     {
