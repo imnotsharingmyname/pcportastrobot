@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:42:32 -0300
 Subject: [PATCH] Test guest and host allocation ownership with optional
  mimalloc
 
@@ -9,13 +10,13 @@ Subject: [PATCH] Test guest and host allocation ownership with optional
  2 files changed, 49 insertions(+), 1 deletion(-)
 
 diff --git a/core/libs/prx/libc/CMakeLists.txt b/core/libs/prx/libc/CMakeLists.txt
-index 5235cad706..dc8c816b27 100644
+index 55adcde987d..14d347f8158 100644
 --- a/core/libs/prx/libc/CMakeLists.txt
 +++ b/core/libs/prx/libc/CMakeLists.txt
-@@ -1137,6 +1137,13 @@ if(BUILD_TESTING)
-     add_test(NAME application_heap_exit_order COMMAND application_heap_tests exit-order)
+@@ -1138,6 +1138,13 @@ if(BUILD_TESTING)
      add_test(NAME application_heap_scripting COMMAND application_heap_tests scripting)
      add_test(NAME application_heap_lazy COMMAND application_heap_tests lazy)
+     add_test(NAME application_heap_threads COMMAND application_heap_tests threads)
 +    add_test(NAME application_heap_ownership COMMAND application_heap_tests ownership)
 +    if(WIN32 AND TARGET mimalloc)
 +        add_dependencies(application_heap_tests mimalloc)
@@ -26,21 +27,21 @@ index 5235cad706..dc8c816b27 100644
      if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
          add_library(guest_sdk_heap_fixture MODULE ${LIBS_INCLUDE_DIR}/tests/GuestSdkHeap.cpp)
          add_library(guest_sdk_heap_partial_fixture MODULE ${LIBS_INCLUDE_DIR}/tests/GuestSdkHeap.cpp)
-@@ -1148,7 +1155,7 @@ if(BUILD_TESTING)
+@@ -1149,7 +1156,7 @@ if(BUILD_TESTING)
          add_test(NAME application_heap_guest_sdk_default COMMAND application_heap_tests sdk-default $<TARGET_FILE:guest_sdk_heap_fixture>)
      endif()
      if(WIN32)
--        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy
-+        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy application_heap_ownership
+-        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy application_heap_threads
++        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy application_heap_threads application_heap_ownership
              PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
      endif()
      add_test_executable(guest_allocator_failures_tests ${LIBS_INCLUDE_DIR}/tests/GuestAllocatorFailures.cpp)
 diff --git a/core/libs/tests/ApplicationHeap.cpp b/core/libs/tests/ApplicationHeap.cpp
-index 62f136df73..e877285760 100644
+index 05449071391..00631590694 100644
 --- a/core/libs/tests/ApplicationHeap.cpp
 +++ b/core/libs/tests/ApplicationHeap.cpp
-@@ -4,8 +4,10 @@
- #include <array>
+@@ -5,8 +5,10 @@
+ #include <chrono>
  #include <cstddef>
  #include <cstdint>
 +#include <cstdlib>
@@ -50,7 +51,7 @@ index 62f136df73..e877285760 100644
  #include <limits>
  #include <new>
  #include <stdexcept>
-@@ -197,6 +199,45 @@ int main(int argc, char** argv) {
+@@ -210,6 +212,45 @@ int main(int argc, char** argv) {
      write(replacement, 0x40, &align);
      write(replacement, 0x48, &realign);
      write(replacement, 0x50, &posixAlign);

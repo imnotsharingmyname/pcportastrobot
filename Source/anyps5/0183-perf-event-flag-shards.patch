@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:42:42 -0300
 Subject: [PATCH] Make the event flag registry shards optional
 
 ---
@@ -9,10 +10,10 @@ Subject: [PATCH] Make the event flag registry shards optional
  3 files changed, 92 insertions(+), 19 deletions(-)
 
 diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
-index 18b06c14f8..108cabc04d 100644
+index 13856827e1e..e7d07ed3d0b 100644
 --- a/core/libs/prx/libkernel/CMakeLists.txt
 +++ b/core/libs/prx/libkernel/CMakeLists.txt
-@@ -1502,9 +1502,11 @@ if(BUILD_TESTING)
+@@ -1555,9 +1555,11 @@ if(BUILD_TESTING)
      target_link_libraries(guest_kernel_error_tests PRIVATE libkernel libc)
      configure_windows_unwind(guest_kernel_error_tests)
      add_test(NAME guest_kernel_errors COMMAND guest_kernel_error_tests)
@@ -27,25 +28,25 @@ index 18b06c14f8..108cabc04d 100644
      endif()
      add_test_executable(guest_getrlimit_tests ${LIBS_INCLUDE_DIR}/tests/GuestGetrlimit.cpp)
 diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
-index 65ae972430..8bc83e1dbf 100644
+index 04dbbd5c945..4d385c5a7b7 100644
 --- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
 +++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
-@@ -6,6 +6,7 @@
- #include "prx/libc/include/General.hpp"
+@@ -7,6 +7,7 @@
+ #include "prx/libc/include/PrimedSharedMutex.hpp"
  #include "prx/libkernel/Time/include/Time.hpp"
  #include "prx/libkernel/Time/include/TimedWait.hpp"
 +#include <array>
  #include <chrono>
  #include <memory>
  #include <mutex>
-@@ -97,27 +98,72 @@ struct EventFlagHandle {
+@@ -111,27 +112,72 @@ struct EventFlagHandle {
      bool opened = false;
  };
  
--std::shared_mutex eventFlagRegistryMutex;
+-PrimedSharedMutex eventFlagRegistryMutex;
 -std::unordered_map<KernelEventFlag, std::shared_ptr<EventFlagHandle>> eventFlagRegistry;
 +struct alignas(64) EventFlagRegistry {
-+    std::shared_mutex mutex;
++    PrimedSharedMutex mutex;
 +    std::unordered_map<KernelEventFlag, std::shared_ptr<EventFlagHandle>> entries;
 +};
 +
@@ -122,7 +123,7 @@ index 65ae972430..8bc83e1dbf 100644
      return true;
  }
  
-@@ -162,15 +208,18 @@ int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, ui
+@@ -176,15 +222,18 @@ int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, ui
          flag->_multipleWaiters = (attr & EVF_ATTR_MULTI) != 0;
          flag->_shared = (attr & EVF_ATTR_SHARED) != 0;
          auto entry = std::make_shared<EventFlagHandle>(EventFlagHandle{flag, false});
@@ -144,7 +145,7 @@ index 65ae972430..8bc83e1dbf 100644
      } catch (const std::bad_alloc&) {
          return SCE_KERNEL_ERROR_ENOMEM;
      }
-@@ -183,9 +232,10 @@ int APS5_VABI sceKernelOpenEventFlag(KernelEventFlag* ef, const char* name) {
+@@ -197,9 +246,10 @@ int APS5_VABI sceKernelOpenEventFlag(KernelEventFlag* ef, const char* name) {
      if (!name) return SCE_KERNEL_ERROR_EFAULT;
      if (std::strlen(name) >= EVF_NAME_CAPACITY) return SCE_KERNEL_ERROR_ENAMETOOLONG;
      try {
@@ -157,7 +158,7 @@ index 65ae972430..8bc83e1dbf 100644
              if (entry->opened || !entry->flag->_shared) continue;
              std::lock_guard flagLock(entry->flag->_mutex);
              if (entry->flag->_deleted || entry->flag->_name != name) continue;
-@@ -194,7 +244,7 @@ int APS5_VABI sceKernelOpenEventFlag(KernelEventFlag* ef, const char* name) {
+@@ -208,7 +258,7 @@ int APS5_VABI sceKernelOpenEventFlag(KernelEventFlag* ef, const char* name) {
          }
          if (!target) return SCE_KERNEL_ERROR_ESRCH;
          if (!ef) return SCE_KERNEL_ERROR_EFAULT;
@@ -167,7 +168,7 @@ index 65ae972430..8bc83e1dbf 100644
          return SCE_KERNEL_ERROR_ENOMEM;
      }
 diff --git a/core/libs/tests/GuestKernelErrors.cpp b/core/libs/tests/GuestKernelErrors.cpp
-index 598af1167c..98f0ae7ffd 100644
+index 87fb5c28a91..aeb1dadd5d8 100644
 --- a/core/libs/tests/GuestKernelErrors.cpp
 +++ b/core/libs/tests/GuestKernelErrors.cpp
 @@ -10,7 +10,9 @@
