@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid-contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 22:58:30 -0300
+Subject: [PATCH] fix(amd): guard unwritten mesh outputs on AMD's own drivers
+
+An RX 9070 XT (driver 26.12.1) always lost the device in the title screen's
+particle draw while the world map loaded (#664). With KYTY_MESH_OUTPUT_GUARD=1 it
+passed that point. A guest mesh lane can skip its exports, and the vertex or the
+primitive it leaves unwritten is undefined in Vulkan.
+
+The guard was automatic on NVIDIA Turing only. Now it is also automatic on the AMD
+proprietary driver and on AMDVLK. Mesa's RADV and newer NVIDIA cards keep their
+shaders. KYTY_MESH_OUTPUT_GUARD=0 turns it off.
+---
+ src/graphics/host_gpu/deviceCompat.h           | 13 ++++++++++++-
+ .../presentation/window/vulkanWindow.cpp       | 18 ++++++++++++------
+ .../recompiler/backend/spirv/SpirvEmitter.h    |  4 ++--
+ tests/DeviceCompatTests.cpp                    | 11 +++++++++++
+ 4 files changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/src/graphics/host_gpu/deviceCompat.h b/src/graphics/host_gpu/deviceCompat.h
+index e92fc1ef..7c86e81f 100644
+--- a/src/graphics/host_gpu/deviceCompat.h
++++ b/src/graphics/host_gpu/deviceCompat.h
+@@ -239,12 +239,23 @@ constexpr const char* QuirkModeName(QuirkMode mode) {
+ }
+ 
+ // Defined values for geometry outputs a guest shader may leave unwritten (KYTY_VS_OUTPUT_GUARD,
+-// KYTY_MESH_OUTPUT_GUARD): automatic on NVIDIA Turing only, the architecture with the vertex
++// KYTY_MESH_OUTPUT_GUARD): automatic on NVIDIA Turing, the architecture with the vertex
+ // explosions. Ampere and newer keep their code unless it is forced on.
+ constexpr bool GeometryOutputGuardAutomatic(NvidiaArchitecture architecture) {
+ 	return architecture == NvidiaArchitecture::Turing;
+ }
+ 
++// Mesh outputs are also guarded on AMD's own drivers: an RX 9070 XT (driver 26.12.1) always hung
++// in the title screen's particle draw while the world map loaded, and not with the guard on
++// (#664). Mesa's RADV uses another shader compiler and keeps its code.
++constexpr uint32_t AmdProprietaryDriverId = 1u; // VK_DRIVER_ID_AMD_PROPRIETARY
++constexpr uint32_t AmdOpenSourceDriverId  = 2u; // VK_DRIVER_ID_AMD_OPEN_SOURCE
++
++constexpr bool MeshOutputGuardAutomatic(NvidiaArchitecture architecture, uint32_t driver_id) {
++	return GeometryOutputGuardAutomatic(architecture) || driver_id == AmdProprietaryDriverId ||
++	       driver_id == AmdOpenSourceDriverId;
++}
++
+ } // namespace Libs::Graphics::DeviceCompat
+ 
+ #endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_DEVICECOMPAT_H_ */
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 63ee5d4f..6508c432 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -537,7 +537,8 @@ static std::string FormatBytes(uint64_t bytes) {
+ 
+ // "Kyty GPU capabilities:" lines on the console, so a player's log answers device questions
+ // (driver, architecture, memory, mesh limits, float controls, subgroups, features) without tests.
+-// Also resolves KYTY_VS_OUTPUT_GUARD / KYTY_MESH_OUTPUT_GUARD (auto: on for NVIDIA Turing only).
++// Also resolves KYTY_VS_OUTPUT_GUARD / KYTY_MESH_OUTPUT_GUARD (auto: on for NVIDIA Turing, and the
++// mesh one also for AMD's own drivers).
+ static void PrintGpuCapabilities(GraphicContext& graphics, const vk::PhysicalDeviceProperties& props,
+                                  const vk::PhysicalDeviceVulkan11Properties&            p11,
+                                  const vk::PhysicalDeviceVulkan12Properties&            p12,
+@@ -684,17 +685,22 @@ static void PrintGpuCapabilities(GraphicContext& graphics, const vk::PhysicalDev
+ 	// Undefined geometry outputs (SpirvEmitter.h, HostGeometryGuard).
+ 	const auto vertex_mode = Compat::ParseQuirkMode(std::getenv("KYTY_VS_OUTPUT_GUARD"));
+ 	const auto mesh_mode   = Compat::ParseQuirkMode(std::getenv("KYTY_MESH_OUTPUT_GUARD"));
+-	const bool automatic   = Compat::GeometryOutputGuardAutomatic(architecture);
++	const bool vertex_auto = Compat::GeometryOutputGuardAutomatic(architecture);
++	static_assert(static_cast<uint32_t>(vk::DriverId::eAmdProprietary) ==
++	                  Compat::AmdProprietaryDriverId &&
++	              static_cast<uint32_t>(vk::DriverId::eAmdOpenSource) == Compat::AmdOpenSourceDriverId);
++	const bool mesh_auto =
++	    Compat::MeshOutputGuardAutomatic(architecture, static_cast<uint32_t>(p12.driverID));
+ 	const ShaderRecompiler::Spirv::HostGeometryGuard guard {
+-	    .vertex_outputs = Compat::ResolveQuirk(vertex_mode, automatic),
+-	    .mesh_outputs   = Compat::ResolveQuirk(mesh_mode, automatic),
++	    .vertex_outputs = Compat::ResolveQuirk(vertex_mode, vertex_auto),
++	    .mesh_outputs   = Compat::ResolveQuirk(mesh_mode, mesh_auto),
+ 	};
+ 	ShaderRecompiler::Spirv::SetHostGeometryGuard(guard);
+ 	std::printf("Kyty GPU capabilities: geometry output guard: vertex %s (KYTY_VS_OUTPUT_GUARD=%s), "
+-	            "mesh %s (KYTY_MESH_OUTPUT_GUARD=%s); auto is %s on this GPU\n",
++	            "mesh %s (KYTY_MESH_OUTPUT_GUARD=%s); on this GPU auto is vertex %s, mesh %s\n",
+ 	            guard.vertex_outputs ? "on" : "off", Compat::QuirkModeName(vertex_mode),
+ 	            guard.mesh_outputs ? "on" : "off", Compat::QuirkModeName(mesh_mode),
+-	            automatic ? "on (NVIDIA Turing)" : "off");
++	            vertex_auto ? "on" : "off", mesh_auto ? "on" : "off");
+ }
+ 
+ // ASTROHYBRID_FSRFG (renderer/fsr.h): the queues of the graphics family created for FSR's
+diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
+index a7791780..9da75d41 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
++++ b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
+@@ -70,8 +70,8 @@ void            SetHostShaderClock(const HostShaderClock& clock);
+ HostShaderClock GetHostShaderClock();
+ 
+ // Defined values for geometry outputs a guest shader can leave unwritten (KYTY_VS_OUTPUT_GUARD and
+-// KYTY_MESH_OUTPUT_GUARD, auto/on/off, set once by the device layer; auto is on for NVIDIA Turing
+-// only). A guest export runs under EXEC, so a vertex whose lane skips its position export leaves
++// KYTY_MESH_OUTPUT_GUARD, auto/on/off, set once by the device layer; auto is on for NVIDIA Turing,
++// and the mesh one also for AMD's own drivers). A guest export runs under EXEC, so a vertex whose lane skips its position export leaves
+ // gl_Position (and the zero-position clip guard plane) undefined, and an NGG mesh lane that skips
+ // its exports leaves its vertex and primitive undefined. Where the hardware happens to read such values as 0 nothing changes:
+ //   vertex_outputs: vertex/evaluation shaders store position (0,0,0,0) and a clip-guard distance
+diff --git a/tests/DeviceCompatTests.cpp b/tests/DeviceCompatTests.cpp
+index fcb01da1..738b9f8d 100644
+--- a/tests/DeviceCompatTests.cpp
++++ b/tests/DeviceCompatTests.cpp
+@@ -274,6 +274,17 @@ void TestNvidiaArchitecture() {
+ 	           !GeometryOutputGuardAutomatic(NvidiaArchitecture::Blackwell) &&
+ 	           !GeometryOutputGuardAutomatic(NvidiaArchitecture::NotNvidia),
+ 	       "guard: auto off elsewhere");
++	// The mesh guard is also automatic on AMD's own drivers (VkDriverId 1 and 2), not on Mesa's RADV
++	// (3) nor on NVIDIA's driver (4) past Turing.
++	Expect(MeshOutputGuardAutomatic(NvidiaArchitecture::NotNvidia, 1u) &&
++	           MeshOutputGuardAutomatic(NvidiaArchitecture::NotNvidia, 2u),
++	       "mesh guard: auto on AMD's own drivers");
++	Expect(!MeshOutputGuardAutomatic(NvidiaArchitecture::NotNvidia, 3u),
++	       "mesh guard: auto off on RADV");
++	Expect(MeshOutputGuardAutomatic(NvidiaArchitecture::Turing, 4u) &&
++	           !MeshOutputGuardAutomatic(NvidiaArchitecture::Ampere, 4u) &&
++	           !MeshOutputGuardAutomatic(NvidiaArchitecture::Blackwell, 4u),
++	       "mesh guard: on NVIDIA still Turing only");
+ }
+ 
+ void TestQuirkMode() {
