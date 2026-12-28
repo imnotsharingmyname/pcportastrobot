@@ -9,6 +9,7 @@ SELF unwrapping, relinking and runtime layout so the GUI can stay thin.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -222,6 +223,46 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+# The merged Linux list already contains the upstream pipeline lists and
+# describes this port's own graphics pipelines.
+SHADER_LIST_NAMES = ("PPSA21567.linux.kyplst",)
+SHADER_PREP_ENV_IGNORE = {
+    "KYTY_PIPELINE_LIST", "KYTY_PIPELINE_LIST_PREPARE", "KYTY_PIPELINE_LIST_CROSS",
+}
+
+
+def is_nvidia_gpu() -> bool:
+    if not shutil.which('nvidia-smi'):
+        return False
+    try:
+        result = subprocess.run(
+            ['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
+            capture_output=True, text=True, timeout=5,
+        )
+        return result.returncode == 0 and 'nvidia' in result.stdout.lower()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def apply_hybrid_preset(env: dict[str, str]) -> None:
+    """Apply the release preset; title-specific settings are NVIDIA-only."""
+    paths = [RUN_HYBRID / 'u59-preset.json']
+    if is_nvidia_gpu():
+        paths.append(RUN_HYBRID / f'u59-preset.{TITLE_ID}.json')
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            values = json.loads(path.read_text(encoding='utf-8'))
+            if isinstance(values, dict):
+                env.update({str(key): str(value) for key, value in values.items()})
+        except (OSError, ValueError) as error:
+            log(f'== could not load {path}: {error}')
+    # Do not count skipped draws as a performance improvement. An explicit
+    # --env KYTY_PIPELINE_SKIP value still takes precedence below.
+    env['KYTY_PIPELINE_SKIP'] = '0'
+
+
 def configure_hybrid_cache(env: dict[str, str]) -> None:
     """Use the patched Kyty cache title fallback when running without its loader."""
     if env.get("ASTROHYBRID_SHADER_CACHE") == "0":
@@ -235,6 +276,132 @@ def configure_hybrid_cache(env: dict[str, str]) -> None:
         env["KYTY_PIPELINE_LIST_PREPARE"] = "0"
     else:
         env.setdefault("ASTROHYBRID_CACHE_TITLE_ID", TITLE_ID)
+        # The preset is loaded explicitly by apply_hybrid_preset(). Enable the
+        # persistent caches as well so preparation and gameplay share journals.
+        env.setdefault("KYTY_PROGRAM_CACHE", "1")
+        env.setdefault("KYTY_SHADER_PRECOMPILE", "1")
+        env.setdefault("KYTY_PIPELINE_JOURNAL", "1")
+
+
+def shader_prep_lists(run: Path, env: dict[str, str]) -> list[Path]:
+    """Return the pipeline lists selected by the launch environment."""
+    setting = env.get("KYTY_PIPELINE_LIST")
+    if setting == "0":
+        return []
+    if setting and setting not in ("", "1"):
+        path = Path(setting)
+        if not path.is_absolute():
+            path = run / path
+        return [path] if path.is_file() else []
+    directory = run / "PipelineLists"
+    candidates = [directory / name for name in SHADER_LIST_NAMES]
+    if setting == "1":
+        return [candidates[0]] if candidates[0].is_file() else []
+    return [path for path in candidates if path.is_file()]
+
+
+def shader_prep_key(run: Path, binary: Path, env: dict[str, str], lists: list[Path]) -> str:
+    """Invalidate preparation when the executable, lists or codegen settings change."""
+    files = []
+    for path in (binary, *lists):
+        stat = path.stat()
+        try:
+            name = str(path.relative_to(run))
+        except ValueError:
+            name = str(path)
+        files.append([name, stat.st_size, stat.st_mtime_ns])
+    settings = {
+        key: value for key, value in env.items()
+        if (key.startswith("KYTY_") and key not in SHADER_PREP_ENV_IGNORE)
+        or key in {
+            "ASTROHYBRID_CACHE_TITLE_ID", "ASTROHYBRID_SHADER_CACHE",
+            "ASTROHYBRID_SHADER_PREP", "ASTROHYBRID_SHADER_LIST", "APS5_GPU_ENGINE",
+        }
+    }
+    payload = json.dumps({"files": files, "env": settings}, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def prepare_shaders(run: Path, binary: Path, env: dict[str, str], lists: list[Path]) -> bool:
+    """Build the available pipeline lists without starting gameplay."""
+    if any(env.get(name) == "0" for name in (
+            "ASTROHYBRID_SHADER_CACHE", "ASTROHYBRID_SHADER_PREP", "ASTROHYBRID_SHADER_LIST")):
+        log("== shader preparation disabled")
+        return True
+    if not lists:
+        log("== shader preparation skipped: no usable pipeline list")
+        return False
+
+    key = shader_prep_key(run, binary, env, lists)
+    marker = run / "_PipelineCache" / "astrohybrid-prepared.txt"
+    cache_file = run / "_PipelineCache" / f"{TITLE_ID}.bin"
+    try:
+        already_done = marker.read_text(encoding="utf-8").strip() == key and cache_file.is_file()
+    except OSError:
+        already_done = False
+    if already_done:
+        log("== shader preparation already complete")
+        return True
+
+    log(f"== preparing shaders ({len(lists)} pipeline list(s))")
+    prepared = 0
+    failed = False
+    for list_path in lists:
+        try:
+            relative = str(list_path.relative_to(run))
+        except ValueError:
+            relative = str(list_path)
+        prep_env = env.copy()
+        prep_env.update({
+            "KYTY_PIPELINE_LIST": relative,
+            "KYTY_PIPELINE_LIST_CROSS": "1",
+            "KYTY_PIPELINE_LIST_PREPARE": "1",
+            "KYTY_HANG_WATCHDOG": "0",
+            # Do not let overlay shader caches interfere with the isolated build.
+            "DISABLE_VULKAN_OBS_CAPTURE": "1",
+            "DISABLE_VK_LAYER_VALVE_steam_fossilize_1": "1",
+        })
+        log(f"== preparing {relative}")
+        try:
+            process = subprocess.Popen(
+                [str(binary)], cwd=run, env=prep_env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                errors="replace", bufsize=1,
+            )
+        except OSError as error:
+            log(f"== could not start shader preparation: {error}")
+            failed = True
+            continue
+        saw_done = False
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                line = line.rstrip()
+                if not line:
+                    continue
+                log(f"[shader prep] {line}")
+                if "Prepare shaders: done" in line:
+                    saw_done = True
+        except KeyboardInterrupt:
+            process.kill()
+            process.wait()
+            raise
+        returncode = process.wait()
+        if returncode == 0 and saw_done:
+            prepared += 1
+        elif returncode == 2:
+            log(f"== {relative}: no usable pipeline list; skipped")
+        else:
+            log(f"== shader preparation failed for {relative} (exit {returncode})")
+            failed = True
+
+    if failed or prepared == 0:
+        log("== shader preparation incomplete; it will be retried on the next launch")
+        return False
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(key + "\n", encoding="utf-8")
+    log("== shader preparation complete; cache saved")
+    return True
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -242,7 +409,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     binary = run / (args.exe or "AstroBot")
     if not binary.is_file():
         fail(f"{binary} is missing; run 'astrohybrid.py setup' first")
-    if args.direct_audio:
+    if args.prepare_only and not args.hybrid:
+        fail("--prepare-only requires --hybrid")
+    if args.direct_audio and not args.prepare_only:
         helper = ROOT / "Tools" / "linux" / "route-audio.py"
         if helper.is_file():
             command = [sys.executable, str(helper), "--quiet"]
@@ -260,6 +429,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if mods.is_dir():
             env["APS5_PATH_OVERLAYS"] = f"/app0={mods}"
     if args.hybrid:
+        apply_hybrid_preset(env)
         env.setdefault("APS5_GPU_ENGINE", "kyty")
         env.setdefault("APS5_HOST_IMPORT_MIB", "11264")
         env.setdefault("APS5_PAD_TRIGGER_STATE", "1")
@@ -279,6 +449,24 @@ def cmd_run(args: argparse.Namespace) -> int:
         env[name] = value
     if args.hybrid:
         configure_hybrid_cache(env)
+        # Preparation is a separate, explicit process. Never let it leak into
+        # the subsequent gameplay execve and make that process exit early.
+        env["KYTY_PIPELINE_LIST_PREPARE"] = "0"
+        lists = shader_prep_lists(run, env)
+        if lists and env.get("KYTY_PIPELINE_LIST") in (None, ""):
+            # Prefer the Linux-recorded/merged list for normal replay; it
+            # describes this port's own graphics pipelines.
+            normal_list = next(
+                (path for path in reversed(lists) if path.name == "PPSA21567.linux.kyplst"),
+                lists[-1],
+            )
+            env["KYTY_PIPELINE_LIST"] = str(normal_list.relative_to(run))
+            env.setdefault("KYTY_PIPELINE_LIST_CROSS", "1")
+        prepared = prepare_shaders(run, binary, env, lists)
+        if args.prepare_only:
+            return 0 if prepared else 1
+        if not prepared and lists:
+            log("== continuing without completed shader preparation")
     log(f"== launching {binary}" + (" (hybrid)" if args.hybrid else ""))
     # Negative niceness (higher priority) needs privileges; without them the game
     # still runs, just at the normal level.
@@ -311,6 +499,8 @@ def main(argv: list[str]) -> int:
 
     p_run = sub.add_parser("run", help="launch the converted title")
     add_common(p_run)
+    p_run.add_argument("--prepare-only", action="store_true",
+                       help="prepare shader caches and exit without launching gameplay (requires --hybrid)")
     p_run.add_argument("--env", nargs=2, action="append", default=[], metavar=("NAME", "VALUE"))
     p_run.add_argument("--direct-audio", action="store_true",
                        help="route the game's stream to the default sink, bypassing filter chains")
