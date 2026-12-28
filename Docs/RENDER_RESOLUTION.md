@@ -22,6 +22,10 @@ To collect dimensions for a support report, set `ASTROHYBRID_RESOLUTION_STATS=1`
 
 For a resolution comparison, record the scene, selected preset, fullscreen state, reconstruction request and effective path. Capture the temporal input and output and the final presentation dimensions together. A 1:1 temporal pass can still be followed by a resize during presentation.
 
+## 16:10 outputs
+
+Resolution offers 1920×1200 when the display lists it. It is an output size: the game still draws 16:9, so the runtime receives 1920×1080 as the picture (`KYTY_GPU_WIDTH`/`KYTY_GPU_HEIGHT`) and 1920×1200 as the window (`KYTY_GPU_WINDOW_WIDTH`/`KYTY_GPU_WINDOW_HEIGHT`), and shows the picture unstretched between two 60-pixel bars. Fullscreen uses the desktop's own mode, so on a 1920×1200 desktop both 1920×1080 and 1920×1200 give a 1920×1200 swapchain with the same bars. Setting `KYTY_GPU_WIDTH=1920` and `KYTY_GPU_HEIGHT=1200` by hand declares a 16:10 picture and stretches the game by 11%.
+
 ## Measured examples
 
 With PPSA21567 01.019.000 on Windows and an RTX 5070 Ti, the game used TAA with external reconstruction and frame generation disabled. The world map included 3840×2160 → 3840×2160 temporal passes. Sky Garden included 1920×1080 → 2432×1368 passes, with a 1920×1080 color texture and a 2432×1368 temporal target. Across these runs the presenter received a 3840×2160 video-out image.

@@ -93,19 +93,23 @@ def main() -> int:
 
     fsr4 = hybrid / "fsr4"
     if FSR4.is_dir():
-        if fsr4.is_symlink() or fsr4.exists():
-            fsr4.unlink()
-        fsr4.symlink_to(FSR4, target_is_directory=True)
+        relink_or_copy(FSR4, fsr4)
 
     fsr3 = hybrid / "fsr3"
     if FSR3.is_dir():
-        if fsr3.is_symlink() or fsr3.exists():
-            fsr3.unlink()
-        fsr3.symlink_to(FSR3, target_is_directory=True)
+        relink_or_copy(FSR3, fsr3)
 
     app0 = hybrid / "app0"
     if not app0.exists() and not app0.is_symlink():
         relink_or_copy(run / "app0", app0)
+
+    # Preserve bundled Noto system fonts next to the game executable (issue #507).
+    fonts_target = hybrid / "anyps5-fonts"
+    if not fonts_target.exists() and not fonts_target.is_symlink():
+        for fonts_source in (ROOT / "anyps5-fonts", ROOT / "fonts", run / "anyps5-fonts"):
+            if fonts_source.is_dir():
+                relink_or_copy(fonts_source, fonts_target)
+                break
 
     for directory in ("_sd_mem", "_trophy"):
         source = run / directory

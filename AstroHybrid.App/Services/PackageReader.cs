@@ -88,6 +88,61 @@ namespace AstroHybrid.App.Services
             }, cancellationToken);
         }
 
+        // Batch-extracts the subset of guestPaths present in packagePath in a single ps5pkgx invocation
+        // and returns their bytes keyed by normalized guest path (case-insensitive).
+        public static Dictionary<string, byte[]> ReadEntries(string packagePath, IEnumerable<string> guestPaths,
+            string? toolPath = null, CancellationToken cancellationToken = default)
+        {
+            var result = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            var listing = List(packagePath, toolPath, cancellationToken);
+            var toExtract = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in guestPaths)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var normalized = raw.Replace('\\', '/').TrimStart('/');
+                if (!seen.Add(normalized)) continue;
+                if (listing.Entries.TryGetValue(normalized, out var entry) && !entry.IsDirectory)
+                    toExtract.Add(entry.Path);
+            }
+            if (toExtract.Count == 0) return result;
+            var temp = Path.Combine(Path.GetTempPath(), "astrohybrid-pkgread-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(temp);
+                Extract(packagePath, temp, toExtract, null, toolPath, cancellationToken);
+                foreach (var entryPath in toExtract)
+                {
+                    var extracted = Path.Combine(temp, entryPath.Replace('/', Path.DirectorySeparatorChar));
+                    if (File.Exists(extracted))
+                        result[entryPath] = File.ReadAllBytes(extracted);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(temp)) try { Directory.Delete(temp, true); } catch { }
+            }
+            return result;
+        }
+
+        // Reads one entry from a package or image. For sce_sys/* paths also checks pkg_metadata/*
+        // where PS5 PKGs store outer metadata like trophy2/trophy00.ucp and pic0.png (#555).
+        public static byte[]? ReadEntry(string packagePath, string guestPath, string? toolPath = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(guestPath)) return null;
+            var normalized = guestPath.Replace('\\', '/').TrimStart('/');
+            var candidates = new List<string> { normalized };
+            if (normalized.StartsWith("sce_sys/", StringComparison.OrdinalIgnoreCase))
+                candidates.Add(GameSource.PackageMetadataPrefix + normalized.Substring("sce_sys/".Length));
+            var entries = ReadEntries(packagePath, candidates, toolPath, cancellationToken);
+            foreach (var candidate in candidates)
+            {
+                if (entries.TryGetValue(candidate, out var bytes)) return bytes;
+            }
+            return null;
+        }
+
         private static void Run(string? toolPath, IEnumerable<string> args, Action<string> onLine, CancellationToken cancellationToken)
         {
             var tool = toolPath ?? ToolPath();

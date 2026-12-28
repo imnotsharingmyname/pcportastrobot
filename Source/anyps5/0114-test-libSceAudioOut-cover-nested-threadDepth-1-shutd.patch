@@ -1,0 +1,28 @@
+From ce3ce1b83ef6d2c4606d00913b004d7da5b784d5 Mon Sep 17 00:00:00 2001
+From: RTGG <103034489+gurtgg@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 00:18:37 +0100
+Subject: [PATCH 114/129] test(libSceAudioOut): cover nested threadDepth > 1
+ shutdown wait in AudioOutEx
+
+(cherry picked from commit 0c3829054e05740a7844306a21bc40125c3229eb)
+---
+ core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp
+index 952f09c2ff..c70d7ee0dc 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp
+@@ -133,7 +133,8 @@ int main(int argc, char** argv) {
+     Require(sceAudioOutExClose(eac3) == 0, "close the mode 4 port");
+ 
+     {
+-        const AudioOutCall mainCall;
++        const AudioOutCall outerMainCall;
++        const AudioOutCall innerMainCall;
+         std::atomic<bool> workerEntered{false};
+         std::atomic<bool> workerDone{false};
+         std::thread worker([&] {
+-- 
+2.56.1.windows.2
+

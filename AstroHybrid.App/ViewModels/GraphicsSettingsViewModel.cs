@@ -7,7 +7,7 @@ using AstroHybrid.App.Services;
 
 namespace AstroHybrid.App.ViewModels
 {
-    public class GraphicsSettingsViewModel : ViewModelBase
+    public partial class GraphicsSettingsViewModel : ViewModelBase
     {
         private readonly MainWindowViewModel _mainViewModel;
 
@@ -38,11 +38,19 @@ namespace AstroHybrid.App.ViewModels
 
         // Resolution: group 16:9 presets first (including 540p and 4K) before 21:9/32:9 ultrawide options,
         // while keeping underlying AppSettings.Size storage indices unchanged for saved configs.
-        private static readonly int[] ResolutionDisplayOrder = { 10, 0, 1, 2, 3, 9, 4, 5, 8, 6, 7 };
+        // 1920 x 1200 is listed when the display offers it, or when it is the saved choice. It goes last, so that its
+        // coming and going never moves another entry under the selected index.
+        private static readonly int[] ResolutionDisplayOrder = { 10, 0, 1, 2, 3, 9, 4, 5, 8, 6, 7, AppSettings.SixteenByTenIndex };
 
-        public string[] ResolutionLabels => ResolutionDisplayOrder.Select(i =>
-            AppSettings.ResolutionPresets[i].Label +
-            (HardwareDetector.ResolutionExceedsDisplay(_mainViewModel.HardwareInfo, i) ? " — exceeds display" : "")).ToArray();
+        internal static int[] ListedResolutions(HardwareInfo? pc, int savedSize) => ResolutionDisplayOrder.Where(i =>
+            i != AppSettings.SixteenByTenIndex || i == savedSize || HardwareDetector.DisplayOffers(pc, i)).ToArray();
+
+        internal static string ResolutionLabel(HardwareInfo? pc, int size) => AppSettings.ResolutionPresets[size].Label +
+            (HardwareDetector.ResolutionExceedsDisplay(pc, size) ? " — exceeds display" :
+             size == AppSettings.SixteenByTenIndex && pc != null && !HardwareDetector.DisplayOffers(pc, size) ? " — not offered by display" : "");
+
+        public string[] ResolutionLabels => ListedResolutions(_mainViewModel.HardwareInfo, _mainViewModel.Settings.Size)
+            .Select(i => ResolutionLabel(_mainViewModel.HardwareInfo, i)).ToArray();
 
         public int ResolutionIndex
         {
@@ -153,6 +161,9 @@ namespace AstroHybrid.App.ViewModels
                     text += " The NVIDIA options need the RTX card: pick it, or Automatic, to use them.";
                 if (HasXess && hardware.RtxSeries < 20)
                     text += HasXessXmx ? " Intel XeSS runs on this card's XMX engines." : " Intel XeSS runs on this card.";
+                var warning = HardwareDetector.DescribeGpuRequirementWarning(hardware);
+                if (!string.IsNullOrEmpty(warning))
+                    text += " " + warning;
                 return text;
             }
         }
@@ -201,12 +212,20 @@ namespace AstroHybrid.App.ViewModels
 
         public bool IsWindowSizeEnabled => !Fullscreen;
 
-        public string WindowSizeNote => WindowSizeOptions.Description;
+        public string WindowSizeNote
+        {
+            get
+            {
+                _mainViewModel.Settings.ResolutionSize(out int width, out int height);
+                return WindowSizeOptions.Note(width, height);
+            }
+        }
 
         private void RefreshWindowSizeChoices()
         {
             OnPropertyChanged(nameof(WindowSizeLabels));
             OnPropertyChanged(nameof(WindowSizeIndex));
+            OnPropertyChanged(nameof(WindowSizeNote));
         }
 
         // Ultrawide render-space patch (issue #29/#33/#58).
@@ -235,21 +254,40 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string UltrawideNote => "Uses the matching 21:9 or 32:9 game patch and render resolution (2560x1080 / 3440x1440 / 5120x2160 / 3840x1080 / 5120x1440) when enabled; 16:9 remains unchanged. The window size is set separately under Window size.";
+        public string[] UltrawideSideFillLabels => PresentationOptions.SideFillLabels;
 
-        public string[] RenderResolutionLabels => new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
+        public int UltrawideSideFillIndex
+        {
+            get => PresentationOptions.SideFillIndex(_mainViewModel.Settings.UltrawideSideFill);
+            set
+            {
+                if (value == UltrawideSideFillIndex || value < 0 || value >= UltrawideSideFillLabels.Length)
+                    return;
+                _mainViewModel.Settings.UltrawideSideFill = value;
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+            }
+        }
+
+        public string UltrawideNote => "Experimental: new bugs, crashes and visual problems are still being found and fixed. If something looks wrong or the game crashes, turn ultrawide off. Renders 3D natively in 21:9 (3440x1440) or 32:9 (3840x1080) with Hor+ camera, 100% native scale by default, centered 16:9 HUD, and 1:1 aspect-preserving presentation. 16:9 remains unchanged.";
+
+        public string[] RenderResolutionLabels => Services.RenderProfiles.Labels;
 
         public int RenderResolutionIndex
         {
-            get => _mainViewModel.Settings.Fixed4K ? 2 : _mainViewModel.Settings.Fixed1080p ? 1 : 0;
+            get => Services.RenderProfiles.Index(_mainViewModel.Settings.Fixed1080p, _mainViewModel.Settings.Fixed1368p, _mainViewModel.Settings.Fixed4K);
             set
             {
-                if (value >= 0 && value < 3 && value != RenderResolutionIndex)
+                if (value >= 0 && value < Services.RenderProfiles.Labels.Length && value != RenderResolutionIndex)
                 {
-                    _mainViewModel.Settings.Fixed1080p = value == 1;
-                    _mainViewModel.Settings.Fixed4K = value == 2;
+                    _mainViewModel.Settings.Fixed1080p = value == Services.RenderProfiles.Fixed1080p;
+                    _mainViewModel.Settings.Fixed1368p = value == Services.RenderProfiles.Fixed1368p;
+                    _mainViewModel.Settings.Fixed4K = value == Services.RenderProfiles.Fixed4K;
                     OnPropertyChanged();
                     OnPropertyChanged(nameof(ShowRenderScale));
+                    OnPropertyChanged(nameof(RenderScaleText));
+                    OnPropertyChanged(nameof(RenderResolutionNote));
+                    OnPropertyChanged(nameof(ActiveSummary));
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
             }
@@ -266,16 +304,56 @@ namespace AstroHybrid.App.ViewModels
                 _mainViewModel.Settings.RenderScalePercent = value;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(RenderScaleText));
+                OnPropertyChanged(nameof(RenderResolutionNote));
+                OnPropertyChanged(nameof(ActiveSummary));
                 _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
             }
         }
+
+        private int ActiveAspectRatio =>
+            _mainViewModel.Settings.IsSuperUltrawideSize ? 32 :
+            (_mainViewModel.Settings.Ultrawide || _mainViewModel.Settings.IsUltrawideSize) ? 21 : 16;
 
         public string RenderScaleText
         {
             get
             {
-                var size = Services.RenderResolutionPatcher.Scaled4KRenderSize(RenderScalePercent);
+                var size = Services.RenderResolutionPatcher.Scaled4KRenderSize(RenderScalePercent, ActiveAspectRatio);
                 return $"{RenderScalePercent}% ({size.Width} × {size.Height})";
+            }
+        }
+
+        public string RenderResolutionNote
+        {
+            get
+            {
+                var st = _mainViewModel.Settings;
+                int aspect = ActiveAspectRatio;
+                if ((st.Fixed1368p || st.Fixed1080p) && !st.Fixed4K)
+                {
+                    // The wide profiles have one tier for both choices: their counterpart of the game's 2432 x 1368.
+                    var name = st.Fixed1368p ? "Fixed 1368p" : "Fixed 1080p";
+                    var target = aspect == 32 ? "2304 × 648" : aspect == 21 ? "2432 × 1016" : st.Fixed1368p ? "2432 × 1368" : "1920 × 1080";
+                    return $"Notice: {name} caps internal render resolution to {target} (softer image than native).";
+                }
+                if (st.Fixed4K)
+                {
+                    var size = Services.RenderResolutionPatcher.Scaled4KRenderSize(RenderScalePercent, aspect);
+                    return RenderScalePercent < 100
+                        ? $"Notice: custom render scale renders internally at {size.Width} × {size.Height} ({RenderScalePercent}%) before temporal upscaling."
+                        : $"Renders at full native 100% ({size.Width} × {size.Height}) with zero internal downscaling.";
+                }
+                if (aspect != 16)
+                {
+                    int upscale = _mainViewModel.EffectiveUpscale;
+                    int defaultPct = Services.RenderResolutionPatcher.DefaultUltrawideRenderScalePercent(upscale, st.DlssQuality);
+                    var size = Services.RenderResolutionPatcher.Scaled4KRenderSize(defaultPct, aspect);
+                    var outSize = Services.RenderResolutionPatcher.Scaled4KRenderSize(100, aspect);
+                    return defaultPct == 100
+                        ? $"Ultrawide native 1:1 ({outSize.Width} × {outSize.Height}) with zero internal downscaling."
+                        : $"Ultrawide upscaler renders at {size.Width} × {size.Height} ({defaultPct}%) -> {outSize.Width} × {outSize.Height} directly.";
+                }
+                return "Uses the game's standard dynamic resolution tiers in 16:9.";
             }
         }
 
@@ -298,14 +376,20 @@ namespace AstroHybrid.App.ViewModels
         }
 
         public string RayTracingNote => _mainViewModel.Settings.Lighting == 1
-            ? "Ray Tracing ON: runs AstroBot.exe with full GI probes and ray-traced lighting shaders (higher GPU load)."
+            ? "Ray Tracing ON: runs AstroBot.exe with the original tiled and ray-traced lighting shaders (higher GPU load)."
             : "Ray Tracing OFF: runs AstroBot-NonRT-SoftAssert.exe for faster performance and steadier frame times.";
 
-        // VSync sets the swapchain's present mode (FIFO), which frame generation presents through as well (#15).
+        // VSync sets the swapchain's present mode (Mailbox, or FIFO when strict). FSR frame generation presents through
+        // it; DLSS Frame Generation does not follow it, because NVIDIA supports the two together on Direct3D 12 only (#628).
         public bool IsVSyncAvailable => true;
-        public string VSyncNote => _mainViewModel.Settings.FrameGenMode == 0 && !FsrFrameGen
-            ? "Locks presentation to your screen's refresh (no tearing)."
-            : "Locks presentation to your screen's refresh (no tearing), generated frames included. Keep the frame generation target at or below your screen's refresh rate; with a G-Sync / FreeSync screen you can also leave VSync off.";
+        public string VSyncNote => VSyncNoteFor(_mainViewModel.Settings.FrameGenMode != 0, FsrFrameGen);
+
+        internal static string VSyncNoteFor(bool dlssFrameGen, bool fsrFrameGen) =>
+            dlssFrameGen
+                ? "NVIDIA frame generation does not follow VSync in this game (NVIDIA supports both together on Direct3D 12 only), so frames can tear while it runs. Keep its target at or below your screen's refresh rate, or motion gets uneven. If you see tearing, turn NVIDIA frame generation off or use a G-Sync / FreeSync screen."
+            : fsrFrameGen
+                ? "Locks presentation to your screen's refresh (no tearing), generated frames included. With a G-Sync / FreeSync screen you can also leave VSync off."
+                : "Locks presentation to your screen's refresh (no tearing).";
 
         public bool StrictVSync
         {
@@ -633,6 +717,8 @@ namespace AstroHybrid.App.ViewModels
                 parts.Add(st.Lighting == 1 ? "ray-traced lighting" : "faster lighting");
                 var upscale = _mainViewModel.EffectiveUpscale;
                 parts.Add(upscale != 0 ? UpscalerName(upscale) + " upscaling" : "the game's own upscaling");
+                if (st.Fixed1080p) parts.Add("Fixed 1080p reduced render resolution");
+                else if (st.Fixed4K && RenderScalePercent < 100) parts.Add($"{RenderScalePercent}% render scale");
                 if (st.FrameGenMode != 0)
                 {
                     var targetValues = new[] { 0, 50, 60, 90, 120, 144, 165 };
@@ -747,6 +833,10 @@ namespace AstroHybrid.App.ViewModels
             get
             {
                 if (_mainViewModel.HardwareInfo == null) return "";
+
+                var warning = HardwareDetector.DescribeGpuRequirementWarning(_mainViewModel.HardwareInfo);
+                if (!string.IsNullOrEmpty(warning))
+                    return warning!;
 
                 var gpu = _mainViewModel.HardwareInfo.GpuName;
                 if (_mainViewModel.HardwareInfo.RtxSeries >= 50)

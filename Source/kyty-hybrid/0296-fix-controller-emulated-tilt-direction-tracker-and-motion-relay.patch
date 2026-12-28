@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(controller): fix emulated right-stick tilt sign, tracker,
+ and motion relay (#584, #590)
+
+Fix inverted pitch sign in UpdateEmulatedTilt (stick up pitches nose up) and pair yaw with roll so aiming gadgets (Ecto Gang light gun, plate brush) follow the stick; support ASTROHYBRID_TILT_INVERT_X/Y and log effective tilt settings; replace 4ms finite-difference spikes in kytyGpuBridge with a smooth bounded tracker (StepEmulatedTiltTracker) so host sensor fusion at 30/60 FPS converges without overshoot or drift; relay emulated tilt even when ASTROHYBRID_PAD_MOTION=0 disables physical sensors.
+---
+ CMakeLists.txt                    |   2 +
+ src/hybrid/kytyGpuBridge.cpp      |  89 ++++++++++++----------
+ src/libs/controller.cpp           | 121 ++++++++++++++++++++++++++----
+ src/libs/controller.h             |   7 ++
+ tests/ControllerSettingsTests.cpp |  98 ++++++++++++++++++++++++
+ 5 files changed, 265 insertions(+), 52 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d7f3355..e8242f7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1443,6 +1443,8 @@ if(BUILD_TESTING)
+     set_tests_properties(controller_rumble_half PROPERTIES ENVIRONMENT "ASTROHYBRID_RUMBLE_SCALE=50" TIMEOUT 30)
+     add_test(NAME controller_rumble_boost COMMAND $<TARGET_FILE:controller_settings_tests> --rumble-boost)
+     set_tests_properties(controller_rumble_boost PROPERTIES ENVIRONMENT "ASTROHYBRID_RUMBLE_SCALE=150" TIMEOUT 30)
++    add_test(NAME controller_tilt_env COMMAND $<TARGET_FILE:controller_settings_tests> --tilt-env)
++    set_tests_properties(controller_tilt_env PROPERTIES ENVIRONMENT "ASTROHYBRID_TILT_STRENGTH=50;ASTROHYBRID_TILT_INVERT_Y=1;ASTROHYBRID_PAD_MOTION=0" TIMEOUT 30)
+ 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
+ 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
+ 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 2f27ffb..f675137 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -295,19 +295,20 @@ void Relay() {
+ 	}
+ 	Log(0, "input relay: Kyty pad %d for user %d -> host port 0%s", handle, user,
+ 	    g_host.fetch_pad_output != nullptr ? ", rumble, light bar and trigger effects <- host" : "");
+-	// ASTROHYBRID_PAD_MOTION=1: the controller's accelerometer and gyroscope reach the host's pad
+-	// library too (ABI 1.5), for games that read shaking or tilting. Off by default.
+-	const char* motion_env = std::getenv("ASTROHYBRID_PAD_MOTION");
+-	const bool  motion     = motion_env != nullptr && motion_env[0] == '1' && g_host.publish_pad_motion != nullptr;
+-	bool        motion_seen = false;
+-	// A pad without a gyroscope (Kyty's emulated tilt: View/Back, then the right stick) reports its
+-	// tilt as an orientation and accelerometer only, with angular velocity at rest; the host's pad
+-	// library turns angular velocity into orientation, so the rate is derived here from the change
+-	// of orientation between two reads whenever the pad reports none.
+-	float prev_q[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
+-	auto  prev_time  = std::chrono::steady_clock::now();
+-	bool  prev_valid = false;
+-	Log(0, "input relay: motion sensors %s", motion ? "-> host" : "not relayed");
++	// ASTROHYBRID_PAD_MOTION=1: physical accelerometer and gyroscope reach the host's pad library
++	// too (ABI 1.5). When ASTROHYBRID_PAD_MOTION=0, physical sensors stay off in controller.cpp,
++	// while right-stick emulated tilt (View/Back + right stick) is still relayed whenever engaged
++	// so non-gyro pads (Xbox, generic) keep working even if the user disabled motion sensors (#584).
++	const char* motion_env       = std::getenv("ASTROHYBRID_PAD_MOTION");
++	const bool  can_relay_motion = g_host.publish_pad_motion != nullptr;
++	const bool  physical_motion  = motion_env != nullptr && motion_env[0] == '1' && can_relay_motion;
++	bool        motion_seen      = false;
++	bool        emulated_latched = false;
++	float       tracked_q[4]     = {0.0f, 0.0f, 0.0f, 1.0f};
++	auto        prev_time        = std::chrono::steady_clock::now();
++	Log(0, "input relay: motion sensors %s",
++	    physical_motion ? "-> host"
++	                    : (can_relay_motion ? "off (emulated right-stick tilt -> host)" : "not relayed"));
+ 	uint32_t         output_seen = 0;
+ 	KytyGpuPadOutput output_applied {};
+ 	// ASTROHYBRID_PAD_QUIT_COMBO=0 disables the controller quit shortcut (#485).
+@@ -332,35 +333,47 @@ void Relay() {
+ 				state.touch[i].y      = data.touch_data.touch[i].y;
+ 				state.touch[i].id     = data.touch_data.touch[i].id;
+ 			}
+-			if (motion) {
++			const auto  now = std::chrono::steady_clock::now();
++			const float dt  = std::chrono::duration<float>(now - prev_time).count();
++			prev_time       = now;
++			const bool emu_active = Controller::IsEmulatedTiltActive();
++			if (emu_active) {
++				emulated_latched = true;
++			}
++			if (can_relay_motion && (physical_motion || emulated_latched)) {
+ 				constexpr float  gravity = 9.80665f;
+ 				KytyGpuPadMotion sensors {};
+-				sensors.acceleration[0]     = data.acceleration_x * gravity;
+-				sensors.acceleration[1]     = data.acceleration_y * gravity;
+-				sensors.acceleration[2]     = data.acceleration_z * gravity;
+-				sensors.angular_velocity[0] = data.angular_velocity_x;
+-				sensors.angular_velocity[1] = data.angular_velocity_y;
+-				sensors.angular_velocity[2] = data.angular_velocity_z;
+-				const float q[4] = {data.orientation_x, data.orientation_y, data.orientation_z, data.orientation_w};
+-				const auto  now  = std::chrono::steady_clock::now();
+-				if (prev_valid && sensors.angular_velocity[0] == 0.0f && sensors.angular_velocity[1] == 0.0f &&
+-				    sensors.angular_velocity[2] == 0.0f) {
+-					const float dt = std::chrono::duration<float>(now - prev_time).count();
+-					// Body-frame rate from conj(prev) * q.
+-					const float w = prev_q[3] * q[3] + prev_q[0] * q[0] + prev_q[1] * q[1] + prev_q[2] * q[2];
+-					float       d[3] = {prev_q[3] * q[0] - prev_q[0] * q[3] - prev_q[1] * q[2] + prev_q[2] * q[1],
+-					                    prev_q[3] * q[1] + prev_q[0] * q[2] - prev_q[1] * q[3] - prev_q[2] * q[0],
+-					                    prev_q[3] * q[2] - prev_q[0] * q[1] + prev_q[1] * q[0] - prev_q[2] * q[3]};
+-					const float sign = w < 0.0f ? -1.0f : 1.0f;
+-					if (dt > 0.0005f && dt < 0.1f) {
+-						for (int i = 0; i < 3; ++i) {
+-							sensors.angular_velocity[i] = sign * 2.0f * d[i] / dt;
+-						}
++				const bool has_hw_gyro = data.angular_velocity_x != 0.0f ||
++				                         data.angular_velocity_y != 0.0f ||
++				                         data.angular_velocity_z != 0.0f;
++				if (emulated_latched && !has_hw_gyro) {
++					const float target_q[4] = {data.orientation_x, data.orientation_y,
++					                           data.orientation_z, data.orientation_w};
++					float       accel_g[3] {};
++					Controller::StepEmulatedTiltTracker(tracked_q, target_q, dt, accel_g,
++					                                    sensors.angular_velocity);
++					sensors.acceleration[0] = accel_g[0] * gravity;
++					sensors.acceleration[1] = accel_g[1] * gravity;
++					sensors.acceleration[2] = accel_g[2] * gravity;
++					if (!emu_active && sensors.angular_velocity[0] == 0.0f &&
++					    sensors.angular_velocity[1] == 0.0f && sensors.angular_velocity[2] == 0.0f) {
++						emulated_latched = false;
++					}
++				} else {
++					sensors.acceleration[0]     = data.acceleration_x * gravity;
++					sensors.acceleration[1]     = data.acceleration_y * gravity;
++					sensors.acceleration[2]     = data.acceleration_z * gravity;
++					sensors.angular_velocity[0] = data.angular_velocity_x;
++					sensors.angular_velocity[1] = data.angular_velocity_y;
++					sensors.angular_velocity[2] = data.angular_velocity_z;
++					tracked_q[0]                = data.orientation_x;
++					tracked_q[1]                = data.orientation_y;
++					tracked_q[2]                = data.orientation_z;
++					tracked_q[3]                = data.orientation_w;
++					if (!emu_active) {
++						emulated_latched = false;
+ 					}
+ 				}
+-				std::memcpy(prev_q, q, sizeof(prev_q));
+-				prev_time  = now;
+-				prev_valid = true;
+ 				if (!motion_seen && (sensors.angular_velocity[0] != 0.0f || sensors.angular_velocity[1] != 0.0f ||
+ 				                     sensors.angular_velocity[2] != 0.0f)) {
+ 					motion_seen = true;
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index c4cd45b..f609934 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -132,6 +132,7 @@ public:
+ 	void ResetOrientation();
+ 	void ToggleGyroEmulation(int id);
+ 	void SetGyroEmulation(int id, bool enabled);
++	bool IsGyroEmulationActive();
+ 	void ResetInputState();
+ 	void GetConnectionInfo(bool* flag, int* count);
+ 	void SetVibration(uint8_t large_motor, uint8_t small_motor);
+@@ -883,26 +884,53 @@ static Quat QuatMultiply(const Quat& a, const Quat& b) {
+ }
+ 
+ void GameController::UpdateEmulatedTilt() {
+-	// 45 degrees at full stick deflection, scaled by ASTROHYBRID_TILT_STRENGTH (percent, 25-200,
+-	// default 100): where the game wants small, steady movements (pcportastrobot #146).
+-	static const float max_angle = [] {
++	// 55 degrees at full stick deflection (clamped <= 80 deg to avoid gimbal lock and clear
++	// Astro Bot's -10 deg neutral pitch offset on ps5_builder_plate), scaled by
++	// ASTROHYBRID_TILT_STRENGTH (percent, 25-200, default 100) (pcportastrobot #146, #590, #631).
++	static const long tilt_percent = [] {
+ 		const char* value   = std::getenv("ASTROHYBRID_TILT_STRENGTH");
+ 		const long  percent = value != nullptr ? std::strtol(value, nullptr, 10) : 100;
+-		return 0.7853982f * static_cast<float>(std::clamp(percent > 0 ? percent : 100L, 25L, 200L)) / 100.0f;
++		return std::clamp(percent > 0 ? percent : 100L, 25L, 200L);
+ 	}();
+-	const auto      angle     = [](int value) {
+-        const float raw = std::clamp((value - 128) / 127.0f, -1.0f, 1.0f);
+-        constexpr float deadzone = 0.10f;
+-        const float mag = std::fabs(raw);
+-        if (mag <= deadzone) return 0.0f;
+-        return std::copysign((mag - deadzone) / (1.0f - deadzone), raw) * max_angle;
++	static const float max_angle =
++	    std::min(0.9599311f * static_cast<float>(tilt_percent) / 100.0f, 1.3962634f);
++	static const bool  invert_x  = [] {
++		const char* value = std::getenv("ASTROHYBRID_TILT_INVERT_X");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	static const bool invert_y = [] {
++		const char* value = std::getenv("ASTROHYBRID_TILT_INVERT_Y");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	static bool logged = false;
++	if (!logged) {
++		logged            = true;
++		const char* toggle = std::getenv("ASTROHYBRID_TILT_TOGGLE");
++		const bool  is_tog = toggle != nullptr && std::strcmp(toggle, "1") == 0;
++		std::fprintf(stderr,
++		             "[astrohybrid 0] emulated tilt: strength %ld%% (max %.1f deg), mode %s, invert x=%d y=%d\n",
++		             tilt_percent, static_cast<double>(max_angle) * (180.0 / 3.14159265),
++		             is_tog ? "toggle" : "hold", invert_x ? 1 : 0, invert_y ? 1 : 0);
++		std::fflush(stderr);
++	}
++	const auto angle = [](int value) {
++		const float     raw      = std::clamp((value - 128) / 127.0f, -1.0f, 1.0f);
++		constexpr float deadzone = 0.10f;
++		const float     mag      = std::fabs(raw);
++		if (mag <= deadzone) {
++			return 0.0f;
++		}
++		return std::copysign((mag - deadzone) / (1.0f - deadzone), raw) * max_angle;
+ 	};
+-	const float roll  = angle(m_emulated_stick[0]);
+-	const float pitch = angle(m_emulated_stick[1]);
++	// Stick right (>128) -> positive roll/yaw right (-Z roll, -Y yaw so the front -Z aims +X).
++	// Stick up (<128)    -> positive pitch (+X rotation so the front -Z aims +Y up).
++	const float roll  = angle(m_emulated_stick[0]) * (invert_x ? -1.0f : 1.0f);
++	const float pitch = -angle(m_emulated_stick[1]) * (invert_y ? -1.0f : 1.0f);
+ 
+ 	const Quat q_pitch {std::sin(pitch * 0.5f), 0.0f, 0.0f, std::cos(pitch * 0.5f)};
+ 	const Quat q_roll {0.0f, 0.0f, std::sin(-roll * 0.5f), std::cos(-roll * 0.5f)};
+-	Quat       q = QuatMultiply(q_roll, q_pitch);
++	const Quat q_yaw {0.0f, std::sin(-roll * 0.5f), 0.0f, std::cos(-roll * 0.5f)};
++	Quat       q = QuatMultiply(q_yaw, QuatMultiply(q_pitch, q_roll));
+ 
+ 	const uint64_t now = LibKernel::KernelGetProcessTime();
+ 	Vec3           rate {};
+@@ -928,6 +956,11 @@ void GameController::UpdateEmulatedTilt() {
+ 	m_state.gyro = {};
+ }
+ 
++bool GameController::IsGyroEmulationActive() {
++	Common::LockGuard lock(m_mutex);
++	return m_gyro_emulation;
++}
++
+ void GameController::ToggleGyroEmulation(int id) {
+ 	Common::LockGuard lock(m_mutex);
+ 	if (GyroEmulationApplies(id)) {
+@@ -1402,13 +1435,18 @@ static void LogPad(int id) {
+ 		return;
+ 	}
+ 	const auto props = SDL_GetGamepadProperties(pad);
++	const char* tilt_toggle = std::getenv("ASTROHYBRID_TILT_TOGGLE");
++	const bool  is_toggle   = tilt_toggle != nullptr && std::strcmp(tilt_toggle, "1") == 0;
+ 	std::fprintf(stderr,
+ 	             "[astrohybrid 0] controller %d: '%s' (%s, type %s, %04x:%04x), rumble %s, motion %s\n", id,
+ 	             SDL_GetGamepadName(pad), FamilyName(FamilyOf(id)),
+ 	             SDL_GetGamepadStringForType(SDL_GetGamepadType(pad)), SDL_GetGamepadVendor(pad),
+ 	             SDL_GetGamepadProduct(pad),
+ 	             SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false) ? "yes" : "no",
+-	             SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && PadMotionEnabled() ? "yes" : "no (Back/View toggles right-stick tilt)");
++	             SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && PadMotionEnabled()
++	                 ? "yes"
++	                 : (is_toggle ? "no (Back/View toggles right-stick tilt)"
++	                              : "no (Back/View holds right-stick tilt)"));
+ 	std::fflush(stderr);
+ }
+ 
+@@ -1575,6 +1613,61 @@ void SetGyroEmulation(int id, bool enabled) {
+ 	}
+ }
+ 
++bool IsEmulatedTiltActive() {
++	return g_players[0] != nullptr && g_players[0]->IsGyroEmulationActive();
++}
++
++void StepEmulatedTiltTracker(float tracked_q[4], const float target_q[4], float dt,
++                             float out_accel_g[3], float out_gyro[3]) {
++	const Quat cur {tracked_q[0], tracked_q[1], tracked_q[2], tracked_q[3]};
++	const Quat dst {target_q[0], target_q[1], target_q[2], target_q[3]};
++	auto       delta = QuatMultiply(QuatConjugate(cur), dst);
++	if (delta[3] < 0.0f) {
++		for (auto& v: delta) {
++			v = -v;
++		}
++	}
++	const float     sin_half   = std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
++	const float     angle      = 2.0f * std::atan2(sin_half, std::clamp(delta[3], 0.0f, 1.0f));
++	constexpr float kStopAngle = 0.002f;
++	constexpr float kTrackGain = 12.0f;
++	constexpr float kMaxRate   = 6.0f;
++	Quat            next       = cur;
++	Vec3            omega {};
++	if (angle <= kStopAngle || sin_half < 1e-6f) {
++		next = dst;
++	} else {
++		const float clamped_dt = std::clamp(dt, 0.001f, 0.05f);
++		float       speed      = std::min(angle * kTrackGain, kMaxRate);
++		speed                  = std::min(speed, angle / clamped_dt);
++		const float inv_s      = 1.0f / sin_half;
++		omega                  = {delta[0] * inv_s * speed, delta[1] * inv_s * speed,
++		                          delta[2] * inv_s * speed};
++		const float half_step  = 0.5f * speed * clamped_dt;
++		const Quat  dq         = {delta[0] * inv_s * std::sin(half_step),
++		                          delta[1] * inv_s * std::sin(half_step),
++		                          delta[2] * inv_s * std::sin(half_step), std::cos(half_step)};
++		next                   = QuatMultiply(cur, dq);
++		const float norm       = std::sqrt(next[0] * next[0] + next[1] * next[1] +
++		                                   next[2] * next[2] + next[3] * next[3]);
++		if (norm > 1e-6f) {
++			for (auto& v: next) {
++				v /= norm;
++			}
++		} else {
++			next = {0.0f, 0.0f, 0.0f, 1.0f};
++		}
++	}
++	for (int i = 0; i < 4; ++i) {
++		tracked_q[i] = next[i];
++	}
++	const auto accel = QuatRotate(QuatConjugate(next), {0.0f, 1.0f, 0.0f});
++	for (int i = 0; i < 3; ++i) {
++		out_accel_g[i] = accel[i];
++		out_gyro[i]    = omega[i];
++	}
++}
++
+ void ResetInputState() {
+ 	for (const auto& player: g_players) {
+ 		if (player != nullptr) {
+diff --git a/src/libs/controller.h b/src/libs/controller.h
+index 46f6970..e08e493 100644
+--- a/src/libs/controller.h
++++ b/src/libs/controller.h
+@@ -86,6 +86,13 @@ void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us);
+ void ToggleGyroEmulation(int id);
+ // Turns the right-stick tilt on or off (no effect for pads with a real gyroscope).
+ void SetGyroEmulation(int id, bool enabled);
++// True while player 1's right-stick emulated tilt is currently engaged.
++bool IsEmulatedTiltActive();
++// Smoothly advances a tracked orientation toward target_q, producing bounded angular velocity
++// (rad/s) and consistent body-frame gravity (g) so the host's frame-rate sensor fusion never
++// overshoots 4ms relay differentiation spikes (#590).
++void StepEmulatedTiltTracker(float tracked_q[4], const float target_q[4], float dt,
++                             float out_accel_g[3], float out_gyro[3]);
+ void ResetInputState();
+ int  GetActiveControllerId();
+ // True when the player has a keyboard or gamepad assigned.
+diff --git a/tests/ControllerSettingsTests.cpp b/tests/ControllerSettingsTests.cpp
+index 5bae6db..dba40ca 100644
+--- a/tests/ControllerSettingsTests.cpp
++++ b/tests/ControllerSettingsTests.cpp
+@@ -707,6 +707,98 @@ void TestTiltDeadzone() {
+     Check(read().right_stick_x == 141, "tilt deadzone altered ordinary camera input");
+ }
+ 
++void TestTiltDirectionAndTracker() {
++	Controller controller;
++	const auto read = [] { PadData data {}; Check(PadReadState(1, &data) == 0, "tilt read"); return data; };
++	Check(!IsEmulatedTiltActive(), "emulated tilt started active");
++	SetGyroEmulation(1, true);
++	Check(IsEmulatedTiltActive(), "emulated tilt did not report active");
++
++	// Stick UP (y=0): nose pitches UP (+X rotation: orientation_x > 0, accel_z < 0) (#590).
++	SetRightStick(1, 128, 0);
++	auto up = read();
++	Check(up.orientation_x > 0.3f && up.acceleration_z < -0.5f && std::fabs(up.orientation_y) < 1e-5f,
++	      "stick up did not pitch nose up");
++
++	// Stick DOWN (y=255): nose pitches DOWN (-X rotation: orientation_x < 0, accel_z > 0).
++	SetRightStick(1, 128, 255);
++	auto down = read();
++	Check(down.orientation_x < -0.3f && down.acceleration_z > 0.5f,
++	      "stick down did not pitch nose down");
++
++	// Stick RIGHT (x=255): rolls right (-Z) and yaws right (-Y) so aiming & tilt both go right.
++	SetRightStick(1, 255, 128);
++	auto right = read();
++	Check(right.orientation_z < -0.3f && right.orientation_y < -0.3f && right.acceleration_x < -0.5f,
++	      "stick right did not roll and yaw right");
++
++	// Simulate the relay running StepEmulatedTiltTracker at 4 ms while AnyPS5 PadState::fuse()
++	// samples at 60 FPS (16 ms) and 30 FPS (32 ms): verify smooth convergence with no overshoot.
++	auto run_fusion_sim = [&](int game_step_ms) {
++		float tracked[4] = {0.0f, 0.0f, 0.0f, 1.0f};
++		float fused[4]   = {0.0f, 0.0f, 0.0f, 1.0f};
++		float accel[3]   = {0.0f, 1.0f, 0.0f};
++		float gyro[3]    = {0.0f, 0.0f, 0.0f};
++		const float target[4] = {up.orientation_x, up.orientation_y, up.orientation_z, up.orientation_w};
++		float max_fused_x = 0.0f;
++		for (int ms = 4; ms <= 600; ms += 4) {
++			StepEmulatedTiltTracker(tracked, target, 0.004f, accel, gyro);
++			Check(std::fabs(gyro[0]) <= 6.01f && std::fabs(gyro[1]) <= 6.01f && std::fabs(gyro[2]) <= 6.01f,
++			      "emulated tilt tracker exceeded angular rate bound");
++			if (ms % game_step_ms == 0) {
++				const float dt = static_cast<float>(game_step_ms) * 0.001f;
++				const float hx = 0.5f * gyro[0] * dt, hy = 0.5f * gyro[1] * dt, hz = 0.5f * gyro[2] * dt;
++				const float x = fused[0], y = fused[1], z = fused[2], w = fused[3];
++				fused[0] = x + w * hx + y * hz - z * hy;
++				fused[1] = y + w * hy - x * hz + z * hx;
++				fused[2] = z + w * hz + x * hy - y * hx;
++				fused[3] = w - x * hx - y * hy - z * hz;
++				const float n = std::sqrt(fused[0]*fused[0] + fused[1]*fused[1] + fused[2]*fused[2] + fused[3]*fused[3]);
++				for (float& c : fused) c /= n;
++				max_fused_x = std::max(max_fused_x, fused[0]);
++			}
++		}
++		Check(std::fabs(fused[0] - target[0]) < 0.06f && max_fused_x < target[0] + 0.06f,
++		      "emulated tilt tracker overshot or failed to converge in host fusion");
++		// Return to center and verify clean recenter without drift.
++		const float rest[4] = {0.0f, 0.0f, 0.0f, 1.0f};
++		for (int ms = 4; ms <= 600; ms += 4) {
++			StepEmulatedTiltTracker(tracked, rest, 0.004f, accel, gyro);
++			if (ms % game_step_ms == 0) {
++				const float dt = static_cast<float>(game_step_ms) * 0.001f;
++				const float hx = 0.5f * gyro[0] * dt, hy = 0.5f * gyro[1] * dt, hz = 0.5f * gyro[2] * dt;
++				const float x = fused[0], y = fused[1], z = fused[2], w = fused[3];
++				fused[0] = x + w * hx + y * hz - z * hy;
++				fused[1] = y + w * hy - x * hz + z * hx;
++				fused[2] = z + w * hz + x * hy - y * hx;
++				fused[3] = w - x * hx - y * hy - z * hz;
++				const float n = std::sqrt(fused[0]*fused[0] + fused[1]*fused[1] + fused[2]*fused[2] + fused[3]*fused[3]);
++				for (float& c : fused) c /= n;
++			}
++		}
++		Check(std::fabs(fused[0]) < 0.05f && std::fabs(fused[1]) < 0.05f && std::fabs(fused[2]) < 0.05f,
++		      "emulated tilt tracker drifted after recentering");
++	};
++	run_fusion_sim(16);
++	run_fusion_sim(32);
++
++	SetGyroEmulation(1, false);
++	Check(!IsEmulatedTiltActive(), "emulated tilt stayed active after release");
++}
++
++void TestTiltStrengthAndInvert() {
++	Controller controller;
++	const auto read = [] { PadData data {}; Check(PadReadState(1, &data) == 0, "tilt env read"); return data; };
++	SetGyroEmulation(1, true);
++	// With ASTROHYBRID_TILT_STRENGTH=50 (27.5 deg) and ASTROHYBRID_TILT_INVERT_Y=1:
++	// Stick UP (y=0) inverts to negative pitch, magnitude ~sin(13.75 deg) ~= 0.238.
++	SetRightStick(1, 128, 0);
++	const auto up = read();
++	Check(up.orientation_x < -0.18f && up.orientation_x > -0.30f,
++	      "ASTROHYBRID_TILT_STRENGTH=50 + INVERT_Y=1 did not scale and invert pitch");
++	SetGyroEmulation(1, false);
++}
++
+ void TestHybridRumbleSingleScaling(bool boost_case) {
+ 	Config::ConfigOptions options;
+ 	options.controller_vibration_intensity = boost_case ? 100 : 50;
+@@ -746,6 +838,11 @@ int main(int argc, char** argv) {
+             Config::Shutdown();
+             return 0;
+         }
++        if (std::strcmp(argv[1], "--tilt-env") == 0) {
++            TestTiltStrengthAndInvert();
++            Config::Shutdown();
++            return 0;
++        }
+         prefer_test = std::strcmp(argv[1], "--prefer") == 0;
+         if (prefer_test) TestExplicitPreference(); else TestAutomaticSwitching();
+         Config::Shutdown();
+@@ -754,6 +851,7 @@ int main(int argc, char** argv) {
+     TestQuitHold();
+ 	Config::Initialize();
+     TestTiltDeadzone();
++    TestTiltDirectionAndTracker();
+ 	TestPlayerUserIds();
+ 	TestPadPortOwnership();
+ 	TestSettingCycles();
+-- 
+2.56.1.windows.2
+

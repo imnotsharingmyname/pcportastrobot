@@ -19,6 +19,9 @@ namespace AstroHybrid.App.Models
 
         internal const int DefaultResolutionIndex = 2;
 
+        // 1920 x 1200 (#625), offered when the display lists it (HardwareDetector.DisplayOffers).
+        internal const int SixteenByTenIndex = 11;
+
         [JsonPropertyName("size")]
         public int Size { get; set; } = DefaultResolutionIndex;
 
@@ -37,11 +40,18 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("presentFilter")]
         public int PresentFilter { get; set; } = 0;
 
+        [JsonPropertyName("ultrawideSideFill")]
+        public int UltrawideSideFill { get; set; }
+
         [JsonIgnore]
         public string PresentFilterMode => PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilter)];
 
         [JsonPropertyName("realspeed")]
         public bool RealSpeed { get; set; } = true;
+
+        // The physics fixes for frame rates below 60 FPS (Services/ForkPatches.cs). false takes them out of the game.
+        [JsonPropertyName("physicsFixes")]
+        public bool PhysicsFixes { get; set; } = true;
 
         [JsonPropertyName("speed")]
         public int Speed { get; set; } = 0;
@@ -68,6 +78,10 @@ namespace AstroHybrid.App.Models
         // Fix the internal scene dimensions. Temporal output and presentation remain independent.
         [JsonPropertyName("fixed1080p")]
         public bool Fixed1080p { get; set; } = false;
+
+        // The game's own 2432 x 1368 tier (tier 1), with its stock tables.
+        [JsonPropertyName("fixed1368p")]
+        public bool Fixed1368p { get; set; } = false;
 
         [JsonPropertyName("fixed4K")]
         public bool Fixed4K { get; set; } = false;
@@ -134,6 +148,12 @@ namespace AstroHybrid.App.Models
         // Right-stick tilt strength in percent of the default 45 degrees at full deflection (25-200, #146).
         [JsonPropertyName("tiltStrength")]
         public int TiltStrength { get; set; } = 100;
+
+        [JsonPropertyName("tiltInvertX")]
+        public bool TiltInvertX { get; set; } = false;
+
+        [JsonPropertyName("tiltInvertY")]
+        public bool TiltInvertY { get; set; } = false;
 
         // DualSense speaker: the sounds the game plays on the controller's own speaker (#143). Off keeps
         // them silent (not moved to the PC speakers).
@@ -232,13 +252,34 @@ namespace AstroHybrid.App.Models
             }
         }
 
-        // VSync (Vulkan FIFO presentation) instead of immediate presentation: no tearing.
+        // VSync (Vulkan Mailbox presentation, or FIFO with StrictVSync) instead of immediate presentation: no tearing,
+        // except while DLSS Frame Generation runs, which does not follow it on Vulkan (#628).
         [JsonPropertyName("vsync")]
         public bool VSync { get; set; } = true;
 
         // Mailbox is retained for existing installations; FIFO is an explicit strict VSync choice.
         [JsonPropertyName("strictVsync")]
         public bool StrictVSync { get; set; } = false;
+
+        // Native HDR (Services/HdrOptions.cs): 0 automatic (when Windows HDR is on for the game's display), 1 on, 2 off.
+        // Off until the user asks for it: Automatic would change the picture of every PC with Windows HDR on after an update.
+        [JsonPropertyName("hdr")]
+        public int HdrMode { get; set; } = 2;
+
+        // Peak and full-screen brightness in nits from the HDR calibration; 0 = what Windows reports for the display.
+        [JsonPropertyName("hdrPeak")]
+        public int HdrPeak { get; set; } = 0;
+
+        [JsonPropertyName("hdrFullFrame")]
+        public int HdrFullFrame { get; set; } = 0;
+
+        // Brightness of menus, HUD and the launcher's overlays in nits.
+        [JsonPropertyName("hdrPaperWhite")]
+        public int HdrPaperWhite { get; set; } = 200;
+
+        // Black level in nits; negative = the display's (0 on OLED).
+        [JsonPropertyName("hdrBlack")]
+        public double HdrBlack { get; set; } = -1;
 
         [JsonPropertyName("controlCentreKey")]
         public string ControlCentreKey { get; set; } = "F9";
@@ -257,6 +298,11 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("shaderCache")]
         public bool ShaderCache { get; set; } = true;
 
+        // Shader preparation before Play (ShaderPrep.Mode): 0 Normal, the quick default (shipped and hybrid lists);
+        // 1 Advanced, optional and longer (also the advanced list: bosses, later zones, cutscenes, late effects).
+        [JsonPropertyName("shaderPrepMode")]
+        public int ShaderPrepMode { get; set; } = 0;
+
         [JsonPropertyName("drawPrepTuning")]
         public bool DrawPrepTuning { get; set; } = true;
 
@@ -269,11 +315,14 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("padMotion")]
         public bool MotionControls { get; set; } = true;
 
-        [JsonPropertyName("triggerState")]
-        public bool TriggerState { get; set; } = true;
-
+        // -skipIntro: skips the intro videos, the title screen and the save selection, and starts on the world map.
         [JsonPropertyName("skipIntro")]
         public bool SkipIntro { get; set; } = false;
+
+        // -title: skips the Sony and PlayStation Studios intro and stops at the title screen (Hakirus, #620).
+        // Not used while SkipIntro is on.
+        [JsonPropertyName("skipToTitle")]
+        public bool SkipToTitle { get; set; } = false;
 
         // Restore #242: null selects the vendor-specific default, while an explicit override
         // survives adapter changes. The asynchronous dependency path can freeze RTX 50 with HAGS.
@@ -354,6 +403,9 @@ namespace AstroHybrid.App.Models
 
         // Clamps out-of-range indices, syncs Ultrawide with 21:9/32:9 size presets, and turns off
         // hardware-gated NVIDIA options on systems that do not support them.
+
+        // AspectRatio names the game executable a preset runs: 16 (the game's own), 21 or 32. A 16:10 output runs the
+        // 16:9 one. The index is saved: new presets go last, and an older launcher reads one it lacks as 1920 x 1080.
         public static readonly (int Width, int Height, string Label, string ShortLabel, int AspectRatio)[] ResolutionPresets =
         {
             (1280, 720,  "1280 x 720",         "1280x720",  16),
@@ -367,6 +419,7 @@ namespace AstroHybrid.App.Models
             (5120, 2160, "5120 x 2160 (21:9)", "5120x2160", 21),
             (3840, 2160, "3840 x 2160 (4K)",   "3840x2160", 16),
             (960,  540,  "960 x 540 (540p)",   "960x540",   16),
+            (1920, 1200, "1920 x 1200 (16:10)", "1920x1200", 16),
         };
 
         public static int GetAspectRatio(int size) =>
@@ -378,7 +431,8 @@ namespace AstroHybrid.App.Models
         [JsonIgnore]
         public bool IsSuperUltrawideSize => GetAspectRatio(Size) == 32;
 
-        // The render resolution the game is given: the preset, or the ultrawide size when Ultrawide widens a 16:9 one.
+        // The output: the preset, or the ultrawide size when Ultrawide widens a 16:9 one. The game is given
+        // WindowSizeOptions.PictureSize of it, and picks its internal resolution by itself.
         public void ResolutionSize(out int width, out int height)
         {
             var preset = ResolutionPresets[Size >= 0 && Size < ResolutionPresets.Length ? Size : DefaultResolutionIndex];
@@ -419,6 +473,7 @@ namespace AstroHybrid.App.Models
             if (FrameGenTarget < 0 || FrameGenTarget > 6) FrameGenTarget = 2;
             if (DlssQuality < 0 || DlssQuality > 3) DlssQuality = 0;
             PresentFilter = PresentationOptions.FilterIndex(PresentFilter);
+            UltrawideSideFill = PresentationOptions.SideFillIndex(UltrawideSideFill);
             DlssPreset = PresentationOptions.PresetIndex(DlssPreset);
             CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
             CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);

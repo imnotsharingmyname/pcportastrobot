@@ -262,6 +262,79 @@ namespace AstroHybrid.App.Tests
             Assert.Equal((3840, 2160), (AppSettings.ResolutionPresets[9].Width, AppSettings.ResolutionPresets[9].Height));
         }
 
+        [Theory]
+        [InlineData(1920, 1200, 1920, 1080)]
+        [InlineData(2560, 1600, 2560, 1440)]
+        [InlineData(1280, 800, 1280, 720)]
+        [InlineData(1024, 768, 1024, 576)]
+        // 16:9, ultrawide and unusable sizes are the picture as they are, 1366 x 768 and 1360 x 768 included.
+        [InlineData(1920, 1080, 1920, 1080)]
+        [InlineData(1366, 768, 1366, 768)]
+        [InlineData(1360, 768, 1360, 768)]
+        [InlineData(3440, 1440, 3440, 1440)]
+        [InlineData(5120, 1440, 5120, 1440)]
+        [InlineData(0, 0, 0, 0)]
+        public void PictureIsSixteenByNineInsideATallerOutput(int outputWidth, int outputHeight, int width, int height)
+        {
+            WindowSizeOptions.PictureSize(outputWidth, outputHeight, out int actualWidth, out int actualHeight);
+
+            Assert.Equal((width, height), (actualWidth, actualHeight));
+            Assert.Equal(height != outputHeight, WindowSizeOptions.HasBars(outputWidth, outputHeight));
+        }
+
+        // The renderer gets the size of the picture, so 1920 x 1200 (#625) may change that of no other preset.
+        [Fact]
+        public void OnlyTheSixteenByTenPresetHasBars()
+        {
+            for (int size = 0; size < AppSettings.ResolutionPresets.Length; size++)
+            {
+                var preset = AppSettings.ResolutionPresets[size];
+                var env = Environment(new AppSettings { Size = size, Ultrawide = preset.AspectRatio != 16 });
+                bool bars = size == AppSettings.SixteenByTenIndex;
+
+                Assert.Equal(preset.Width.ToString(), env["KYTY_GPU_WIDTH"]);
+                Assert.Equal(bars ? "1080" : preset.Height.ToString(), env["KYTY_GPU_HEIGHT"]);
+                Assert.Equal(bars ? "1920" : "0", env[WindowSizeOptions.WidthVariable]);
+                Assert.Equal(bars ? "1200" : "0", env[WindowSizeOptions.HeightVariable]);
+                Assert.Equal(bars, WindowSizeOptions.Note(preset.Width, preset.Height) != WindowSizeOptions.Description);
+            }
+        }
+
+        [Fact]
+        public void SixteenByTenWindowChoicesKeepItsShapeAndTheSixteenByNinePicture()
+        {
+            var env = Environment(new AppSettings { Size = AppSettings.SixteenByTenIndex, WindowSize = 3 });
+
+            Assert.Equal(("1152", "720"), (env[WindowSizeOptions.WidthVariable], env[WindowSizeOptions.HeightVariable]));
+            Assert.Equal(("1920", "1080"), (env["KYTY_GPU_WIDTH"], env["KYTY_GPU_HEIGHT"]));
+            Assert.Equal("1152 x 720 (16:10)", WindowSizeOptions.Label(3, 1920, 1200));
+            Assert.Contains("1920 x 1080 with a bar", WindowSizeOptions.Note(1920, 1200));
+        }
+
+        [Fact]
+        public void SixteenByTenIsSavedAndReadAndRunsTheSixteenByNineGame()
+        {
+            var folder = Path.Combine(Path.GetTempPath(), "astrohybrid-window-size-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(folder, "Build"));
+                new SettingsManager(folder).Save(new AppSettings { Size = AppSettings.SixteenByTenIndex, Fullscreen = false });
+
+                var loaded = new SettingsManager(folder).Load();
+                loaded.Sanitize();
+                loaded.ResolutionSize(out int width, out int height);
+
+                Assert.Contains("\"size\": 11", File.ReadAllText(Path.Combine(folder, "Build", "astrohybrid-settings.json")));
+                Assert.Equal((AppSettings.SixteenByTenIndex, false, false), (loaded.Size, loaded.Ultrawide, loaded.Fullscreen));
+                Assert.Equal((1920, 1200), (width, height));
+            }
+            finally
+            {
+                if (Directory.Exists(folder) && Path.GetFullPath(folder).StartsWith(Path.GetFullPath(Path.GetTempPath()), StringComparison.OrdinalIgnoreCase))
+                    Directory.Delete(folder, true);
+            }
+        }
+
         private static Dictionary<string, string> Environment(AppSettings settings)
         {
             var env = new Dictionary<string, string>();

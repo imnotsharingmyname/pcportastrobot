@@ -1,0 +1,101 @@
+From 997d2c78a0fb6e72f44bd22d27ae4b9edcf895e5 Mon Sep 17 00:00:00 2001
+From: Gagan <gag21friendz@gmail.com>
+Date: Wed, 18 Nov 2026 01:07:10 +0530
+Subject: [PATCH 151/159] fix(libSceAudioOut): follow the host's default output
+ change
+
+A port opened on the default output now checks the host's default by name at
+most once a second before an output and reopens on the new default when it
+changed, so a port still follows a default-output switch without SDL moving
+the open device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 4d53e41309a458fd90f75d14cd753eb042677276)
+
+AstroHybrid backport: Check the named default on the existing serialized queue path. Controller and virtual ports have no default name.
+---
+ core/libs/prx/libSceAudioOut/src/AudioOut.cpp | 24 +++++++++++++++++++
+ ...ix-audioout-open-default-device-by-name.md |  2 +-
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut.cpp
+index 9a70b9f9e6..bda300351e 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut.cpp
+@@ -38,6 +38,7 @@ static constexpr int DEFAULT_PADSPK_MIX_LEVEL = 11626;
+ static constexpr std::uint32_t FORMAT_MASK = 0xFFu;
+ static constexpr std::uint64_t TARGET_LATENCY_US = 40000;
+ static constexpr std::uint64_t DRAIN_TIMEOUT_US = 200000;
++static constexpr std::uint64_t DEFAULT_OUTPUT_CHECK_US = 1000000;
+ static constexpr std::uint64_t DRAIN_SLEEP_US = 1000;
+ static constexpr int MONITOR_TYPE_HDMI = 1;
+ static constexpr std::uint32_t HDMI_MONITOR_INFO_SIZE = 0x180;
+@@ -123,6 +124,8 @@ struct Port {
+     AudioOut2PadLayout padLayout;
+     SDL_AudioDeviceID device = 0;
+     SDL_AudioSpec spec = {};
++    std::string defaultOutput;
++    std::uint64_t nextDefaultOutputCheck = 0;
+ };
+ 
+ static std::mutex g_mutex;
+@@ -158,6 +161,8 @@ static bool openDevice(Port& port) {
+         return false;
+     }
+     port.spec = obtained;
++    port.defaultOutput = name;
++    port.nextDefaultOutputCheck = sceKernelGetProcessTime() + DEFAULT_OUTPUT_CHECK_US;
+     SDL_PauseAudioDevice(port.device, 0);
+     return true;
+ }
+@@ -195,6 +200,23 @@ static void closeDevice(Port& port) {
+     port.spec = {};
+ }
+ 
++static bool defaultOutputChanged(Port& port) {
++    if (port.defaultOutput.empty()) return false;
++    const auto now = sceKernelGetProcessTime();
++    if (now < port.nextDefaultOutputCheck) return false;
++    port.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK_US;
++    const auto current = SdlDefaultOutputDeviceName();
++    return !current.empty() && current != port.defaultOutput;
++}
++
++
++static void refreshDefaultOutput(Port& port) {
++    if (defaultOutputChanged(port)) {
++        closeDevice(port);
++        openDevice(port);
++    }
++}
++
+ static constexpr std::uint32_t STD_8CH_MAP[8] = {0, 1, 2, 3, 6, 7, 4, 5};
+ 
+ static const void* prepareBuffer(const Port& port, const void* data, std::vector<std::uint8_t>& buf) {
+@@ -519,6 +541,7 @@ int APS5_VABI sceAudioOutOutput(int handle, const void* ptr) try {
+         return -2144993277;
+     }
+ 
++    refreshDefaultOutput(*port);
+     if (tryOutputHostPadPort(*port, ptr, lock)) {
+         // Routed to DualSense Bluetooth/USB speaker or haptics via kyty_gpu.dll.
+     } else if (port->device == 0) {
+@@ -558,6 +581,7 @@ int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num)
+     Port& first = *getPort(param[0].handle);
+     for (std::uint32_t i = 0; i < num; i++) {
+         Port& port = *getPort(param[i].handle);
++        refreshDefaultOutput(port);
+         if (tryOutputHostPadPort(port, param[i].ptr, lock)) {
+             // Routed to DualSense Bluetooth/USB speaker or haptics via kyty_gpu.dll.
+         } else if (port.device == 0) {
+diff --git a/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md b/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
+index 72f27241e1..96e5db8b43 100644
+--- a/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
++++ b/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
+@@ -2,4 +2,4 @@
+ 
+ ## change [Host output reopen]
+ 
+-- [Host output reopen](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - the console's behaviour when a port's output disappears is not measured. Here a port opens the host's default output by its name, not as SDL's default device, so SDL never moves an open port to a new default device; a port whose host device SDL reports as stopped reopens the default output of that moment, or its controller sound card, before its next output, a host policy with no console counterpart. A port therefore stays on the device it opened while that device exists, even when the host's default output changes. When that reopen fails, the port runs as a virtual port for the rest of its life and is not retried
++- [Host output reopen](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - the console's behaviour when a port's output disappears or the system output changes is not measured. Here a port opens the host's default output by its name, not as SDL's default device, so SDL never moves an open port itself; before an output, at most once a second, a port opened on the default output whose name no longer matches the host's default closes and reopens on the new default, dropping its queued audio. A port whose host device SDL reports as stopped reopens the default output of that moment, or its controller sound card, before its next output. Both are host policies with no console counterpart. When a reopen fails, the port runs as a virtual port for the rest of its life and is not retried

@@ -1,0 +1,206 @@
+From eede9c41b100d795a66913cd08e33558b27090f1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 22:27:49 +0000
+Subject: [PATCH 117/129] fix(libkernel): stop counting released event flag
+ waiters as waiting
+
+sceKernelSetEventFlag and sceKernelCancelEventFlag decide a waiter's
+outcome under the flag's lock: the set records the result pattern and
+clears the waiter's bits for CLEAR_ALL and CLEAR_PAT, and the cancel
+marks every waiter cancelled. Both left the waiter in the wait list,
+and the single-waiter rule and the cancel count read the number of
+threads in the wait, which still counted it until its own thread ran
+again, so a call made in that window still saw it waiting:
+
+- sceKernelSetEventFlag(ef, 0x3) on a flag without EVF_ATTR_MULTI
+  releases the only waiter (0x1, AND | CLEAR_PAT); a following
+  sceKernelWaitEventFlag(ef, 0x2, AND) or sceKernelPollEventFlag
+  returned SCE_KERNEL_ERROR_EPERM with pattern 0 instead of SCE_OK
+  with 0x2.
+- A following sceKernelCancelEventFlag reported the released thread
+  in num_wait_threads, although the set had already decided its
+  result.
+- After sceKernelCancelEventFlag on such a flag, a poll for a bit set
+  after the cancel returned EPERM instead of SCE_OK.
+
+The result of calls made in a fixed order on one thread must not depend
+on whether another thread has been scheduled yet, and the set or cancel
+has already fixed the waiter's result. The kernel semaphore treats a
+signalled waiter the same way: sceKernelSignalSema takes it off the
+queue and sceKernelCancelSema counts only queued waiters.
+
+Set, cancel and delete now take a waiter off the wait list when they
+release it, and the single-waiter rule and the cancel count read the
+wait list. The number of threads in the wait still makes
+sceKernelDeleteEventFlag wait until every thread has left the wait, as
+before, and a waiter leaving the wait unlinks itself only when nothing
+released it.
+
+guest_kernel_errors runs these sequences 100 times. On main it aborts
+in its first round; with its checks counted instead, the wait after the
+set, the cancel count and the poll after cancel and set failed in 100
+of 100 rounds in each of 3 runs. With the change every step gives the
+expected result in 1000 of 1000 rounds and the test passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014t2HhdnDYm3ps2BQNLaF2H
+(cherry picked from commit 64fede0a1dcc693780aa66aad404ca108349e308)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: the cancel count is written directly, as the pin does (no guest-copy helper).
+---
+ .../prx/libkernel/EventFlag/src/EventFlag.cpp | 39 +++++++++---------
+ core/libs/tests/GuestKernelErrors.cpp         | 40 +++++++++++++++++++
+ 2 files changed, 59 insertions(+), 20 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+index 6cef2392c6..04dbbd5c94 100644
+--- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
++++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+@@ -96,6 +96,12 @@ struct KernelEventFlagPrivate {
+         node->prev = nullptr;
+         node->next = nullptr;
+     }
++
++    void releaseWaiter(WaiterNode* node, WaiterNode::Outcome outcome) {
++        removeWaiter(node);
++        node->outcome = outcome;
++        node->wake.NotifyOne();
++    }
+ };
+ 
+ namespace {
+@@ -224,12 +230,7 @@ int APS5_VABI sceKernelDeleteEventFlag(KernelEventFlag ef) {
+     std::unique_lock lock(flag->_mutex);
+     if (flag->_deleted) return SCE_KERNEL_ERROR_ESRCH;
+     flag->_deleted = true;
+-    for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) {
+-        if (waiter->outcome == WaiterNode::Outcome::Pending) {
+-            waiter->outcome = WaiterNode::Outcome::Deleted;
+-            waiter->wake.NotifyOne();
+-        }
+-    }
++    while (flag->_waiterHead) flag->releaseWaiter(flag->_waiterHead, WaiterNode::Outcome::Deleted);
+     flag->_changed.Wait(lock, [&] { return flag->_waiters == 0; });
+     lock.unlock();
+     RetireEventFlag(ef, entry);
+@@ -244,17 +245,18 @@ int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
+     if (flag->_deleted) return entry->opened ? SCE_OK : SCE_KERNEL_ERROR_ESRCH;
+     flag->_pattern |= bit_pattern;
+     if (TraceSync()) std::fprintf(stderr, "[evf] set %p '%s' |=0x%llx -> 0x%llx\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), static_cast<unsigned long long>(flag->_pattern));
+-    for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) {
+-        if (waiter->outcome == WaiterNode::Outcome::Pending && IsSatisfied(flag->_pattern, waiter->bitPattern, waiter->waitMode)) {
+-            waiter->outcome = WaiterNode::Outcome::Satisfied;
++    for (auto* waiter = flag->_waiterHead; waiter != nullptr;) {
++        auto* const next = waiter->next;
++        if (IsSatisfied(flag->_pattern, waiter->bitPattern, waiter->waitMode)) {
+             waiter->resultPattern = flag->_pattern;
+             if (waiter->waitMode & EVF_WAITMODE_CLEAR_ALL) {
+                 flag->_pattern = 0;
+             } else if (waiter->waitMode & EVF_WAITMODE_CLEAR_PAT) {
+                 flag->_pattern &= ~waiter->bitPattern;
+             }
+-            waiter->wake.NotifyOne();
++            flag->releaseWaiter(waiter, WaiterNode::Outcome::Satisfied);
+         }
++        waiter = next;
+     }
+     return SCE_OK;
+ }
+@@ -279,14 +281,11 @@ int APS5_VABI sceKernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern,
+         if (num_wait_threads) *num_wait_threads = 0;
+         return SCE_OK;
+     }
+-    if (num_wait_threads) *num_wait_threads = flag->_waiters;
++    int waiting = 0;
++    for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) ++waiting;
++    if (num_wait_threads) *num_wait_threads = waiting;
+     flag->_pattern = set_pattern;
+-    for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) {
+-        if (waiter->outcome == WaiterNode::Outcome::Pending) {
+-            waiter->outcome = WaiterNode::Outcome::Canceled;
+-            waiter->wake.NotifyOne();
+-        }
+-    }
++    while (flag->_waiterHead) flag->releaseWaiter(flag->_waiterHead, WaiterNode::Outcome::Canceled);
+     return SCE_OK;
+ }
+ 
+@@ -301,7 +300,7 @@ int APS5_VABI sceKernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         if (result_pat) *result_pat = 0;
+         return SCE_KERNEL_ERROR_EACCES;
+     }
+-    if (!flag->_multipleWaiters && flag->_waiters != 0) {
++    if (!flag->_multipleWaiters && flag->_waiterHead) {
+         if (result_pat) *result_pat = 0;
+         return SCE_KERNEL_ERROR_EPERM;
+     }
+@@ -324,7 +323,7 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         if (result_pat) *result_pat = 0;
+         return SCE_KERNEL_ERROR_EACCES;
+     }
+-    if (!flag->_multipleWaiters && flag->_waiters != 0) {
++    if (!flag->_multipleWaiters && flag->_waiterHead) {
+         if (result_pat) *result_pat = 0;
+         return SCE_KERNEL_ERROR_EPERM;
+     }
+@@ -347,7 +346,7 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         KernelEventFlagPrivate* flag;
+         WaiterNode* node;
+         ~WaiterGuard() {
+-            flag->removeWaiter(node);
++            if (node->outcome == WaiterNode::Outcome::Pending) flag->removeWaiter(node);
+             --flag->_waiters;
+             if (flag->_deleted) flag->_changed.NotifyAll();
+         }
+diff --git a/core/libs/tests/GuestKernelErrors.cpp b/core/libs/tests/GuestKernelErrors.cpp
+index 0bd1a9e18e..87fb5c28a9 100644
+--- a/core/libs/tests/GuestKernelErrors.cpp
++++ b/core/libs/tests/GuestKernelErrors.cpp
+@@ -512,4 +512,44 @@ int main() {
+         concurrentPoll.join();
+         Require(pollResult == SCE_OK || pollResult == SCE_KERNEL_ERROR_ESRCH);
+     }
++
++    for (int iter = 0; iter < 100; ++iter) {
++        KernelEventFlag releaseEf = nullptr;
++        std::atomic<int> releasedRes{-1};
++        std::uint64_t releasedPat = 0xdeadbeef;
++        const auto startWaiter = [&](const char* name, std::uint32_t attr, std::uint32_t mode) {
++            releasedRes = -1;
++            releasedPat = 0xdeadbeef;
++            Require(sceKernelCreateEventFlag(&releaseEf, name, attr, 0, nullptr) == SCE_OK);
++            std::thread waiter([&, mode] {
++                releasedRes = sceKernelWaitEventFlag(releaseEf, 0x01, mode, &releasedPat, nullptr);
++            });
++            WaitForEventFlagWaiters(releaseEf, 1);
++            return waiter;
++        };
++        std::uint64_t releasePattern = 0xdeadbeef;
++        int releaseWaiting = -1;
++
++        std::thread setSingle = startWaiter("set_single", EVF_ATTR_SINGLE, EVF_WAITMODE_AND | EVF_WAITMODE_CLEAR_PAT);
++        Require(sceKernelSetEventFlag(releaseEf, 0x03) == SCE_OK);
++        Require(sceKernelWaitEventFlag(releaseEf, 0x02, EVF_WAITMODE_AND, &releasePattern, nullptr) == SCE_OK && releasePattern == 0x02);
++        Require(sceKernelCancelEventFlag(releaseEf, 0x04, &releaseWaiting) == SCE_OK && releaseWaiting == 0);
++        setSingle.join();
++        Require(releasedRes == SCE_OK && releasedPat == 0x03);
++        Require(sceKernelDeleteEventFlag(releaseEf) == SCE_OK);
++
++        std::thread setDelete = startWaiter("set_delete", EVF_ATTR_MULTI, EVF_WAITMODE_OR);
++        Require(sceKernelSetEventFlag(releaseEf, 0x01) == SCE_OK);
++        Require(sceKernelDeleteEventFlag(releaseEf) == SCE_OK);
++        setDelete.join();
++        Require(releasedRes == SCE_OK && releasedPat == 0x01);
++
++        std::thread cancelSet = startWaiter("cancel_set", EVF_ATTR_SINGLE, EVF_WAITMODE_AND | EVF_WAITMODE_CLEAR_PAT);
++        Require(sceKernelCancelEventFlag(releaseEf, 0, &releaseWaiting) == SCE_OK && releaseWaiting == 1);
++        Require(sceKernelSetEventFlag(releaseEf, 0x01) == SCE_OK);
++        Require(sceKernelPollEventFlag(releaseEf, 0x01, EVF_WAITMODE_AND, &releasePattern) == SCE_OK && releasePattern == 0x01);
++        cancelSet.join();
++        Require(releasedRes == SCE_KERNEL_ERROR_ECANCELED && releasedPat == 0);
++        Require(sceKernelDeleteEventFlag(releaseEf) == SCE_OK);
++    }
+ }
+-- 
+2.56.1.windows.2
+

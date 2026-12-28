@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(audio): stop losing wakeups of the control centre worker
+
+SystemAudio changed its state and notified without holding the mutex. When
+that landed between the worker's check and its wait, nothing woke it again:
+with the panel closed it waits without a timeout, so the destructor's join
+never returned. Change the revision under the mutex, then notify.
+
+The control_centre_audio test now opens, closes and destroys the object
+repeatedly and fails with a message instead of waiting for CTest's timeout.
+---
+ src/hybrid/cheats/astroControlCentreAudio.h | 17 +++++++++------
+ tests/ControlCentreAudioTests.cpp           | 24 +++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 7 deletions(-)
+
+diff --git a/src/hybrid/cheats/astroControlCentreAudio.h b/src/hybrid/cheats/astroControlCentreAudio.h
+index 55cd029a77f2abdecab4c2d6ca28f25ed360aa91..4db95dd5b73d3cf7f2c2a9371cfa6d0869ef19e1 100644
+--- a/src/hybrid/cheats/astroControlCentreAudio.h
++++ b/src/hybrid/cheats/astroControlCentreAudio.h
+@@ -274,15 +274,18 @@ class SystemAudio {
+         if(SUCCEEDED(initialized))CoUninitialize();
+ #endif
+     }
++    // Run checks its condition with the mutex held. Changing revision without it lets the notification
++    // land between that check and the wait: the worker then sleeps for good and the destructor never joins.
++    void Signal(){{std::lock_guard lock(mutex);revision.fetch_add(1);}wake.notify_one();}
+ public:
+     explicit SystemAudio(const std::atomic<bool>* closed=nullptr):forced_closed(closed),thread([this](std::stop_token stop){Run(stop);}){}
+-    ~SystemAudio(){thread.request_stop();revision.fetch_add(1);wake.notify_one();}
+-    void Active(int value){if(active.exchange(value)!=value){revision.fetch_add(1);wake.notify_one();}}
++    ~SystemAudio(){thread.request_stop();Signal();}
++    void Active(int value){if(active.exchange(value)!=value)Signal();}
+     AudioSnapshot Read(){std::lock_guard lock(mutex);return snapshot;}
+-    void Volume(bool master,float value){(master?master_request:game_request).store(std::clamp(value,0.0f,1.0f));revision.fetch_add(1);wake.notify_one();}
+-    void Mute(bool master,bool value){(master?master_mute_request:game_mute_request).store(value?1:0);revision.fetch_add(1);wake.notify_one();}
+-    void MicrophoneVolume(float value){mic_request.store(std::clamp(value,0.0f,1.0f));revision.fetch_add(1);wake.notify_one();}
+-    void MicrophoneMute(bool value){mic_mute_request.store(value?1:0);revision.fetch_add(1);wake.notify_one();}
+-    void MicrophoneInput(int value){input_request.store(std::max(0,value));revision.fetch_add(1);wake.notify_one();}
++    void Volume(bool master,float value){(master?master_request:game_request).store(std::clamp(value,0.0f,1.0f));Signal();}
++    void Mute(bool master,bool value){(master?master_mute_request:game_mute_request).store(value?1:0);Signal();}
++    void MicrophoneVolume(float value){mic_request.store(std::clamp(value,0.0f,1.0f));Signal();}
++    void MicrophoneMute(bool value){mic_mute_request.store(value?1:0);Signal();}
++    void MicrophoneInput(int value){input_request.store(std::max(0,value));Signal();}
+ };
+ }
+diff --git a/tests/ControlCentreAudioTests.cpp b/tests/ControlCentreAudioTests.cpp
+index 13feadf6a6a44802bb10bf9fc1e0515376b9cf8e..2a670641e1764c21ea6b65cab46f65c1a5d19045 100644
+--- a/tests/ControlCentreAudioTests.cpp
++++ b/tests/ControlCentreAudioTests.cpp
+@@ -3,13 +3,37 @@
+ #include <array>
+ #include <cstdio>
+ #include <cmath>
++#include <chrono>
++#include <cstdlib>
++#include <thread>
+ 
+ using astro::cheats::centre::SystemAudio;
+ template<class Predicate> bool Wait(SystemAudio& audio,Predicate predicate) {
+     for(int i=0;i<400;++i){if(predicate(audio.Read()))return true;SDL_Delay(20);}
+     return false;
+ }
++// Closing the panel and destroying the object back to back hung for good when a notification landed
++// between the worker's check and its wait: the destructor joins a worker that nothing wakes again.
++void RepeatedClose() {
++    std::jthread watchdog([](std::stop_token stop) {
++        for(int i=0;i<300 && !stop.stop_requested();++i)SDL_Delay(50);
++        if(stop.stop_requested())return;
++        std::puts("FAIL: the audio worker did not answer or stop");std::fflush(stdout);std::_Exit(1);
++    });
++    const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(2);
++    int cycles=0;
++    for(;std::chrono::steady_clock::now()<limit;++cycles) {
++        SystemAudio audio;audio.Active(1);
++        while(!audio.Read().ready)std::this_thread::yield();
++        audio.Active(0);
++        // The worker is now on its way to sleep: destroy the object at slightly different moments of it.
++        const auto until=std::chrono::steady_clock::now()+std::chrono::microseconds(cycles%21);
++        while(std::chrono::steady_clock::now()<until){}
++    }
++    std::printf("Audio worker stopped in all %d open and close cycles\n",cycles);
++}
+ int main() {
++    RepeatedClose();
+ #if !defined(_WIN32)
+     SystemAudio audio;audio.Active(true);
+     const bool ready=Wait(audio,[](auto state){return state.ready;});
+-- 
+2.56.1.windows.2
+

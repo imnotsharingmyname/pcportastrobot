@@ -74,12 +74,13 @@ public partial class AdvancedView : UserControl, IPageRefresh
 
         HangWatchdogBox.IsChecked = _settings.HangWatchdog;
         MotionBox.IsChecked = _settings.PadMotion;
-        TriggerBox.IsChecked = _settings.TriggerState;
         DsSpeakerBox.IsChecked = _settings.DsWirelessSpeaker;
         DsHapticsBox.IsChecked = _settings.DsWirelessHaptics;
         ShaderCacheBox.IsChecked = _settings.ShaderCache;
         DrawPrepBox.IsChecked = _settings.DrawPrep;
         SkipIntroBox.IsChecked = _settings.SkipIntro;
+        SkipToTitleBox.IsChecked = _settings.SkipToTitle;
+        SkipToTitleBox.IsEnabled = !_settings.SkipIntro;
 
         DirectAudioBox.IsChecked = _settings.DirectAudio;
         AudioSinkBox.Text = _settings.AudioSink;
@@ -119,12 +120,14 @@ public partial class AdvancedView : UserControl, IPageRefresh
 
         _settings.HangWatchdog = HangWatchdogBox.IsChecked == true;
         _settings.PadMotion = MotionBox.IsChecked == true;
-        _settings.TriggerState = TriggerBox.IsChecked == true;
         _settings.DsWirelessSpeaker = DsSpeakerBox.IsChecked == true;
         _settings.DsWirelessHaptics = DsHapticsBox.IsChecked == true;
         _settings.ShaderCache = ShaderCacheBox.IsChecked == true;
         _settings.DrawPrep = DrawPrepBox.IsChecked == true;
         _settings.SkipIntro = SkipIntroBox.IsChecked == true;
+        _settings.SkipToTitle = SkipToTitleBox.IsChecked == true;
+        // Skip to World Map already skips the title screen.
+        SkipToTitleBox.IsEnabled = !_settings.SkipIntro;
         _settings.DirectAudio = DirectAudioBox.IsChecked == true;
 
         Save();

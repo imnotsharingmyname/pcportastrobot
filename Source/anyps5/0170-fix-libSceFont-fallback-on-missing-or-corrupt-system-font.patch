@@ -1,0 +1,539 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(libSceFont): fall back cleanly when a system font is
+ missing or corrupt
+
+---
+ .../prx/libSceFont/include/FontInternal.hpp   |   3 +
+ core/libs/prx/libSceFont/src/Layout.cpp       |   2 +-
+ core/libs/prx/libSceFont/src/Open.cpp         |  74 ++++--
+ core/libs/prx/libSceFont/src/State.cpp        |  20 +-
+ core/libs/prx/libSceFont/src/SystemFont.cpp   | 234 +++++++++++++++---
+ core/libs/tests/GuestSystemFont.cpp           |  48 +++-
+ 6 files changed, 308 insertions(+), 73 deletions(-)
+
+diff --git a/core/libs/prx/libSceFont/include/FontInternal.hpp b/core/libs/prx/libSceFont/include/FontInternal.hpp
+index a4ff9e01ef..01f0c289aa 100644
+--- a/core/libs/prx/libSceFont/include/FontInternal.hpp
++++ b/core/libs/prx/libSceFont/include/FontInternal.hpp
+@@ -94,6 +94,7 @@ FontState* TryGetState(FontHandle handle);
+ FontState& ResetState(FontHandle handle);
+ void RemoveState(FontHandle handle);
+ void LoadStateFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex);
++bool CanLoadStateFace(const std::shared_ptr<const std::vector<unsigned char>>& bytes, std::uint32_t subFontIndex);
+ void AddStateFallbackFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex);
+ FT_Face FallbackFaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex);
+ FT_Face FaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex);
+@@ -102,7 +103,9 @@ bool IsSystemFontSet(std::uint32_t fontSetType);
+ std::vector<SystemFontFile> SystemFontCandidates(std::uint32_t fontSetType);
+ std::filesystem::path SystemFontDirectory();
+ std::optional<SystemFontFile> FindSystemFontFile(std::uint32_t fontSetType);
++std::vector<SystemFontFile> FindSystemFontCandidateFiles(std::uint32_t fontSetType);
+ std::vector<SystemFontFile> FindSystemFontFallbackFiles(std::uint32_t fontSetType);
++std::vector<SystemFontFile> FindSystemFontFallbackFiles(std::uint32_t fontSetType, const std::optional<SystemFontFile>& openedPrimary);
+ 
+ void TrackGeneratedGlyph(FontGlyph glyph);
+ bool ForgetGeneratedGlyph(FontGlyph glyph);
+diff --git a/core/libs/prx/libSceFont/src/Layout.cpp b/core/libs/prx/libSceFont/src/Layout.cpp
+index d52a854c55..2ff46a582e 100644
+--- a/core/libs/prx/libSceFont/src/Layout.cpp
++++ b/core/libs/prx/libSceFont/src/Layout.cpp
+@@ -384,7 +384,7 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
+     float scaleH = 0.0f;
+     const int scaleRc = StyleStateGetScalePixel(style, &scaleW, &scaleH);
+     if (scaleRc != SCE_FONT_OK) return finish(scaleRc);
+-    if (!state->face) return finish(SCE_FONT_ERROR_NO_SUPPORT_FUNCTION);
++    if (!state->face && state->fallbacks.empty()) return finish(SCE_FONT_ERROR_NO_SUPPORT_FUNCTION);
+     FT_UInt glyphIndex = 0;
+     const FT_Face face = FaceForCode(*state, code, &glyphIndex);
+     if (!face) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
+diff --git a/core/libs/prx/libSceFont/src/Open.cpp b/core/libs/prx/libSceFont/src/Open.cpp
+index 62d33f609e..d9360bd0eb 100644
+--- a/core/libs/prx/libSceFont/src/Open.cpp
++++ b/core/libs/prx/libSceFont/src/Open.cpp
+@@ -414,46 +414,76 @@ int APS5_VABI sceFontOpenFontSet(FontLibrary library, std::uint32_t fontSetType,
+         return SCE_FONT_ERROR_INVALID_LIBRARY;
+     }
+     if (!pFontHandle) return SCE_FONT_ERROR_INVALID_PARAMETER;
+-    const std::optional<SystemFontFile> file = FindSystemFontFile(fontSetType);
+-    APS5_LOG_OUT("fontSetType=0x%08X file=%s", fontSetType, file ? file->path.string().c_str() : "(none)");
+-    if (!file && IsSystemFontSet(fontSetType)) WarnMissingSystemFont(fontSetType);
++    std::vector<SystemFontFile> candidates;
++    try {
++        candidates = FindSystemFontCandidateFiles(fontSetType);
++    } catch (...) {
++        candidates.clear();
++    }
+     std::uint32_t libraryLock = 0;
+     if (!AcquireLibraryLock(lib, libraryLock)) {
+         *pFontHandle = nullptr;
+         return SCE_FONT_ERROR_INVALID_LIBRARY;
+     }
+-    int rc;
++    int preRc = SCE_FONT_OK;
+     if (openMode != 1 && openMode != 2 && openMode != 3) {
+-        rc = SCE_FONT_ERROR_INVALID_PARAMETER;
++        preRc = SCE_FONT_ERROR_INVALID_PARAMETER;
+     } else if (!lib->fontset_registry || !lib->sys_driver) {
+-        rc = SCE_FONT_ERROR_INVALID_LIBRARY;
++        preRc = SCE_FONT_ERROR_INVALID_LIBRARY;
+     } else if (!lib->iface || !lib->iface->alloc || !lib->iface->dealloc) {
+-        rc = SCE_FONT_ERROR_INVALID_MEMORY;
++        preRc = SCE_FONT_ERROR_INVALID_MEMORY;
+     } else if (!lib->sysfonts_ctx) {
+-        rc = SCE_FONT_ERROR_NO_SUPPORT_FUNCTION;
++        preRc = SCE_FONT_ERROR_NO_SUPPORT_FUNCTION;
+     } else if (!IsSystemFontSet(fontSetType)) {
+-        rc = SCE_FONT_ERROR_NO_SUPPORT_FONTSET;
+-    } else if (!file) {
+-        rc = SCE_FONT_ERROR_FONT_OPEN_FAILED;
+-    } else {
+-        const std::string hostPathString = file->path.string();
+-        const OpenRequest request{lib, lib->sysfonts_ctx, openMode, openMode + 4, hostPathString.c_str(), 0, false, file->subFontIndex, static_cast<std::int32_t>(fontSetType)};
+-        const int openRc = OpenFontInContext(request, libraryLock, pFontHandle);
+-        if (openRc == SCE_FONT_ERROR_FS_OPEN_FAILED || openRc == SCE_FONT_ERROR_NO_SUPPORT_FORMAT) return SCE_FONT_ERROR_FONT_OPEN_FAILED;
++        preRc = SCE_FONT_ERROR_NO_SUPPORT_FONTSET;
++    }
++    ReleaseLibraryLock(lib, libraryLock);
++    if (preRc != SCE_FONT_OK) {
++        *pFontHandle = nullptr;
++        return preRc;
++    }
++    for (const SystemFontFile& candidate : candidates) {
++        auto primaryBytes = SystemFontBytes(candidate.path);
++        if (!CanLoadStateFace(primaryBytes, candidate.subFontIndex)) {
++            std::fprintf(stderr, "[libSceFont] skipping unreadable system font %s for font set 0x%08X\n", candidate.path.string().c_str(), fontSetType);
++            continue;
++        }
++        std::uint32_t attemptLock = 0;
++        if (!AcquireLibraryLock(lib, attemptLock)) {
++            *pFontHandle = nullptr;
++            return SCE_FONT_ERROR_INVALID_LIBRARY;
++        }
++        const std::string hostPathString = candidate.path.string();
++        const OpenRequest request{lib, lib->sysfonts_ctx, openMode, openMode + 4, hostPathString.c_str(), 0, false, candidate.subFontIndex, static_cast<std::int32_t>(fontSetType)};
++        const int openRc = OpenFontInContext(request, attemptLock, pFontHandle);
++        if (openRc == SCE_FONT_ERROR_FS_OPEN_FAILED || openRc == SCE_FONT_ERROR_NO_SUPPORT_FORMAT) {
++            std::fprintf(stderr, "[libSceFont] failed to open system font %s for font set 0x%08X (rc=0x%08X); trying fallback\n", hostPathString.c_str(), fontSetType, static_cast<unsigned>(openRc));
++            *pFontHandle = nullptr;
++            continue;
++        }
+         if (openRc != SCE_FONT_OK) return openRc;
++        APS5_LOG_OUT("fontSetType=0x%08X file=%s", fontSetType, hostPathString.c_str());
+         GetNativeFont(*pFontHandle)->open_info.fontset_flags = fontSetType;
+-        const std::vector<SystemFontFile> fallbackFiles = FindSystemFontFallbackFiles(fontSetType);
+-        for (const SystemFontFile& fallback : fallbackFiles) APS5_LOG_OUT("fontSetType=0x%08X fallback=%s", fontSetType, fallback.path.string().c_str());
++        std::vector<SystemFontFile> fallbackFiles;
++        try {
++            fallbackFiles = FindSystemFontFallbackFiles(fontSetType, candidate);
++        } catch (...) {
++            fallbackFiles.clear();
++        }
+         FontState& state = ResetState(*pFontHandle);
+-        if (auto bytes = SystemFontBytes(file->path)) LoadStateFace(state, std::move(bytes), file->subFontIndex);
++        LoadStateFace(state, std::move(primaryBytes), candidate.subFontIndex);
+         for (const SystemFontFile& fallback : fallbackFiles) {
+-            if (auto bytes = SystemFontBytes(fallback.path)) AddStateFallbackFace(state, std::move(bytes), fallback.subFontIndex);
++            auto bytes = SystemFontBytes(fallback.path);
++            if (!CanLoadStateFace(bytes, fallback.subFontIndex)) continue;
++            APS5_LOG_OUT("fontSetType=0x%08X fallback=%s", fontSetType, fallback.path.string().c_str());
++            AddStateFallbackFace(state, std::move(bytes), fallback.subFontIndex);
+         }
+         return SCE_FONT_OK;
+     }
+-    ReleaseLibraryLock(lib, libraryLock);
++    APS5_LOG_OUT("fontSetType=0x%08X file=(none)", fontSetType);
++    WarnMissingSystemFont(fontSetType);
+     *pFontHandle = nullptr;
+-    return rc;
++    return SCE_FONT_ERROR_FONT_OPEN_FAILED;
+ }
+ 
+ int APS5_VABI sceFontCloseFont(FontHandle fontHandle) {
+diff --git a/core/libs/prx/libSceFont/src/State.cpp b/core/libs/prx/libSceFont/src/State.cpp
+index 4ebd92348b..28fe65dd75 100644
+--- a/core/libs/prx/libSceFont/src/State.cpp
++++ b/core/libs/prx/libSceFont/src/State.cpp
+@@ -267,6 +267,16 @@ void Font::LoadStateFace(FontState& state, std::shared_ptr<const std::vector<uns
+     state.face = face;
+ }
+ 
++bool Font::CanLoadStateFace(const std::shared_ptr<const std::vector<unsigned char>>& bytes, std::uint32_t subFontIndex) {
++    std::lock_guard lock(faceMutex);
++    const FT_Library library = HostFreeTypeLibrary();
++    if (!library || !bytes || bytes->empty()) return false;
++    FT_Face face = nullptr;
++    if (FT_New_Memory_Face(library, bytes->data(), static_cast<FT_Long>(bytes->size()), static_cast<FT_Long>(subFontIndex), &face) != 0 || !face) return false;
++    FT_Done_Face(face);
++    return true;
++}
++
+ void Font::AddStateFallbackFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex) {
+     std::lock_guard lock(faceMutex);
+     const FT_Library library = HostFreeTypeLibrary();
+@@ -289,10 +299,12 @@ FT_Face Font::FallbackFaceForCode(const FontState& state, std::uint32_t code, FT
+ }
+ 
+ FT_Face Font::FaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex) {
+-    const FT_UInt index = ResolveGlyphIndexWithFallback(state.face, code);
+-    if (index != 0) {
+-        *glyphIndex = index;
+-        return state.face;
++    if (state.face) {
++        const FT_UInt index = ResolveGlyphIndexWithFallback(state.face, code);
++        if (index != 0) {
++            *glyphIndex = index;
++            return state.face;
++        }
+     }
+     return FallbackFaceForCode(state, code, glyphIndex);
+ }
+diff --git a/core/libs/prx/libSceFont/src/SystemFont.cpp b/core/libs/prx/libSceFont/src/SystemFont.cpp
+index 12d39768c2..6326988548 100644
+--- a/core/libs/prx/libSceFont/src/SystemFont.cpp
++++ b/core/libs/prx/libSceFont/src/SystemFont.cpp
+@@ -1,7 +1,10 @@
+ #include <algorithm>
+ #include <array>
++#include <cctype>
++#include <cstdio>
+ #include <cstdlib>
+-#include <stdexcept>
++#include <initializer_list>
++#include <string>
+ #include <string_view>
+ #include <system_error>
+ #ifdef _WIN32
+@@ -113,32 +116,160 @@ std::vector<Font::SystemFontFile> FamilyCandidates(Family family, std::size_t we
+     return {{std::filesystem::path(files.system[weight]), 0}, {std::filesystem::path(files.substitute[weight]), files.substituteSubFont}};
+ }
+ 
+-std::optional<Font::SystemFontFile> FirstExisting(const std::filesystem::path& directory, const std::vector<Font::SystemFontFile>& candidates) {
+-    for (const Font::SystemFontFile& candidate : candidates) {
+-        std::error_code error;
+-        const std::filesystem::path path = directory / candidate.path;
+-        if (std::filesystem::is_regular_file(path, error)) return Font::SystemFontFile{path, candidate.subFontIndex};
+-    }
+-    return std::nullopt;
+-}
+-
+-std::filesystem::path ExecutableDirectory() {
++std::optional<std::filesystem::path> TryExecutableDirectory() {
+ #ifdef _WIN32
+-    wchar_t module[MAX_PATH];
+-    const auto length = GetModuleFileNameW(nullptr, module, MAX_PATH);
+-    if (length == 0 || length == MAX_PATH) throw std::runtime_error("libSceFont: cannot locate the executable");
+-    return std::filesystem::path(module).parent_path();
++    std::vector<wchar_t> module(MAX_PATH);
++    for (;;) {
++        const auto length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
++        if (length == 0) return std::nullopt;
++        if (length < module.size()) return std::filesystem::path(module.data(), module.data() + length).parent_path();
++        if (module.size() >= 32768) return std::nullopt;
++        module.resize(module.size() * 2);
++    }
+ #elif defined(__APPLE__)
+     std::uint32_t size = 0;
+     _NSGetExecutablePath(nullptr, &size);
++    if (size == 0) return std::nullopt;
+     std::vector<char> executable(size);
+     std::error_code error;
+-    std::filesystem::path path;
+-    if (_NSGetExecutablePath(executable.data(), &size) == 0) path = std::filesystem::canonical(executable.data(), error);
+-    if (path.empty()) throw std::runtime_error("libSceFont: cannot locate the executable");
++    if (_NSGetExecutablePath(executable.data(), &size) != 0) return std::nullopt;
++    const std::filesystem::path path = std::filesystem::canonical(executable.data(), error);
++    if (error || path.empty()) return std::nullopt;
++    return path.parent_path();
++#else
++    std::error_code error;
++    const std::filesystem::path path = std::filesystem::read_symlink("/proc/self/exe", error);
++    if (error || path.empty()) return std::nullopt;
+     return path.parent_path();
++#endif
++}
++
++std::optional<std::filesystem::path> TrySystemFontDirectory(bool* explicitlyConfigured = nullptr, std::filesystem::path* configuredPath = nullptr) {
++#ifdef _WIN32
++    const wchar_t* configured = _wgetenv(L"ANYPS5_SYSTEM_FONTS");
++#else
++    const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS");
++#endif
++    if (configured && configured[0] != 0) {
++        if (explicitlyConfigured) *explicitlyConfigured = true;
++        const std::filesystem::path directory(configured);
++        if (configuredPath) *configuredPath = directory;
++        std::error_code error;
++        if (std::filesystem::is_directory(directory, error)) return directory;
++        return std::nullopt;
++    }
++    if (explicitlyConfigured) *explicitlyConfigured = false;
++    const auto exeDir = TryExecutableDirectory();
++    if (!exeDir) return std::nullopt;
++    const std::filesystem::path primary = *exeDir / "anyps5-fonts";
++    if (configuredPath) *configuredPath = primary;
++    std::error_code error;
++    if (std::filesystem::is_directory(primary, error)) return primary;
++    const std::filesystem::path rootFonts = exeDir->parent_path().parent_path() / "anyps5-fonts";
++    if (std::filesystem::is_directory(rootFonts, error)) return rootFonts;
++    return std::nullopt;
++}
++
++bool HasFontExtension(const std::filesystem::path& path) {
++    std::string ext = path.extension().string();
++    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
++    return ext == ".ttf" || ext == ".otf" || ext == ".ttc";
++}
++
++void AppendUniqueFile(std::vector<Font::SystemFontFile>& files, const std::filesystem::path& path, std::uint32_t subFontIndex,
++                      const std::optional<Font::SystemFontFile>& exclude = std::nullopt) {
++    std::error_code error;
++    if (!std::filesystem::is_regular_file(path, error)) return;
++    const auto size = std::filesystem::file_size(path, error);
++    if (error || size == 0) return;
++    const Font::SystemFontFile entry{path, subFontIndex};
++    const auto same = [&](const Font::SystemFontFile& other) { return other.path == entry.path && other.subFontIndex == entry.subFontIndex; };
++    if ((exclude && same(*exclude)) || std::any_of(files.begin(), files.end(), same)) return;
++    files.push_back(entry);
++}
++
++void AppendFamilyCandidates(const std::filesystem::path& directory, Family family, std::size_t weight,
++                            std::vector<Font::SystemFontFile>& files,
++                            const std::optional<Font::SystemFontFile>& exclude = std::nullopt) {
++    for (const Font::SystemFontFile& candidate : FamilyCandidates(family, weight)) {
++        AppendUniqueFile(files, directory / candidate.path, candidate.subFontIndex, exclude);
++    }
++}
++
++void AppendFamilyAllWeights(const std::filesystem::path& directory, Family family, std::size_t preferredWeight,
++                            std::vector<Font::SystemFontFile>& files,
++                            const std::optional<Font::SystemFontFile>& exclude = std::nullopt) {
++    AppendFamilyCandidates(directory, family, preferredWeight, files, exclude);
++    constexpr std::array<std::size_t, 4> ORDER = {1, 2, 3, 0};
++    for (const std::size_t weight : ORDER) {
++        if (weight != preferredWeight) AppendFamilyCandidates(directory, family, weight, files, exclude);
++    }
++}
++
++void AppendHostFallbackFiles(std::uint32_t fontSetType, std::vector<Font::SystemFontFile>& files,
++                             const std::optional<Font::SystemFontFile>& exclude = std::nullopt) {
++    const Family primary = FamilyOf(fontSetType);
++    const std::uint32_t scripts = (fontSetType >> 8) & 0xFFu;
++    const bool wantThai = primary == Family::Thai || (scripts & 0x10u) != 0;
++    const bool wantArabic = primary == Family::Arabic || (fontSetType & 0x80u) != 0;
++    const bool wantCjk = primary == Family::Japanese || primary == Family::ChineseGb || primary == Family::Hangul ||
++                         (scripts & 0xACu) != 0;
++#ifdef _WIN32
++    const wchar_t* winDirEnv = _wgetenv(L"WINDIR");
++    const std::filesystem::path fontsDir = std::filesystem::path(winDirEnv && winDirEnv[0] ? winDirEnv : L"C:\\Windows") / "Fonts";
++    std::error_code error;
++    if (!std::filesystem::is_directory(fontsDir, error)) return;
++    if (wantThai) {
++        for (const char* name : {"leelawui.ttf", "leelauib.ttf", "tahoma.ttf", "tahomabd.ttf"}) {
++            AppendUniqueFile(files, fontsDir / name, 0, exclude);
++        }
++    }
++    if (wantCjk) {
++        for (const char* name : {"YuGothR.ttc", "YuGothB.ttc", "msgothic.ttc", "msyh.ttc", "msyhbd.ttc", "malgun.ttf", "meiryo.ttc"}) {
++            AppendUniqueFile(files, fontsDir / name, 0, exclude);
++        }
++    }
++    if (wantArabic) {
++        for (const char* name : {"segoeui.ttf", "segoeuib.ttf", "tahoma.ttf", "arial.ttf"}) {
++            AppendUniqueFile(files, fontsDir / name, 0, exclude);
++        }
++    }
++    for (const char* name : {"segoeui.ttf", "segoeuib.ttf", "arial.ttf", "arialbd.ttf", "tahoma.ttf"}) {
++        AppendUniqueFile(files, fontsDir / name, 0, exclude);
++    }
++#elif !defined(__APPLE__)
++    constexpr std::array<const char*, 11> LINUX_DIRS = {
++        "/usr/share/fonts/noto",
++        "/usr/share/fonts/google-noto",
++        "/usr/share/fonts/truetype/noto",
++        "/usr/share/fonts/opentype/noto",
++        "/usr/share/fonts/noto-cjk",
++        "/usr/share/fonts/google-noto-cjk",
++        "/usr/share/fonts/truetype/dejavu",
++        "/usr/share/fonts/dejavu-sans-fonts",
++        "/usr/share/fonts/TTF",
++        "/usr/share/fonts/truetype/liberation",
++        "/usr/share/fonts/liberation-sans",
++    };
++    const auto scanNames = [&](std::initializer_list<const char*> names) {
++        for (const char* dir : LINUX_DIRS) {
++            std::error_code error;
++            const std::filesystem::path base(dir);
++            if (!std::filesystem::is_directory(base, error)) continue;
++            for (const char* name : names) AppendUniqueFile(files, base / name, 0, exclude);
++        }
++    };
++    if (wantThai) scanNames({"NotoSansThai-Regular.ttf", "NotoSansThai-Bold.ttf", "NotoSansThai-Light.ttf"});
++    if (wantCjk) scanNames({"NotoSansCJK-Regular.ttc", "NotoSansCJK-Bold.ttc", "NotoSansCJK-Light.ttc"});
++    if (wantArabic) scanNames({"NotoSansArabic-Regular.ttf", "NotoSansArabic-Bold.ttf", "NotoSansArabic-Light.ttf"});
++    scanNames({"NotoSans-Regular.ttf", "NotoSans-Bold.ttf", "NotoSans-Light.ttf",
++               "DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf"});
+ #else
+-    return std::filesystem::read_symlink("/proc/self/exe").parent_path();
++    (void)wantThai;
++    (void)wantArabic;
++    (void)wantCjk;
++    (void)files;
++    (void)exclude;
+ #endif
+ }
+ 
+@@ -154,37 +285,60 @@ std::vector<Font::SystemFontFile> Font::SystemFontCandidates(std::uint32_t fontS
+ }
+ 
+ std::filesystem::path Font::SystemFontDirectory() {
+-#ifdef _WIN32
+-    const wchar_t* configured = _wgetenv(L"ANYPS5_SYSTEM_FONTS");
+-#else
+-    const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS");
+-#endif
+-    if (!configured || configured[0] == 0) return ExecutableDirectory() / "anyps5-fonts";
+-    const std::filesystem::path directory(configured);
+-    std::error_code error;
+-    if (!std::filesystem::is_directory(directory, error)) throw std::runtime_error("libSceFont: ANYPS5_SYSTEM_FONTS is not a directory: " + directory.string());
+-    return directory;
++    std::filesystem::path configuredPath;
++    if (const auto dir = TrySystemFontDirectory(nullptr, &configuredPath)) return *dir;
++    return configuredPath;
+ }
+ 
+ std::optional<Font::SystemFontFile> Font::FindSystemFontFile(std::uint32_t fontSetType) {
+-    const std::vector<SystemFontFile> candidates = SystemFontCandidates(fontSetType);
++    const std::vector<SystemFontFile> candidates = FindSystemFontCandidateFiles(fontSetType);
+     if (candidates.empty()) return std::nullopt;
+-    return FirstExisting(SystemFontDirectory(), candidates);
++    return candidates.front();
++}
++
++std::vector<Font::SystemFontFile> Font::FindSystemFontCandidateFiles(std::uint32_t fontSetType) {
++    if (!IsSystemFontSet(fontSetType)) return {};
++    bool explicitlyConfigured = false;
++    const auto directory = TrySystemFontDirectory(&explicitlyConfigured);
++    const std::size_t weight = WeightOf(fontSetType);
++    const Family primary = FamilyOf(fontSetType);
++    std::vector<SystemFontFile> files;
++    if (directory) {
++        AppendFamilyAllWeights(*directory, primary, weight, files);
++        for (const Family family : FallbackFamilies(fontSetType)) {
++            AppendFamilyAllWeights(*directory, family, weight, files);
++        }
++        if (primary != Family::Latin) AppendFamilyAllWeights(*directory, Family::Latin, weight, files);
++        std::vector<std::filesystem::path> extras;
++        std::error_code error;
++        for (const auto& entry : std::filesystem::directory_iterator(*directory, error)) {
++            if (error) break;
++            if (entry.is_regular_file(error) && HasFontExtension(entry.path())) extras.push_back(entry.path());
++        }
++        std::sort(extras.begin(), extras.end());
++        for (const auto& extra : extras) AppendUniqueFile(files, extra, 0);
++    }
++    if (!explicitlyConfigured) AppendHostFallbackFiles(fontSetType, files);
++    return files;
+ }
+ 
+ std::vector<Font::SystemFontFile> Font::FindSystemFontFallbackFiles(std::uint32_t fontSetType) {
++    return FindSystemFontFallbackFiles(fontSetType, FindSystemFontFile(fontSetType));
++}
++
++std::vector<Font::SystemFontFile> Font::FindSystemFontFallbackFiles(std::uint32_t fontSetType, const std::optional<SystemFontFile>& openedPrimary) {
+     if (!IsSystemFontSet(fontSetType)) return {};
+-    const std::filesystem::path directory = SystemFontDirectory();
++    bool explicitlyConfigured = false;
++    const auto directory = TrySystemFontDirectory(&explicitlyConfigured);
+     const std::size_t weight = WeightOf(fontSetType);
+     std::vector<SystemFontFile> files;
+-    const std::optional<SystemFontFile> primary = FirstExisting(directory, SystemFontCandidates(fontSetType));
+-    const auto opened = [&](const SystemFontFile& file) {
+-        const auto same = [&](const SystemFontFile& other) { return other.path == file.path && other.subFontIndex == file.subFontIndex; };
+-        return (primary && same(*primary)) || std::any_of(files.begin(), files.end(), same);
+-    };
+-    for (const Family family : FallbackFamilies(fontSetType)) {
+-        auto file = FirstExisting(directory, FamilyCandidates(family, weight));
+-        if (file && !opened(*file)) files.push_back(std::move(*file));
++    if (directory) {
++        for (const Family family : FallbackFamilies(fontSetType)) {
++            const std::size_t before = files.size();
++            AppendFamilyCandidates(*directory, family, weight, files, openedPrimary);
++            if (files.size() == before) AppendFamilyAllWeights(*directory, family, weight, files, openedPrimary);
++        }
+     }
++    if (!explicitlyConfigured && files.empty()) AppendHostFallbackFiles(fontSetType, files, openedPrimary);
+     return files;
+ }
+diff --git a/core/libs/tests/GuestSystemFont.cpp b/core/libs/tests/GuestSystemFont.cpp
+index c38a2bbae3..6b87838010 100644
+--- a/core/libs/tests/GuestSystemFont.cpp
++++ b/core/libs/tests/GuestSystemFont.cpp
+@@ -348,13 +348,13 @@ int main() {
+     Require(Occurrences(warnings, "0x180700C7 in " + empty.string()) == 1 && Occurrences(warnings, "ANYPS5_SYSTEM_FONTS") == 1);
+     SetFontDirectory(root / "missing");
+     bool threw = false;
++    int missingDirRc = SCE_FONT_OK;
+     try {
+-        sceFontOpenFontSet(library, EuropeanBold, 1, nullptr, &font);
+-
+-    } catch (const std::runtime_error&) {
++        missingDirRc = sceFontOpenFontSet(library, EuropeanBold, 1, nullptr, &font);
++    } catch (...) {
+         threw = true;
+     }
+-    Require(threw);
++    Require(!threw && missingDirRc == SCE_FONT_ERROR_FONT_OPEN_FAILED && font == nullptr);
+ 
+     SetFontDirectory(fonts);
+     const int beforeOpen = allocations;
+@@ -410,8 +410,44 @@ int main() {
+         Require(sceFontCloseFont(set) == SCE_FONT_OK);
+     }
+     Require(sceFontCloseFont(again) == SCE_FONT_OK);
+-    FontHandle missing = nullptr;
+-    Require(sceFontOpenFontSet(library, ChineseGb, 1, nullptr, &missing) == SCE_FONT_ERROR_FONT_OPEN_FAILED && missing == nullptr);
++    // When the requested family's exact file is absent, libSceFont falls back to another readable font instead of failing.
++    FontHandle fallbackSet = nullptr;
++    Require(sceFontOpenFontSet(library, ChineseGb, 1, nullptr, &fallbackSet) == SCE_FONT_OK && fallbackSet != nullptr);
++    Require(sceFontCloseFont(fallbackSet) == SCE_FONT_OK);
++
++    // Corrupt primary font file must be skipped in favor of the next readable candidate (substitute or another family).
++    const auto corruptFonts = root / "corrupt-fonts";
++    std::filesystem::create_directories(corruptFonts);
++    WriteFile(corruptFonts / "SST-Bold.otf", {'n', 'o', 't', '-', 'a', '-', 'f', 'o', 'n', 't'});
++    WriteFile(corruptFonts / "NotoSans-Bold.ttf", SquareGlyphFont('A', 310));
++    WriteFile(corruptFonts / "NotoSansThai-Medium.ttf", {'b', 'a', 'd'});
++    SetFontDirectory(corruptFonts);
++    FontHandle recovered = nullptr;
++    Require(sceFontOpenFontSet(library, EuropeanBold, 2, nullptr, &recovered) == SCE_FONT_OK && recovered != nullptr);
++    Require(sceFontSetScalePixel(recovered, 100.0f, 100.0f) == SCE_FONT_OK);
++    Require(AdvanceOf(recovered, 'A') == 31.0f);
++    // Second open of the same set skips the corrupt primary and reuses the valid substitute cleanly.
++    FontHandle recoveredAgain = nullptr;
++    Require(sceFontOpenFontSet(library, EuropeanBold, 2, nullptr, &recoveredAgain) == SCE_FONT_OK && recoveredAgain != nullptr);
++    Require(sceFontSetScalePixel(recoveredAgain, 100.0f, 100.0f) == SCE_FONT_OK);
++    Require(AdvanceOf(recoveredAgain, 'A') == 31.0f);
++    Require(sceFontCloseFont(recoveredAgain) == SCE_FONT_OK);
++    Require(sceFontCloseFont(recovered) == SCE_FONT_OK);
++    // Corrupt Thai font falls back to the available Latin font instead of crashing or failing.
++    FontHandle thaiFallback = nullptr;
++    Require(sceFontOpenFontSet(library, ThaiMedium, 1, nullptr, &thaiFallback) == SCE_FONT_OK && thaiFallback != nullptr);
++    Require(sceFontSetScalePixel(thaiFallback, 100.0f, 100.0f) == SCE_FONT_OK);
++    Require(AdvanceOf(thaiFallback, 'A') == 31.0f);
++    Require(sceFontCloseFont(thaiFallback) == SCE_FONT_OK);
++
++    // Directory containing only corrupt files returns SCE_FONT_ERROR_FONT_OPEN_FAILED without crashing or leaking.
++    const auto allCorrupt = root / "all-corrupt";
++    std::filesystem::create_directories(allCorrupt);
++    WriteFile(allCorrupt / "NotoSans-Regular.ttf", {'b', 'a', 'd', '!'});
++    SetFontDirectory(allCorrupt);
++    FontHandle failedCorrupt = nullptr;
++    Require(sceFontOpenFontSet(library, EuropeanBold, 2, nullptr, &failedCorrupt) == SCE_FONT_ERROR_FONT_OPEN_FAILED && failedCorrupt == nullptr);
++    SetFontDirectory(fonts);
+ 
+     const auto substituteFonts = root / "substitute-fonts";
+     std::filesystem::create_directories(substituteFonts);
+-- 
+2.56.1.windows.2
+

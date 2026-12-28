@@ -1,0 +1,47 @@
+From 7228aca0a59c6d66350010f8821b811c85f91491 Mon Sep 17 00:00:00 2001
+From: louise-patra <rocklouis055@gmail.com>
+Date: Sun, 1 Nov 2026 17:40:08 +0530
+Subject: [PATCH 119/129] perf(libc): build the wide set bitmap in its own
+ function
+
+With the bitmap built inline, the 16-unit linear scan compiled slower
+than main's on short strings. Moving the build and the indexed scan
+into a separate function leaves the linear path's code as main's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 50c082d1bb7657a16041efd79c6b987fb1b05975)
+---
+ core/libs/prx/libc/src/Strings.cpp | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/core/libs/prx/libc/src/Strings.cpp b/core/libs/prx/libc/src/Strings.cpp
+index 5636984e31..56727c4c6a 100644
+--- a/core/libs/prx/libc/src/Strings.cpp
++++ b/core/libs/prx/libc/src/Strings.cpp
+@@ -69,15 +69,19 @@ private:
+     std::array<std::array<std::uint64_t, 4>, MaxPages + 1> pages_;
+ };
+ 
++template<typename TScan>
++auto ScanIndexed(const char16_t* units, TScan scan) {
++    WideSetTable table;
++    if (table.Build(units)) return scan([&table](char16_t character) { return table.Has(character); });
++    return scan([units](char16_t character) { return Contains(units, character); });
++}
++
+ template<typename TScan>
+ auto ScanWideSet(const char16_t* units, TScan scan) {
+     constexpr size_t LinearLimit = 16;
+     size_t length = 0;
+     while (units[length] != 0 && length < LinearLimit) ++length;
+-    if (units[length] != 0) {
+-        WideSetTable table;
+-        if (table.Build(units)) return scan([&table](char16_t character) { return table.Has(character); });
+-    }
++    if (units[length] != 0) return ScanIndexed(units, scan);
+     return scan([units](char16_t character) { return Contains(units, character); });
+ }
+ 
+-- 
+2.56.1.windows.2
+

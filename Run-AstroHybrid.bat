@@ -61,6 +61,9 @@ if not defined APS5_PAD_TRIGGER_STATE set APS5_PAD_TRIGGER_STATE=1
 rem Older Astro Bot builds (e.g. PPSA21564 01.007.000, issue #27) call sceSaveDataTransferringMount
 rem as their initial save mount; opt into the mount3 fallback unless explicitly disabled.
 if not defined APS5_SAVEDATA_TRANSFER_FALLBACK set APS5_SAVEDATA_TRANSFER_FALLBACK=1
+rem ASTROHYBRID_MIMALLOC=1 opts into mimalloc. An explicit 0 clears the inherited setting.
+if "%ASTROHYBRID_MIMALLOC%"=="0" set "APS5_MIMALLOC="
+if "%ASTROHYBRID_MIMALLOC%"=="1" set "APS5_MIMALLOC=1"
 rem Motion sensors (2026-11-12, OVERNIGHT.md): the controller's accelerometer and gyroscope reach the game
 rem (shake and tilt moves); before, the game always read a controller at rest. ASTROHYBRID_PAD_MOTION=0 restores that.
 if not defined ASTROHYBRID_PAD_MOTION set ASTROHYBRID_PAD_MOTION=1
@@ -81,6 +84,14 @@ if not "%ASTROHYBRID_DRAW_PREP_TUNING%"=="0" (
   if not defined KYTY_DRAW_PREP_SPIN_US set KYTY_DRAW_PREP_SPIN_US=10
   if not defined KYTY_DRAW_PREP_COLD_SPIN_US set KYTY_DRAW_PREP_COLD_SPIN_US=5
 )
+rem Kyty 0300: the helpers also find the buffers a draw only reads; the command processor just checks that the
+rem answer still holds. A/B 2026-12-23, Sky Garden, no limit: CP 20.9 -> 18.9 ms per frame, 48 -> 52.6 FPS, same
+rem picture. KYTY_DRAW_PREP_VIEWS=0 turns it off.
+if not defined KYTY_DRAW_PREP_VIEWS set KYTY_DRAW_PREP_VIEWS=1
+rem Kyty 0302: when the game reads bytes the GPU did not write from a page the GPU did write to, it gets them at
+rem once instead of waiting for the GPU. A/B 2026-12-24, Sky Garden, no limit, other programs under 6 % of the
+rem CPU: 50.9 -> 56.7 and 52.8 -> 57.9 FPS, same picture. KYTY_READ_FAULT_CPU_BYTES=0 turns it off.
+if not defined KYTY_READ_FAULT_CPU_BYTES set KYTY_READ_FAULT_CPU_BYTES=1
 if not defined ASTROHYBRID_PRIORITY set ASTROHYBRID_PRIORITY=abovenormal
 if not defined KYTY_GPU_WIDTH set KYTY_GPU_WIDTH=1920
 if not defined KYTY_GPU_HEIGHT set KYTY_GPU_HEIGHT=1080
@@ -93,12 +104,24 @@ if "%ASTROHYBRID_PRINT_ENV%"=="1" (
   set
   exit /b 0
 )
+if not exist "%ROOT%Build\RunHybrid\%ASTROHYBRID_EXE%" (
+  echo Selected executable Build\RunHybrid\%ASTROHYBRID_EXE% was not found next to this script.
+  echo Check ASTROHYBRID_EXE or run setup / rebuild Build\RunHybrid before starting the game.
+  exit /b 1
+)
 if not exist "%ROOT%Logs" mkdir "%ROOT%Logs"
 set "ASTROHYBRID_EXTRA_ARGS="
+rem -title skips the Sony and PlayStation Studios intro and stops at the title screen (Hakirus, #620);
+rem -skipIntro starts on the world map, so it wins when both are set. Tools/linux/astrohybrid.py does the same.
+if "%ASTROHYBRID_SKIP_TO_TITLE%"=="1" set "ASTROHYBRID_EXTRA_ARGS=-title"
 if "%ASTROHYBRID_SKIP_INTRO%"=="1" set "ASTROHYBRID_EXTRA_ARGS=-skipIntro"
 cd /d "%ROOT%Build\RunHybrid"
 echo Logging to Logs\hybrid-run.out.log / Logs\hybrid-run.err.log
+rem When an earlier game (or the cmd.exe waiting for it) still holds these logs, cmd skips the start line and
+rem leaves ERRORLEVEL as it was: this script then returned 0 although no game had started (#567, #629).
+rem Set to 32 (sharing violation) first, that case returns 32; a started game replaces it with its own code.
+"%ComSpec%" /d /c exit 32
 start "" /b /wait /%ASTROHYBRID_PRIORITY% "%ROOT%Build\RunHybrid\%ASTROHYBRID_EXE%" %ASTROHYBRID_EXTRA_ARGS% %* 1>"%ROOT%Logs\hybrid-run.out.log" 2>"%ROOT%Logs\hybrid-run.err.log"
 set CODE=%ERRORLEVEL%
-echo AstroBot.exe exited with %CODE%
+echo %ASTROHYBRID_EXE% exited with %CODE%
 exit /b %CODE%

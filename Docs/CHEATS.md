@@ -38,11 +38,11 @@ changes, and scrolls inside itself when the screen is too short.
 |---|---|
 | D-pad / left stick Up, Down, arrow keys | Select the previous or next cheat (wraps around; unavailable rows are skipped) |
 | D-pad / left stick Left, Right, arrow keys | Lower or raise the selected value |
-| A / Cross (Ã—) / Switch B, Enter, Space, mouse click | Cycle the selected cheat |
-| B / Circle (â—‹) / Switch A, Escape, F10 | Close |
+| A / Cross (×) / Switch B, Enter, Space, mouse click | Cycle the selected cheat |
+| B / Circle (○) / Switch A, Escape, F10 | Close |
 
 The footer prompts name the buttons printed on the active controller's bottom (confirm) and
-right (close) face buttons, as SDL labels them from the pad's own mapping: PlayStation `Ã—`/`â—‹`
+right (close) face buttons, as SDL labels them from the pad's own mapping: PlayStation `×`/`○`
 (`Cross`/`Circle` when the font lacks the glyphs), Xbox and most generic pads `A`/`B`, Switch
 Pro and Nintendo-style pads `B`/`A`. With **Preferred Controller** on Auto they follow the pad
 last pressed; an explicit choice picks the active pad as before and also sets the prompts for

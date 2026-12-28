@@ -7,12 +7,16 @@
   <ItemGroup>
     <Compile Include="../../AstroHybrid.App.Avalonia/Services/Backend.cs" Link="Backend.cs" />
     <Compile Include="../../AstroHybrid.App.Avalonia/Services/DisplaySizes.cs" Link="DisplaySizes.cs" />
+    <Compile Include="../../AstroHybrid.App.Avalonia/Services/FsrSupport.cs" Link="FsrSupport.cs" />
+    <Compile Include="../../AstroHybrid.App.Avalonia/Services/VulkanDevices.cs" Link="VulkanDevices.cs" />
     <Compile Include="../../AstroHybrid.App/Models/WindowSizeOptions.cs" Link="WindowSizeOptions.cs" />
     <Compile Include="../../AstroHybrid.App/Models/PresentationOptions.cs" Link="PresentationOptions.cs" />
     <Compile Include="../../AstroHybrid.App/Models/CheatCatalog.cs" Link="CheatCatalog.cs" />
     <Compile Include="../../AstroHybrid.App/Services/Trophies/TrophyNotificationOptions.cs" Link="TrophyNotificationOptions.cs" />
     <Compile Include="../../AstroHybrid.App/Services/ControllerPrompts.cs" Link="ControllerPrompts.cs" />
     <Compile Include="../../AstroHybrid.App/Services/RenderResolutionPatcher.cs" Link="RenderResolutionPatcher.cs" />
+    <Compile Include="../../AstroHybrid.App/Services/NativeUltrawidePatcher.cs" Link="NativeUltrawidePatcher.cs" />
+    <Compile Include="../../AstroHybrid.App/Services/SaveGuard.cs" Link="SaveGuard.cs" />
     <EmbeddedResource Include="../../AstroHybrid.App/Resources/controller-prompts.bin" Link="Resources/controller-prompts.bin">
       <LogicalName>AstroHybrid.App.Resources.controller-prompts.bin</LogicalName>
     </EmbeddedResource>

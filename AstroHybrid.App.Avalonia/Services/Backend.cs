@@ -21,6 +21,7 @@ public sealed class AppSettings
     public int Width { get; set; } = 1920;
     public int Height { get; set; } = 1080;
     public bool Fixed1080p { get; set; }
+    public bool Fixed1368p { get; set; }
     public bool Fixed4K { get; set; }
     public int RenderScalePercent { get; set; } = 100;
     public int FpsLimit { get; set; } = 60;
@@ -45,6 +46,7 @@ public sealed class AppSettings
     // Graphics
     public string OverlayMode { get; set; } = "";
     public string PresentFilter { get; set; } = "bilinear";
+    public int UltrawideSideFill { get; set; }
     public bool LowLatency { get; set; }
 
     // Controller
@@ -52,10 +54,13 @@ public sealed class AppSettings
     public int ControllerPrompts { get; set; }
     public int RumblePercent { get; set; } = 100;
     public bool RumbleSwitchBoost { get; set; }
+    public bool TiltToggle { get; set; }
+    public int TiltStrength { get; set; } = 100;
+    public bool TiltInvertX { get; set; }
+    public bool TiltInvertY { get; set; }
     public bool DsWirelessSpeaker { get; set; }
     public int DsSpeakerVolume { get; set; } = 100;
     public bool DsWirelessHaptics { get; set; }
-    public bool TriggerState { get; set; } = true;
 
     // Advanced
     public int Lighting { get; set; }
@@ -66,6 +71,7 @@ public sealed class AppSettings
     public bool ShaderCache { get; set; } = true;
     public bool DrawPrep { get; set; } = true;
     public bool SkipIntro { get; set; }
+    public bool SkipToTitle { get; set; }
 
     // Gameplay cheats. Missing keys in an older settings file read as Off.
     public int CheatJumpHeight { get; set; }
@@ -250,21 +256,28 @@ public sealed class Backend
         }
     }
 
-    /// <summary>True when Tools/fsr4/build.sh staged the FidelityFX provider.</summary>
-    public bool Fsr4ProviderReady =>
-        File.Exists(Path.Combine(HybridDirectory, "fsr4", "libamd_fidelityfx_loader_vk.so")) &&
-        File.Exists(Path.Combine(HybridDirectory, "fsr4", "libamd_fidelityfx_upscaler_vk.so"));
+    internal VulkanDevices.DeviceCapabilities? FsrDeviceOverride { get; set; }
+    internal FsrSupport.LibraryLoaderProbe? FsrLoaderProbeOverride { get; set; }
 
-    /// <summary>True when the FSR 3.1 provider has been staged.</summary>
-    public bool Fsr3ProviderReady => File.Exists(
-        Path.Combine(HybridDirectory, "fsr3", "libamd_fidelityfx_fsr3_vk.so"));
+    public FsrInspection InspectFsr(int gpuIndex = -1) =>
+        FsrSupport.Inspect(Root, HybridDirectory, gpuIndex, FsrDeviceOverride, FsrLoaderProbeOverride);
 
-    internal string? InstalledFsr(string? requested) => requested switch
+    /// <summary>True when FSR 4.1.2 provider, assets, runtime support, and GPU capabilities are ready.</summary>
+    public bool Fsr4ProviderReady => InspectFsr().Fsr4.Ready;
+
+    /// <summary>True when FSR 3.1 provider, runtime support, and GPU capabilities are ready.</summary>
+    public bool Fsr3ProviderReady => InspectFsr().Fsr3.Ready;
+
+    internal string? InstalledFsr(string? requested, int gpuIndex = -1)
     {
-        "fsr3" when Fsr3ProviderReady => "fsr3",
-        "fsr4" when Fsr4ProviderReady => "fsr4",
-        _ => null,
-    };
+        var inspection = InspectFsr(gpuIndex);
+        return requested switch
+        {
+            "fsr3" when inspection.Fsr3.Ready => "fsr3",
+            "fsr4" when inspection.Fsr4.Ready => "fsr4",
+            _ => null,
+        };
+    }
 
     // Keep ownership until output has drained and exit cleanup has completed.
     public bool GameRunning => _game is not null;
@@ -289,12 +302,51 @@ public sealed class Backend
         Action<string>? onLine = null, CancellationToken cancellationToken = default) =>
         await RunAsync(arguments, null, onLine, cancellationToken);
 
-    internal static string[] DisplayArguments(AppSettings settings) =>
-    [
-        "--env", "KYTY_GPU_WIDTH", settings.Width.ToString(CultureInfo.InvariantCulture),
-        "--env", "KYTY_GPU_HEIGHT", settings.Height.ToString(CultureInfo.InvariantCulture),
-        "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
-    ];
+    /// <summary>The picture's size, not the output's: a 16:10 output shows the game's 16:9 picture between bars.</summary>
+    internal static string[] DisplayArguments(AppSettings settings, bool nativeUltrawide = false)
+    {
+        WindowSizeOptions.PictureSize(settings.Width, settings.Height, out var width, out var height);
+        string[] display =
+        [
+            "--env", "KYTY_GPU_WIDTH", width.ToString(CultureInfo.InvariantCulture),
+            "--env", "KYTY_GPU_HEIGHT", height.ToString(CultureInfo.InvariantCulture),
+            "--env", "KYTY_GPU_FULLSCREEN", settings.Fullscreen ? "1" : "0",
+        ];
+        return nativeUltrawide
+            ? [..display, "--env", "ASTROHYBRID_NATIVE_ULTRAWIDE", "1",
+               "--env", PresentationOptions.SideFillVariable, PresentationOptions.SideFill(settings.UltrawideSideFill)]
+            : display;
+    }
+
+    internal static string[] RumbleArguments(AppSettings settings)
+    {
+        var percent = Math.Clamp(settings.RumblePercent, 0, 200);
+        var floor = settings.RumbleSwitchBoost ? Math.Min(255, 96 * percent / 100) : 0;
+        return
+        [
+            "--env", "ASTROHYBRID_RUMBLE_SCALE", percent.ToString(CultureInfo.InvariantCulture),
+            "--env", "ASTROHYBRID_RUMBLE_SWITCH_FLOOR", floor.ToString(CultureInfo.InvariantCulture),
+        ];
+    }
+
+    internal static string[] TiltArguments(AppSettings settings)
+    {
+        var strength = Math.Clamp(settings.TiltStrength > 0 ? settings.TiltStrength : 100, 25, 200);
+        return
+        [
+            "--env", "ASTROHYBRID_TILT_TOGGLE", settings.TiltToggle ? "1" : "0",
+            "--env", "ASTROHYBRID_TILT_STRENGTH", strength.ToString(CultureInfo.InvariantCulture),
+            "--env", "ASTROHYBRID_TILT_INVERT_X", settings.TiltInvertX ? "1" : "0",
+            "--env", "ASTROHYBRID_TILT_INVERT_Y", settings.TiltInvertY ? "1" : "0",
+        ];
+    }
+
+    // astrohybrid.py turns these into -skipIntro or -title, as Run-AstroHybrid.bat does on Windows.
+    // Skip to World Map already skips the title screen, so it wins.
+    internal static string[] IntroArguments(AppSettings settings) =>
+        settings.SkipIntro ? ["--env", "ASTROHYBRID_SKIP_INTRO", "1"]
+        : settings.SkipToTitle ? ["--env", "ASTROHYBRID_SKIP_TO_TITLE", "1"]
+        : [];
 
     public void StartGame(AppSettings settings)
     {
@@ -326,20 +378,52 @@ public sealed class Backend
             GameOutput?.Invoke($"Controller prompts skipped: {exception.Message}");
         }
 
-        string executable = VariantName(settings);
-        if (settings.Fixed4K || settings.Fixed1080p)
+        int aspectRatio = settings.Ultrawide
+            ? (settings.Width > 0 && settings.Height > 0 && (double)settings.Width / settings.Height >= 3.0 ? 32 : 21)
+            : 16;
+        string executable;
+        bool nativeUltrawide;
+        try
+        {
+            executable = VariantName(settings);
+            nativeUltrawide = settings.Ultrawide && AstroHybrid.App.Services.NativeUltrawidePatcher.HasNativeVideoOut(
+                Path.Combine(HybridDirectory, executable), aspectRatio);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            SetStatus(ex.Message);
+            return;
+        }
+        if (settings.Fixed4K || settings.Fixed1368p || settings.Fixed1080p)
         {
             try
             {
                 string path = Path.Combine(HybridDirectory, executable);
                 executable = settings.Fixed4K
-                    ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
-                    : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path);
+                    ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent, aspectRatio)
+                    : settings.Fixed1368p
+                        ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1368pVariant(path, aspectRatio)
+                        : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path, aspectRatio);
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
             {
                 SetStatus($"Could not prepare the selected internal resolution. {ex.Message}");
                 return;
+            }
+        }
+        else if (settings.Ultrawide)
+        {
+            try
+            {
+                string path = Path.Combine(HybridDirectory, executable);
+                int scale = InstalledFsr(settings.Fsr) is not null ? 67 : 100;
+                var nativeVariant = AstroHybrid.App.Services.RenderResolutionPatcher.TryCreateUltrawideNativeVariant(path, scale, aspectRatio);
+                if (nativeVariant is not null)
+                    executable = nativeVariant;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                GameOutput?.Invoke($"Ultrawide native scale skipped: {ex.Message}");
             }
         }
 
@@ -362,7 +446,7 @@ public sealed class Backend
         arguments.Add("--env");
         arguments.Add("DISABLE_VK_LAYER_VALVE_steam_fossilize_1");
         arguments.Add("1");
-        arguments.AddRange(DisplayArguments(settings));
+        arguments.AddRange(DisplayArguments(settings, nativeUltrawide));
         WindowSizeOptions.RuntimeSize(settings.WindowSize, settings.Width, settings.Height,
             out var windowWidth, out var windowHeight);
         arguments.Add("--env");
@@ -396,14 +480,35 @@ public sealed class Backend
                 arguments.Add(settings.GameSpeedPercent.ToString());
             }
         }
-        if (InstalledFsr(settings.Fsr) is { } fsr)
+        var fsrInspection = InspectFsr(settings.GpuIndex);
+        var fsrStatus = fsrInspection.StatusFor(settings.Fsr);
+        if (fsrStatus is { Ready: true, DirectoryPath: not null })
         {
             arguments.Add("--env");
             arguments.Add("ASTROHYBRID_FSR");
-            arguments.Add(fsr);
+            arguments.Add(fsrStatus.Mode);
+            arguments.Add("--env");
+            arguments.Add(fsrStatus.Mode == "fsr3" ? "ASTROHYBRID_FSR3_PATH" : "ASTROHYBRID_FSR4_PATH");
+            arguments.Add(fsrStatus.DirectoryPath);
+            arguments.Add("--env");
+            arguments.Add("ASTROHYBRID_FSR_PATH");
+            arguments.Add(fsrStatus.DirectoryPath);
         }
-        else {arguments.Add("--env");arguments.Add("ASTROHYBRID_FSR");arguments.Add("0");}
+        else
+        {
+            if (fsrStatus is not null)
+            {
+                GameOutput?.Invoke($"FSR ({fsrStatus.Mode}) unavailable: {fsrStatus.Message} Falling back to the game's own temporal upscaler.");
+            }
+            arguments.Add("--env");
+            arguments.Add("ASTROHYBRID_FSR");
+            arguments.Add("0");
+        }
+        // Keep Frame Generation strictly separated from Upscaling and disabled on Linux.
+        arguments.Add("--env"); arguments.Add("ASTROHYBRID_FSRFG"); arguments.Add("0");
+        arguments.Add("--env"); arguments.Add("ASTROHYBRID_FSR_FG"); arguments.Add("0");
         arguments.Add("--env");arguments.Add("ASTROHYBRID_PAD_MOTION");arguments.Add(settings.PadMotion ? "1" : "0");
+        arguments.AddRange(TiltArguments(settings));
         if (!string.IsNullOrWhiteSpace(settings.OverlayMode))
         {
             arguments.Add("--env");
@@ -454,12 +559,7 @@ public sealed class Backend
             arguments.Add("KYTY_GPU_INDEX");
             arguments.Add(settings.GpuIndex.ToString());
         }
-        if (settings.SkipIntro)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_SKIP_INTRO");
-            arguments.Add("1");
-        }
+        arguments.AddRange(IntroArguments(settings));
         // Disabling persistence must not erase a warm cache. Retain it
         // so re-enabling persistence can reuse the previous cache.
         arguments.Add("--env");
@@ -479,17 +579,7 @@ public sealed class Backend
             arguments.Add("ASTROHYBRID_PAD_PREFER");
             arguments.Add(settings.ControllerPref);
         }
-        if (settings.RumblePercent != 100)
-        {
-            arguments.Add("--env");
-            arguments.Add("ASTROHYBRID_RUMBLE_SCALE");
-            arguments.Add(settings.RumblePercent.ToString());
-        }
-        arguments.Add("--env");
-        arguments.Add("ASTROHYBRID_RUMBLE_SWITCH_FLOOR");
-        arguments.Add(settings.RumbleSwitchBoost
-            ? (96 * settings.RumblePercent / 100).ToString()
-            : "0");
+        arguments.AddRange(RumbleArguments(settings));
         arguments.Add("--env");
         arguments.Add("ASTROHYBRID_DS_WIRELESS_SPEAKER");
         arguments.Add(settings.DsWirelessSpeaker ? "1" : "0");
@@ -501,7 +591,7 @@ public sealed class Backend
         arguments.Add(settings.DsWirelessHaptics ? "1" : "0");
         arguments.Add("--env");
         arguments.Add("APS5_PAD_TRIGGER_STATE");
-        arguments.Add(settings.TriggerState ? "1" : "0");
+        arguments.Add("1");   // The game needs it for L2/R2 on every pad (#463, #522, #534); a saved "off" is ignored.
         if (settings.Language >= 0)
         {
             arguments.Add("--env");
@@ -533,6 +623,9 @@ public sealed class Backend
             arguments.Add(pair.Key);
             arguments.Add(pair.Value);
         }
+
+        // #526: back up the saves and keep a slot played with -skipIntro from reading as "NEW GAME" on the title.
+        SaveGuard.Protect(HybridDirectory, Emit);
 
         var start = new ProcessStartInfo(Python)
         {
@@ -913,11 +1006,15 @@ public sealed class Backend
     {
         var nonRt = settings.Lighting == 0;
         var ultrawide = settings.Ultrawide;
-        var candidates = (nonRt, ultrawide) switch
+        var superUltrawide = ultrawide && settings.Width > 0 && settings.Height > 0 &&
+                             (double)settings.Width / settings.Height >= 3.0;
+        var candidates = (nonRt, ultrawide, superUltrawide) switch
         {
-            (true, true) => new[] { "AstroBot-NonRT-Ultrawide-SoftAssert", "AstroBot-NonRT-Ultrawide", "AstroBot-NonRT", "AstroBot" },
-            (true, false) => new[] { "AstroBot-NonRT-SoftAssert", "AstroBot-NonRT", "AstroBot" },
-            (false, true) => new[] { "AstroBot-Ultrawide", "AstroBot" },
+            (true, true, true) => new[] { "AstroBot-NonRT-SuperUltrawide-SoftAssert", "AstroBot-NonRT-SuperUltrawide" },
+            (true, true, false) => new[] { "AstroBot-NonRT-Ultrawide-SoftAssert", "AstroBot-NonRT-Ultrawide" },
+            (false, true, true) => new[] { "AstroBot-SuperUltrawide" },
+            (false, true, false) => new[] { "AstroBot-Ultrawide" },
+            (true, false, _) => new[] { "AstroBot-NonRT-SoftAssert", "AstroBot-NonRT", "AstroBot" },
             _ => new[] { "AstroBot" },
         };
 
@@ -927,6 +1024,13 @@ public sealed class Backend
             {
                 return candidate;
             }
+        }
+
+        if (ultrawide)
+        {
+            var ratioLabel = superUltrawide ? "32:9" : "21:9";
+            throw new FileNotFoundException(
+                $"The {ratioLabel} ultrawide executable ({candidates[0]}) is missing. Run setup again to build it, or turn off Ultrawide.");
         }
 
         return "AstroBot";

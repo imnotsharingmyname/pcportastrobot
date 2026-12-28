@@ -69,7 +69,8 @@ namespace AstroHybrid.App.Services
             File.WriteAllText(tempPath, json);
             if (File.Exists(_settingsPath))
             {
-                File.Replace(tempPath, _settingsPath, backupPath, ignoreMetadataErrors: true);
+                var destinationBackupPath = TryLoadFile(_settingsPath) != null ? backupPath : null;
+                File.Replace(tempPath, _settingsPath, destinationBackupPath, ignoreMetadataErrors: true);
             }
             else
             {

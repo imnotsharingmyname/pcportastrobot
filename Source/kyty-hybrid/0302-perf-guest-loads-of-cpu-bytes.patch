@@ -1,0 +1,754 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Complete guest loads of bytes the GPU did not write without
+ waiting
+
+Protection is per 4 KiB page, and the game's linear allocators put CPU data
+right after small GPU-written blocks. Nearly all of its read faults waited for
+a readback that changes other bytes of the page.
+
+KYTY_READ_FAULT_CPU_BYTES (default off, live; =verify) completes a plain load
+in the fault handler with the backing bytes when none of them is GPU-modified
+or being published and no image owns the page. That is the value the waiting
+path returns: a readback writes only GPU-modified bytes, and labels are written
+after the work before them entered m_gpu_modified_ranges. The page stays
+protected and read-hot.
+
+Changes of m_gpu_modified_ranges hold a mutex so the faulting thread can ask
+about its bytes; bytes between the ranges and their publication are flagged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   8 +
+ src/common/guestLoad.h                        |  23 +-
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 222 ++++++++++++++++--
+ .../host_gpu/renderer/cache/bufferCache.h     |  37 +++
+ .../host_gpu/renderer/cache/textureCache.cpp  |   2 +-
+ src/hybrid/kytyGpuBridge.cpp                  |  12 +-
+ src/loader/runtimeLinker.cpp                  |   4 +-
+ tests/ShaderRecompilerComputeTests.cpp        | 192 +++++++++++++++
+ 8 files changed, 475 insertions(+), 25 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index cfbd72ee93889d6a62ab05b524c65d413c9cad95..fa01db441591e29752c9630965839bfc3686d253 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2375,6 +2375,14 @@ if(BUILD_TESTING)
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --readback-flush-side-only)
+ 	set_tests_properties(buffer_cache_readback_flush_side PROPERTIES
+ 		ENVIRONMENT "KYTY_READBACK_FLUSH_SIDE=1;KYTY_READBACK_SIDE_WRITES=1")
++	# KYTY_READ_FAULT_CPU_BYTES: a guest load of bytes the GPU did not write does not wait, with and
++	# without eager copies publishing the page meanwhile.
++	foreach(eager IN ITEMS 0 1)
++		add_test(NAME buffer_cache_read_fault_cpu_bytes_eager${eager}
++			COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --read-fault-cpu-bytes-only)
++		set_tests_properties(buffer_cache_read_fault_cpu_bytes_eager${eager} PROPERTIES
++			ENVIRONMENT "KYTY_READ_FAULT_CPU_BYTES=1;KYTY_READBACK_EAGER=${eager}")
++	endforeach()
+ 	# A storage descriptor is prepared on tick N, an upload submits N, and its producer is
+ 	# recorded on N+1. The control deliberately observes the old value; the fix must observe
+ 	# the producer. Turning off side readback also removes the stale-value race.
+diff --git a/src/common/guestLoad.h b/src/common/guestLoad.h
+index 858cb3fe19da422fb9070a85324d91a6fd979ed3..4d7bfe341fd65f74128a31d307faf8ce71e25fb9 100644
+--- a/src/common/guestLoad.h
++++ b/src/common/guestLoad.h
+@@ -33,6 +33,9 @@ using ApplyFn = bool (*)(void* native_context, const Load& load, const void* byt
+ inline std::atomic<DecodeFn> g_decode {nullptr};
+ inline std::atomic<ApplyFn>  g_apply {nullptr};
+ inline thread_local void*    t_native_context = nullptr;
++// The same for a read fault of any code, the emulator's own included (KYTY_READ_FAULT_CPU_BYTES,
++// BufferCache::TryReadCpuBytes): only for a load whose value does not depend on the wait.
++inline thread_local void*    t_fault_context = nullptr;
+ 
+ inline void Register(DecodeFn decode, ApplyFn apply) noexcept {
+ 	g_apply.store(apply, std::memory_order_release);
+@@ -42,15 +45,21 @@ inline void Register(DecodeFn decode, ApplyFn apply) noexcept {
+ // Native context of the access fault being resolved on this thread (nullptr outside one).
+ class FaultScope {
+ public:
+-	explicit FaultScope(void* native_context) noexcept: m_previous(t_native_context) {
++	explicit FaultScope(void* native_context, void* fault_context = nullptr) noexcept
++	    : m_previous(t_native_context), m_previous_fault(t_fault_context) {
+ 		t_native_context = native_context;
++		t_fault_context  = fault_context;
++	}
++	~FaultScope() {
++		t_native_context = m_previous;
++		t_fault_context  = m_previous_fault;
+ 	}
+-	~FaultScope() { t_native_context = m_previous; }
+ 	FaultScope(const FaultScope&)            = delete;
+ 	FaultScope& operator=(const FaultScope&) = delete;
+ 
+ private:
+ 	void* m_previous;
++	void* m_previous_fault;
+ };
+ 
+ [[nodiscard]] inline bool Decode(uint64_t fault_vaddr, Load& load) noexcept {
+@@ -62,6 +71,16 @@ private:
+ 	const auto apply = g_apply.load(std::memory_order_acquire);
+ 	return apply != nullptr && t_native_context != nullptr && apply(t_native_context, load, bytes);
+ }
++// Decode and Apply on t_fault_context.
++[[nodiscard]] inline bool DecodeFault(uint64_t fault_vaddr, Load& load) noexcept {
++	const auto decode = g_decode.load(std::memory_order_acquire);
++	return decode != nullptr && t_fault_context != nullptr &&
++	       decode(t_fault_context, fault_vaddr, load);
++}
++[[nodiscard]] inline bool ApplyFault(const Load& load, const void* bytes) noexcept {
++	const auto apply = g_apply.load(std::memory_order_acquire);
++	return apply != nullptr && t_fault_context != nullptr && apply(t_fault_context, load, bytes);
++}
+ 
+ } // namespace GuestLoad
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 0062fc31cd3132d8084e00ca208767a32e79b6c8..813e87270f706b5a32d4366f5d9719b3f2e8148e 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -421,6 +421,68 @@ void ReportReadFaultPublished(uint32_t frame) {
+ 	            take(state.verify_different));
+ }
+ 
++// KYTY_READ_FAULT_CPU_BYTES (live, default off; =1 on, =verify): a read fault whose bytes the GPU
++// did not write does not wait for the GPU. Protection is per 4 KiB page, and Astro Bot's linear
++// allocators put CPU data right after small GPU-written blocks (16 to 3,500 bytes), so nearly all
++// of its read faults wait for a readback that changes other bytes of the page: ~90% of the waited
++// time in Sky Garden. When the faulting instruction is a plain load (common/guestLoad.h) within one
++// page, no image owns the page, and none of the loaded bytes is GPU-modified or being published,
++// the load completes in the handler with the backing bytes.
++// The value is the one the waiting path returns: a readback writes only GPU-modified bytes into the
++// backing, and every label or flip that can tell the guest about a GPU write is produced on the GPU
++// thread after that write entered m_gpu_modified_ranges. The page stays protected, so a load of
++// the GPU's bytes, a store and the emulator's other accesses synchronize as before, and it stays
++// read-hot (IssueEagerReadbacks). Unlike KYTY_READ_FAULT_PUBLISHED no old GPU byte is ever returned.
++// After ReadFaultCpuBytesBurst loads in a row on one page (a copy loop, a spin on a value) the
++// thread waits once, which opens the page.
++// =verify always waits, and compares the bytes it would have returned with those after the wait.
++// One "Kyty read-fault CPU bytes" line every 10 s while on.
++Live::Switch g_read_fault_cpu_bytes("KYTY_READ_FAULT_CPU_BYTES", ParseReadFaultPublished);
++constexpr uint32_t ReadFaultCpuBytesBurst = 64;
++
++struct ReadFaultCpuBytesState {
++	std::atomic<uint64_t> total {0}; // served since the start (tests)
++	std::atomic<uint64_t> served {0};
++	std::atomic<uint64_t> gpu_bytes {0};
++	std::atomic<uint64_t> publishing {0};
++	std::atomic<uint64_t> undecodable {0};
++	std::atomic<uint64_t> image {0};
++	std::atomic<uint64_t> released {0};
++	std::atomic<uint64_t> burst {0};
++	std::atomic<uint64_t> other {0};
++	std::atomic<uint64_t> verify_equal {0};
++	std::atomic<uint64_t> verify_different {0};
++	std::atomic<uint64_t> report_ns {0};
++	std::atomic<uint32_t> report_frame {0};
++	std::atomic<uint32_t> logged {0};
++};
++ReadFaultCpuBytesState g_read_fault_cpu_bytes_state;
++
++void ReportReadFaultCpuBytes(uint32_t frame) {
++	auto&      state = g_read_fault_cpu_bytes_state;
++	const auto now   = ReadFaultDiag::NowNs();
++	auto       last  = state.report_ns.load(std::memory_order_relaxed);
++	if (last == 0) {
++		state.report_ns.compare_exchange_strong(last, now);
++		state.report_frame.store(frame, std::memory_order_relaxed);
++		return;
++	}
++	if (now - last < 10'000'000'000ull || !state.report_ns.compare_exchange_strong(last, now)) {
++		return;
++	}
++	const auto frames = std::max<uint32_t>(1, frame - state.report_frame.exchange(frame));
++	const auto take   = [](std::atomic<uint64_t>& counter) { return counter.exchange(0); };
++	const auto served = take(state.served);
++	std::printf("Kyty read-fault CPU bytes 10s: %u frames, served %" PRIu64 " (%.2f/frame); waited: "
++	            "GPU bytes %" PRIu64 ", being published %" PRIu64 ", not a plain load %" PRIu64
++	            ", image %" PRIu64 ", page released %" PRIu64 ", burst %" PRIu64 ", other %" PRIu64
++	            "; verify: equal %" PRIu64 ", different %" PRIu64 "\n",
++	            frames, served, static_cast<double>(served) / frames, take(state.gpu_bytes),
++	            take(state.publishing), take(state.undecodable), take(state.image),
++	            take(state.released), take(state.burst), take(state.other), take(state.verify_equal),
++	            take(state.verify_different));
++}
++
+ // The number of regions copies (source ascending) give when a copy starting at most `gap` bytes
+ // after the previous region's source end joins it.
+ uint64_t CountMergedRegions(std::span<const vk::BufferCopy> copies, uint64_t gap) {
+@@ -1332,6 +1394,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 	std::vector<vk::BufferCopy> copies;
+ 	uint64_t                    total_size     = 0;
+ 	const auto                  buffer_address = buffer.CpuAddress();
++	const GpuBytesMove          move(*this);
+ 	m_memory_tracker.ForEachDownloadRange<false>(
+ 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
+ 		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
+@@ -1344,7 +1407,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 		    // Ownership moves to the backing publication registered below (which bumps again).
+ 		    CleanVerdict::Invalidate(address, bytes, Coherence::Source::BufferDirtySubtract);
+ 		    m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
+-		    m_gpu_modified_ranges.Subtract(address, bytes);
++		    SubtractGpuModified(address, bytes);
+ 	    });
+ 	if (copies.empty()) {
+ 		return false;
+@@ -1989,7 +2052,119 @@ private:
+ 
+ } // namespace
+ 
++// verify mode: what TryReadCpuBytes would have returned, compared when the wait is over.
++struct BufferCache::CpuBytesVerify {
++	GuestLoad::Load load;
++	uint8_t         before[16] {};
++
++	~CpuBytesVerify() {
++		uint8_t after[16] {};
++		if (load.size == 0 || !LibKernel::Memory::TryReadBacking(load.address, after, load.size)) {
++			return;
++		}
++		auto&      state = g_read_fault_cpu_bytes_state;
++		const bool equal = std::memcmp(before, after, load.size) == 0;
++		(equal ? state.verify_equal : state.verify_different).fetch_add(1, std::memory_order_relaxed);
++		if (!equal && state.logged.fetch_add(1, std::memory_order_relaxed) < 32) {
++			std::string text;
++			for (uint32_t i = 0; i < load.size; i++) {
++				text += fmt::format("{:02x}{:02x} ", before[i], after[i]);
++			}
++			std::printf("Kyty read-fault CPU bytes verify: 0x%" PRIx64 " (%u bytes) served/waited "
++			            "bytes differ: %s\n",
++			            load.address, load.size, text.c_str());
++		}
++	}
++};
++
++uint64_t BufferCache::ReadFaultCpuBytesServed() noexcept {
++	return g_read_fault_cpu_bytes_state.total.load(std::memory_order_relaxed);
++}
++
++bool BufferCache::TryReadCpuBytes(uint64_t vaddr, CpuBytesVerify& verify) {
++	const auto mode = g_read_fault_cpu_bytes.Get();
++	if (mode == 0 || GuestLoad::t_fault_context == nullptr || GuestGpu::IsGpuThread() ||
++	    CommandScheduler::InDeferredOperation()) {
++		return false;
++	}
++	auto& state = g_read_fault_cpu_bytes_state;
++	ReportReadFaultCpuBytes(m_memory_tracker.Frame());
++	const auto refuse = [](std::atomic<uint64_t>& reason) {
++		reason.fetch_add(1, std::memory_order_relaxed);
++		return false;
++	};
++	const auto      page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
++	GuestLoad::Load load;
++	if (!GuestLoad::DecodeFault(vaddr, load) || load.address < page ||
++	    load.address + load.size > page + TRACKER_PAGE_SIZE) {
++		return refuse(state.undecodable);
++	}
++	thread_local uint64_t burst_page  = 0;
++	thread_local uint64_t burst_ns    = 0;
++	thread_local uint32_t burst_count = 0;
++	const auto            now_ns      = ReadFaultDiag::NowNs();
++	burst_count = burst_page == page && now_ns - burst_ns < 1'000'000 ? burst_count + 1 : 0;
++	burst_page  = page;
++	burst_ns    = now_ns;
++	if (burst_count >= ReadFaultCpuBytesBurst) {
++		burst_count = 0;
++		return refuse(state.burst);
++	}
++	if (!IsRegionGpuModifiedRelaxed(page, TRACKER_PAGE_SIZE)) {
++		return refuse(state.released);
++	}
++	// GPU-written bytes go from an image to a buffer, from there to a publication and then to the
++	// backing, and each step is visible before the previous owner lets go: asked in this order, no
++	// byte passes unseen.
++	if (!m_texture_cache.NoImagesOnPages(page, TRACKER_PAGE_SIZE) &&
++	    m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
++		return refuse(state.image);
++	}
++	{
++		std::lock_guard lock(m_gpu_modified_mutex);
++		if (m_gpu_modified_ranges.Intersects(load.address, load.size)) {
++			return refuse(state.gpu_bytes);
++		}
++		if (m_gpu_bytes_moving.load(std::memory_order_acquire) != 0) {
++			return refuse(state.publishing);
++		}
++	}
++	if (HasPendingBackingPublication(load.address, load.size)) {
++		return refuse(state.publishing);
++	}
++	uint8_t bytes[16] {};
++	if (load.size > sizeof(bytes) ||
++	    !LibKernel::Memory::TryReadBacking(load.address, bytes, load.size)) {
++		return refuse(state.other);
++	}
++	if (mode == 2) {
++		std::memcpy(verify.before, bytes, load.size);
++		verify.load = load;
++		return false;
++	}
++	if (!GuestLoad::ApplyFault(load, bytes)) {
++		return refuse(state.other);
++	}
++	state.served.fetch_add(1, std::memory_order_relaxed);
++	state.total.fetch_add(1, std::memory_order_relaxed);
++	{
++		constexpr size_t MaxPages = 64;
++		std::lock_guard  lock(m_gpu_modified_mutex);
++		if (m_cpu_byte_reads.size() < MaxPages &&
++		    std::find(m_cpu_byte_reads.begin(), m_cpu_byte_reads.end(), page) ==
++		        m_cpu_byte_reads.end()) {
++			m_cpu_byte_reads.push_back(page);
++			m_has_cpu_byte_reads.store(true, std::memory_order_release);
++		}
++	}
++	return true;
++}
++
+ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool retried_write) {
++	CpuBytesVerify cpu_bytes_verify;
++	if (!is_write && TryReadCpuBytes(vaddr, cpu_bytes_verify)) {
++		return;
++	}
+ 	std::optional<ReadFaultDiagScope> diag;
+ 	if (ReadFaultDiag::Covers(vaddr, size) && !is_write && !GuestGpu::IsGpuThread()) {
+ 		diag.emplace(vaddr, m_scheduler.GetMasterSemaphore());
+@@ -2516,12 +2691,15 @@ BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
+ 	for (const auto& range: dirty) {
+ 		CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
+ 	}
+-	for (const auto& range: dirty) {
+-		m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
+-		m_gpu_modified_ranges.Subtract(range.address, range.size);
++	{
++		const GpuBytesMove move(*this);
++		for (const auto& range: dirty) {
++			m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
++			SubtractGpuModified(range.address, range.size);
++		}
++		m_memory_tracker.MarkReadbackPending(chosen->begin, chosen->end - chosen->begin);
++		readback->publication = BeginBackingPublication(dirty, producer);
+ 	}
+-	m_memory_tracker.MarkReadbackPending(chosen->begin, chosen->end - chosen->begin);
+-	readback->publication = BeginBackingPublication(dirty, producer);
+ 
+ 	const auto                 command = slot.command;
+ 	vk::CommandBufferBeginInfo begin_info {};
+@@ -2916,6 +3094,17 @@ void BufferCache::IssueEagerReadbacks() {
+ 	}
+ 	// This submission is the early flush a recorded writer may have asked for.
+ 	m_eager_flush = false;
++	if (m_has_cpu_byte_reads.load(std::memory_order_acquire)) {
++		std::vector<uint64_t> pages;
++		{
++			std::lock_guard lock(m_gpu_modified_mutex);
++			pages.swap(m_cpu_byte_reads);
++			m_has_cpu_byte_reads.store(false, std::memory_order_relaxed);
++		}
++		for (const auto page: pages) {
++			NoteEagerRead(page, TRACKER_PAGE_SIZE, false);
++		}
++	}
+ 	if (m_eager.Empty()) {
+ 		return;
+ 	}
+@@ -3035,12 +3224,15 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
+ 	for (const auto& range: dirty) {
+ 		CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
+ 	}
+-	for (const auto& range: dirty) {
+-		m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
+-		m_gpu_modified_ranges.Subtract(range.address, range.size);
++	{
++		const GpuBytesMove move(*this);
++		for (const auto& range: dirty) {
++			m_gpu_range_removals.fetch_add(1, std::memory_order_acq_rel);
++			SubtractGpuModified(range.address, range.size);
++		}
++		m_memory_tracker.MarkReadbackPending(page, TRACKER_PAGE_SIZE);
++		readback->publication = BeginBackingPublication(dirty, tick);
+ 	}
+-	m_memory_tracker.MarkReadbackPending(page, TRACKER_PAGE_SIZE);
+-	readback->publication = BeginBackingPublication(dirty, tick);
+ 	side.eager_busy[slot].store(true, std::memory_order_relaxed);
+ 	{
+ 		std::lock_guard lock(side.pending_mutex);
+@@ -4978,7 +5170,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ 		// A range already contained is left as it is (the Add would change nothing).
+ 		if (!m_gpu_modified_ranges.Contains(vaddr, size)) {
+ 			CleanVerdict::Invalidate(vaddr, size, Coherence::Source::BufferDirtyAdd);
+-			m_gpu_modified_ranges.Add(vaddr, size);
++			AddGpuModified(vaddr, size);
+ 		}
+ 		NoteBufferContentWrite(vaddr, size);
+ 		ForgetKnownFills(vaddr, size);
+@@ -5030,7 +5222,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
+ 		PreserveImagesForGpuWrite(id, range.address, range.size);
+ 		if (!m_gpu_modified_ranges.Contains(range.address, range.size)) {
+ 			CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtyAdd);
+-			m_gpu_modified_ranges.Add(range.address, range.size);
++			AddGpuModified(range.address, range.size);
+ 		}
+ 		NoteBufferContentWrite(range.address, range.size);
+ 		ForgetKnownFills(range.address, range.size);
+@@ -5353,7 +5545,7 @@ void BufferCache::CommitImageBytes(Buffer& buffer, const RangeSet& ranges) {
+ 		if (!m_gpu_modified_ranges.Contains(begin, size)) {
+ 			CleanVerdict::Invalidate(begin, size, Coherence::Source::BufferDirtyAdd);
+ 		}
+-		m_gpu_modified_ranges.Add(begin, size);
++		AddGpuModified(begin, size);
+ 		NoteBufferContentWrite(begin, size);
+ 		ForgetKnownFills(begin, size);
+ 		HangTrace::NoteGpuWrite(begin, size);
+@@ -6533,7 +6725,7 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t
+ 		if (!m_gpu_modified_ranges.Contains(start, bytes)) {
+ 			CleanVerdict::Invalidate(start, bytes, Coherence::Source::BufferDirtyAdd);
+ 		}
+-		m_gpu_modified_ranges.Add(start, bytes);
++		AddGpuModified(start, bytes);
+ 		NoteBufferContentWrite(start, bytes);
+ 		ForgetKnownFills(start, bytes);
+ 		HangTrace::NoteGpuWrite(start, bytes);
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 6231b6b3cd95d68ecd5c257ebce772b663fde574..dad8cead994606f25498f7a1ad94912369f655c2 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -284,6 +284,8 @@ public:
+ 	[[nodiscard]] static uint64_t ReadbackFlushSideCopies() noexcept;
+ 	// KYTY_READBACK_SIDE_WRITES: guest write faults on GPU-owned pages served by a side copy.
+ 	[[nodiscard]] static uint64_t ReadbackSideWriteCopies() noexcept;
++	// KYTY_READ_FAULT_CPU_BYTES: loads completed in the fault handler without waiting.
++	[[nodiscard]] static uint64_t ReadFaultCpuBytesServed() noexcept;
+ 	// A native-buffer revision only: callers must separately rule out newer image ownership.
+ 	// No buffer is created or synchronized. CPU-dirty and pending-publication ranges have no token.
+ 	[[nodiscard]] std::optional<BufferContentRevision> GetContentRevision(uint64_t vaddr,
+@@ -691,6 +693,10 @@ private:
+ 		uint64_t size       = 0;
+ 		bool     downloaded = false;
+ 	};
++	// KYTY_READ_FAULT_CPU_BYTES (bufferCache.cpp): completes the faulting load with its backing
++	// bytes when the GPU wrote none of them. False: the caller waits (verify mode fills `verify`).
++	struct CpuBytesVerify;
++	[[nodiscard]] bool TryReadCpuBytes(uint64_t vaddr, CpuBytesVerify& verify);
+ 	// The drain path: GPU thread only.
+ 	void ReadMemoryDrain(uint64_t vaddr, uint64_t size, bool is_write, ReadMemoryTrace& trace);
+ 	// KYTY_FALSE_SHARING_WRITES (default off; =1 on). A guest write fault on a GPU-owned tracker
+@@ -785,6 +791,37 @@ private:
+ 	BufferMap                                         m_buffers;
+ 	PageTable                                         m_page_table;
+ 	RangeSet                                          m_gpu_modified_ranges;
++	// Only the GPU thread changes m_gpu_modified_ranges, and it reads them without the mutex; every
++	// change holds it, so that a faulting thread can ask about its bytes (TryReadCpuBytes).
++	mutable std::mutex                                m_gpu_modified_mutex;
++	// Ranges are moving to a backing publication: already gone from m_gpu_modified_ranges, not yet
++	// registered (GpuBytesMove). Such bytes have no other sign that the GPU owns them.
++	std::atomic<uint32_t>                             m_gpu_bytes_moving {0};
++	// Pages of loads completed by TryReadCpuBytes since the last IssueEagerReadbacks, which keeps
++	// them read-hot as their readbacks would have (under m_gpu_modified_mutex).
++	std::vector<uint64_t>                             m_cpu_byte_reads;
++	std::atomic<bool>                                 m_has_cpu_byte_reads {false};
++	void AddGpuModified(uint64_t vaddr, uint64_t size) {
++		std::lock_guard lock(m_gpu_modified_mutex);
++		m_gpu_modified_ranges.Add(vaddr, size);
++	}
++	void SubtractGpuModified(uint64_t vaddr, uint64_t size) {
++		std::lock_guard lock(m_gpu_modified_mutex);
++		m_gpu_modified_ranges.Subtract(vaddr, size);
++	}
++	// Around SubtractGpuModified and the BeginBackingPublication that takes over the bytes.
++	class GpuBytesMove {
++	public:
++		explicit GpuBytesMove(BufferCache& cache) noexcept: m_cache(cache) {
++			m_cache.m_gpu_bytes_moving.fetch_add(1, std::memory_order_acq_rel);
++		}
++		~GpuBytesMove() { m_cache.m_gpu_bytes_moving.fetch_sub(1, std::memory_order_acq_rel); }
++		GpuBytesMove(const GpuBytesMove&)            = delete;
++		GpuBytesMove& operator=(const GpuBytesMove&) = delete;
++
++	private:
++		BufferCache& m_cache;
++	};
+ 	uint64_t                                          m_unregister_epoch = 0;
+ 	struct KnownFillRange {
+ 		uint64_t address = 0;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 067352192403534ff6b3dcf725abe9050ee996e4..170b5f1ac55e8db0f79d24b1f24480a971dffc79 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -5880,7 +5880,7 @@ void BufferCache::PreserveImagesForGpuWrite(BufferId id, uint64_t vaddr, uint64_
+ 		if (!m_gpu_modified_ranges.Contains(range.address, range.size)) {
+ 			CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtyAdd);
+ 		}
+-		m_gpu_modified_ranges.Add(range.address, range.size);
++		AddGpuModified(range.address, range.size);
+ 		NoteBufferContentWrite(range.address, range.size);
+ 		ForgetKnownFills(range.address, range.size);
+ 		HangTrace::NoteGpuWrite(range.address, range.size);
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index ed31c30aa734ea44de5f95277c9e31097f0a22b1..f4627a9584da81120b1054f6192859173c477159 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -593,14 +593,13 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+ 	// kyty_emulator's handler does for guest code (runtimeLinker.cpp), so KYTY_READ_FAULT_PUBLISHED
+ 	// can complete a plain load in the handler instead of waiting for the GPU. Without it the
+ 	// bridge never published a context and that switch could not engage in AstroBot.exe.
++	// Every read fault publishes it for KYTY_READ_FAULT_CPU_BYTES, whose loads read what they would
++	// read after the wait, whichever code runs them.
+ 	static const bool guest_loads = [] {
+-		const char* value = std::getenv("ASTROHYBRID_GUEST_LOAD_FAULTS");
+-		if (value == nullptr || value[0] != '1') {
+-			return false;
+-		}
+ 		GuestLoad::Register(&Loader::X64InstructionEmulator::DecodeGuestLoad,
+ 		                    &Loader::X64InstructionEmulator::ApplyGuestLoad);
+-		return true;
++		const char* value = std::getenv("ASTROHYBRID_GUEST_LOAD_FAULTS");
++		return value != nullptr && value[0] == '1';
+ 	}();
+ 	bool guest_code = false;
+ 	if (guest_loads && access == GpuAccess::Read) {
+@@ -610,7 +609,8 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+ 		                                reinterpret_cast<LPCWSTR>(info.exception_address), &module) != 0 &&
+ 		             module == game;
+ 	}
+-	const GuestLoad::FaultScope guest_load(guest_code ? info.native_context : nullptr);
++	const GuestLoad::FaultScope guest_load(guest_code ? info.native_context : nullptr,
++	                                       access == GpuAccess::Read ? info.native_context : nullptr);
+ 	const bool trace_fault = HangTrace::StreamingFramesEnabled();
+ 	const auto previous = HangTrace::GetReadbackKind();
+ 	if (trace_fault) {
+diff --git a/src/loader/runtimeLinker.cpp b/src/loader/runtimeLinker.cpp
+index 94068525e89cfbab704f26e26c5547a8ad8b3d2c..3c98c2945f6d74eee29eb3406c9b021d35b5ce6c 100644
+--- a/src/loader/runtimeLinker.cpp
++++ b/src/loader/runtimeLinker.cpp
+@@ -793,7 +793,9 @@ static bool TryHandleGuestAccessFault(const Common::HostException::ExceptionInfo
+ 		                                    &module) == 0;
+ 	}
+ #endif
+-	const GuestLoad::FaultScope guest_load(guest_code ? info->native_context : nullptr);
++	// Any code's loads complete with bytes only the CPU wrote (KYTY_READ_FAULT_CPU_BYTES).
++	const GuestLoad::FaultScope guest_load(guest_code ? info->native_context : nullptr,
++	                                       access == GpuAccess::Read ? info->native_context : nullptr);
+ 	const bool handled = Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr);
+ 	if (handled) {
+ 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 6129e170ee04885f4f37dcb80447ff9538cbd8ff..74fe27145a1bd4ff08f889f342478ae0e382a6ae 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -3,6 +3,7 @@
+ #include "common/assert.h"
+ #include "common/emulatorConfig.h"
+ #include "common/file.h"
++#include "common/guestLoad.h"
+ #include "common/hostException.h"
+ #include "common/liveSwitch.h"
+ #include "common/logging/log.h"
+@@ -7927,6 +7928,192 @@ public:
+     std::printf("[gpu]     %-32s ok\n", name);
+   }
+ 
++  // The faulting load of CheckReadFaultCpuBytes: its decoder reads the operand from here, and its
++  // completion leaves the loaded bytes here (the real decoder: amd_cpu_emulation_tests).
++  struct FaultedLoad {
++    uint64_t address = 0;
++    uint32_t size = 0;
++    bool plain = true;
++    bool served = false;
++    uint8_t bytes[16] = {};
++  };
++
++  // --read-fault-cpu-bytes-only, with KYTY_READ_FAULT_CPU_BYTES=1 (ctest
++  // buffer_cache_read_fault_cpu_bytes): a load of bytes the GPU did not write completes without a
++  // readback although their page is GPU-owned, and leaves the page as it was; any load that
++  // touches a GPU-written byte waits for it, also while its publication is on its way.
++  void CheckReadFaultCpuBytes() {
++    constexpr const char *name = "ReadFaultCpuBytes";
++    constexpr uintptr_t base = 0x0000000200b00000ull;
++    constexpr uint64_t size = 0x10000, offset = 0x2dd0;
++    constexpr uint64_t page = base + (offset & ~uint64_t{0xfff});
++    const char *mode = std::getenv("KYTY_READ_FAULT_CPU_BYTES");
++    Require(name, "mode", mode != nullptr && std::strcmp(mode, "1") == 0,
++            "run with KYTY_READ_FAULT_CPU_BYTES=1");
++    GuestLoad::Register(
++        [](void *context, uint64_t fault, GuestLoad::Load &load) {
++          const auto &faulted = *static_cast<const FaultedLoad *>(context);
++          load.address = faulted.address;
++          load.size = faulted.size;
++          return faulted.plain && fault - faulted.address < faulted.size;
++        },
++        [](void *context, const GuestLoad::Load &load, const void *bytes) {
++          auto &faulted = *static_cast<FaultedLoad *>(context);
++          std::memcpy(faulted.bytes, bytes, load.size);
++          faulted.served = true;
++          return true;
++        });
++    EnsureRuntimeContext();
++    const auto context_owner = MakeRenderContext();
++    auto &context = *context_owner;
++    auto &scheduler = context.GetCommandScheduler();
++    HW::Context registers{};
++    HW::UserConfig user_config{};
++    HW::Shader shaders{};
++    scheduler.Begin(registers, user_config, shaders);
++    context.InitializeGpu(nullptr);
++    int64_t direct = -1;
++    Require(name, "allocate", Libs::LibKernel::Memory::KernelAllocateDirectMemory(
++                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), size,
++                0x10000, 0, &direct) == 0, "allocation failed");
++    void *mapped = reinterpret_cast<void *>(base);
++    Require(name, "map", Libs::LibKernel::Memory::KernelMapDirectMemory(
++                &mapped, size, 0x3, 0x10, direct, 0x10000) == 0 &&
++                mapped == reinterpret_cast<void *>(base),
++            "mapping failed");
++    std::memset(mapped, 0, size);
++    constexpr uint32_t before_value = 0x11223344u, after_value = 0x55667788u;
++    std::memcpy(reinterpret_cast<void *>(base + offset - 4), &before_value, 4);
++    std::memcpy(reinterpret_cast<void *>(base + offset + 4), &after_value, 4);
++    context.MapMemory(base, size);
++    auto &cache = context.GetBufferCache();
++    const auto gpu_write = [&](uint32_t value, std::atomic<uint32_t> *label = nullptr) {
++      OnGpuThread(context, [&] {
++        const auto allocation = cache.ObtainBuffer(base + offset, 4, true, false);
++        Require(name, "gpu write", allocation.first != nullptr, "buffer allocation failed");
++        cache.FillBuffer(base + offset, 4, value, false);
++        if (label != nullptr) {
++          // As an end-of-pipe label with KYTY_LABEL_MODE=record.
++          label->store(value, std::memory_order_release);
++        }
++      });
++    };
++    const auto backing = [&](uint64_t address) {
++      uint32_t value = 0;
++      Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
++      return value;
++    };
++    const auto load = [&](uint64_t address, uint32_t bytes, bool plain = true, bool any = true) {
++      FaultedLoad faulted{address, bytes, plain};
++      const GuestLoad::FaultScope scope(nullptr, any ? &faulted : nullptr);
++      Require(name, "fault", context.HandleFault(PageFaultAccess::Read, address),
++              "the fault was not handled");
++      return faulted;
++    };
++    const auto word = [](const FaultedLoad &faulted, uint32_t index = 0) {
++      uint32_t value = 0;
++      std::memcpy(&value, faulted.bytes + index * 4, 4);
++      return value;
++    };
++    const auto gpu_owned = [&] { return cache.IsRegionGpuModified(page, 0x1000); };
++
++    // The bytes on both sides of the GPU's, up to touching them.
++    gpu_write(0x12345678u);
++    const auto served = BufferCache::ReadFaultCpuBytesServed();
++    const auto tick = scheduler.CurrentTick();
++    const auto left = load(base + offset - 4, 4);
++    const auto right = load(base + offset + 4, 4);
++    Require(name, "served", left.served && right.served &&
++                                BufferCache::ReadFaultCpuBytesServed() == served + 2,
++            "a load next to the GPU's bytes waited");
++    Require(name, "served values", word(left) == before_value && word(right) == after_value,
++            "a load next to the GPU's bytes returned other bytes");
++    Require(name, "not waited", scheduler.CurrentTick() == tick && backing(base + offset) == 0 &&
++                                    OnGpuThread(context, [&] {
++                                      return cache.HasGpuDirtyBytes(base + offset, 4);
++                                    }),
++            "the load submitted or published the GPU's bytes");
++    Require(name, "still owned", gpu_owned(), "the load released the page");
++
++    // One GPU byte in the operand is enough to wait.
++    Require(name, "overlap waits", !load(base + offset - 12, 16).served && !gpu_owned() &&
++                                       backing(base + offset) == 0x12345678u,
++            "a load overlapping the GPU's bytes did not wait for them");
++    gpu_write(0x9abcdef0u);
++    Require(name, "gpu byte waits", !load(base + offset + 3, 1).served &&
++                                        backing(base + offset) == 0x9abcdef0u,
++            "a load of a GPU byte did not wait for it");
++    // Published bytes are the CPU's again.
++    gpu_write(0x0badf00du);
++    Require(name, "neighbour after", load(base + offset + 4, 4).served, "the next frame's load waited");
++
++    // Not a plain load, across the page's end, or without the instruction: as before.
++    Require(name, "not plain", !load(base + offset + 4, 4, false).served && !gpu_owned() &&
++                                   backing(base + offset) == 0x0badf00du,
++            "an instruction that is no plain load did not wait");
++    gpu_write(0x1badf00du);
++    Require(name, "page end", !load(page + 0xffc, 8).served && !gpu_owned(),
++            "a load across two pages did not wait");
++    gpu_write(0x2badf00du);
++    Require(name, "no context", !load(base + offset + 4, 4, true, false).served && !gpu_owned(),
++            "a fault without its instruction did not wait");
++    gpu_write(0x3badf00du);
++    bool waited = false;
++    for (int i = 0; i < 1000 && !waited; i++) {
++      waited = !load(base + offset + 4, 4).served;
++    }
++    Require(name, "burst", waited && !gpu_owned() && backing(base + offset) == 0x3badf00du,
++            "a loop of loads never opened the page");
++
++    // A reader that saw a label never gets bytes older than it, whatever the publications do
++    // meanwhile; the neighbour's bytes stay right.
++    std::atomic<uint32_t> label{0};
++    std::atomic<bool> done{false};
++    std::atomic<uint32_t> stale{0}, wrong{0}, neighbours{0};
++    gpu_write(1, &label);
++    std::thread reader([&] {
++      while (!done.load(std::memory_order_acquire)) {
++        const auto seen = label.load(std::memory_order_acquire);
++        const auto own = load(base + offset, 4);
++        const auto value = own.served ? word(own) : backing(base + offset);
++        if (value < seen) {
++          stale.fetch_add(1);
++        }
++        const auto next = load(base + offset + 4, 4);
++        if (next.served) {
++          neighbours.fetch_add(1);
++          if (word(next) != after_value) {
++            wrong.fetch_add(1);
++          }
++        }
++      }
++    });
++    for (uint32_t value = 2; value <= 1500; value++) {
++      gpu_write(value, &label);
++      if (value % 3 == 0) {
++        OnGpuThread(context, [&] { (void)scheduler.FlushObservable(); });
++      }
++    }
++    done.store(true, std::memory_order_release);
++    reader.join();
++    Require(name, "label order", stale.load() == 0, "a load returned bytes older than the label it saw");
++    Require(name, "neighbour bytes", wrong.load() == 0, "a neighbour load returned other bytes");
++    std::printf("[gpu]     %-32s %u neighbour loads served against the writer\n", name,
++                neighbours.load());
++
++    OnGpuThread(context, [&] {
++      scheduler.Finish();
++      scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
++    });
++    context.UnmapMemory(base, size);
++    context.ShutdownGpu();
++    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, size) == 0,
++            "unmap failed");
++    Require(name, "release", Libs::LibKernel::Memory::KernelReleaseDirectMemory(
++                direct, size) == 0, "release failed");
++    std::printf("[gpu]     %-32s ok\n", name);
++  }
++
+   void CheckLateStorageWrite(bool control = false) {
+     constexpr const char *name = "LateStorageWrite";
+     constexpr uintptr_t base = 0x0000000200d00000ull;
+@@ -59744,6 +59931,11 @@ int main(int argc, char **argv) {
+     vulkan.CheckReadbackFlushSide();
+     return 0;
+   }
++  if (argc == 2 && std::strcmp(argv[1], "--read-fault-cpu-bytes-only") == 0) {
++    VulkanHarness vulkan;
++    vulkan.CheckReadFaultCpuBytes();
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--readback-eager-only") == 0) {
+     VulkanHarness vulkan;
+     vulkan.CheckEagerReadback();
+-- 
+2.56.1.windows.2
+

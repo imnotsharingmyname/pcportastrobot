@@ -114,6 +114,7 @@ $refs = Get-ChildItem $release -Filter *.dll | ForEach-Object { "/r:$($_.FullNam
     (Join-Path $root 'AstroHybrid.App\Services\RumbleSetting.cs') `
     (Join-Path $root 'AstroHybrid.App\Models\AppSettings.cs') `
     (Join-Path $root 'AstroHybrid.App\Models\CheatCatalog.cs') `
+    (Join-Path $root 'AstroHybrid.App\Models\PresentationOptions.cs') `
     (Join-Path $root 'AstroHybrid.App\Models\WindowSizeOptions.cs') `
     (Join-Path $root 'AstroHybrid.App\Services\Trophies\TrophyNotificationOptions.cs') $source
 if ($LASTEXITCODE -ne 0) { throw "csc failed ($LASTEXITCODE)" }

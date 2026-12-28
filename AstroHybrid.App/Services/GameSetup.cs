@@ -17,7 +17,7 @@ namespace AstroHybrid.App.Services
     {
         public string TitleId { get; set; } = "";
         public string Version { get; set; } = "";
-        // Faster lighting: AstroBot-NonRT.exe exists (both patches found exactly once).
+        // Faster lighting: AstroBot-NonRT.exe exists (non-tiled lighting patch found exactly once).
         public bool FasterLighting { get; set; }
         // Real-time game speed writes one global at a fixed address, known for 01.019.000 only.
         public bool RealTimeSpeed { get; set; }
@@ -27,6 +27,11 @@ namespace AstroHybrid.App.Services
         public bool Ultrawide { get; set; }
         // 32:9 render-space patch, used by the 5120x1440 preset.
         public bool SuperUltrawide { get; set; }
+        // Version of the ultrawide binary patch written to the variant executables (2 = native VideoOut/tiers/UI).
+        public int UltrawidePatchVersion { get; set; }
+        // The delta-time physics fixes (Services/ForkPatches.cs) are in the executables; the game step may then run up
+        // to 240 FPS instead of 120 (ASTROHYBRID_MAX_GAME_STEP_HZ).
+        public bool PhysicsFixes { get; set; }
         // Guest address of the game's frame-rate block (f64 60.0, f32 1/60, u64 16666 microseconds), found by
         // those values in AstroBot.exe; 0 = not found. Passed to the engine as ASTROHYBRID_GAME_STEP_ADDR.
         public ulong GameStepAddress { get; set; }
@@ -99,7 +104,15 @@ namespace AstroHybrid.App.Services
         private static readonly (string Name, string Original, string Patched)[] FasterLightingPatches =
         {
             ("non-tiled lighting", "4584F60F84F10800004531F64C8D3D????????41B430", "4584F6E9F2080000904531F64C8D3D????????41B430"),
-            ("lighting shaders off", "0FB682A00700008887E4050000", "B80000000090908887E4050000"),
+        };
+
+        // Automatic exposure measures an illuminance texture that only the tile-based lighting writes. With non-tiled
+        // lighting nothing writes it, so the game adapted to whatever was in that memory and could burn out a whole
+        // level (#620, seen from the start of Djinny Of The Lamp). This takes the game's own other branch (va 0x73ac06d,
+        // je -> jmp), which measures the finished picture. Same shader, so nothing has to be prepared again.
+        private static readonly (string Name, string Original, string Patched)[] LightingExposurePatches =
+        {
+            ("exposure from the picture", "41807E2C007408C5FA1005????????C5FA1145A8C5FA1145A4", "41807E2C00EB08C5FA1005????????C5FA1145A8C5FA1145A4"),
         };
 
         private static readonly (string Name, string Original, string Patched)[] SoftAssertPatches =
@@ -215,13 +228,22 @@ namespace AstroHybrid.App.Services
             Report(80, "Applying the faster-lighting patch...");
             var basePath = Path.Combine(_runHybrid, "AstroBot.exe");
             var baseBytes = File.ReadAllBytes(basePath);
+            if (ApplyShipBulletPatch(baseBytes, Log)) File.WriteAllBytes(basePath, baseBytes);
             bool clothPatched = ApplyClothPhysicsPatches(baseBytes, Log);
             bool havokPatched = ApplyHavokContactShapeNullGuard(baseBytes, Log);
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
             bool garlicPatched = ApplyGarlicPoolPatch(baseBytes, Log);
-            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched)
+            bool palettePatched = ApplyBonePaletteTrim(baseBytes, Log);
+            bool progressPatched = ApplyProgressGuards(baseBytes, Log);
+            // Physics fixes: found by pattern in this game version, before the variants are made, so every executable
+            // gets them.
+            Report(82, "Applying the physics fixes...");
+            features.PhysicsFixes = ApplyPhysicsFixes(ref baseBytes, version, Log);
+            if (clothPatched || havokPatched || cmdbufPatched || garlicPatched || palettePatched || progressPatched || features.PhysicsFixes)
                 File.WriteAllBytes(basePath, baseBytes);
-            ApplyVariantPatches(baseBytes, features, overwriteExisting: true, Log);
+            ApplyVariantPatches(baseBytes, features, overwriteExisting: true, overwriteUltrawide: true, Log);
+            if (features.Ultrawide || features.SuperUltrawide)
+                features.UltrawidePatchVersion = NativeUltrawidePatcher.CurrentPatchVersion;
             // Real-time speed needs the frame-rate block; it is found by its initial values in any version (the
             // engine checks the block again before every use and turns the feature off if it is not one).
             features.GameStepAddress = FindGameStepBlock(baseBytes, Log);
@@ -247,7 +269,10 @@ namespace AstroHybrid.App.Services
             var logFn = log ?? (_ => { });
             var baseBytes = File.ReadAllBytes(basePath);
             var features = GameFeatures.Load(_runHybrid) ?? new GameFeatures { SetupAt = DateTime.UtcNow };
-            ApplyVariantPatches(baseBytes, features, overwriteExisting: false, logFn);
+            bool upgradeUltrawide = features.UltrawidePatchVersion < NativeUltrawidePatcher.CurrentPatchVersion;
+            ApplyVariantPatches(baseBytes, features, overwriteExisting: false, overwriteUltrawide: upgradeUltrawide, logFn);
+            if (features.Ultrawide || features.SuperUltrawide)
+                features.UltrawidePatchVersion = NativeUltrawidePatcher.CurrentPatchVersion;
             if (features.GameStepAddress == 0)
             {
                 features.GameStepAddress = FindGameStepBlock(baseBytes, logFn);
@@ -264,34 +289,99 @@ namespace AstroHybrid.App.Services
             }
         }
 
-        private void ApplyVariantPatches(byte[] baseBytes, GameFeatures features, bool overwriteExisting, Action<string> log)
+        private static bool ApplyPhysicsFixes(ref byte[] exe, string version, Action<string> log)
+        {
+            var state = ForkPatches.Resolve(exe, version, log);
+            var withFixes = state == null ? null : ForkPatches.ApplyFixes(exe, state, log);
+            if (withFixes == null) return false;
+            exe = withFixes;
+            return true;
+        }
+
+        private const string PhysicsMarker = "astrohybrid-upgrades-physics.txt";
+
+        // Puts the physics fixes in one executable, or takes them out again byte for byte. Each executable is changed by
+        // itself, never made again from AstroBot.exe: the upgrades below are recorded per executable and would be lost.
+        // The marker lists the executables the patterns do not fit, so a launch does not search them again. Returns
+        // whether the executable has the fixes now.
+        public bool SetPhysicsFixes(string exeName, bool enable, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            bool has = ForkPatches.FileHasFixes(path);
+            if (has == enable) return has;
+            var marker = Path.Combine(_runHybrid, PhysicsMarker);
+            if (enable && File.Exists(marker) && File.ReadAllLines(marker).Contains(exeName, StringComparer.OrdinalIgnoreCase))
+                return false;
+            var bytes = File.ReadAllBytes(path);
+            if (enable)
+            {
+                if (!ApplyPhysicsFixes(ref bytes, GameFeatures.Load(_runHybrid)?.Version ?? "", log))
+                {
+                    File.AppendAllLines(marker, new[] { exeName });
+                    return false;
+                }
+            }
+            else
+            {
+                var without = ForkPatches.RemoveFixes(bytes, log);
+                if (without == null) return true;
+                bytes = without;
+            }
+            // A new file, then a swap: a launch that is cut short never leaves half an executable.
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(temporary, bytes);
+                File.Replace(temporary, path, null);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
+            return enable;
+        }
+
+        // What Run-AstroHybrid-Linux.sh reads, since it starts the game without the launcher.
+        public void RecordPhysicsFixes(bool present)
+        {
+            var features = GameFeatures.Load(_runHybrid);
+            if (features == null || features.PhysicsFixes == present) return;
+            features.PhysicsFixes = present;
+            File.WriteAllText(Path.Combine(_runHybrid, GameFeatures.FileName),
+                JsonSerializer.Serialize(features, new JsonSerializerOptions { WriteIndented = true }));
+        }
+
+        private void ApplyVariantPatches(byte[] baseBytes, GameFeatures features, bool overwriteExisting, bool overwriteUltrawide, Action<string> log)
         {
             bool ShouldWrite(string name) => overwriteExisting || !File.Exists(Path.Combine(_runHybrid, name + ".exe"));
+            bool ShouldWriteWide(string name) => overwriteExisting || overwriteUltrawide || !File.Exists(Path.Combine(_runHybrid, name + ".exe"));
 
             // Preserve known feature flags when an existing variant is merely being skipped during repair.
-            if (!features.Ultrawide || ShouldWrite("AstroBot-Ultrawide"))
+            if (!features.Ultrawide || ShouldWriteWide("AstroBot-Ultrawide"))
             {
                 var ultrawide = (byte[])baseBytes.Clone();
-                features.Ultrawide = ApplyAllOccurrences(ultrawide, UltrawidePatches, log);
-                if (features.Ultrawide && ShouldWrite("AstroBot-Ultrawide"))
+                features.Ultrawide = NativeUltrawidePatcher.Apply(ultrawide, superUltrawide: false, log);
+                if (features.Ultrawide && ShouldWriteWide("AstroBot-Ultrawide"))
                     WriteVariant(ultrawide, "AstroBot-Ultrawide");
             }
 
-            if (!features.SuperUltrawide || ShouldWrite("AstroBot-SuperUltrawide"))
+            if (!features.SuperUltrawide || ShouldWriteWide("AstroBot-SuperUltrawide"))
             {
                 var superUltrawide = (byte[])baseBytes.Clone();
-                features.SuperUltrawide = ApplyAllOccurrences(superUltrawide, SuperUltrawidePatches, log);
-                if (features.SuperUltrawide && ShouldWrite("AstroBot-SuperUltrawide"))
+                features.SuperUltrawide = NativeUltrawidePatcher.Apply(superUltrawide, superUltrawide: true, log);
+                if (features.SuperUltrawide && ShouldWriteWide("AstroBot-SuperUltrawide"))
                     WriteVariant(superUltrawide, "AstroBot-SuperUltrawide");
             }
 
-            var nonRtNames = new[]
+            var nonRtStandardNames = new[] { "AstroBot-NonRT", "AstroBot-NonRT-SoftAssert" };
+            var nonRtWideNames = new[]
             {
-                "AstroBot-NonRT", "AstroBot-NonRT-Ultrawide", "AstroBot-NonRT-SuperUltrawide",
-                "AstroBot-NonRT-SoftAssert", "AstroBot-NonRT-Ultrawide-SoftAssert",
-                "AstroBot-NonRT-SuperUltrawide-SoftAssert"
+                "AstroBot-NonRT-Ultrawide", "AstroBot-NonRT-SuperUltrawide",
+                "AstroBot-NonRT-Ultrawide-SoftAssert", "AstroBot-NonRT-SuperUltrawide-SoftAssert"
             };
-            if (!features.FasterLighting || nonRtNames.Any(ShouldWrite))
+            if (!features.FasterLighting || nonRtStandardNames.Any(ShouldWrite) || nonRtWideNames.Any(ShouldWriteWide))
             {
                 var nonRt = (byte[])baseBytes.Clone();
                 features.FasterLighting = ApplyAll(nonRt, FasterLightingPatches, log);
@@ -306,17 +396,20 @@ namespace AstroHybrid.App.Services
                 }
                 if (features.FasterLighting)
                 {
+                    // Optional: a game version without this exact code keeps faster lighting as it was.
+                    ApplyAll(nonRt, LightingExposurePatches, log);
+
                     if (ShouldWrite("AstroBot-NonRT"))
                         WriteVariant(nonRt, "AstroBot-NonRT");
 
                     if (features.Ultrawide &&
-                        (ShouldWrite("AstroBot-NonRT-Ultrawide") || ShouldWrite("AstroBot-NonRT-Ultrawide-SoftAssert")))
+                        (ShouldWriteWide("AstroBot-NonRT-Ultrawide") || ShouldWriteWide("AstroBot-NonRT-Ultrawide-SoftAssert")))
                     {
                         var nonRtUltrawide = (byte[])nonRt.Clone();
-                        bool hasNonRtUltrawide = ApplyAllOccurrences(nonRtUltrawide, UltrawidePatches, log);
-                        if (hasNonRtUltrawide && ShouldWrite("AstroBot-NonRT-Ultrawide"))
+                        bool hasNonRtUltrawide = NativeUltrawidePatcher.Apply(nonRtUltrawide, superUltrawide: false, log);
+                        if (hasNonRtUltrawide && ShouldWriteWide("AstroBot-NonRT-Ultrawide"))
                             WriteVariant(nonRtUltrawide, "AstroBot-NonRT-Ultrawide");
-                        if (hasNonRtUltrawide && ShouldWrite("AstroBot-NonRT-Ultrawide-SoftAssert"))
+                        if (hasNonRtUltrawide && ShouldWriteWide("AstroBot-NonRT-Ultrawide-SoftAssert"))
                         {
                             var softUltrawide = (byte[])nonRtUltrawide.Clone();
                             if (ApplyAll(softUltrawide, SoftAssertPatches, log))
@@ -325,13 +418,13 @@ namespace AstroHybrid.App.Services
                     }
 
                     if (features.SuperUltrawide &&
-                        (ShouldWrite("AstroBot-NonRT-SuperUltrawide") || ShouldWrite("AstroBot-NonRT-SuperUltrawide-SoftAssert")))
+                        (ShouldWriteWide("AstroBot-NonRT-SuperUltrawide") || ShouldWriteWide("AstroBot-NonRT-SuperUltrawide-SoftAssert")))
                     {
                         var nonRtSuperUltrawide = (byte[])nonRt.Clone();
-                        bool hasNonRtSuperUltrawide = ApplyAllOccurrences(nonRtSuperUltrawide, SuperUltrawidePatches, log);
-                        if (hasNonRtSuperUltrawide && ShouldWrite("AstroBot-NonRT-SuperUltrawide"))
+                        bool hasNonRtSuperUltrawide = NativeUltrawidePatcher.Apply(nonRtSuperUltrawide, superUltrawide: true, log);
+                        if (hasNonRtSuperUltrawide && ShouldWriteWide("AstroBot-NonRT-SuperUltrawide"))
                             WriteVariant(nonRtSuperUltrawide, "AstroBot-NonRT-SuperUltrawide");
-                        if (hasNonRtSuperUltrawide && ShouldWrite("AstroBot-NonRT-SuperUltrawide-SoftAssert"))
+                        if (hasNonRtSuperUltrawide && ShouldWriteWide("AstroBot-NonRT-SuperUltrawide-SoftAssert"))
                         {
                             var softSuperUltrawide = (byte[])nonRtSuperUltrawide.Clone();
                             if (ApplyAll(softSuperUltrawide, SoftAssertPatches, log))
@@ -822,6 +915,34 @@ namespace AstroHybrid.App.Services
         // 0x97C00000 (2428 MiB), below the 2564 MiB the same routine picks on its other path.
         private const string GarlicPool = "B80000C08748C785";
         private const string GarlicPoolRaised = "B80000C09748C785";
+        // An animated level object restarts its animation when Astro respawns and reads the current entry of its
+        // animation list ([r13+0xC18] + index * 0xA0) without checking the list. A section that is being unloaded
+        // has already emptied it: the read at address 0x57 kills the game's RoomLoad thread and the reload screen
+        // spins forever. Seen in the final level, on dying in the ship section while the boss loads (#561).
+        //   movsxd rax, [r13+0xC30]; mov rcx, [r13+0xC18]; lea rax, [rax+rax*4]; shl rax, 5; cmp byte [rcx+rax+0x57], 0; ...
+        //   mov rcx, [r13+0xC18]; jrcxz +0x2F; imul eax, [r13+0xC30], 0xA0; nop; cmp byte [rcx+rax+0x57], 0; ...
+        // The jump goes to the instruction the game itself jumps to when the object has no animation player.
+        private const string RespawnAnimation = "496385300C0000498B8D180C0000488D048048C1E005807C015700488B840190000000";
+        private const string RespawnAnimationGuarded = "498B8D180C0000E32F416985300C0000A00000006690807C015700488B840190000000";
+        // The final boss section loads while Astro flies its last stretch. The stage manager waits for the boss objects
+        // before it listens to the trigger that brings the boss out, and that trigger lasts about 1.5 s: when the ship
+        // got there first, the boss never came out and Astro was left floating in space (#644).
+        //   "waiting for the boss" step: boss objects missing -> return
+        //   boss objects missing and FinalBossResumeTrigger fired -> raise the resume flag, as the next step does
+        // The section's own locator then does the game's "Blocking load" (the game holds until the section is ready),
+        // and the manager goes on with the boss. The code after the ret is the function's padding.
+        private const string BossResumeWait = "488B7F08488B87100600004885C0740E4883780800740766837802007401C3488B87401C0000483B87381C000074EF488B87701B0000483B87681B000074DF4881C7D0060000BE02000000E91020FFFF31C0C3CCCCCCCCCCCCCCCCCCCCCCCCCC";
+        private const string BossResumeWaitLoads = "488B7F08488B87100600004885C07442488B4808E33C66837802007535488D97D01B0000488B4270483B42687419488B42A0483B4298740F4881C7D00600006A025EE91920FFFF83B9A019000000750331C0C34881C7C0130000E9812F8403CC";
+        // The rolling ball of Going Loco is a soft body: particles tied by springs, moved with explicit steps. The game
+        // splits every frame into a fixed number of sub-steps ([rbx+0x24]) chosen for 60 FPS. With frames of 1/30 s the
+        // springs are past their stability limit: on the long jump to the goal the ball's speed swings, grows to
+        // millions of m/s and takes the camera with it ("!cam.m_View.IsNan()"), and the game closes (#646).
+        //   sub-steps = [rbx+0x24]; for (i = 0; i < sub-steps; i++) step(dt / sub-steps)
+        //   sub-steps = [rbx+0x24] * ((int)(dt * 58) + 1); the loop counts down
+        // The factor is 1 up to 1/58 s, so nothing changes at 60 FPS and above, and 2 at 30 FPS.
+        private const string SoftBodySteps = "8B432485C00F8E35090000C5F8288D80FDFFFFC4413057C9C5B22AC0C462791835B9BE2307C46279183D04BD23074531F6C5F25EC0C4E279180DC4C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFFEB0E9041FFC6443B73240F8DC5080000";
+        private const string SoftBodyStepsByTime = "C5F8288D80FDFFFFC5F25905A2B92307C5FA2CC8FFC10FAF4B244189CEC5FA2AC1C462791835B4BE2307C46279183DFFBC2307C5F25EC0C4E279180DC2C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFF9041FFCE0F88C90800000F1F4000";
+        private const string ProgressMarker = "astrohybrid-upgrades-progress.txt";
         // Upgrades of installs made by older versions, one marker file each: an executable listed there was
         // already checked for that upgrade.
         private const string UpgradeMarker = "astrohybrid-upgrades-1.2.7.txt";
@@ -912,6 +1033,64 @@ namespace AstroHybrid.App.Services
             return patched;
         }
 
+        // The bullets of Astro's ship in Play Squadron Go! (#522, #527). The levels carry an invisible sphere of 1 m around the
+        // player that only pushes loose objects away ("followed_collision_for_objects": invisible_collision with HitObject and
+        // no HitAll). The gun is in its centre and a bullet starts inside it, which the collision test does not report; but a
+        // step that leaves the bullet across the sphere's edge, 0.94 to 1.34 m from the gun, is a hit, and the shot explodes at
+        // the muzzle. At 50 m/s the steps of 60 and 30 FPS jump over that band; those of 37-53, 75-106 and 112-160 FPS do not.
+        // A bullet already ignores itself, the ship and the pilot: the first question it asks about an object it touched is
+        // "call [vtable+0x160]", true to ignore it. The call goes through two int3 gaps that also answer true for that sphere:
+        //   gap A: cmp eax, <vtable of invisible_collision>; je B; own: jmp [rax+0x160]
+        //   gap B: cmp byte [rdi+0x8CF], 0 (HitAll); jne own; mov al, 1; ret
+        // The last entry is only looked at: the constructor that proves where that vtable is.
+        private static readonly (string Name, string Original, string Patched)[] ShipBullet =
+        {
+            ("gaps", "E9AFE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC5FA100560809E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+                     "E9AFE993FE3D182607097429FFA060010000CCCCC5FA100560809E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FE80BFCF0800000075CEB001C3CCCCCC"),
+            ("call", "488B8530FEFFFF488B7808488B07FF906001000084C00F8529FFFFFF", "488B8530FEFFFF488B7808488B07E82FF9FFFF9084C00F8529FFFFFF"),
+            ("vtable", "554889E55350488D05DB0394024889FB4889074881C700070000E811C6C0FA48",
+                       "554889E55350488D05DB0394024889FB4889074881C700070000E811C6C0FA48"),
+        };
+        private const string ShipBulletMarker = "astrohybrid-upgrades-ship-bullet.txt";
+
+        // All of it or nothing: the call must never lead to an empty gap.
+        private static bool ApplyShipBulletPatch(byte[] data, Action<string> log)
+        {
+            var offsets = new int[ShipBullet.Length];
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                offsets[i] = FindUnique(data, Hex(ShipBullet[i].Original), out int count);
+                if (offsets[i] >= 0) continue;
+                log($"ship bullet patch skipped ({ShipBullet[i].Name}: matches={count})");
+                return false;
+            }
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                byte[] patched = Hex(ShipBullet[i].Patched);
+                Array.Copy(patched, 0, data, offsets[i], patched.Length);
+            }
+            log($"ship bullet patch applied (gaps=0x{offsets[0]:x}, call=0x{offsets[1]:x})");
+            return true;
+        }
+
+        // The same for an install set up by an older version, once per executable, as UpgradeCommandBufferTable.
+        public bool UpgradeShipBullets(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var marker = Path.Combine(_runHybrid, ShipBulletMarker);
+            var done = File.Exists(marker)
+                ? new HashSet<string>(File.ReadAllLines(marker), StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (done.Contains(exeName)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var bytes = File.ReadAllBytes(path);
+            bool patched = ApplyShipBulletPatch(bytes, log);
+            if (patched) File.WriteAllBytes(path, bytes);
+            File.AppendAllLines(marker, new[] { exeName });
+            return patched;
+        }
+
         // Reversible fixed_1080p patch (Source/game-patches/fixed_1080p.toml, #114):
         // Locks Astro Bot's dynamic-resolution controller to level 0 (1920x1080) across all
         // Standard, Ultrawide, and SuperUltrawide executables so 8-12 GB GPUs stay under VRAM budget.
@@ -954,10 +1133,65 @@ namespace AstroHybrid.App.Services
             return true;
         }
 
+        private const string LightingExposureMarker = "astrohybrid-upgrades-lighting-exposure.txt";
+        // Old "lighting shaders off" (gi_probes_off, va 0x70ce313) turned indirect lighting off and made shaded dust
+        // dark brown and shaded sand purplish. Existing installs set up by 1.2.41 or earlier have it undone on launch.
+        private const string GiProbesOffPattern = "B80000000090908887E4050000";
+        private const string GiProbesOnPattern = "0FB682A00700008887E4050000";
+
+        // Repairs a faster-lighting executable that 1.2.41 or earlier set up: applies LightingExposurePatches (#620)
+        // and undoes the old gi_probes_off patch so indirect lighting returns. Both checks run independently, and the
+        // file keeps its size and time so prepared shaders stay valid (ShaderPrep.Key). The marker holds the name,
+        // length and time of each checked file: one that an older version writes again is checked again. Returns true
+        // when it changed the file.
+        public bool UpgradeLightingExposure(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            if (!exeName.StartsWith("AstroBot-NonRT", StringComparison.OrdinalIgnoreCase)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var file = new FileInfo(path);
+            var time = file.LastWriteTimeUtc;
+            var stamp = $"{exeName}|{file.Length}|{time.Ticks}";
+            var marker = Path.Combine(_runHybrid, LightingExposureMarker);
+            if (File.Exists(marker) && File.ReadAllLines(marker).Contains(stamp, StringComparer.OrdinalIgnoreCase)) return false;
+
+            var (pattern, anyByte) = HexPattern(LightingExposurePatches[0].Original);
+            var (patched, _) = HexPattern(LightingExposurePatches[0].Patched);
+            int changed = Enumerable.Range(0, pattern.Length).Single(i => pattern[i] != patched[i]);
+            var giOff = Hex(GiProbesOffPattern);
+            var giOn = Hex(GiProbesOnPattern);
+            long exposureAt;
+            long giAt;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+            {
+                exposureAt = FindUniqueInStream(stream, pattern, anyByte);
+                stream.Position = 0;
+                giAt = FindUniqueInStream(stream, giOff);
+                if (exposureAt >= 0)
+                {
+                    stream.Position = exposureAt + changed;
+                    stream.WriteByte(patched[changed]);
+                }
+                if (giAt >= 0)
+                {
+                    stream.Position = giAt;
+                    stream.Write(giOn, 0, giOn.Length);
+                }
+                if (exposureAt >= 0 || giAt >= 0) stream.Flush();
+            }
+            if (exposureAt >= 0 || giAt >= 0) File.SetLastWriteTimeUtc(path, time);
+            File.AppendAllLines(marker, new[] { stamp });
+            if (exposureAt >= 0) log($"exposure from the picture in {exeName} at 0x{exposureAt:x}");
+            if (giAt >= 0) log($"indirect lighting restored in {exeName} at 0x{giAt:x}");
+            return exposureAt >= 0 || giAt >= 0;
+        }
+
         // Match the existing FindUnique semantics, including overlapping matches
         // and refusing to patch a non-unique signature. Retain enough bytes to
-        // catch a pattern spanning two reads.
-        private static long FindUniqueInStream(Stream stream, byte[] pattern)
+        // catch a pattern spanning two reads. anyByte marks positions that match
+        // any byte (never the first one).
+        private static long FindUniqueInStream(Stream stream, byte[] pattern, bool[]? anyByte = null)
         {
             var buffer = new byte[64 * 1024 + pattern.Length - 1];
             long found = -1;
@@ -973,7 +1207,7 @@ namespace AstroHybrid.App.Services
                     i = Array.IndexOf(buffer, pattern[0], i, limit - i + 1);
                     if (i < 0) break;
                     int j = 1;
-                    while (j < pattern.Length && buffer[i + j] == pattern[j]) j++;
+                    while (j < pattern.Length && (buffer[i + j] == pattern[j] || (anyByte != null && anyByte[j]))) j++;
                     if (j != pattern.Length) continue;
                     if (found >= 0) return -1;
                     found = start + i;
@@ -1006,6 +1240,33 @@ namespace AstroHybrid.App.Services
         private static bool ApplyGarlicPoolPatch(byte[] data, Action<string> log) =>
             ApplyAll(data, new[] { ("garlic_pool_plus_256mib", GarlicPool, GarlicPoolRaised) }, log);
 
+        // The game bugs that block progress (see RespawnAnimation, BossResumeWait and SoftBodySteps).
+        private static bool ApplyProgressGuards(byte[] data, Action<string> log) =>
+            ApplyAll(data, new[]
+            {
+                ("respawn_animation_empty_list_guard", RespawnAnimation, RespawnAnimationGuarded),
+                ("final_boss_resume_while_loading", BossResumeWait, BossResumeWaitLoads),
+                ("soft_body_steps_follow_frame_time", SoftBodySteps, SoftBodyStepsByTime),
+            }, log);
+
+        // The same for an install set up by an older version, once per executable, as UpgradeCommandBufferTable.
+        public bool UpgradeProgressGuards(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var marker = Path.Combine(_runHybrid, ProgressMarker);
+            var done = File.Exists(marker)
+                ? new HashSet<string>(File.ReadAllLines(marker), StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (done.Contains(exeName)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var bytes = File.ReadAllBytes(path);
+            bool patched = ApplyProgressGuards(bytes, log);
+            if (patched) File.WriteAllBytes(path, bytes);
+            File.AppendAllLines(marker, new[] { exeName });
+            return patched;
+        }
+
         // Prevent worker command buffer exhaustion and NULL memcpy crashes in heavy scenes (#47, #50, #6, #159).
         // Raises the 5-worker command buffer MiB table (7,7,4,4,6 -> 16 each) and skips memcpy when dst is NULL.
         // 8 MiB each (1.1.0 - 1.2.5) still ran out in booster_construction (#159); with 1 MiB each the
@@ -1028,6 +1289,94 @@ namespace AstroHybrid.App.Services
                     "4531FFEB134A8D04A5000000004929C74983E7FC4D897E18488B7320",
                     "4531FFEB634A8D04A5000000004929C74983E7FC4D897E18488B7320"),
             }, log);
+        }
+
+        private const string BonePaletteUpgradeMarker = "astrohybrid-upgrades-bone-palette.txt";
+
+        // A skinned mesh normally draws from vertices skinned beforehand. In the frame after a hitch the game can
+        // draw all of them the other way instead: every draw binds its own bone matrices as constants. The shader
+        // declares room for 512 (24 KiB). The game copies in the ones the mesh has, about 117, but uploads all 512
+        // into the command buffer; the rest is whatever was in that memory. A thousand such draws need over 24 MiB
+        // per stream, the 16 MiB run out and the game crashes (#619, #622). Now the copy notes how far it wrote, in
+        // two unused bytes of the constant slot (+0x16), and the seven copies of the upload code send only that much.
+        private static bool ApplyBonePaletteTrim(byte[] data, Action<string> log)
+        {
+            // sub r12d, r13d; cmp r12d, r15d; mov rsi, r12; cmovb r15d, r12d; mov r12, rdx; mov rdx, rcx;
+            // mov rcx, r15; call memcpy_s   (r12: the slots, r13: offset in the slot, rcx: bytes to copy)
+            byte[] copy = Hex("4529EC4539FC4C89E6450F42FC4989D44889CA4C89F9E8");
+            int copyAt = FindUnique(data, copy, out int copies);
+            // cmp byte [r14+0x14], 0; jne; mov ecx, [r14+0x10]; test rcx, rcx; je; mov r13, [rbx+0x18]
+            var (site, any) = HexPattern("41807E14000F85????????418B4E104885C90F84????????4C8B6B18");
+            var sites = new List<int>();
+            for (int at = 0; at <= data.Length - site.Length; at++)
+            {
+                at = Array.IndexOf(data, site[0], at, data.Length - site.Length + 1 - at);
+                if (at < 0) break;
+                int j = 1;
+                while (j < site.Length && (any[j] || data[at + j] == site[j])) j++;
+                if (j == site.Length) sites.Add(at + 11);
+            }
+            // mov rax, [rbp-0x48]; lea r8d, [r13+rcx]; mov [r12+rax*8+0x16], r8w; jmp memcpy_s
+            byte[] note = Hex("488B45B8458D440D0066458944C416E900000000");
+            // mov ecx, [r14+0x10]; cmp ecx, 0x6000; jne T; movzx edx, word [r14+0x16]; lea eax, [rdx-1];
+            // cmp eax, ecx; cmovb ecx, edx; T: test ecx, ecx; ret
+            // (rax, rdx and the flags are free at the seven places: the code there sets them again)
+            byte[] size = Hex("418B4E1081F900600000750D410FB756168D42FF39C80F42CA85C9C3");
+            int noteAt = copyAt >= 0 && sites.Count == 7 ? FindFreeCodeSpace(data, copyAt, note.Length + size.Length) : -1;
+            if (noteAt < 0 || !InSameSection(data, sites.Append(copyAt).Append(noteAt).ToArray()))
+            {
+                log($"bone palette trim skipped (copy matches={copies}, upload matches={sites.Count}, free space=0x{noteAt:x})");
+                return false;
+            }
+            int sizeAt = noteAt + note.Length, call = copyAt + copy.Length - 1;
+            int memcpy = call + 5 + BitConverter.ToInt32(data, call + 1);
+            Array.Copy(note, 0, data, noteAt, note.Length);
+            Array.Copy(size, 0, data, sizeAt, size.Length);
+            Array.Copy(BitConverter.GetBytes(memcpy - sizeAt), 0, data, sizeAt - 4, 4);
+            Array.Copy(BitConverter.GetBytes(noteAt - (call + 5)), 0, data, call + 1, 4);
+            foreach (int at in sites)
+            {
+                data[at] = 0xE8;
+                Array.Copy(BitConverter.GetBytes(sizeAt - (at + 5)), 0, data, at + 1, 4);
+                data[at + 5] = 0x66; data[at + 6] = 0x90;
+            }
+            log($"bone palette trim applied (copy=0x{call:x}, stubs=0x{noteAt:x})");
+            return true;
+        }
+
+        // `size` unused zero bytes (with 4 more before them) in the last 256 of the section holding `inside`, as
+        // near to its end as possible: another patch may have put its code there.
+        private static int FindFreeCodeSpace(byte[] exe, int inside, int size)
+        {
+            int pe = BitConverter.ToInt32(exe, 0x3C);
+            int sections = BitConverter.ToUInt16(exe, pe + 6), optional = BitConverter.ToUInt16(exe, pe + 20);
+            for (int s = 0; s < sections; s++)
+            {
+                int header = pe + 24 + optional + s * 40;
+                int start = BitConverter.ToInt32(exe, header + 20), end = start + BitConverter.ToInt32(exe, header + 16);
+                if (inside < start || inside >= end) continue;
+                for (int at = end - 1, free = 0; at >= end - 256 - 4 && at > inside; at--)
+                {
+                    free = exe[at] == 0 ? free + 1 : 0;
+                    if (free == size + 4) return at + 4;
+                }
+                return -1;
+            }
+            return -1;
+        }
+
+        public bool UpgradeBonePaletteTrim(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var marker = Path.Combine(_runHybrid, BonePaletteUpgradeMarker);
+            if (File.Exists(marker) && File.ReadAllLines(marker).Contains(exeName, StringComparer.OrdinalIgnoreCase)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var bytes = File.ReadAllBytes(path);
+            bool patched = ApplyBonePaletteTrim(bytes, log);
+            if (patched) File.WriteAllBytes(path, bytes);
+            File.AppendAllLines(marker, new[] { exeName });
+            return patched;
         }
 
         private static int FindUniqueCallTo(byte[] data, byte[] prefix, byte[] suffix, int targetOffset, int startOff, int endOff, out int count)

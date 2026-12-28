@@ -3,6 +3,7 @@ using System.IO;
 using System.Text.Json;
 using AstroHybrid.App.Models;
 using AstroHybrid.App.Services;
+using AstroHybrid.App.ViewModels;
 using Xunit;
 
 namespace AstroHybrid.App.Tests
@@ -17,10 +18,26 @@ namespace AstroHybrid.App.Tests
             var settings = JsonSerializer.Deserialize<AppSettings>("{}")!;
             var env = new LauncherService(root).BuildEnvironmentVariables(settings, null, "NVIDIA");
             Assert.Equal("bilinear", env["ASTROHYBRID_PRESENT_FILTER"]);
+            Assert.DoesNotContain("ASTROHYBRID_NATIVE_ULTRAWIDE", env.Keys);
+            Assert.DoesNotContain(PresentationOptions.SideFillVariable, env.Keys);
             Assert.Equal("default", env["ASTROHYBRID_DLSS_PRESET"]);
             Assert.Equal("0", env["ASTROHYBRID_UPSCALER_VIEW_CACHE"]);
             Assert.Equal("0", env["ASTROHYBRID_DLSSG_DISPLAY_FIT"]);
             Assert.Equal("0", env["ASTROHYBRID_DLSSG_DISPLAY_CAP"]);
+        }
+
+        // #628: NVIDIA's frame generation does not follow VSync on Vulkan, so the note must not promise it.
+        [Theory]
+        [InlineData(false, false, true)]
+        [InlineData(false, true, true)]
+        [InlineData(true, false, false)]
+        public void VSyncNotePromisesNoTearingOnlyWhereVSyncApplies(bool dlssFrameGen, bool fsrFrameGen, bool noTearing)
+        {
+            var note = GraphicsSettingsViewModel.VSyncNoteFor(dlssFrameGen, fsrFrameGen);
+
+            Assert.Equal(noTearing, note.Contains("(no tearing)"));
+            Assert.Equal(!noTearing, note.Contains("can tear"));
+            Assert.Equal(dlssFrameGen, note.Contains("at or below your screen's refresh rate"));
         }
 
         [Theory]
@@ -56,6 +73,40 @@ namespace AstroHybrid.App.Tests
             }, null, "NVIDIA");
             Assert.Equal(expected, env["ASTROHYBRID_DLSSG_DISPLAY_FIT"]);
             Assert.Equal(expected, env["ASTROHYBRID_DLSSG_DISPLAY_CAP"]);
+        }
+
+        [Theory]
+        [InlineData(5, 0, "auto")]
+        [InlineData(5, 1, "black")]
+        [InlineData(6, 1, "black")]
+        [InlineData(6, 99, "auto")]
+        public void SideFillOnlyReachesNativeWideVariants(int size, int fill, string expected)
+        {
+            var runtime = Path.Combine(root, "Build", "RunHybrid");
+            Directory.CreateDirectory(runtime);
+            File.WriteAllText(Path.Combine(runtime, GameFeatures.FileName), JsonSerializer.Serialize(new GameFeatures
+            {
+                Ultrawide = true,
+                SuperUltrawide = true,
+                UltrawidePatchVersion = NativeUltrawidePatcher.CurrentPatchVersion
+            }));
+            var settings = JsonSerializer.Deserialize<AppSettings>($"{{\"size\":{size},\"ultrawideSideFill\":{fill}}}")!;
+            settings.Sanitize();
+            bool superUltrawide = settings.IsSuperUltrawideSize;
+            var variant = superUltrawide ? "SuperUltrawide" : "Ultrawide";
+            File.WriteAllBytes(Path.Combine(runtime, $"AstroBot-NonRT-{variant}-SoftAssert.exe"),
+                NativeUltrawidePatcherTests.CreateNativeVariantFixture(superUltrawide));
+            var launcher = new LauncherService(root);
+            var env = launcher.BuildEnvironmentVariables(settings, null, "NVIDIA");
+            Assert.Equal("1", env["ASTROHYBRID_NATIVE_ULTRAWIDE"]);
+            Assert.Equal(expected, env[PresentationOptions.SideFillVariable]);
+            Assert.Equal(new[] { "Auto", "Black" }, PresentationOptions.SideFillLabels);
+
+            settings.Ultrawide = false;
+            settings.Size = 3;
+            var standard = launcher.BuildEnvironmentVariables(settings, null, "NVIDIA");
+            Assert.DoesNotContain("ASTROHYBRID_NATIVE_ULTRAWIDE", standard.Keys);
+            Assert.DoesNotContain(PresentationOptions.SideFillVariable, standard.Keys);
         }
 
         public void Dispose() { if (Directory.Exists(root)) Directory.Delete(root, true); }

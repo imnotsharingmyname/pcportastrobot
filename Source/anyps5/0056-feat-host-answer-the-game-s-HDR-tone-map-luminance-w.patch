@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] feat(host): answer the game's HDR tone-map luminance with the
+ display's
+
+sceSystemServiceGetHdrToneMapLuminance always got the SDR answer. With Kyty
+HDR10 output allowed, the host now answers with what Kyty resolved from
+Windows (KytyGpuGetHostHdr: peak, full-frame peak and black of the
+display the window is on, or the launcher's calibration). The game tone
+maps its highlights to that peak, as a PS5 does after its HDR
+calibration. Without the export, or with HDR off, the answer is
+unchanged.
+
+HostHdrRelay.hpp holds the conversion. HostHdrRelay tests it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../prx/libAstroHybridHost/CMakeLists.txt     |   8 ++
+ core/libs/prx/libAstroHybridHost/Export.cpp   |  52 ++++++++-
+ .../include/HostHdrRelay.hpp                  |  48 +++++++++
+ .../libAstroHybridHost/tests/HostHdrRelay.cpp | 100 ++++++++++++++++++
+ 4 files changed, 204 insertions(+), 4 deletions(-)
+ create mode 100644 core/libs/prx/libAstroHybridHost/include/HostHdrRelay.hpp
+ create mode 100644 core/libs/prx/libAstroHybridHost/tests/HostHdrRelay.cpp
+
+diff --git a/core/libs/prx/libAstroHybridHost/CMakeLists.txt b/core/libs/prx/libAstroHybridHost/CMakeLists.txt
+index c79c989..7c7f1f0 100644
+--- a/core/libs/prx/libAstroHybridHost/CMakeLists.txt
++++ b/core/libs/prx/libAstroHybridHost/CMakeLists.txt
+@@ -12,3 +12,11 @@ if(BUILD_TESTING)
+     set_target_properties(astrohybrid_host_trophy_relay_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+     add_test(NAME astrohybrid_host_trophy_relay COMMAND astrohybrid_host_trophy_relay_tests)
+ endif()
++
++add_test_executable(astrohybrid_host_hdr_relay_tests EXCLUDE_FROM_ALL tests/HostHdrRelay.cpp)
++target_include_directories(astrohybrid_host_hdr_relay_tests PRIVATE ${LIBS_INCLUDE_DIR})
++configure_windows_unwind(astrohybrid_host_hdr_relay_tests)
++if(BUILD_TESTING)
++    set_target_properties(astrohybrid_host_hdr_relay_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
++    add_test(NAME astrohybrid_host_hdr_relay COMMAND astrohybrid_host_hdr_relay_tests)
++endif()
+diff --git a/core/libs/prx/libAstroHybridHost/Export.cpp b/core/libs/prx/libAstroHybridHost/Export.cpp
+index 4bada77..49ee12d 100644
+--- a/core/libs/prx/libAstroHybridHost/Export.cpp
++++ b/core/libs/prx/libAstroHybridHost/Export.cpp
+@@ -20,6 +20,16 @@
+ #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
+ #include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
+ #include "prx/libAstroHybridHost/include/TrophyRelay.hpp"
++#include "prx/libAstroHybridHost/include/HostHdrRelay.hpp"
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
+ 
+ namespace {
+ 
+@@ -290,7 +300,34 @@ int TrophyPackagePath(void*, std::uint32_t serviceLabel, char* path, std::uint32
+ 
+ const HostCallbacks g_callbacks{sizeof(HostCallbacks), KytyGpuAbiVersion, nullptr, Log, AddGpuEvent, DeleteGpuEvent, DeliverEvent, nullptr, nullptr, DonateGuestRange, PublishPad, RequestExit, FetchPadOutput, PublishPadMotion, FetchTrophyUnlock, TrophyPackagePath};
+ 
+-float g_reportedToneMapPeak = 0.0f;
++std::atomic<float> g_reportedToneMapPeak{0.0f};
++
++// kyty_gpu.dll's KytyGpuGetHostHdr, looked up once Kyty is loaded. An older Kyty without it keeps
++// the SDR answer.
++AstroHybridHost::KytyGetHostHdrFn KytyHostHdrFunction() {
++#ifdef _WIN32
++    static std::atomic<AstroHybridHost::KytyGetHostHdrFn> cached{nullptr};
++    auto function = cached.load(std::memory_order_acquire);
++    if (function != nullptr) return function;
++    HMODULE module = GetModuleHandleA("kyty_gpu.dll");
++    if (module == nullptr) return nullptr;
++    function = reinterpret_cast<AstroHybridHost::KytyGetHostHdrFn>(reinterpret_cast<void*>(GetProcAddress(module, "KytyGpuGetHostHdr")));
++    cached.store(function, std::memory_order_release);
++    return function;
++#else
++    return nullptr;
++#endif
++}
++
++void LogHostHdr(const AgcDriver::HostHdrStatus& status) {
++    static std::mutex mutex;
++    static std::uint64_t logged = ~std::uint64_t{0};
++    std::lock_guard lock(mutex);
++    if (logged == status.generation) return;
++    logged = status.generation;
++    if (status.available) std::fprintf(stderr, "[astrohybrid host] HDR for the game: peak %.1f nits, full frame %.1f nits, black %.4f nits\n", status.display.maxLuminance, status.display.maxFullFrameLuminance, status.display.minLuminance);
++    else std::fprintf(stderr, "[astrohybrid host] HDR for the game: unavailable (SDR tone map, %.0f nits)\n", AgcDriver::SdrToneMapLuminanceNits);
++}
+ 
+ }
+ 
+@@ -301,13 +338,20 @@ const HostCallbacks* AstroHybridHostCallbacks_nid_no_patch() {
+     return &g_callbacks;
+ }
+ 
++// sceSystemServiceGetHdrToneMapLuminance (libSceSystemService) reads the display through this: the
++// peak, full-frame and black luminance Kyty measured with DXGI on its window's display, or the ones
++// the user calibrated in the launcher, once Windows HDR and the user's choice let the game render HDR.
+ void AstroHybridHostHdr_nid_no_patch(AgcDriver::HostHdrStatus& status) {
+-    status = AgcDriver::HostHdrStatus{};
+-    status.reportedToneMapPeak = g_reportedToneMapPeak;
++    AstroHybridHost::KytyHostHdr kyty{};
++    kyty.structSize = sizeof(kyty);
++    const auto function = KytyHostHdrFunction();
++    const int result = function != nullptr ? function(&kyty) : -1;
++    status = AstroHybridHost::HostHdrFromKyty(result, kyty, g_reportedToneMapPeak.load(std::memory_order_relaxed));
++    LogHostHdr(status);
+ }
+ 
+ void AstroHybridNoteReportedToneMapPeak_nid_no_patch(float nits) {
+-    g_reportedToneMapPeak = nits;
++    g_reportedToneMapPeak.store(nits, std::memory_order_relaxed);
+ }
+ 
+ }
+diff --git a/core/libs/prx/libAstroHybridHost/include/HostHdrRelay.hpp b/core/libs/prx/libAstroHybridHost/include/HostHdrRelay.hpp
+new file mode 100644
+index 0000000..434498f
+--- /dev/null
++++ b/core/libs/prx/libAstroHybridHost/include/HostHdrRelay.hpp
+@@ -0,0 +1,48 @@
++#ifndef CORE_LIBS_PRX_LIBASTROHYBRIDHOST_INCLUDE_HOSTHDRRELAY_HPP
++#define CORE_LIBS_PRX_LIBASTROHYBRIDHOST_INCLUDE_HOSTHDRRELAY_HPP
++
++#include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
++#include <cstddef>
++#include <cstdint>
++
++namespace AstroHybridHost {
++
++// KytyGpuHostHdr of kytyGpuApi.h, read through kyty_gpu.dll's KytyGpuGetHostHdr export: what Kyty
++// knows about the display its window is on and the user's HDR choice. Kyty is built by another
++// compiler, so only this fixed-size layout crosses the module boundary.
++struct KytyHostHdr {
++    std::uint32_t structSize;    // in: sizeof(KytyHostHdr) of the caller; out: bytes Kyty wrote
++    std::uint32_t available;     // the game may render HDR10: user's choice, Windows HDR and the surface
++    std::uint32_t displayHdr;    // Windows HDR (advanced colour) is on for the window's display
++    std::uint32_t surfaceHdr10;  // the Vulkan surface offers HDR10 (ST 2084, BT.2020)
++    float maxLuminance;          // nits the game tone maps its highlights to (the display's peak)
++    float minLuminance;          // nits of black
++    float maxFullFrameLuminance; // nits a full-screen white may reach
++    float paperWhite;            // nits of SDR white in Kyty's overlays (informative here)
++    std::uint64_t generation;    // grows whenever a field above changes
++};
++
++static_assert(sizeof(KytyHostHdr) == 40);
++static_assert(offsetof(KytyHostHdr, maxLuminance) == 16);
++static_assert(offsetof(KytyHostHdr, generation) == 32);
++
++using KytyGetHostHdrFn = int (*)(KytyHostHdr*);
++
++// The status sceSystemServiceGetHdrToneMapLuminance reads (AgcDriverHostHdr), from Kyty's answer.
++// A missing Kyty export, an error, a short struct or HDR not available keep the SDR answer the
++// hybrid always gave (100 nits); luminances are checked like a DXGI output's (DisplayHdrFromOutput).
++inline AgcDriver::HostHdrStatus HostHdrFromKyty(int result, const KytyHostHdr& kyty, float reportedPeak) {
++    AgcDriver::HostHdrStatus status{};
++    status.reportedToneMapPeak = reportedPeak;
++    if (result != 0 || kyty.structSize < sizeof(KytyHostHdr)) return status;
++    status.surfaceHdr10 = kyty.surfaceHdr10 != 0;
++    status.generation = kyty.generation;
++    status.displayGeneration = kyty.generation;
++    status.display = AgcDriver::DisplayHdrFromOutput(kyty.available != 0, kyty.maxLuminance, kyty.minLuminance, kyty.maxFullFrameLuminance);
++    status.available = status.display.hdr;
++    return status;
++}
++
++}
++
++#endif
+diff --git a/core/libs/prx/libAstroHybridHost/tests/HostHdrRelay.cpp b/core/libs/prx/libAstroHybridHost/tests/HostHdrRelay.cpp
+new file mode 100644
+index 0000000..c913d26
+--- /dev/null
++++ b/core/libs/prx/libAstroHybridHost/tests/HostHdrRelay.cpp
+@@ -0,0 +1,100 @@
++#include "prx/libAstroHybridHost/include/HostHdrRelay.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace {
++
++using AstroHybridHost::HostHdrFromKyty;
++using AstroHybridHost::KytyHostHdr;
++
++void check(bool condition, const char* message) {
++    if (condition) return;
++    std::fprintf(stderr, "%s\n", message);
++    std::abort();
++}
++
++KytyHostHdr Display(float peak, float black, float fullFrame) {
++    KytyHostHdr kyty{};
++    kyty.structSize = sizeof(kyty);
++    kyty.available = 1;
++    kyty.displayHdr = 1;
++    kyty.surfaceHdr10 = 1;
++    kyty.maxLuminance = peak;
++    kyty.minLuminance = black;
++    kyty.maxFullFrameLuminance = fullFrame;
++    kyty.paperWhite = 200.0f;
++    kyty.generation = 3;
++    return kyty;
++}
++
++void missingKytyKeepsSdr() {
++    const auto status = HostHdrFromKyty(-1, Display(1000.0f, 0.0f, 250.0f), 0.0f);
++    check(!status.available && !status.display.hdr && !status.surfaceHdr10, "a Kyty without the export leaves the game in SDR");
++    check(status.generation == 0 && status.displayGeneration == 0, "a missing Kyty reports no generation");
++    check(AgcDriver::ToneMapPeakNits(status) == AgcDriver::SdrToneMapLuminanceNits, "the SDR tone map peak stays at the SDR reference");
++}
++
++void shortStructKeepsSdr() {
++    auto kyty = Display(1000.0f, 0.0f, 250.0f);
++    kyty.structSize = 16;
++    const auto status = HostHdrFromKyty(0, kyty, 0.0f);
++    check(!status.available, "an answer smaller than the layout is not trusted");
++}
++
++void hdrOffKeepsTheSdrAnswer() {
++    KytyHostHdr kyty{};
++    kyty.structSize = sizeof(kyty);
++    const auto status = HostHdrFromKyty(0, kyty, 0.0f);
++    const AgcDriver::HostHdrStatus sdr{};
++    check(status.available == sdr.available && status.surfaceHdr10 == sdr.surfaceHdr10 && status.display.hdr == sdr.display.hdr,
++          "HDR off answers exactly what the stub answered");
++    check(status.display.maxLuminance == sdr.display.maxLuminance && status.generation == sdr.generation, "HDR off carries no luminance");
++}
++
++void unavailableIgnoresLuminance() {
++    auto kyty = Display(1000.0f, 0.0f, 250.0f);
++    kyty.available = 0;
++    const auto status = HostHdrFromKyty(0, kyty, 0.0f);
++    check(!status.available && status.display.maxLuminance == 0.0f, "luminance without HDR output does not reach the game");
++}
++
++void availableCarriesTheDisplay() {
++    const auto status = HostHdrFromKyty(0, Display(1013.0f, 0.0f, 266.0f), 0.0f);
++    check(status.available && status.display.hdr && status.surfaceHdr10, "HDR output reaches the game");
++    check(status.display.maxLuminance == 1013.0f, "the peak is the display's");
++    check(status.display.maxFullFrameLuminance == 266.0f, "the full-frame luminance is the display's");
++    check(status.display.minLuminance == 0.0f, "the black level is the display's");
++    check(status.generation == 3 && status.displayGeneration == 3, "the generation follows Kyty's");
++    check(AgcDriver::ToneMapPeakNits(status) == 1013.0f, "the tone map peak is the display's peak");
++}
++
++void invalidLuminanceUsesTheDefaultDisplay() {
++    const auto status = HostHdrFromKyty(0, Display(0.0f, 0.0f, 0.0f), 0.0f);
++    check(status.available && status.display.maxLuminance == AgcDriver::UndescribedHdrDisplay.maxLuminance,
++          "an HDR display that reports no luminance gets the undescribed default");
++    const auto clamped = HostHdrFromKyty(0, Display(600.0f, 700.0f, 900.0f), 0.0f);
++    check(clamped.display.minLuminance == 0.0f && clamped.display.maxFullFrameLuminance == 600.0f,
++          "black above peak and full frame above peak are not passed on");
++}
++
++void reportedPeakIsKept() {
++    const auto status = HostHdrFromKyty(0, Display(1000.0f, 0.0f, 250.0f), 1000.0f);
++    check(status.reportedToneMapPeak == 1000.0f, "the peak the game was told is kept");
++    const auto sdr = HostHdrFromKyty(-1, KytyHostHdr{}, 800.0f);
++    check(AgcDriver::PqToSdrWhiteNits(sdr) == 800.0f, "the PQ to SDR white stays the peak the game was told");
++}
++
++}
++
++int main() {
++    missingKytyKeepsSdr();
++    shortStructKeepsSdr();
++    hdrOffKeepsTheSdrAnswer();
++    unavailableIgnoresLuminance();
++    availableCarriesTheDisplay();
++    invalidLuminanceUsesTheDefaultDisplay();
++    reportedPeakIsKept();
++    std::puts("astrohybrid host HDR relay tests passed");
++    return 0;
++}
+-- 
+2.56.1.windows.2
+

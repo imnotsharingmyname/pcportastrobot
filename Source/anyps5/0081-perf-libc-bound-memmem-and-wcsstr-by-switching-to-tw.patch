@@ -1,0 +1,322 @@
+From 46a5512ae23851b27a3dc698592db9e023de5703 Mon Sep 17 00:00:00 2001
+From: louise-patra <rocklouis055@gmail.com>
+Date: Sun, 1 Nov 2026 16:33:59 +0530
+Subject: [PATCH 081/129] perf(libc): bound memmem and wcsstr by switching to
+ two-way search
+
+Both scanned every position naively, so a periodic needle such as
+'a'*4095+'b' in a run of 'a' cost needle length times haystack length
+comparisons. The naive scan now counts the units it compared without a
+match and hands the rest of the haystack to the Crochemore-Perrin
+two-way search once that exceeds the distance scanned plus 256, which
+keeps the result the first occurrence and the work linear. memmem also
+skips to candidates with memchr.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit df53fe581b32d3cb2f9890438e1c5e4212e2a898)
+---
+ core/libs/prx/libc/src/Strings.cpp   | 125 +++++++++++++++++++++++++--
+ core/libs/tests/GuestStrings.cpp     |  58 +++++++++++++
+ core/libs/tests/GuestWideStrings.cpp |  61 +++++++++++++
+ 3 files changed, 236 insertions(+), 8 deletions(-)
+
+diff --git a/core/libs/prx/libc/src/Strings.cpp b/core/libs/prx/libc/src/Strings.cpp
+index c64cc2e310..32428cc8a5 100644
+--- a/core/libs/prx/libc/src/Strings.cpp
++++ b/core/libs/prx/libc/src/Strings.cpp
+@@ -1,4 +1,5 @@
+ #include "prx/libc/include/Api.hpp"
++#include <algorithm>
+ #include <bit>
+ #include <cstddef>
+ #include <cstdint>
+@@ -77,6 +78,93 @@ size_t Length(const char16_t* s) {
+     return length;
+ }
+ 
++constexpr size_t NaiveSearchSlack = 256;
++
++template<typename TUnit, typename TBefore>
++size_t MaximalSuffix(const TUnit* needle, size_t length, size_t& period, TBefore before) {
++    size_t suffix = SIZE_MAX;
++    size_t candidate = 0;
++    size_t offset = 1;
++    period = 1;
++    while (candidate + offset < length) {
++        const TUnit next = needle[candidate + offset];
++        const TUnit current = needle[suffix + offset];
++        if (before(next, current)) {
++            candidate += offset;
++            offset = 1;
++            period = candidate - suffix;
++        } else if (next == current) {
++            if (offset != period) {
++                ++offset;
++            } else {
++                candidate += period;
++                offset = 1;
++            }
++        } else {
++            suffix = candidate++;
++            offset = period = 1;
++        }
++    }
++    return suffix;
++}
++
++template<typename TUnit>
++size_t CriticalFactorization(const TUnit* needle, size_t length, size_t& period) {
++    if (length < 3) {
++        period = 1;
++        return length - 1;
++    }
++    size_t forwardPeriod = 1;
++    size_t reversePeriod = 1;
++    const size_t forward = MaximalSuffix(needle, length, forwardPeriod, [](TUnit a, TUnit b) { return a < b; });
++    const size_t reverse = MaximalSuffix(needle, length, reversePeriod, [](TUnit a, TUnit b) { return b < a; });
++    if (reverse + 1 < forward + 1) {
++        period = forwardPeriod;
++        return forward + 1;
++    }
++    period = reversePeriod;
++    return reverse + 1;
++}
++
++template<typename TUnit, typename TAvailable>
++const TUnit* TwoWaySearch(const TUnit* haystack, const TUnit* needle, size_t length, TAvailable available) {
++    size_t period = 1;
++    const size_t suffix = CriticalFactorization(needle, length, period);
++    size_t start = 0;
++    if (std::equal(needle, needle + suffix, needle + period)) {
++        size_t memory = 0;
++        while (available(start + length)) {
++            size_t index = std::max(suffix, memory);
++            while (index < length && needle[index] == haystack[index + start]) ++index;
++            if (index < length) {
++                start += index - suffix + 1;
++                memory = 0;
++                continue;
++            }
++            index = suffix - 1;
++            while (memory < index + 1 && needle[index] == haystack[index + start]) --index;
++            if (index + 1 < memory + 1) return haystack + start;
++            start += period;
++            memory = length - period;
++        }
++        return nullptr;
++    }
++    period = std::max(suffix, length - suffix) + 1;
++    while (available(start + length)) {
++        size_t index = suffix;
++        while (index < length && needle[index] == haystack[index + start]) ++index;
++        if (index < length) {
++            start += index - suffix + 1;
++            continue;
++        }
++        index = suffix - 1;
++        while (index != SIZE_MAX && needle[index] == haystack[index + start]) --index;
++        if (index == SIZE_MAX) return haystack + start;
++        start += period;
++    }
++    return nullptr;
++}
++
+ std::string AsciiPrefix(const char16_t* text) {
+     std::string prefix;
+     for (; *text != 0 && *text < 0x80; ++text) prefix.push_back(static_cast<char>(*text));
+@@ -383,11 +471,19 @@ void* APS5_VABI memmem_nid_postfix(const void* haystack, size_t haystacklen, con
+     if (haystacklen < needlelen) return nullptr;
+     const auto* h = static_cast<const unsigned char*>(haystack);
+     const auto* n = static_cast<const unsigned char*>(needle);
+-    const unsigned char first = n[0];
+     const size_t limit = haystacklen - needlelen;
+-    for (size_t i = 0; i <= limit; ++i) {
+-        if (h[i] == first && std::memcmp(h + i, n, needlelen) == 0) {
+-            return const_cast<unsigned char*>(h + i);
++    size_t wasted = 0;
++    for (size_t start = 0; start <= limit; ++start) {
++        const void* candidate = std::memchr(h + start, n[0], limit - start + 1);
++        if (candidate == nullptr) return nullptr;
++        start = static_cast<size_t>(static_cast<const unsigned char*>(candidate) - h);
++        size_t matched = 1;
++        while (matched < needlelen && h[start + matched] == n[matched]) ++matched;
++        if (matched == needlelen) return const_cast<unsigned char*>(h + start);
++        wasted += matched;
++        if (wasted > start + NaiveSearchSlack) {
++            const size_t rest = haystacklen - start - 1;
++            return const_cast<unsigned char*>(TwoWaySearch(h + start + 1, n, needlelen, [rest](size_t end) { return end <= rest; }));
+         }
+     }
+     return nullptr;
+@@ -802,10 +898,23 @@ const char16_t* APS5_VABI wcsrchr_nid_postfix(const char16_t* s, char16_t c) {
+ const char16_t* APS5_VABI wcsstr_nid_postfix(const char16_t* haystack, const char16_t* needle) {
+     const size_t length = Length(needle);
+     if (length == 0) return haystack;
+-    for (; *haystack != 0; ++haystack) {
+-        size_t matched = 0;
+-        while (matched < length && haystack[matched] == needle[matched]) ++matched;
+-        if (matched == length) return haystack;
++    size_t wasted = 0;
++    for (size_t start = 0; haystack[start] != 0; ++start) {
++        if (haystack[start] != needle[0]) continue;
++        size_t matched = 1;
++        while (matched < length && haystack[start + matched] == needle[matched]) ++matched;
++        if (matched == length) return haystack + start;
++        wasted += matched;
++        if (wasted > start + NaiveSearchSlack) {
++            const char16_t* rest = haystack + start + 1;
++            size_t known = 0;
++            return TwoWaySearch(rest, needle, length, [rest, &known](size_t end) {
++                for (; known < end; ++known) {
++                    if (rest[known] == 0) return false;
++                }
++                return true;
++            });
++        }
+     }
+     return nullptr;
+ }
+diff --git a/core/libs/tests/GuestStrings.cpp b/core/libs/tests/GuestStrings.cpp
+index 7493440bc0..dd536195f0 100644
+--- a/core/libs/tests/GuestStrings.cpp
++++ b/core/libs/tests/GuestStrings.cpp
+@@ -537,6 +537,64 @@ int main() {
+     Require(memmem_nid_postfix(hay, 11, "world", 0) == hay);
+     Require(memmem_nid_postfix(hay, 5, "world", 5) == nullptr);
+     Require(memmem_nid_postfix(hay, 11, "xyz", 3) == nullptr);
++    std::uint32_t seed = 12345;
++    const auto next = [&seed](std::uint32_t bound) {
++        seed = seed * 1103515245u + 12345u;
++        return (seed >> 16) % bound;
++    };
++    for (int round = 0; round < 4000; ++round) {
++        const std::uint32_t alphabet = 1 + next(3);
++        unsigned char haystack[1536];
++        unsigned char needle[40];
++        const std::size_t haystackLength = next(2) == 0 ? next(64) : next(sizeof(haystack) + 1);
++        const std::size_t needleLength = next(sizeof(needle) + 1);
++        for (std::size_t i = 0; i < haystackLength; ++i) haystack[i] = static_cast<unsigned char>(next(alphabet) * 0x7f);
++        for (std::size_t i = 0; i < needleLength; ++i) needle[i] = static_cast<unsigned char>(next(alphabet) * 0x7f);
++        if (needleLength != 0 && needleLength <= haystackLength && next(2) == 0) {
++            std::memcpy(haystack + next(static_cast<std::uint32_t>(haystackLength - needleLength + 1)), needle, needleLength);
++        }
++        const void* expected = needleLength == 0 ? haystack : nullptr;
++        for (std::size_t i = 0; expected == nullptr && i + needleLength <= haystackLength; ++i) {
++            if (std::memcmp(haystack + i, needle, needleLength) == 0) expected = haystack + i;
++        }
++        Require(memmem_nid_postfix(haystack, haystackLength, needle, needleLength) == expected);
++    }
++    for (int round = 0; round < 4000; ++round) {
++        unsigned char word[4];
++        const std::size_t wordLength = 1 + next(4);
++        for (std::size_t i = 0; i < wordLength; ++i) word[i] = static_cast<unsigned char>(next(3));
++        std::string needle;
++        const std::size_t needleLength = 2 + next(60);
++        for (std::size_t i = 0; i < needleLength; ++i) needle.push_back(static_cast<char>(word[i % wordLength]));
++        needle.back() = static_cast<char>(next(4));
++        std::string haystack;
++        const std::size_t haystackLength = 300 + next(3000);
++        while (haystack.size() < haystackLength) {
++            if (next(64) == 0) {
++                haystack += needle;
++            } else if (next(16) == 0) {
++                haystack.push_back(static_cast<char>(next(4)));
++            } else {
++                haystack.push_back(static_cast<char>(word[haystack.size() % wordLength]));
++            }
++        }
++        const void* expected = nullptr;
++        for (std::size_t i = 0; expected == nullptr && i + needle.size() <= haystack.size(); ++i) {
++            if (std::memcmp(haystack.data() + i, needle.data(), needle.size()) == 0) expected = haystack.data() + i;
++        }
++        Require(memmem_nid_postfix(haystack.data(), haystack.size(), needle.data(), needle.size()) == expected);
++    }
++    std::string boundedHaystack(2000, 'a');
++    boundedHaystack.push_back('b');
++    const std::string tail = std::string(40, 'a') + "b";
++    Require(memmem_nid_postfix(boundedHaystack.data(), boundedHaystack.size() - 1, tail.data(), tail.size()) == nullptr);
++    Require(memmem_nid_postfix(boundedHaystack.data(), boundedHaystack.size(), tail.data(), tail.size()) == boundedHaystack.data() + boundedHaystack.size() - tail.size());
++    std::string periodic(1 << 20, 'a');
++    std::string unmatched(1 << 12, 'a');
++    unmatched.back() = 'b';
++    Require(memmem_nid_postfix(periodic.data(), periodic.size(), unmatched.data(), unmatched.size()) == nullptr);
++    periodic.back() = 'b';
++    Require(memmem_nid_postfix(periodic.data(), periodic.size(), unmatched.data(), unmatched.size()) == periodic.data() + periodic.size() - unmatched.size());
+     char dest[16] = {};
+     Require(memccpy_nid_postfix(dest, "abc:def", ':', 8) == dest + 4);
+     Require(std::memcmp(dest, "abc:", 4) == 0);
+diff --git a/core/libs/tests/GuestWideStrings.cpp b/core/libs/tests/GuestWideStrings.cpp
+index 31eb92819e..4d08702286 100644
+--- a/core/libs/tests/GuestWideStrings.cpp
++++ b/core/libs/tests/GuestWideStrings.cpp
+@@ -230,6 +230,67 @@ int main() {
+     require(wcsstr_nid_postfix(haystack, u"") == haystack);
+     require(wcsstr_nid_postfix(haystack, u"three") == nullptr);
+     require(wcsstr_nid_postfix(u"tw", u"two") == nullptr);
++    {
++        std::uint32_t seed = 54321;
++        const auto next = [&seed](std::uint32_t bound) {
++            seed = seed * 1103515245u + 12345u;
++            return (seed >> 16) % bound;
++        };
++        for (int round = 0; round < 4000; ++round) {
++            const std::uint32_t alphabet = 1 + next(3);
++            char16_t text[1537] = {};
++            char16_t pattern[41] = {};
++            const std::size_t textLength = next(2) == 0 ? next(64) : next(1536 + 1);
++            const std::size_t patternLength = next(40 + 1);
++            for (std::size_t i = 0; i < textLength; ++i) text[i] = static_cast<char16_t>(0xfffd + next(alphabet));
++            for (std::size_t i = 0; i < patternLength; ++i) pattern[i] = static_cast<char16_t>(0xfffd + next(alphabet));
++            if (patternLength != 0 && patternLength <= textLength && next(2) == 0) {
++                std::memcpy(text + next(static_cast<std::uint32_t>(textLength - patternLength + 1)), pattern, patternLength * sizeof(char16_t));
++            }
++            if (textLength != 0 && next(4) == 0) text[next(static_cast<std::uint32_t>(textLength))] = 0;
++            std::size_t effective = 0;
++            while (text[effective] != 0) ++effective;
++            const char16_t* expected = patternLength == 0 ? text : nullptr;
++            for (std::size_t i = 0; expected == nullptr && i + patternLength <= effective; ++i) {
++                if (same(text + i, pattern, patternLength)) expected = text + i;
++            }
++            require(wcsstr_nid_postfix(text, pattern) == expected);
++        }
++        for (int round = 0; round < 4000; ++round) {
++            char16_t word[4];
++            const std::size_t wordLength = 1 + next(4);
++            for (std::size_t i = 0; i < wordLength; ++i) word[i] = static_cast<char16_t>(0xfff0 + next(3));
++            std::u16string needle;
++            const std::size_t needleLength = 2 + next(60);
++            for (std::size_t i = 0; i < needleLength; ++i) needle.push_back(word[i % wordLength]);
++            needle.back() = static_cast<char16_t>(0xfff0 + next(4));
++            std::u16string haystack;
++            const std::size_t haystackLength = 300 + next(3000);
++            while (haystack.size() < haystackLength) {
++                if (next(64) == 0) {
++                    haystack += needle;
++                } else if (next(16) == 0) {
++                    haystack.push_back(static_cast<char16_t>(0xfff0 + next(4)));
++                } else {
++                    haystack.push_back(word[haystack.size() % wordLength]);
++                }
++            }
++            if (next(4) == 0) haystack[next(static_cast<std::uint32_t>(haystack.size()))] = 0;
++            std::size_t effective = 0;
++            while (effective < haystack.size() && haystack[effective] != 0) ++effective;
++            const char16_t* expected = nullptr;
++            for (std::size_t i = 0; expected == nullptr && i + needle.size() <= effective; ++i) {
++                if (same(haystack.c_str() + i, needle.c_str(), needle.size())) expected = haystack.c_str() + i;
++            }
++            require(wcsstr_nid_postfix(haystack.c_str(), needle.c_str()) == expected);
++        }
++        std::u16string periodic(1 << 20, u'a');
++        std::u16string unmatched(1 << 12, u'a');
++        unmatched.back() = u'b';
++        require(wcsstr_nid_postfix(periodic.c_str(), unmatched.c_str()) == nullptr);
++        periodic.back() = u'b';
++        require(wcsstr_nid_postfix(periodic.c_str(), unmatched.c_str()) == periodic.c_str() + periodic.size() - unmatched.size());
++    }
+ 
+     require(wcspbrk_nid_postfix(haystack, u"wt") == haystack + 4);
+     require(wcspbrk_nid_postfix(haystack, u"xyz") == nullptr);
+-- 
+2.56.1.windows.2
+

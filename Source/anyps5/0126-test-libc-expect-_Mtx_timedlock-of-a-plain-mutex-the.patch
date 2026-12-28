@@ -1,0 +1,44 @@
+From 39999f7cce69b6089d8010c1c9861134c9fa63d8 Mon Sep 17 00:00:00 2001
+From: xXPBSXx <20614131+xXPBSXx@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 07:50:29 +0100
+Subject: [PATCH 126/129] test(libc): expect _Mtx_timedlock of a plain mutex
+ the caller owns to wait for the deadline and time out
+
+On a PS5 payload process (firmware 11.60, libSceLibcInternal through
+dlopen) a thread that already holds a plain mutex and calls
+_Mtx_timedlock with a deadline 100 ms ahead waits about 100 ms and
+returns 2 (timed out). AnyPS5 returned 3 (busy) at once.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+(cherry picked from commit 349bae0fba741a6c3195950f66d425dd359dd02f)
+---
+ core/libs/tests/GuestLibcThreads.cpp | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/tests/GuestLibcThreads.cpp b/core/libs/tests/GuestLibcThreads.cpp
+index 8c29df2cfa..97c4c975b1 100644
+--- a/core/libs/tests/GuestLibcThreads.cpp
++++ b/core/libs/tests/GuestLibcThreads.cpp
+@@ -146,7 +146,18 @@ static void TimedMutex() {
+     void* mutex = CreateMutex(tryable);
+     Xtime future = RelativeTime(60000);
+     Require(_Mtx_timedlock_nid_postfix(&mutex, &future) == success);
+-    Require(_Mtx_timedlock_nid_postfix(&mutex, &future) == busy);
++    const auto start = std::chrono::steady_clock::now();
++    Xtime shortDeadline = RelativeTime(100);
++    Require(_Mtx_timedlock_nid_postfix(&mutex, &shortDeadline) == timedout);
++    Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(90));
++    void* plainOwned = CreateMutex(plain);
++    Require(_Mtx_lock_nid_postfix(&plainOwned) == success);
++    const auto plainStart = std::chrono::steady_clock::now();
++    Xtime plainDeadline = RelativeTime(100);
++    Require(_Mtx_timedlock_nid_postfix(&plainOwned, &plainDeadline) == timedout);
++    Require(std::chrono::steady_clock::now() - plainStart >= std::chrono::milliseconds(90));
++    Require(_Mtx_unlock_nid_postfix(&plainOwned) == success);
++    _Mtx_destroy_nid_postfix(&plainOwned);
+     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+ 
+     Require(_Mtx_lock_nid_postfix(&mutex) == success);
+-- 
+2.56.1.windows.2
+

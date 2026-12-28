@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] feat(hdr): draw Kyty's overlays at paper white on HDR10
+
+The performance overlay, the control centre and trophy pop-ups use the
+HDR overlay shader on an HDR10 swapchain. Its SDR white was a constant
+250 nits. It now follows the paper white (KYTY_GPU_HDR_PAPER_WHITE,
+default 200 nits), patched into the shader's specialization constant.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../shaders/gpu_video_out_overlay.frag        | 21 ++++++++++++-------
+ src/graphics/presentation/systemOverlay.cpp   | 16 ++++++++++++--
+ 2 files changed, 28 insertions(+), 9 deletions(-)
+
+diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_overlay.frag b/src/graphics/host_gpu/shaders/gpu_video_out_overlay.frag
+index fcc7e7b..cd3046a 100644
+--- a/src/graphics/host_gpu/shaders/gpu_video_out_overlay.frag
++++ b/src/graphics/host_gpu/shaders/gpu_video_out_overlay.frag
+@@ -2,17 +2,20 @@
+ 
+ layout(location = 0) out vec4 color;
+ 
+-vec3 SdrToHdr10(vec3 rgb, bool source_linear) {
++// SDR white is shown at `paper_white` nits (ASTROHYBRID_HDR: KYTY_GPU_HDR_PAPER_WHITE, 250 when
++// nothing sets it).
++vec3 SdrToHdr10(vec3 rgb, bool source_linear, float paper_white) {
+ 	rgb = clamp(rgb, 0.0, 1.0);
+ 	vec3 linear = source_linear ? rgb :
+ 	    mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)),
+ 	        greaterThan(rgb, vec3(0.04045)));
+-	// Convert primaries and scale 250-nit reference white relative to 10,000 nits.
+-	const mat3 to_rec2020 = (250.0 / 10000.0) *
++	// Convert primaries and scale reference white relative to 10,000 nits.
++	const mat3 to_rec2020 =
+ 	    mat3(0.627404, 0.069097, 0.016391,
+ 	         0.329283, 0.919540, 0.088013,
+ 	         0.043313, 0.011362, 0.895595);
+-	vec3 powered = pow(to_rec2020 * linear, vec3(2610.0 / 16384.0));
++	vec3 powered = pow(clamp(to_rec2020 * linear * (paper_white / 10000.0), 0.0, 1.0),
++	                   vec3(2610.0 / 16384.0));
+ 	return pow((3424.0 / 4096.0 + (2413.0 / 128.0) * powered) /
+ 	               (1.0 + (2392.0 / 128.0) * powered), vec3(2523.0 / 32.0));
+ }
+@@ -21,16 +24,20 @@ vec3 SdrToHdr10(vec3 rgb, bool source_linear) {
+ layout(set = 0, binding = 0) uniform texture2D image;
+ layout(set = 1, binding = 0) uniform sampler image_sampler;
+ layout(location = 0) in struct { vec4 Color; vec2 UV; } In;
++// SystemOverlay patches the default (HdrPolicy::PatchSpecConstant): Dear ImGui's Vulkan backend
++// takes a shader module without specialization data.
++layout(constant_id = 0) const float PAPER_WHITE = 250.0;
+ 
+ void main() {
+ 	vec4 sampled = In.Color * texture(sampler2D(image, image_sampler), In.UV);
+-	color = vec4(SdrToHdr10(sampled.rgb, false), sampled.a);
++	color = vec4(SdrToHdr10(sampled.rgb, false, PAPER_WHITE), sampled.a);
+ }
+ #else
+ layout(location = 0) in vec2 uv;
+ layout(binding = 0) uniform sampler2D source;
+ layout(push_constant) uniform AlphaControl {
+-	uint flags; // bit 0: premultiplied, bit 1: HDR target, bit 2: PQ source, bit 3: linear source
++	uint  flags; // bit 0: premultiplied, bit 1: HDR target, bit 2: PQ source, bit 3: linear source
++	float paper_white; // nits of SDR white on an HDR target
+ };
+ 
+ void main() {
+@@ -43,7 +50,7 @@ void main() {
+ 		sampled.rgb = sampled.a > 0.0 ? sampled.rgb / sampled.a : vec3(0.0);
+ 	}
+ 	if (convert_to_hdr) {
+-		sampled.rgb = SdrToHdr10(sampled.rgb, (flags & 8u) != 0u);
++		sampled.rgb = SdrToHdr10(sampled.rgb, (flags & 8u) != 0u, paper_white);
+ 	}
+ 	if (!premultiplied || convert_to_hdr) {
+ 		sampled.rgb *= sampled.a;
+diff --git a/src/graphics/presentation/systemOverlay.cpp b/src/graphics/presentation/systemOverlay.cpp
+index e57ec47..e1690ab 100644
+--- a/src/graphics/presentation/systemOverlay.cpp
++++ b/src/graphics/presentation/systemOverlay.cpp
+@@ -10,6 +10,8 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/presentation/ddsImage.h"
+ #include "graphics/presentation/performanceOverlay.h"
++#include "graphics/presentation/window/hdrOutput.h"
++#include "graphics/presentation/window/hdrPolicy.h"
+ #include "hybrid/cheats/astroCheatMenu.h"
+ #include "hybrid/cheats/astroControlCentre.h"
+ #include "hybrid/cheats/astroCheatRuntime.h"
+@@ -33,6 +35,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <cstdio>
+ #include <cstdint>
+ #include <cstring>
+ #include <deque>
+@@ -1060,9 +1063,17 @@ struct SystemOverlay::Impl {
+ 		info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &color_format;
+ 		info.CheckVkResultFn = CheckVulkanResult;
+ 		if (IsHdrSwapchainFormat(format)) {
++			// ASTROHYBRID_HDR (window/hdrPolicy.h): SDR white at the chosen paper white; the shader's
++			// own 250 nits when nothing chose one.
++			imgui_hdr_spv.assign(std::begin(GPU_IMGUI_HDR_SPV), std::end(GPU_IMGUI_HDR_SPV));
++			const float paper_white = HdrOutput::Current().output.paper_white;
++			if (paper_white > 0.0f &&
++			    !HdrPolicy::PatchSpecConstant(imgui_hdr_spv, 0, HdrPolicy::FloatBits(paper_white))) {
++				std::printf("HDR: the overlay shader has no paper-white constant; overlays stay at 250 nits\n");
++			}
+ 			info.CustomShaderFragCreateInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+-			info.CustomShaderFragCreateInfo.codeSize = sizeof(GPU_IMGUI_HDR_SPV);
+-			info.CustomShaderFragCreateInfo.pCode    = GPU_IMGUI_HDR_SPV;
++			info.CustomShaderFragCreateInfo.codeSize = imgui_hdr_spv.size() * sizeof(uint32_t);
++			info.CustomShaderFragCreateInfo.pCode    = imgui_hdr_spv.data();
+ 		}
+ 		EXIT_IF(!ImGui_ImplVulkan_Init(&info));
+ 		vulkan_initialized = true;
+@@ -1776,6 +1787,7 @@ struct SystemOverlay::Impl {
+ 	GraphicContext&                       graphics;
+ 	ImGuiContext*                         imgui_context      = nullptr;
+ 	bool                                  vulkan_initialized = false;
++	std::vector<uint32_t>                 imgui_hdr_spv; // ASTROHYBRID_HDR: paper-white patched
+ 	bool                                  shift              = false;
+ 	bool                                  symbol_mode        = false;
+ 	bool                                  focus_pending      = true;
+-- 
+2.56.1.windows.2
+

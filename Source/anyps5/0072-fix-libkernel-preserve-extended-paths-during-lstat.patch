@@ -1,0 +1,29 @@
+From 93b5adc2f8c569cfe0de965418a65479cd49ac06 Mon Sep 17 00:00:00 2001
+From: MarcZX100 <MarcZX100@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 16:15:14 +0000
+Subject: [PATCH 072/129] fix(libkernel): preserve extended paths during lstat
+
+(cherry picked from commit 665e4cf5400f6768176abf2b7a1d92ebb5fbcc62)
+---
+ core/libs/prx/libkernel/File/src/NativeStat.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/core/libs/prx/libkernel/File/src/NativeStat.cpp b/core/libs/prx/libkernel/File/src/NativeStat.cpp
+index c8206933ef..5cdbe3f9a4 100644
+--- a/core/libs/prx/libkernel/File/src/NativeStat.cpp
++++ b/core/libs/prx/libkernel/File/src/NativeStat.cpp
+@@ -25,6 +25,11 @@ struct NativeStat : __stat64 {
+     bool isSymbolicLink = false;
+ };
+ static bool NativeStatPath(const std::filesystem::path& path, std::filesystem::path& prepared) {
++    const auto& input = path.native();
++    if (input.starts_with(L"\\\\?\\") || input.starts_with(L"\\\\.\\")) {
++        prepared = path;
++        return true;
++    }
+     std::error_code error;
+     prepared = std::filesystem::absolute(path, error);
+     if (error) {
+-- 
+2.56.1.windows.2
+

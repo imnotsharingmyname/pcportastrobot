@@ -1,0 +1,71 @@
+From b9bc70d47e4dce20783393779a18ee212c1ef1a5 Mon Sep 17 00:00:00 2001
+From: zaryabzip <110787259+zaryabzip@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:18:23 +0500
+Subject: [PATCH 156/159] fix(libSceAudioOut): open an output that appears
+ after an AudioOut2 context was created
+
+(cherry picked from commit 27d67e7689ce0e25bbdccabc84c6cc0f458770dd)
+
+AstroHybrid backport: Keep the pinned context creation contract for unavailable host output.
+---
+ .../libSceAudioOut/src/AudioOut2Context.cpp   |  6 ++++-
+ .../tests/AudioOut2DefaultOutput.cpp          | 22 +++++++++++++++++++
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+index 3daa20903b..edb0e4a6ab 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+@@ -393,7 +393,11 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
+         AudioOut2TraceSeconds(), params->max_ports, params->max_object_ports, params->guarantee_object_ports, params->queue_depth, params->num_grains, params->flags, buffer, buffer_size,
+         static_cast<void*>(context), context->grain, 1000.0 * context->grain / AUDIO_OUT2_SAMPLE_RATE, context->queueDepth, AUDIO_OUT2_SAMPLE_RATE);
+     context->device = OpenDevice(*context);
+-    context->deviceBacked = context->device != 0;
++    context->deviceBacked = true;
++    if (context->device == 0) {
++        context->nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
++        context->publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
++    }
+     *ctx = reinterpret_cast<AudioOut2ContextHandle>(context);
+     return 0;
+ }
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp
+index 2462cb47eb..4a43bbe601 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp
+@@ -34,6 +34,27 @@ bool SecondPassedSince(std::chrono::steady_clock::time_point stamp) {
+     return std::chrono::steady_clock::now() - stamp >= std::chrono::seconds(1);
+ }
+ 
++void CheckOutputThatAppearsLater() {
++    AudioOut2ContextParam params{};
++    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
++    params.queue_depth = 64;
++    AudioOut2ContextHandle context = 0;
++    failNextOpens = 1;
++    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0 && failedOpens == 1 && opened == 0, "a context without an output was not created");
++    const auto failedAt = lastFailedOpen;
++    for (int push = 0; push < 32; ++push) Require(sceAudioOut2ContextPush(context, 0) == 0, "a push without an output failed");
++    std::uint32_t level = 0;
++    std::uint32_t available = 0;
++    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level > 0 && level + available == 64,
++            "a context without an output did not report the grains it was pushed");
++    Require(opened == 0 || SecondPassedSince(failedAt), "the first open was retried within a second");
++    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
++    Require(sceAudioOut2ContextPush(context, 0) == 0, "a push after an output appeared failed");
++    Require(opened == 1 && openedName == "Main speakers", "a context created without an output did not open one that appeared later");
++    Require(sceAudioOut2ContextDestroy(context) == 0 && closed == 1, "the output that appeared later was not closed with its context");
++    opened = closed = failedOpens = 0;
++}
++
+ struct PendingPush {
+     std::atomic<bool> done{false};
+     std::atomic<int> result{-1};
+@@ -166,6 +187,7 @@ extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {}
+ int main() {
+     try {
+         Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
++        CheckOutputThatAppearsLater();
+         AudioOut2ContextParam params{};
+         Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+         params.queue_depth = 64;

@@ -29,6 +29,15 @@ namespace AstroHybrid.App
                 return;
             }
 
+            // AstroHybrid.exe --hdr-calibrate <result file> <peak> <full frame> <paper white>: the HDR calibration
+            // screens on the game's display (Graphics page), in their own process.
+            if (e.Args.Length >= 2 && e.Args[0] == HdrCalibration.Argument)
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                Shutdown(HdrCalibration.Run(e.Args));
+                return;
+            }
+
             // Optional software rendering fallback (#110, #137) for GPUs/overlays that crash WPF D3D9 on cold boot.
             if (Environment.GetEnvironmentVariable("ASTROHYBRID_SOFTWARE_RENDER") == "1" ||
                 e.Args.Any(a => string.Equals(a, "--software-render", StringComparison.OrdinalIgnoreCase)))
@@ -76,6 +85,19 @@ namespace AstroHybrid.App
                 if (!HeadlessProcessLifetime.TryAttach(out var error))
                     LogDebug("Could not attach headless process lifetime job: " + error);
                 RunGameWithoutWindow();
+                return;
+            }
+            // AstroHybrid.exe --prepare-shaders [--force] [--normal|--advanced] [--retry]: the shader preparation Play starts
+            // when the caches lack something for the saved settings in the saved mode (or the one given), without a window.
+            // Exit code 0 when prepared or already up to date, 3 without a usable pipeline list, 4 when the normal lists
+            // are prepared and the advanced list failed, 1 when it failed; progress on the console and in
+            // Logs\shader-prep.log. --force prepares every list of the mode again; --retry tries a failed advanced list again.
+            if (e.Args.Length >= 1 && e.Args[0] == "--prepare-shaders")
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                ShaderPrep.Mode? mode = Array.IndexOf(e.Args, "--advanced") > 0 ? ShaderPrep.Mode.Advanced
+                                      : Array.IndexOf(e.Args, "--normal") > 0 ? ShaderPrep.Mode.Normal : (ShaderPrep.Mode?)null;
+                PrepareShadersWithoutWindow(Array.IndexOf(e.Args, "--force") > 0, mode, Array.IndexOf(e.Args, "--retry") > 0);
                 return;
             }
             // AstroHybrid.exe --remove-game: removes what the setup built (Installation page, Uninstall).
@@ -209,10 +231,64 @@ namespace AstroHybrid.App
                 int exitCode = await new LauncherService(GetRootDirectory()).LaunchGameAsync(_settings, hardware);
                 Shutdown(exitCode);
             }
+            catch (GameInstanceException ex)
+            {
+                // A game that is still running or closing: no window here, so say it where a front end can read it.
+                LogDebug("--play: " + ex.Message);
+                try { Console.Error.WriteLine(ex.Message); } catch { }
+                Shutdown(2);
+            }
             catch (Exception ex)
             {
                 LogException(ex);
                 Shutdown(2);
+            }
+        }
+
+        private async void PrepareShadersWithoutWindow(bool force, ShaderPrep.Mode? mode, bool retryFailed)
+        {
+            try
+            {
+                InitializeSettings();
+                _settings.ApplyBestOnStart = false;
+                var hardware = new HardwareDetector().DetectHardware();
+                hardware.SelectGpu(_settings.Gpu);
+                _settings.Sanitize(hardware.SupportsDlss, hardware.SupportsFrameGeneration, hardware.SupportsReflex,
+                                   hardware.MaxFrameGenMultiplier, supportsXess: hardware.SupportsXess);
+                var launcher = new LauncherService(GetRootDirectory());
+                var variables = await launcher.PreparationVariablesAsync(_settings, hardware);
+                var effectiveMode = mode ?? ShaderPrep.EffectiveMode(ShaderPrep.ModeFromSetting(_settings.ShaderPrepMode), variables);
+                var lists = force ? ShaderPrep.ListSettings(Path.Combine(GetRootDirectory(), "Build", "RunHybrid"), effectiveMode)
+                                  : await launcher.PendingShaderPassesAsync(variables, effectiveMode, retryFailed);
+                Console.WriteLine($"Shader preparation ({ShaderPrep.ModeName(effectiveMode)}): {(lists.Count == 0 ? "nothing pending" : string.Join(", ", lists))}");
+                var tracker = new ShaderPrepProgress(ShaderPrepProgress.WeightsFor(lists));
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                string? last = null;
+                var status = new System.Progress<string>(text =>
+                {
+                    if (text == last) return;
+                    last = text;
+                    double fraction;
+                    TimeSpan? remaining;
+                    lock (tracker)
+                    {
+                        fraction = tracker.Fraction;
+                        remaining = tracker.Remaining(clock.Elapsed);
+                    }
+                    Console.WriteLine($"[{clock.Elapsed.TotalSeconds,6:0}s] {fraction * 100,3:0}% {text} ({ShaderPrepProgress.FormatRemaining(remaining)})");
+                });
+                var result = await launcher.PrepareShadersIfNeededAsync(_settings, hardware, force, tracker, () => clock.Elapsed, status,
+                    System.Threading.CancellationToken.None, effectiveMode, retryFailed);
+                Console.WriteLine(result == null ? "Shader caches are already prepared." : $"Shader preparation: {result} in {clock.Elapsed.TotalSeconds:0} s");
+                Console.WriteLine(ShaderPrep.Describe(Path.Combine(GetRootDirectory(), "Build", "RunHybrid"), variables,
+                    launcher.ReadLaunchEnvironment(variables), effectiveMode));
+                Shutdown(result == null || result == ShaderPrep.Result.Done ? 0 : result == ShaderPrep.Result.NoList ? 3
+                       : result == ShaderPrep.Result.AdvancedFailed ? 4 : 1);
+            }
+            catch (Exception ex)
+            {
+                LogException(ex);
+                Shutdown(1);
             }
         }
 

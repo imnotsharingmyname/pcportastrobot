@@ -9,7 +9,7 @@
         <StackPanel>
           <TextBlock Text="Display" Classes="section" Margin="0,0,0,10" />
 
-          <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto"
+          <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto"
                 RowSpacing="10">
             <TextBlock Grid.Row="0" Grid.Column="0" Text="Display resolution" Classes="body"
                        VerticalAlignment="Center" />
@@ -26,29 +26,35 @@
             <TextBlock Grid.Row="3" Grid.Column="1" x:Name="WindowSizeNote" Classes="muted" TextWrapping="Wrap" />
 
             <CheckBox Grid.Row="4" Grid.Column="1" x:Name="UltrawideBox"
-                      Content="Ultrawide 21:9 rendering" IsCheckedChanged="OnCheckCommitted" />
-            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" />
+                      Content="Ultrawide 21:9 rendering (experimental, has bugs)" IsCheckedChanged="OnCheckCommitted" />
+            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" TextWrapping="Wrap" />
 
-            <TextBlock Grid.Row="6" Grid.Column="0" Text="Graphics card" Classes="body"
+            <TextBlock Grid.Row="6" Grid.Column="0" Text="16:9 screen sides"
+                       Classes="body" TextWrapping="Wrap" VerticalAlignment="Center" />
+            <ComboBox Grid.Row="6" Grid.Column="1" x:Name="UltrawideSideFillBox" Width="300"
+                      HorizontalAlignment="Left" SelectionChanged="OnCommitted"
+                      AutomationProperties.Name="16:9 screen sides" />
+
+            <TextBlock Grid.Row="7" Grid.Column="0" Text="Graphics card" Classes="body"
                        VerticalAlignment="Center" />
-            <ComboBox Grid.Row="6" Grid.Column="1" x:Name="GpuBox" Width="400"
+            <ComboBox Grid.Row="7" Grid.Column="1" x:Name="GpuBox" Width="400"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
-            <TextBlock Grid.Row="7" Grid.Column="1" x:Name="GpuNote" Classes="muted" />
+            <TextBlock Grid.Row="8" Grid.Column="1" x:Name="GpuNote" Classes="muted" />
 
-            <CheckBox Grid.Row="10" Grid.Column="1" x:Name="VsyncBox"
+            <CheckBox Grid.Row="11" Grid.Column="1" x:Name="VsyncBox"
                       Content="VSync (no tearing; may add a little input delay)"
                       IsCheckedChanged="OnCheckCommitted" />
-            <CheckBox Grid.Row="11" Grid.Column="1" x:Name="StrictVsyncBox"
+            <CheckBox Grid.Row="12" Grid.Column="1" x:Name="StrictVsyncBox"
                       Content="Strict VSync (FIFO; use if Mailbox still tears)"
                       IsCheckedChanged="OnCheckCommitted" />
-            <TextBlock Grid.Row="12" Grid.Column="1" Classes="muted" TextWrapping="Wrap"
+            <TextBlock Grid.Row="13" Grid.Column="1" Classes="muted" TextWrapping="Wrap"
                        Text="Mailbox retains the existing pacing. Strict VSync uses FIFO. Changes apply on next launch." />
-            <TextBlock Grid.Row="8" Grid.Column="0" Text="Render profile" Classes="body"
+            <TextBlock Grid.Row="9" Grid.Column="0" Text="Render profile" Classes="body"
                        VerticalAlignment="Center" />
-            <ComboBox Grid.Row="8" Grid.Column="1" x:Name="RenderResolutionBox" Width="300"
+            <ComboBox Grid.Row="9" Grid.Column="1" x:Name="RenderResolutionBox" Width="300"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted"
                       ToolTip.Tip="Choose the game's rendering policy. Presentation follows the display settings." />
-            <StackPanel Grid.Row="9" Grid.ColumnSpan="2" x:Name="RenderScalePanel" Orientation="Horizontal" IsVisible="False">
+            <StackPanel Grid.Row="10" Grid.ColumnSpan="2" x:Name="RenderScalePanel" Orientation="Horizontal" IsVisible="False">
               <TextBlock Text="Render scale" Classes="body" Width="150" VerticalAlignment="Center" />
               <Slider x:Name="RenderScaleSlider" Width="145" Minimum="50" Maximum="100" TickFrequency="1"
                       IsSnapToTickEnabled="True" ValueChanged="OnRenderScaleChanged" />
@@ -78,13 +84,13 @@
         </StackPanel>
       </Border>
 
-      <!-- NVIDIA RTX Features: kept for parity. Ray Tracing is real; the DLSS rows
-           stay disabled and explained. -->
+      <!-- Lighting, Upscaling & Frame Generation: Ray Tracing and AMD FSR upscaling
+           are native Linux options; DLSS and Frame Generation stay separate and off. -->
       <Border Classes="card">
         <StackPanel>
-          <TextBlock Text="NVIDIA RTX Features" Classes="section" Margin="0,0,0,10" />
+          <TextBlock Text="Lighting, Upscaling &amp; Frame Generation" Classes="section" Margin="0,0,0,10" />
           <TextBlock Classes="muted" Margin="0,0,0,15" TextWrapping="Wrap"
-                     Text="Ray Tracing picks the game's lighting build. DLSS and Frame Generation are Windows-only and are shown here for parity." />
+                     Text="Ray Tracing picks the game's lighting build. AMD FSR upscaling runs natively through Vulkan when a compatible provider and GPU are detected. DLSS and Frame Generation stay off on Linux." />
 
           <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto"
                 RowSpacing="10">
@@ -108,8 +114,8 @@
                        VerticalAlignment="Center" />
             <ComboBox Grid.Row="4" Grid.Column="1" x:Name="FrameGenBox" Width="400"
                       HorizontalAlignment="Left" IsEnabled="False" />
-            <TextBlock Grid.Row="5" Grid.Column="1" TextWrapping="Wrap"
-                       Text="Frame generation needs a working provider. DLSS-G is a Windows-only Streamline feature. The FSR 3.1 provider builds and presents through a wrapped swapchain, but its generation callback is untested and can hang the GPU, so it stays off." />
+            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="FrameGenNote" Classes="muted" TextWrapping="Wrap"
+                       Text="Frame Generation is separate from Upscaling and stays off on Linux: DLSS-G is Windows-only, and Linux FSR 3.1 FG is untested and can hang the GPU." />
 
             <TextBlock Grid.Row="6" Grid.Column="0" Text="Target FPS" Classes="body"
                        VerticalAlignment="Center" IsVisible="False" />

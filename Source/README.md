@@ -39,10 +39,11 @@ git am --keep-cr <this repo>/Source/kyty-hybrid/*.patch
 git rev-parse HEAD^{tree}     # 766ea2d05fe7a907e7e649ee9db83ed83e4d4b6e
 ```
 
-Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clang-cl, Ninja, Vulkan SDK):
+Build (Windows, Visual Studio 2022 Build Tools x64 environment, the project's pinned clang-cl, Ninja, Vulkan SDK):
 
-1. Configure as `Tools/hybrid/build-kyty-pgo.cmd` does (Release, clang-cl, IPO on, PGO profile
-   `tools/pgo/u59-int21-1.profdata` from the int21 tag, launcher off).
+1. Set `KYTY_LLVM_BIN` to the pinned LLVM bin directory. Configure as `Tools/hybrid/build-kyty-pgo.cmd`
+   does (Release, clang-cl, IPO, launcher off, the int21 `tools/pgo/u59-int21-1.profdata` profile).
+   See the [Windows PGO guide](../Tools/hybrid/pgo/README.md) for the opt-in profile and directory overrides.
 2. For DLSS and frame generation, also pass `-DKYTY_NGX_SDK_DIR=<streamline>/external/ngx-sdk` and
    `-DKYTY_STREAMLINE_DIR=<streamline>`, where `<streamline>` is NVIDIA's Streamline SDK 2.14.16
    (https://github.com/NVIDIA-RTX/Streamline). Without them the DLL builds with DLSS and frame
@@ -70,7 +71,7 @@ SHA-256 (`--stage-runtime <build>` does only that).
 ## AnyPS5 system libraries and relinker
 
 Base: https://github.com/boykopovar/AnyPS5, commit `319621ba2e578bd053b0baba2877fe70520e0737` (on `main`).
-The original download used patches 0001–0027. Build the current runtime with all 29 patches in
+The original download used patches 0001–0027. Build the current runtime with every patch in
 `Source/anyps5`, including:
 
 - `0028-fix-app0-archive-odx-fallback.patch`: root-relative archive lookup and exact-first `.odxb` fallback.
@@ -82,6 +83,25 @@ The original download used patches 0001–0027. Build the current runtime with a
   - **`ps5pkgx.exe`:** the setup tool shipped in `tools\` is built from the same submodule.
   - **Before building:** run `git submodule update --init --recursive` after `git am`, so the submodule is
     fetched.
+- `0060`–`0129`: fixes and performance changes taken from AnyPS5 `main` up to
+  `a58a10363d2370be76dbde51b677956c7e48513b` (2026-12-15), for thread waits, mutexes, condition variables,
+  semaphores, event flags, timers, direct memory, the libc heap, audio, Ajm, JpegDec, pad, save data and
+  trophies.
+  - **One upstream commit per patch.** Each keeps its original author and ends with a
+    `(cherry picked from commit …)` line. When the pinned base needed changes, the commit message says what
+    changed. `0069`, `0079`, `0114`, `0121`, `0122`, `0124`–`0126`, `0128` and `0129` are upstream test commits that keep the
+    tests in step with the fixes. A few upstream test changes were left out because they need code that came
+    after the pin.
+  - **The base stays at `319621b`.** Rebasing the 51 patches before `0060` onto current upstream `main`
+    conflicts in 45 of them.
+  - **Rebuild all libraries together.** The patches change the layout of libkernel's `TimedWait::Condition`,
+    which other libraries hold by value (libSceAvPlayer among them). Ship every `.prx` from one build; never
+    mix them with libraries from an older download.
+- `0150`–`0159`: AudioOut and AudioOut2 fixes taken from AnyPS5 `main` up to
+  `ef460a3d3730ec56a7370198fa1439e9e0eb2430`. The main output is opened by name, reopened when Windows stops it or
+  changes the default device, and retried once per second while there is none. `0159` keeps a context alive while
+  another thread uses it. Same format as `0060`–`0129`: one upstream commit per patch, with its author, its
+  `(cherry picked from commit …)` line and a note on what the pinned base needed. `0152`, `0157` and `0158` are tests.
 
 ```
 git clone https://github.com/boykopovar/AnyPS5.git anyps5

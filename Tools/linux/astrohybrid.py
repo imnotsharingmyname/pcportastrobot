@@ -237,11 +237,48 @@ def configure_hybrid_cache(env: dict[str, str]) -> None:
         env.setdefault("ASTROHYBRID_CACHE_TITLE_ID", TITLE_ID)
 
 
+def configure_system_fonts(run: Path, env: dict[str, str]) -> None:
+    """Point libSceFont at bundled Noto substitutes when anyps5-fonts is not beside the binary (#507)."""
+    if env.get("ANYPS5_SYSTEM_FONTS"):
+        return
+
+    def has_fonts(directory: Path) -> bool:
+        if not directory.is_dir():
+            return False
+        return any(p.is_file() and p.suffix.lower() in (".ttf", ".ttc", ".otf") for p in directory.iterdir())
+
+    if has_fonts(run / "anyps5-fonts"):
+        return
+    for candidate in (RUN_HYBRID / "anyps5-fonts", ROOT / "anyps5-fonts", ROOT / "fonts"):
+        if has_fonts(candidate):
+            env["ANYPS5_SYSTEM_FONTS"] = str(candidate)
+            return
+    log(f"== warning: system fonts (anyps5-fonts) not found under {run}; run Tools/linux/get-fonts.sh to avoid blank menu text")
+
+
+def intro_args(env: dict[str, str]) -> list[str]:
+    """Game arguments for the launcher's intro options, as Run-AstroHybrid.bat passes them."""
+    # -skipIntro starts on the world map; -title skips the Sony and PlayStation Studios intro and
+    # stops at the title screen (Hakirus, #620). -skipIntro wins when both are set.
+    if env.get("ASTROHYBRID_SKIP_INTRO") == "1":
+        return ["-skipIntro"]
+    if env.get("ASTROHYBRID_SKIP_TO_TITLE") == "1":
+        return ["-title"]
+    return []
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     run = RUN_HYBRID if args.hybrid else RUN
     binary = run / (args.exe or "AstroBot")
     if not binary.is_file():
         fail(f"{binary} is missing; run 'astrohybrid.py setup' first")
+    if args.hybrid:
+        # Faster lighting up to 1.2.41 could burn out the picture (#620) and turned indirect lighting off: repaired without a new setup.
+        try:
+            from patch_game import upgrade_lighting_exposure
+            upgrade_lighting_exposure(binary)
+        except (ImportError, OSError, ValueError) as error:
+            log(f"== lighting upgrade skipped: {error}")
     if args.direct_audio:
         helper = ROOT / "Tools" / "linux" / "route-audio.py"
         if helper.is_file():
@@ -277,8 +314,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         env.setdefault("KYTY_UPLOAD_DMA_COMPUTE", "1")
     for name, value in args.env:
         env[name] = value
+    configure_system_fonts(run, env)
     if args.hybrid:
+        # An install set up before the ship bullet patch (#522, #527) gets it once, without a new setup.
+        try:
+            from patch_game import upgrade_ship_bullets
+            upgrade_ship_bullets(binary)
+        except (ImportError, OSError, ValueError) as error:
+            log(f"== ship bullet upgrade skipped: {error}")
         configure_hybrid_cache(env)
+        # An install set up before the progress guards (#561, #644, #646) gets them once, without a new setup.
+        try:
+            from patch_game import upgrade_progress
+            upgrade_progress(binary)
+        except (ImportError, OSError, ValueError) as error:
+            log(f"== progress upgrade skipped: {error}")
     log(f"== launching {binary}" + (" (hybrid)" if args.hybrid else ""))
     # Negative niceness (higher priority) needs privileges; without them the game
     # still runs, just at the normal level.
@@ -289,7 +339,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         except OSError as error:
             log(f"== could not raise priority to {args.priority} ({error}); continuing at the current level")
     os.chdir(run)
-    os.execve(binary, [str(binary), *args.extra], env)
+    os.execve(binary, [str(binary), *intro_args(env), *args.extra], env)
 
 
 def add_common(parser: argparse.ArgumentParser) -> None:
