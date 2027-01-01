@@ -69,6 +69,10 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("fixed1080p")]
         public bool Fixed1080p { get; set; } = false;
 
+        // The game's own 2432 x 1368 tier (tier 1), with its stock tables.
+        [JsonPropertyName("fixed1368p")]
+        public bool Fixed1368p { get; set; } = false;
+
         [JsonPropertyName("fixed4K")]
         public bool Fixed4K { get; set; } = false;
 

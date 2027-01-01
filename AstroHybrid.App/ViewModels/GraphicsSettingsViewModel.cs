@@ -237,17 +237,18 @@ namespace AstroHybrid.App.ViewModels
 
         public string UltrawideNote => "Uses the matching 21:9 or 32:9 game patch and render resolution (2560x1080 / 3440x1440 / 5120x2160 / 3840x1080 / 5120x1440) when enabled; 16:9 remains unchanged. The window size is set separately under Window size.";
 
-        public string[] RenderResolutionLabels => new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
+        public string[] RenderResolutionLabels => Services.RenderProfiles.Labels;
 
         public int RenderResolutionIndex
         {
-            get => _mainViewModel.Settings.Fixed4K ? 2 : _mainViewModel.Settings.Fixed1080p ? 1 : 0;
+            get => Services.RenderProfiles.Index(_mainViewModel.Settings.Fixed1080p, _mainViewModel.Settings.Fixed1368p, _mainViewModel.Settings.Fixed4K);
             set
             {
-                if (value >= 0 && value < 3 && value != RenderResolutionIndex)
+                if (value >= 0 && value < Services.RenderProfiles.Labels.Length && value != RenderResolutionIndex)
                 {
-                    _mainViewModel.Settings.Fixed1080p = value == 1;
-                    _mainViewModel.Settings.Fixed4K = value == 2;
+                    _mainViewModel.Settings.Fixed1080p = value == Services.RenderProfiles.Fixed1080p;
+                    _mainViewModel.Settings.Fixed1368p = value == Services.RenderProfiles.Fixed1368p;
+                    _mainViewModel.Settings.Fixed4K = value == Services.RenderProfiles.Fixed4K;
                     OnPropertyChanged();
                     OnPropertyChanged(nameof(ShowRenderScale));
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));

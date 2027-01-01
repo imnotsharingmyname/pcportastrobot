@@ -62,6 +62,23 @@ namespace AstroHybrid.App.Tests
             Assert.True(saved.Fixed1080p);
         }
 
+        [Fact]
+        public void Fixed1368pIsSavedAndAnOlderFileLeavesItOff()
+        {
+            var settingsManager = new SettingsManager(_root);
+            var settings = settingsManager.Load();
+            Assert.False(settings.Fixed1368p);
+            settings.Fixed1368p = true;
+            settingsManager.Save(settings);
+            Assert.True(new SettingsManager(_root).Load().Fixed1368p);
+
+            // A settings file from before the profile existed has no fixed1368p key.
+            string path = Path.Combine(_root, "Build", "astrohybrid-settings.json");
+            File.WriteAllText(path, File.ReadAllText(path).Replace("\"fixed1368p\": true,", ""));
+            Assert.DoesNotContain("fixed1368p", File.ReadAllText(path));
+            Assert.False(new SettingsManager(_root).Load().Fixed1368p);
+        }
+
         public void Dispose()
         {
             if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
