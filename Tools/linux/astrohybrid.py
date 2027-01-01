@@ -285,6 +285,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         except (ImportError, OSError, ValueError) as error:
             log(f"== ship bullet upgrade skipped: {error}")
         configure_hybrid_cache(env)
+        # An install set up before the progress guards (#561, #644, #646) gets them once, without a new setup.
+        try:
+            from patch_game import upgrade_progress
+            upgrade_progress(binary)
+        except (ImportError, OSError, ValueError) as error:
+            log(f"== progress upgrade skipped: {error}")
     log(f"== launching {binary}" + (" (hybrid)" if args.hybrid else ""))
     # Negative niceness (higher priority) needs privileges; without them the game
     # still runs, just at the normal level.
