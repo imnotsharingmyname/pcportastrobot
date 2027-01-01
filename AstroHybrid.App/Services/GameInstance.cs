@@ -126,7 +126,7 @@ namespace AstroHybrid.App.Services
                 if (handle == IntPtr.Zero) continue;
                 var image = ImagePath(handle);
                 var folder = image == null ? null : image.Substring(0, Math.Max(image.LastIndexOf('\\'), 0));
-                if (!string.Equals(folder, gameFolder, StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(folder, gameFolder, StringComparison.OrdinalIgnoreCase) && !IsShortNameOf(folder, gameFolder))
                 {
                     CloseHandle(handle);
                     continue;
@@ -180,6 +180,12 @@ namespace AstroHybrid.App.Services
             }
             return null;
         }
+
+        // A game started through a short path (C:\Users\GAMING~1\...) keeps those names in its image path, while the
+        // folder's own path has the long ones. Only paths with a "~" are opened, so the other processes cost nothing.
+        private static bool IsShortNameOf(string? folder, string gameFolder) =>
+            folder != null && folder.IndexOf('~') >= 0 &&
+            string.Equals(DevicePath(@"\\?\GLOBALROOT" + folder), gameFolder, StringComparison.OrdinalIgnoreCase);
 
         private static string? DevicePath(string folder)
         {

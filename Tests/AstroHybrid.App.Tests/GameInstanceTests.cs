@@ -194,11 +194,14 @@ namespace AstroHybrid.App.Tests
         {
             var link = _root + "-link";
             using (var cmd = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{_root}\"") { UseShellExecute = false, CreateNoWindow = true }))
+            {
                 cmd!.WaitForExit();
+                Assert.Equal(0, cmd.ExitCode);
+            }
             try
             {
                 var run = Launcher(link).RunGameAsync(Variables("hold"));
-                using var game = await Started(_root);
+                using var game = await Started(_root, run);
                 using var found = Assert.Single(GameInstance.Find(RunHybrid(link)));
                 Assert.Equal(game.Id, found.Id);
                 Assert.Null(game.RequestExit());
@@ -206,6 +209,25 @@ namespace AstroHybrid.App.Tests
             }
             finally { Directory.Delete(link); }
         }
+
+        // Does nothing on a drive without short names.
+        [Fact]
+        public async Task AGameStartedThroughAShortPathIsStillFound()
+        {
+            var buffer = new System.Text.StringBuilder(1024);
+            var length = GetShortPathNameW(_root, buffer, (uint)buffer.Capacity);
+            var shortRoot = buffer.ToString();
+            if (length == 0 || shortRoot.IndexOf('~') < 0) return;
+            var run = Launcher(shortRoot).RunGameAsync(Variables("hold"));
+            using var game = await Started(_root, run);
+            using var found = Assert.Single(GameInstance.Find(RunHybrid(shortRoot)));
+            Assert.Equal(game.Id, found.Id);
+            Assert.Null(game.RequestExit());
+            await Within(run);
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint GetShortPathNameW(string path, System.Text.StringBuilder buffer, uint length);
 
         [Fact]
         public void SupportLogsIncludeALogThatIsStillBeingWritten()
@@ -240,7 +262,7 @@ namespace AstroHybrid.App.Tests
             return reader.ReadToEnd();
         }
 
-        private static async Task<GameInstance> Started(string root)
+        private static async Task<GameInstance> Started(string root, Task? run = null)
         {
             for (var clock = Stopwatch.StartNew(); clock.Elapsed < Patience; await Task.Delay(50))
             {
@@ -248,6 +270,7 @@ namespace AstroHybrid.App.Tests
                 var game = GameInstance.Find(RunHybrid(root)).SingleOrDefault();
                 if (game != null && File.Exists(Path.Combine(root, "ready-" + game.Id))) return game;
                 game?.Dispose();
+                if (run?.IsFaulted == true) await run; // why it did not start
             }
             throw new TimeoutException("the test program did not start");
         }

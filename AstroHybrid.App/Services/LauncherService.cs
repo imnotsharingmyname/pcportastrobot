@@ -97,7 +97,18 @@ namespace AstroHybrid.App.Services
                 await Task.Run(() => EnsureNoGameLeft());
             }
 
-            return await RunGameAsync(envVars);
+            // #526: the session itself, and a slot first created in it, are covered too.
+            var saves = await Task.Run(() => SaveGuard.Watch(runHybridPath, AppendDebugLog));
+            try { return await RunGameAsync(envVars); }
+            finally
+            {
+                // Leaves everything alone if the game is still there (GameInstanceException).
+                await Task.Run(() =>
+                {
+                    saves.Dispose();
+                    SaveGuard.Protect(runHybridPath, AppendDebugLog);
+                });
+            }
         }
 
         // Runs Run-AstroHybrid.bat and returns the game's exit code once Windows has really closed the game.

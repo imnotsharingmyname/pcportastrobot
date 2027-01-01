@@ -923,6 +923,9 @@ namespace AstroHybrid.App.Services
         // The factor is 1 up to 1/58 s, so nothing changes at 60 FPS and above, and 2 at 30 FPS.
         private const string SoftBodySteps = "8B432485C00F8E35090000C5F8288D80FDFFFFC4413057C9C5B22AC0C462791835B9BE2307C46279183D04BD23074531F6C5F25EC0C4E279180DC4C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFFEB0E9041FFC6443B73240F8DC5080000";
         private const string SoftBodyStepsByTime = "C5F8288D80FDFFFFC5F25905A2B92307C5FA2CC8FFC10FAF4B244189CEC5FA2AC1C462791835B4BE2307C46279183DFFBC2307C5F25EC0C4E279180DC2C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFF9041FFCE0F88C90800000F1F4000";
+        // The same code of 01.018.000: only the distances to its three constants differ.
+        private const string SoftBodySteps018 = "8B432485C00F8E35090000C5F8288D80FDFFFFC4413057C9C5B22AC0C46279183579BE2307C46279183DC4BC23074531F6C5F25EC0C4E279180D84C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFFEB0E9041FFC6443B73240F8DC5080000";
+        private const string SoftBodySteps018ByTime = "C5F8288D80FDFFFFC5F2590562B92307C5FA2CC8FFC10FAF4B244189CEC5FA2AC1C46279183574BE2307C46279183DBFBC2307C5F25EC0C4E279180D82C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFF9041FFCE0F88C90800000F1F4000";
         private const string ProgressMarker = "astrohybrid-upgrades-progress.txt";
         // Upgrades of installs made by older versions, one marker file each: an executable listed there was
         // already checked for that upgrade.
@@ -1179,13 +1182,17 @@ namespace AstroHybrid.App.Services
             ApplyAll(data, new[] { ("garlic_pool_plus_256mib", GarlicPool, GarlicPoolRaised) }, log);
 
         // The game bugs that block progress (see RespawnAnimation, BossResumeWait and SoftBodySteps).
-        private static bool ApplyProgressGuards(byte[] data, Action<string> log) =>
-            ApplyAll(data, new[]
+        private static bool ApplyProgressGuards(byte[] data, Action<string> log)
+        {
+            FindUnique(data, Hex(SoftBodySteps018), out int is018);
+            return ApplyAll(data, new[]
             {
                 ("respawn_animation_empty_list_guard", RespawnAnimation, RespawnAnimationGuarded),
                 ("final_boss_resume_while_loading", BossResumeWait, BossResumeWaitLoads),
-                ("soft_body_steps_follow_frame_time", SoftBodySteps, SoftBodyStepsByTime),
+                is018 == 1 ? ("soft_body_steps_follow_frame_time", SoftBodySteps018, SoftBodySteps018ByTime)
+                           : ("soft_body_steps_follow_frame_time", SoftBodySteps, SoftBodyStepsByTime),
             }, log);
+        }
 
         // The same for an install set up by an older version, once per executable, as UpgradeCommandBufferTable.
         public bool UpgradeProgressGuards(string exeName, Action<string>? log = null)

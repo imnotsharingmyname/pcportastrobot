@@ -24,7 +24,22 @@ namespace AstroHybrid.App.Services
             var extension = Path.GetExtension(Normalize(path!));
             foreach (var image in ImageExtensions)
                 if (string.Equals(extension, image, StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
+            return extension.Length == 0 && HasPackageHeader(Normalize(path!));
+        }
+
+        // A dump tool may save the package without an extension; the file's first bytes still say what it is.
+        private static bool HasPackageHeader(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    return stream.ReadByte() == 0x7F && stream.ReadByte() == 'F' && stream.ReadByte() == 'I' && stream.ReadByte() == 'H';
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         public static bool IsArchiveFile(string? path)

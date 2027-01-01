@@ -1,0 +1,77 @@
+From ce1be11ec96691922a2bf6a5d89668427634827d Mon Sep 17 00:00:00 2001
+From: integration <integration@localhost>
+Date: Fri, 1 Jan 2027 15:27:50 +0000
+Subject: [PATCH] fix(physics): arm the plate cleaning 60Hz hold when the
+ launcher passes the step address
+
+---
+ src/graphics/presentation/plateStepGuard.h | 11 +++++++++++
+ src/graphics/presentation/videoOut.cpp     |  4 +++-
+ tests/PlateStepGuardTests.cpp              |  8 ++++++++
+ 3 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/graphics/presentation/plateStepGuard.h b/src/graphics/presentation/plateStepGuard.h
+index 60395674..8f936d05 100644
+--- a/src/graphics/presentation/plateStepGuard.h
++++ b/src/graphics/presentation/plateStepGuard.h
+@@ -2,6 +2,7 @@
+ 
+ #include <cmath>
+ #include <cstdint>
++#include <cstring>
+ 
+ namespace Kyty::Libs::VideoOut {
+ 
+@@ -10,6 +11,16 @@ namespace Kyty::Libs::VideoOut {
+ inline constexpr uint64_t kDefaultAstroGameStepAddr   = 0x93F0040ull;
+ inline constexpr uint64_t kDefaultAstroSprayCountAddr = 0xF8E37A0ull;
+ 
++// The launcher always passes the step address (ASTROHYBRID_GAME_STEP_ADDR), so its presence says nothing about the
++// game. kDefaultAstroSprayCountAddr belongs to PPSA21567 01.019; builds without the launcher's title and version
++// (a direct start) keep the address check alone.
++inline bool PlateGuardFits(uint64_t step_addr, const char* title, const char* version) noexcept {
++	const auto fits = [](const char* value, const char* prefix) {
++		return value == nullptr || *value == '\0' || std::strncmp(value, prefix, std::strlen(prefix)) == 0;
++	};
++	return step_addr == kDefaultAstroGameStepAddr && fits(title, "PPSA21567") && fits(version, "01.019");
++}
++
+ // Returns true while the PS5 cover plate cleaning minigame (ps5_builder_plate) is actively
+ // brushing either side. During that minigame, non-60 Hz real-time steps (ASTROHYBRID_GAME_SPEED=1)
+ // distort per-frame brush filters (PosFilter/SpeedFilterUp/StickRotFilter/Damping) and prevent
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index c7529933..8f7d1eeb 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -989,7 +989,9 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 		g_game_step_available.store(true, std::memory_order_release);
+ 		const char* plate_60hz_env = std::getenv("ASTROHYBRID_PLATE_60HZ");
+ 		const bool  plate_60hz_on  = plate_60hz_env == nullptr || std::strcmp(plate_60hz_env, "0") != 0;
+-		if (plate_60hz_on && custom == nullptr && addr == Kyty::Libs::VideoOut::kDefaultAstroGameStepAddr) {
++		if (plate_60hz_on &&
++		    Kyty::Libs::VideoOut::PlateGuardFits(addr, std::getenv("ASTROHYBRID_GAME_TITLE_ID"),
++		                                         std::getenv("ASTROHYBRID_GAME_VERSION"))) {
+ #if defined(_WIN32)
+ 			MEMORY_BASIC_INFORMATION plate_info {};
+ 			if (VirtualQuery(reinterpret_cast<void*>(Kyty::Libs::VideoOut::kDefaultAstroSprayCountAddr), &plate_info,
+diff --git a/tests/PlateStepGuardTests.cpp b/tests/PlateStepGuardTests.cpp
+index fd50e30e..6fc5224a 100644
+--- a/tests/PlateStepGuardTests.cpp
++++ b/tests/PlateStepGuardTests.cpp
+@@ -51,5 +51,13 @@ int main() {
+ 	}
+ 	Check(!latch.Update(1.0f, 0.6738f, 0.0f), "latch must release once debounce window finishes");
+ 
++	// The launcher always passes the step address, title and version; the guard must still arm (#511, #631).
++	using Kyty::Libs::VideoOut::kDefaultAstroGameStepAddr;
++	using Kyty::Libs::VideoOut::PlateGuardFits;
++	Check(PlateGuardFits(kDefaultAstroGameStepAddr, "PPSA21567", "01.019.000"), "launcher start must arm the guard");
++	Check(PlateGuardFits(kDefaultAstroGameStepAddr, nullptr, nullptr), "direct start must arm the guard");
++	Check(!PlateGuardFits(0x1234ull, "PPSA21567", "01.019.000"), "another step address must not arm the guard");
++	Check(!PlateGuardFits(kDefaultAstroGameStepAddr, "PPSA21564", "01.018.000"), "another build must not arm the guard");
++
+ 	return 0;
+ }
+-- 
+2.55.0.windows.5
+

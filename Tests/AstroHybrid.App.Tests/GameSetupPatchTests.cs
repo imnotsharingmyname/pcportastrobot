@@ -247,6 +247,9 @@ namespace AstroHybrid.App.Tests
         private static readonly byte[] SoftBodySteps = Hex("8B432485C00F8E35090000C5F8288D80FDFFFFC4413057C9C5B22AC0C462791835B9BE2307C46279183D04BD23074531F6C5F25EC0C4E279180DC4C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFFEB0E9041FFC6443B73240F8DC5080000");
         private static readonly byte[] SoftBodyStepsByTime = Hex("C5F8288D80FDFFFFC5F25905A2B92307C5FA2CC8FFC10FAF4B244189CEC5FA2AC1C462791835B4BE2307C46279183DFFBC2307C5F25EC0C4E279180DC2C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFF9041FFCE0F88C90800000F1F4000");
 
+        private static readonly byte[] SoftBodySteps018 = Hex("8B432485C00F8E35090000C5F8288D80FDFFFFC4413057C9C5B22AC0C46279183579BE2307C46279183DC4BC23074531F6C5F25EC0C4E279180D84C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFFEB0E9041FFC6443B73240F8DC5080000");
+        private static readonly byte[] SoftBodySteps018ByTime = Hex("C5F8288D80FDFFFFC5F2590562B92307C5FA2CC8FFC10FAF4B244189CEC5FA2AC1C46279183574BE2307C46279183DBFBC2307C5F25EC0C4E279180D82C42307C57829B590FDFFFFC57829BDA0FDFFFFC5F8298DE0FDFFFFC5F8298560FDFFFFC4E27918C0C5F82985F0FDFFFF9041FFCE0F88C90800000F1F4000");
+
         private static byte[] Hex(string text)
         {
             var bytes = new byte[text.Length / 2];
@@ -254,19 +257,22 @@ namespace AstroHybrid.App.Tests
             return bytes;
         }
 
-        [Fact]
-        public void ProgressUpgradeChangesOnlyItsSitesAndRunsOnce()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)] // 01.018.000
+        public void ProgressUpgradeChangesOnlyItsSitesAndRunsOnce(bool is018)
         {
+            byte[] steps = is018 ? SoftBodySteps018 : SoftBodySteps, byTime = is018 ? SoftBodySteps018ByTime : SoftBodyStepsByTime;
             string exe = Path.Combine(_runHybrid, "AstroBot-NonRT-SoftAssert.exe");
             var data = new byte[64 * 1024];
             Buffer.BlockCopy(RespawnAnimation, 0, data, 4321, RespawnAnimation.Length);
             Buffer.BlockCopy(BossResumeWait, 0, data, 777, BossResumeWait.Length);
-            Buffer.BlockCopy(SoftBodySteps, 0, data, 9000, SoftBodySteps.Length);
+            Buffer.BlockCopy(steps, 0, data, 9000, steps.Length);
             File.WriteAllBytes(exe, data);
             var expected = (byte[])data.Clone();
             Buffer.BlockCopy(RespawnAnimationGuarded, 0, expected, 4321, RespawnAnimationGuarded.Length);
             Buffer.BlockCopy(BossResumeWaitLoads, 0, expected, 777, BossResumeWaitLoads.Length);
-            Buffer.BlockCopy(SoftBodyStepsByTime, 0, expected, 9000, SoftBodyStepsByTime.Length);
+            Buffer.BlockCopy(byTime, 0, expected, 9000, byTime.Length);
 
             var setup = new GameSetup(_root);
             Assert.True(setup.UpgradeProgressGuards("AstroBot-NonRT-SoftAssert.exe"));

@@ -15,6 +15,30 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void APackageWithoutAnExtensionIsFoundByItsHeader()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "astrohybrid-source-" + System.Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(root);
+                var package = Path.Combine(root, "PS5 LOCAL DUMP");
+                File.WriteAllBytes(package, new byte[] { 0x7F, (byte)'F', (byte)'I', (byte)'H', 1, 0 });
+                var other = Path.Combine(root, "notes");
+                File.WriteAllBytes(other, new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F' });
+
+                Assert.True(GameSource.IsImage(package));
+                Assert.True(GameSource.IsArchiveFile("  \"" + package + "\"  "));
+                Assert.False(GameSource.IsImage(other));
+                Assert.False(GameSource.IsImage(root));
+                Assert.False(GameSource.IsImage(Path.Combine(root, "missing")));
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [Fact]
         public void ExistsDistinguishesArchiveFilesAndDumpFolders()
         {
             var root = Path.Combine(Path.GetTempPath(), "astrohybrid-source-" + System.Guid.NewGuid().ToString("N"));

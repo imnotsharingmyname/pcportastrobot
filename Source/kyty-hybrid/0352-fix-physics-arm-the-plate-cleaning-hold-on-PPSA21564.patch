@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: integration <integration@localhost>
+Date: Fri, 1 Jan 2027 18:40:00 +0000
+Subject: [PATCH] fix(physics): arm the plate cleaning hold on PPSA21564 01.018
+
+---
+ src/graphics/presentation/plateStepGuard.h | 8 +++++---
+ tests/PlateStepGuardTests.cpp              | 4 +++-
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/src/graphics/presentation/plateStepGuard.h b/src/graphics/presentation/plateStepGuard.h
+index 8f936d057bc4dab34c0201662fe52de614e7f3f8..d26e1eaa24cef762460fe051e56355bf27d6b5dd 100644
+--- a/src/graphics/presentation/plateStepGuard.h
++++ b/src/graphics/presentation/plateStepGuard.h
+@@ -12,13 +12,15 @@ inline constexpr uint64_t kDefaultAstroGameStepAddr   = 0x93F0040ull;
+ inline constexpr uint64_t kDefaultAstroSprayCountAddr = 0xF8E37A0ull;
+ 
+ // The launcher always passes the step address (ASTROHYBRID_GAME_STEP_ADDR), so its presence says nothing about the
+-// game. kDefaultAstroSprayCountAddr belongs to PPSA21567 01.019; builds without the launcher's title and version
+-// (a direct start) keep the address check alone.
++// game. kDefaultAstroSprayCountAddr belongs to PPSA21567 01.019 and PPSA21564 01.018: in both, GfxRenderStageSprayCount
++// writes its four values there. Builds without the launcher's title and version (a direct start) keep the address check
++// alone.
+ inline bool PlateGuardFits(uint64_t step_addr, const char* title, const char* version) noexcept {
+ 	const auto fits = [](const char* value, const char* prefix) {
+ 		return value == nullptr || *value == '\0' || std::strncmp(value, prefix, std::strlen(prefix)) == 0;
+ 	};
+-	return step_addr == kDefaultAstroGameStepAddr && fits(title, "PPSA21567") && fits(version, "01.019");
++	return step_addr == kDefaultAstroGameStepAddr && ((fits(title, "PPSA21567") && fits(version, "01.019")) ||
++	                                                  (fits(title, "PPSA21564") && fits(version, "01.018")));
+ }
+ 
+ // Returns true while the PS5 cover plate cleaning minigame (ps5_builder_plate) is actively
+diff --git a/tests/PlateStepGuardTests.cpp b/tests/PlateStepGuardTests.cpp
+index 6fc5224a50bdd8df492579021eb5c5be6809707e..4e6671e6b34277b0125dbdc35c350f41747b475b 100644
+--- a/tests/PlateStepGuardTests.cpp
++++ b/tests/PlateStepGuardTests.cpp
+@@ -57,7 +57,9 @@ int main() {
+ 	Check(PlateGuardFits(kDefaultAstroGameStepAddr, "PPSA21567", "01.019.000"), "launcher start must arm the guard");
+ 	Check(PlateGuardFits(kDefaultAstroGameStepAddr, nullptr, nullptr), "direct start must arm the guard");
+ 	Check(!PlateGuardFits(0x1234ull, "PPSA21567", "01.019.000"), "another step address must not arm the guard");
+-	Check(!PlateGuardFits(kDefaultAstroGameStepAddr, "PPSA21564", "01.018.000"), "another build must not arm the guard");
++	Check(PlateGuardFits(kDefaultAstroGameStepAddr, "PPSA21564", "01.018.000"), "PPSA21564 01.018 must arm the guard");
++	Check(!PlateGuardFits(kDefaultAstroGameStepAddr, "PPSA21564", "01.007.000"), "another build must not arm the guard");
++	Check(!PlateGuardFits(kDefaultAstroGameStepAddr, "PPSA21567", "01.018.000"), "an unchecked build must not arm the guard");
+ 
+ 	return 0;
+ }
+-- 
+2.43.0

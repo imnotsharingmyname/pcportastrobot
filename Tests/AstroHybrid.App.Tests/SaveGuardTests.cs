@@ -240,6 +240,100 @@ namespace AstroHybrid.App.Tests
             Assert.Contains("journal", log.ToString());
         }
 
+        private static readonly TimeSpan Never = TimeSpan.FromDays(1);
+
+        private string[] Replaced() => Directory.Exists(Path.Combine(_root, "_sd_mem", SaveGuard.BackupFolder, "u268435456", SaveGuard.ReplacedFolder))
+            ? Directory.GetFiles(Path.Combine(_root, "_sd_mem", SaveGuard.BackupFolder, "u268435456", SaveGuard.ReplacedFolder), "slot0-*.bin") : new string[0];
+
+        private static void Write(string path, byte[] image, int second)
+        {
+            File.WriteAllBytes(path, image);
+            File.SetLastWriteTimeUtc(path, new DateTime(2026, 12, 22, 2, 0, second, DateTimeKind.Utc));
+        }
+
+        [Fact]
+        public void ASlotCreatedAndStartedOverInOneSessionIsKept()
+        {
+            var log = new StringBuilder();
+            using (var watch = SaveGuard.Watch(_root, line => log.AppendLine(line), Never)) // no save exists yet
+            {
+                var path = Install(Image(Block("User1", Progress(false))));
+                watch.Check();
+                var played = Image(Block("User1", Progress(false), coins: 396, cleared: 3, rescued: 10));
+                Write(path, played, 1);
+                watch.Check();
+                Assert.Empty(Replaced());
+                var startedOver = Image(Block("User1", Progress(false)));
+                Write(path, startedOver, 2);
+                watch.Check();
+
+                Assert.Equal(played, File.ReadAllBytes(Assert.Single(Replaced())));
+                Assert.Equal(startedOver, File.ReadAllBytes(path)); // the game's own file is never written
+                Assert.Contains("User1", log.ToString());
+            }
+        }
+
+        [Fact]
+        public void TheLastWriteBeforeTheGameClosesIsSeen()
+        {
+            var played = Image(Block("User1", Progress(true), coins: 1), user2: Block("User2", "<Progress/>", coins: 12));
+            var path = Install(played);
+            var watch = SaveGuard.Watch(_root, null, Never);
+            Write(path, Image(Block("User1", Progress(true), coins: 1), user2: Block("User2", "<Progress/>")), 1);
+            watch.Dispose();
+            watch.Dispose();
+            Assert.Equal(played, File.ReadAllBytes(Assert.Single(Replaced())));
+        }
+
+        [Fact]
+        public void TheTimerSeesAReplacedSlotOnItsOwn()
+        {
+            var played = Image(Block("User1", Progress(true), coins: 396));
+            var path = Install(played);
+            using (SaveGuard.Watch(_root, null, TimeSpan.FromMilliseconds(50)))
+            {
+                Write(path, Image(Block("User1", Progress(false))), 1);
+                for (var clock = System.Diagnostics.Stopwatch.StartNew(); Replaced().Length == 0 && clock.Elapsed < TimeSpan.FromSeconds(20);)
+                    System.Threading.Thread.Sleep(20);
+                Assert.Single(Replaced());
+            }
+        }
+
+        [Fact]
+        public void PlayingOnSpendingCoinsAndHalfWrittenImagesKeepNoCopy()
+        {
+            var path = Install(Image(Block("User1", Progress(true), coins: 300, cleared: 3)));
+            using (var watch = SaveGuard.Watch(_root, null, Never))
+            {
+                Write(path, Image(Block("User1", Progress(true), coins: 0, cleared: 4)), 1);
+                watch.Check();
+                var journal = Path.ChangeExtension(path, ".journal");
+                File.WriteAllBytes(journal, new byte[] { 1 });
+                Write(path, Image(Block("User1", Progress(true))), 2); // half written while there is a journal
+                watch.Check();
+                Write(path, Image(Block("User1", Progress(true), coins: 5, cleared: 4)), 3);
+                File.Delete(journal);
+                watch.Check();
+                Assert.Empty(Replaced());
+            }
+        }
+
+        [Fact]
+        public void RoutineBackupsNeverRotateAReplacedSlotAway()
+        {
+            var path = Install(Image(Block("User1", Progress(true), coins: 396)));
+            using (SaveGuard.Watch(_root, null, Never))
+                Write(path, Image(Block("User1", Progress(false))), 1);
+            var start = new DateTime(2026, 12, 23, 0, 0, 0, DateTimeKind.Utc);
+            for (var i = 1; i < 10; i++)
+            {
+                Write(path, Image(Block("User1", Progress(true), coins: i)), i + 1);
+                SaveGuard.Protect(_root, null, start.AddMinutes(i), NotRunning);
+            }
+            Assert.Equal(SaveGuard.BackupsKept, Backups().Length);
+            Assert.Single(Replaced());
+        }
+
         [Fact]
         public void MissingSaveFolderIsNotAnError()
         {

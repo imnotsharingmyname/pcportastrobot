@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace AstroHybrid.App.Services
 {
@@ -20,6 +21,10 @@ namespace AstroHybrid.App.Services
     /// and choosing it starts the opening over that slot. Before each launch, a slot with real progress (coins, rescued
     /// bots, or a cleared level besides the starting hub) gets the flag, exactly as the game itself writes it, so its
     /// card shows its data and START OVER asks before replacing it. An unused slot's default block is left alone.
+    ///
+    /// The cards come from the game's memory, so nothing written to disk changes them while it runs: a slot created with
+    /// -skipIntro still reads "NEW GAME" in that same session. <see cref="Watch"/> covers that session. It never writes
+    /// to the image; when a slot loses its progress, it keeps the last image that still had it under backups\u&lt;user&gt;\replaced.
     ///
     /// Image layout (_sd_mem/u&lt;user&gt;/slot&lt;n&gt;.bin, 2 MiB): plain XML blocks, NUL-padded, User1 at 0x0, Common at
     /// 0x60000, User2 at 0xC0000, User3 at 0x120000, each 0x60000 bytes. Nothing else in the image is touched.
@@ -37,6 +42,8 @@ namespace AstroHybrid.App.Services
             new KeyValuePair<string, int>("User2", 0xC0000),
             new KeyValuePair<string, int>("User3", 0x120000),
         };
+
+        public const string ReplacedFolder = "replaced";
 
         private const string Flag = "IsOpeningSequenceCompleted";
         private static readonly byte[] FlagTrue = Ascii("<" + Flag + ">true</" + Flag + ">");
@@ -109,6 +116,134 @@ namespace AstroHybrid.App.Services
             File.WriteAllBytes(temporary, repaired);
             File.Replace(temporary, image, null);
             log?.Invoke($"SaveGuard: {image}: marked the opening as played in {string.Join(", ", slots)} (#526)");
+        }
+
+        /// <summary>
+        /// Follows the save images while the game runs, until disposed. Only reads them. Take it before the game starts,
+        /// so the first image is the one the session began with.
+        /// </summary>
+        public static SaveWatch Watch(string runHybridPath, Action<string>? log = null, TimeSpan? interval = null) =>
+            new SaveWatch(runHybridPath, log, interval ?? TimeSpan.FromSeconds(2));
+
+        /// <summary>The user blocks with real progress in <paramref name="before"/> and none in <paramref name="after"/>.</summary>
+        public static List<string> Lost(byte[] before, byte[] after)
+        {
+            var lost = new List<string>();
+            if (before.Length != ImageSize || after.Length != ImageSize)
+                return lost;
+            foreach (var block in UserBlocks)
+            {
+                if (HasProgress(BlockText(before, block.Value)) && !HasProgress(BlockText(after, block.Value)))
+                    lost.Add(block.Key);
+            }
+            return lost;
+        }
+
+        private static byte[] BlockText(byte[] image, int start)
+        {
+            var end = Array.IndexOf(image, (byte)0, start, BlockSize);
+            var text = new byte[(end < 0 ? start + BlockSize : end) - start];
+            Buffer.BlockCopy(image, start, text, 0, text.Length);
+            return text;
+        }
+
+        public sealed class SaveWatch : IDisposable
+        {
+            private sealed class Seen
+            {
+                public byte[] Bytes = Array.Empty<byte>();
+                public DateTime WrittenUtc;
+            }
+
+            private readonly string _memory;
+            private readonly Action<string>? _log;
+            private readonly Dictionary<string, Seen> _seen = new Dictionary<string, Seen>(StringComparer.OrdinalIgnoreCase);
+            private readonly object _gate = new object();
+            private readonly Timer _timer;
+            private bool _disposed;
+
+            internal SaveWatch(string runHybridPath, Action<string>? log, TimeSpan interval)
+            {
+                _memory = Path.Combine(runHybridPath, "_sd_mem");
+                _log = log;
+                Check();
+                _timer = new Timer(_ => Tick(), null, interval, interval);
+            }
+
+            private void Tick()
+            {
+                // A check that is still running makes this one unnecessary.
+                if (!Monitor.TryEnter(_gate)) return;
+                try { if (!_disposed) Check(); }
+                finally { Monitor.Exit(_gate); }
+            }
+
+            /// <summary>Looks at every image once. Never throws: a file in use is looked at again next time.</summary>
+            internal void Check(DateTime? nowUtc = null)
+            {
+                lock (_gate)
+                {
+                    try
+                    {
+                        if (!Directory.Exists(_memory)) return;
+                        foreach (var user in Directory.GetDirectories(_memory, "u*"))
+                            foreach (var image in Directory.GetFiles(user, "slot*.bin"))
+                                CheckImage(user, image, nowUtc ?? DateTime.UtcNow);
+                    }
+                    catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
+                    catch (Exception e) { _log?.Invoke($"SaveGuard: {e.Message}"); }
+                }
+            }
+
+            private void CheckImage(string user, string image, DateTime nowUtc)
+            {
+                _seen.TryGetValue(image, out var last);
+                var written = File.GetLastWriteTimeUtc(image);
+                if (last != null && last.WrittenUtc == written) return;
+
+                // The runtime writes its journal, then the image, then removes the journal: an image read while there is
+                // one, or while it changes, may be half written.
+                var journal = Path.ChangeExtension(image, ".journal");
+                if (File.Exists(journal)) return;
+                var bytes = ReadShared(image);
+                if (File.Exists(journal) || File.GetLastWriteTimeUtc(image) != written || bytes.Length != ImageSize) return;
+
+                if (last != null)
+                {
+                    var lost = Lost(last.Bytes, bytes);
+                    if (lost.Count > 0)
+                    {
+                        // If this fails, the older image stays in _seen and the next check tries again.
+                        var copy = Backup(_memory, Path.Combine(Path.GetFileName(user), ReplacedFolder), image, last.Bytes, nowUtc);
+                        if (copy != null)
+                            _log?.Invoke($"SaveGuard: {string.Join(", ", lost)} was started over; its earlier save is kept in {copy} (#526)");
+                    }
+                }
+                _seen[image] = new Seen { Bytes = bytes, WrittenUtc = written };
+            }
+
+            // The game must still be able to write, replace and delete the file.
+            private static byte[] ReadShared(string path)
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var copy = new MemoryStream())
+                {
+                    stream.CopyTo(copy);
+                    return copy.ToArray();
+                }
+            }
+
+            /// <summary>Stops, after one last look at what the game wrote while closing.</summary>
+            public void Dispose()
+            {
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    _disposed = true;
+                    _timer.Dispose();
+                    Check();
+                }
+            }
         }
 
         private static bool GameIsRunning()
