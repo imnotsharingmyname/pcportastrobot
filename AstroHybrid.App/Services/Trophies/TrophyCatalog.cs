@@ -183,7 +183,18 @@ namespace AstroHybrid.App.Services.Trophies
 
         public static string TrophyDirectory(string rootDirectory) => Path.Combine(rootDirectory, "Build", "RunHybrid", "_trophy");
 
-        // Order: the setup's app0, the dump folder, then one entry of the chosen .zar.
+        private static bool IsSupportedArchive(string path)
+        {
+            var ext = Path.GetExtension(path);
+            return string.Equals(ext, ".zar", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".pkg", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".ffpfsc", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".ffpfs", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".ffpkg", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".exfat", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Order: the setup's app0, the dump folder, then one entry of the chosen .zar or .pkg/image.
         public static TrophyLoadResult Load(string rootDirectory, string? gamePath, int consoleLanguage,
                                             Func<string, string, byte[]?>? readArchiveEntry = null)
         {
@@ -202,21 +213,38 @@ namespace AstroHybrid.App.Services.Trophies
                 break;
             }
             string? problem = null;
-            if (source == null && readArchiveEntry != null && File.Exists(game) &&
-                string.Equals(Path.GetExtension(game), ".zar", StringComparison.OrdinalIgnoreCase))
+            if (source == null && readArchiveEntry != null)
             {
-                try
+                string? archiveFile = null;
+                if (File.Exists(game) && IsSupportedArchive(game))
                 {
-                    var bytes = readArchiveEntry(game, entryName);
-                    if (bytes != null)
+                    archiveFile = game;
+                }
+                else
+                {
+                    var imageRecord = Path.Combine(rootDirectory, "Build", "RunHybrid", "app0-image.txt");
+                    if (File.Exists(imageRecord))
                     {
-                        source = new MemoryUcpSource(bytes);
-                        result.PackageSource = game;
+                        var recorded = File.ReadAllText(imageRecord).Trim();
+                        if (recorded.Length > 0 && File.Exists(recorded) && IsSupportedArchive(recorded))
+                            archiveFile = recorded;
                     }
                 }
-                catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)
+                if (archiveFile != null)
                 {
-                    problem = ex.Message;
+                    try
+                    {
+                        var bytes = readArchiveEntry(archiveFile, entryName);
+                        if (bytes != null)
+                        {
+                            source = new MemoryUcpSource(bytes);
+                            result.PackageSource = archiveFile;
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)
+                    {
+                        problem = ex.Message;
+                    }
                 }
             }
             if (source == null)

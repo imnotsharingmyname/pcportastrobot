@@ -159,6 +159,8 @@ namespace AstroHybrid.App.ViewModels
             };
             var image = await Task.Run(() =>
             {
+                // Backfill missing sce_sys artwork/trophies for existing .pkg installs (#555).
+                GameSource.EnsurePackageMetadata(_rootDirectory, PackageReader.ToolPath(_rootDirectory));
                 foreach (var root in roots)
                 {
                     if (string.IsNullOrEmpty(root)) continue;
@@ -174,6 +176,31 @@ namespace AstroHybrid.App.ViewModels
                             bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
                             bmp.DecodePixelWidth = 1600;
                             bmp.UriSource = new Uri(file, UriKind.Absolute);
+                            bmp.EndInit();
+                            bmp.Freeze();
+                            return (System.Windows.Media.ImageSource)bmp;
+                        }
+                        catch { }
+                    }
+                }
+                // Fallback: read artwork directly from a configured .pkg/image if not yet extracted.
+                var pkg = GameSetup.ReadApp0Image(Path.Combine(_rootDirectory, "Build", "RunHybrid"))
+                          ?? (GameSource.IsImage(_settings?.GameDumpPath) ? _settings?.GameDumpPath?.Trim().Trim('"') : null);
+                var tool = PackageReader.ToolPath(_rootDirectory);
+                if (!string.IsNullOrWhiteSpace(pkg) && File.Exists(pkg) && File.Exists(tool))
+                {
+                    foreach (var name in new[] { "pic0.png", "pic1.png", "pic2.png" })
+                    {
+                        try
+                        {
+                            var bytes = PackageReader.ReadEntry(pkg!, "sce_sys/" + name, tool);
+                            if (bytes == null || bytes.Length == 0) continue;
+                            using var ms = new MemoryStream(bytes);
+                            var bmp = new System.Windows.Media.Imaging.BitmapImage();
+                            bmp.BeginInit();
+                            bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                            bmp.DecodePixelWidth = 1600;
+                            bmp.StreamSource = ms;
                             bmp.EndInit();
                             bmp.Freeze();
                             return (System.Windows.Media.ImageSource)bmp;
