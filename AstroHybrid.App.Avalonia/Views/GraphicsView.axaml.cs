@@ -122,7 +122,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         RayTracingNote.Text = !lightingAvailable
             ? "The lighting patches are not in this runtime; re-run setup to build AstroBot-NonRT."
             : _settings.Lighting == 1
-                ? "ON: the base build. Kyty's software ray tracing runs the game's tiled lighting and GI passes (KYTY_RT_SOFTWARE)."
+                ? "ON: the base build. Kyty's software ray tracing runs the game's original tiled lighting passes (KYTY_RT_SOFTWARE)."
                 : "OFF: AstroBot-NonRT, the faster lighting build. Switch to ON to play the original ray-traced lighting.";
 
         ResolutionBox.SelectedIndex = displaySizes.SelectedIndex;
@@ -289,7 +289,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         _settings.PresentFilter = PresentationOptions.FilterValues[PresentationOptions.FilterIndex(PresentFilterBox.SelectedIndex)];
 
         RayTracingNote.Text = _settings.Lighting == 1
-            ? "ON: the base build. Kyty's software ray tracing runs the game's tiled lighting and GI passes (KYTY_RT_SOFTWARE)."
+            ? "ON: the base build. Kyty's software ray tracing runs the game's original tiled lighting passes (KYTY_RT_SOFTWARE)."
             : "OFF: AstroBot-NonRT, the faster lighting build. Switch to ON to play the original ray-traced lighting.";
 
         RefreshWindowSize();
