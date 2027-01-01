@@ -153,6 +153,9 @@ namespace AstroHybrid.App.ViewModels
                     text += " The NVIDIA options need the RTX card: pick it, or Automatic, to use them.";
                 if (HasXess && hardware.RtxSeries < 20)
                     text += HasXessXmx ? " Intel XeSS runs on this card's XMX engines." : " Intel XeSS runs on this card.";
+                var warning = HardwareDetector.DescribeGpuRequirementWarning(hardware);
+                if (!string.IsNullOrEmpty(warning))
+                    text += " " + warning;
                 return text;
             }
         }
@@ -747,6 +750,10 @@ namespace AstroHybrid.App.ViewModels
             get
             {
                 if (_mainViewModel.HardwareInfo == null) return "";
+
+                var warning = HardwareDetector.DescribeGpuRequirementWarning(_mainViewModel.HardwareInfo);
+                if (!string.IsNullOrEmpty(warning))
+                    return warning!;
 
                 var gpu = _mainViewModel.HardwareInfo.GpuName;
                 if (_mainViewModel.HardwareInfo.RtxSeries >= 50)

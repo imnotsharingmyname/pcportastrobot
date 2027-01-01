@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid-contributors <noreply@localhost>
+Subject: [PATCH] fix(diagnostics): KYTY_DEVICE_FAULT_DIAGNOSTICS=1 keeps
+ harmless reads harmless
+
+#273: hero_drake lost the device when Astro is handed the pistol, but only with the setting that
+the device-loss message asks for. It turned on NVIDIA's shader error reporting, and the GPU then
+stopped on a constant read that otherwise returns 0 (Windows logs "Invalid Constant Address LDC",
+nvlddmkm event 13). The draw is the silhouette effect, VS 0x148a4a385b044d0e. Two of its constant
+buffers are empty V#s, which Kyty bound with a range of 16 bytes while the shader reads 64.
+
+- KYTY_DEVICE_FAULT_DIAGNOSTICS=1 no longer turns shader error reporting on; 2 does. The start-up
+  line says which one is active.
+- An empty V# read as a constant buffer binds 64 KiB of zeros, so those reads stay in range. This
+  applies with the diagnostics off too. Reads past the 16 bytes already returned 0; the 16 bytes
+  themselves were never initialized. Storage views of an empty V# keep their 16 bytes.
+
+Same scene, RTX 5070 Ti, driver 621.47:
+- 1.2.41, diagnostics on: device lost 3 of 3. Off: 0 of 1. On with KYTY_UNIFORM_BUFFERS=0: 0 of 1.
+- This patch, diagnostics on: 0 of 2 (AstroBot.exe and AstroBot-NonRT-SoftAssert.exe). Each of its
+  two changes alone: 0 of 1.
+
+device_compat covers how the setting is read.
+---
+ docs/EXPERIMENTAL.md                             |  3 +++
+ src/graphics/host_gpu/breadcrumbLogic.h          | 14 ++++++++++++++
+ src/graphics/host_gpu/diagnosticCheckpoints.cpp  | 16 +++++++++++-----
+ src/graphics/host_gpu/graphicContext.h           |  2 ++
+ .../host_gpu/renderer/cache/bufferCache.cpp      |  4 +++-
+ .../host_gpu/renderer/cache/bufferCache.h        |  3 +++
+ .../host_gpu/renderer/pipeline/descriptors.cpp   |  6 +++++-
+ .../presentation/window/vulkanWindow.cpp         | 15 +++++++++++----
+ tests/DeviceCompatTests.cpp                      | 12 ++++++++++++
+ 9 files changed, 64 insertions(+), 11 deletions(-)
+
+diff --git a/docs/EXPERIMENTAL.md b/docs/EXPERIMENTAL.md
+index 52bc779..fe8e8fc 100644
+--- a/docs/EXPERIMENTAL.md
++++ b/docs/EXPERIMENTAL.md
+@@ -322,6 +322,9 @@ to `_device_fault.nv-gpudmp` in its working folder. Send that console text (from
+ `.nv-gpudmp` file if there is one, the GPU model and the driver version. The diagnostics can cost speed, so remove the
+ line again afterwards.
+ 
++`"2"` also turns on NVIDIA's shader error reporting. It names more shader errors, but the GPU then stops on accesses that
++are harmless in normal play, so a crash seen only with `"2"` is not the crash you are looking for.
++
+ ## If Astro Bot stops with "too many objects/batches in this scene"
+ 
+ This is the game's own check (`command_buffer_writer.ppr.cpp:31`, then a crash at `pc=0x9004a0c3e`): one of its
+diff --git a/src/graphics/host_gpu/breadcrumbLogic.h b/src/graphics/host_gpu/breadcrumbLogic.h
+index 270335b..b85c8d1 100644
+--- a/src/graphics/host_gpu/breadcrumbLogic.h
++++ b/src/graphics/host_gpu/breadcrumbLogic.h
+@@ -30,6 +30,20 @@ namespace Libs::Graphics::Breadcrumbs {
+ 	return candidate >= (uint64_t {1} << 32u) ? candidate - (uint64_t {1} << 32u) : 0;
+ }
+ 
++// KYTY_DEVICE_FAULT_DIAGNOSTICS: unset or 0 off, 2 on with NVIDIA's shader error reporting, any other
++// value on without it. With shader error reporting the GPU also stops on accesses that are harmless
++// otherwise (such as a constant read past the end of a uniform buffer, which returns 0), so a run
++// can lose the device only because the diagnostics are on.
++enum class DeviceFaultLevel { Off, On, ShaderErrors };
++
++[[nodiscard]] constexpr DeviceFaultLevel ParseDeviceFaultLevel(const char* value) noexcept {
++	if (value == nullptr || (value[0] == '0' && value[1] == '\0')) {
++		return DeviceFaultLevel::Off;
++	}
++	return value[0] == '2' && value[1] == '\0' ? DeviceFaultLevel::ShaderErrors
++	                                            : DeviceFaultLevel::On;
++}
++
+ struct InFlight {
+ 	uint64_t first = 0; // oldest operation that may not have completed (0: none known)
+ 	uint64_t last  = 0; // newest operation the queue began
+diff --git a/src/graphics/host_gpu/diagnosticCheckpoints.cpp b/src/graphics/host_gpu/diagnosticCheckpoints.cpp
+index 2cfaf1b..2ff16ee 100644
+--- a/src/graphics/host_gpu/diagnosticCheckpoints.cpp
++++ b/src/graphics/host_gpu/diagnosticCheckpoints.cpp
+@@ -97,12 +97,18 @@ uint64_t NewestDiagnosticSequence() {
+ 	return g_checkpoint_sequence;
+ }
+ 
++static Breadcrumbs::DeviceFaultLevel DeviceFaultDiagnosticsLevel() {
++	static const auto level =
++	    Breadcrumbs::ParseDeviceFaultLevel(std::getenv("KYTY_DEVICE_FAULT_DIAGNOSTICS"));
++	return level;
++}
++
+ bool DeviceFaultDiagnosticsEnabled() {
+-	static const bool enabled = [] {
+-		const auto* value = std::getenv("KYTY_DEVICE_FAULT_DIAGNOSTICS");
+-		return value != nullptr && std::strcmp(value, "0") != 0;
+-	}();
+-	return enabled;
++	return DeviceFaultDiagnosticsLevel() != Breadcrumbs::DeviceFaultLevel::Off;
++}
++
++bool ShaderErrorReportingRequested() {
++	return DeviceFaultDiagnosticsLevel() == Breadcrumbs::DeviceFaultLevel::ShaderErrors;
+ }
+ 
+ const void* RecordDiagnosticCheckpoint(const DiagnosticCheckpoint& checkpoint) {
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index 9ec58c2..4c7e3ba 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -47,6 +47,8 @@ struct GraphicContext;
+ [[nodiscard]] const void*
+ RecordDiagnosticCheckpoint(const DiagnosticCheckpoint& checkpoint);
+ [[nodiscard]] bool DeviceFaultDiagnosticsEnabled();
++// KYTY_DEVICE_FAULT_DIAGNOSTICS=2 (breadcrumbLogic.h, DeviceFaultLevel).
++[[nodiscard]] bool ShaderErrorReportingRequested();
+ void DumpDeviceLossDiagnostics(GraphicContext& graphics, uint64_t tick = 0, bool queue_locked = false);
+ // A thread about to exit on a device loss: lets a device-loss report another thread is writing
+ // (the VK_EXT_device_fault vendor dump, _device_fault.nv-gpudmp) finish first. Waits up to
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 3bbb0a2..938e685 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1601,8 +1601,10 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 		buffer->Fill(0, buffer->Size(), 0);
+ 	}
+ 	const auto null_id =
+-	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
++	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
++	                          NULL_BUFFER_SIZE);
+ 	EXIT_IF(null_id != NULL_BUFFER_ID);
++	GetBuffer(null_id).Fill(0, NULL_BUFFER_SIZE, 0);
+ 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
+ 	if (SideReadbackEnabled()) {
+ 		// Eager copies reuse the side-readback registry, so they need it.
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 6cc728f..799dd62 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -36,6 +36,9 @@ class CommandRecorder;
+ 
+ using BufferId = Common::SlotId;
+ inline constexpr BufferId NULL_BUFFER_ID {0};
++// Zeros. An empty V# read as a constant buffer (KYTY_UNIFORM_BUFFERS) binds all of it, a storage view
++// 16 bytes.
++inline constexpr uint64_t NULL_BUFFER_SIZE = 65536;
+ 
+ // KYTY_STREAM_COPY_DEFER=1 (default off): the stream copy of a small CPU-dirty read binding
+ // (ObtainBufferNow) is reserved in the stream ring on the command processor, but the bytes are
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 9e7d82e..ac235e7 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -222,7 +222,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	using LookupOutcome = BufferLookupStats::Outcome;
+ 	if (address == 0 || size == 0) {
+ 		BufferLookupStats::AddBinding(LookupOutcome::Null, 0);
+-		return {context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle(), 0, 16};
++		// Every constant read stays inside the uniform range of an empty V#: past a range the GPU
++		// also returns 0, but NVIDIA's shader error reporting makes that read a device loss.
++		static_assert(NULL_BUFFER_SIZE >= ShaderRecompiler::IR::UniformBufferBytes);
++		return {context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle(), 0,
++		        uniform_view ? NULL_BUFFER_SIZE : 16};
+ 	}
+ 	const auto& graphics  = context.GetGraphics();
+ 	// A buffer bound as a uniform buffer (KYTY_UNIFORM_BUFFERS) meets both offset alignments, so
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index ae14f4f..001a33a 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1497,8 +1497,11 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		if (supported_diagnostics.diagnosticsConfig) {
+ 			diagnostics_config.flags =
+ 			    vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableShaderDebugInfo |
+-			    vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableResourceTracking |
+-			    vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableShaderErrorReporting;
++			    vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableResourceTracking;
++			if (ShaderErrorReportingRequested()) {
++				diagnostics_config.flags |=
++				    vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableShaderErrorReporting;
++			}
+ 			diagnostics_config.pNext = const_cast<void*>(create_info.pNext);
+ 			diagnostics_features.diagnosticsConfig = VK_TRUE;
+ 			diagnostics_features.pNext = &diagnostics_config;
+@@ -1613,11 +1616,15 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 	}
+ 
+ 	if (DeviceFaultDiagnosticsEnabled()) {
+-		std::printf("Device-fault diagnostics: EXT fault=%u vendor binary=%u NV checkpoints=%u NV tracking/debug=%u\n",
++		std::printf("Device-fault diagnostics: EXT fault=%u vendor binary=%u NV checkpoints=%u NV tracking/debug=%u "
++		            "shader error reporting=%u\n",
+ 		            static_cast<unsigned>(device_fault.deviceFault),
+ 		            static_cast<unsigned>(device_fault.deviceFaultVendorBinary),
+ 		            graphics.diagnostic_checkpoints_enabled ? 1u : 0u,
+-		            static_cast<unsigned>(diagnostics_features.diagnosticsConfig));
++		            static_cast<unsigned>(diagnostics_features.diagnosticsConfig),
++		            diagnostics_features.diagnosticsConfig == VK_TRUE && ShaderErrorReportingRequested()
++		                ? 1u
++		                : 0u);
+ 		std::fflush(stdout);
+ 	}
+ 	return device;
+diff --git a/tests/DeviceCompatTests.cpp b/tests/DeviceCompatTests.cpp
+index 5b6c3fc..fcb01da 100644
+--- a/tests/DeviceCompatTests.cpp
++++ b/tests/DeviceCompatTests.cpp
+@@ -294,6 +294,17 @@ void TestQuirkMode() {
+ 	       "quirk: on/off override the device");
+ }
+ 
++void TestDeviceFaultLevel() {
++	using namespace Libs::Graphics::Breadcrumbs;
++	Expect(ParseDeviceFaultLevel(nullptr) == DeviceFaultLevel::Off, "fault level: unset: diagnostics off");
++	Expect(ParseDeviceFaultLevel("0") == DeviceFaultLevel::Off, "fault level: 0: diagnostics off");
++	Expect(ParseDeviceFaultLevel("1") == DeviceFaultLevel::On, "fault level: 1: no shader error reporting");
++	Expect(ParseDeviceFaultLevel("2") == DeviceFaultLevel::ShaderErrors,
++	       "fault level: 2: shader error reporting");
++	Expect(ParseDeviceFaultLevel("") == DeviceFaultLevel::On, "fault level: empty: on, as before");
++	Expect(ParseDeviceFaultLevel("21") == DeviceFaultLevel::On, "fault level: other values: on");
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -306,6 +317,7 @@ int main() {
+ 	TestComputeWave64Split();
+ 	TestBreadcrumbs();
+ 	TestDeviceLossReport();
++	TestDeviceFaultLevel();
+ 	if (g_failures != 0) {
+ 		std::printf("DeviceCompatTests: failed: %d check(s)\n", g_failures);
+ 		return 1;
+-- 
+2.56.1.windows.2
+
