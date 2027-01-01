@@ -95,7 +95,7 @@ try
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");
     // "TriggerState" was a checkbox until 1.2.41: a saved "off" must not take L2/R2 away from the game (#534).
     var settings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>("{\"TriggerState\":false}")!;
-    settings.GamePath = root; settings.DirectAudio = false; settings.DsSpeakerVolume = 35; settings.Fixed1080p = true; settings.WindowSize = 3; settings.ControlCentreButton = "touchpad"; settings.PresentFilter = "area";
+    settings.GamePath = root; settings.DirectAudio = false; settings.DsSpeakerVolume = 35; settings.Fixed1080p = true; settings.WindowSize = 3; settings.ControlCentreButton = "touchpad"; settings.PresentFilter = "area"; settings.SkipToTitle = true;
     backend.StartGame(settings);
     if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
         throw new Exception("An unsupported game executable should report the fixed resolution mismatch");
