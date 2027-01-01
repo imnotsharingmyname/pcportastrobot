@@ -1,0 +1,103 @@
+From d70eda2535810e14d1bff71b2428cdae90f91c7a Mon Sep 17 00:00:00 2001
+From: Bobic1983 <202459606+Bobic1983@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:39:41 +0100
+Subject: [PATCH 113/129] fix(libkernel): hold an ended thread's stack without
+ an alertable wait
+
+The hold waited on _join_cv, whose Windows wait is alertable and counts as a
+guest wait, so a raised exception could still be queued to the ended thread
+and run its handler after cleanup. The hold now waits on its own
+std::condition_variable, which neither runs APCs nor counts as a guest wait.
+The test waits for the guest-finished state with a bounded timeout before it
+probes the stack.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7d5b7b1ad9508e432cf4631d230821c76b674a9b)
+---
+ core/libs/prx/libkernel/Pthread/include/Pthread.hpp |  3 +++
+ core/libs/prx/libkernel/Pthread/src/Thread.cpp      |  6 +++---
+ core/libs/tests/GuestPthreadStackUntilJoin.cpp      | 11 +++++++++--
+ 3 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Pthread/include/Pthread.hpp b/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
+index 4f87612bb7..3bb0599b34 100644
+--- a/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
++++ b/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
+@@ -183,6 +183,9 @@ struct PthreadPrivate {
+         bool _joining = false;
+     std::mutex _join_mtx;
+     TimedWait::Condition _join_cv;
++#ifdef _WIN32
++    std::condition_variable _collected_cv;
++#endif
+     std::atomic<bool> cancelPending{false};
+     std::mutex cancelLock;
+     TimedWait::Condition* cancelWait = nullptr;
+diff --git a/core/libs/prx/libkernel/Pthread/src/Thread.cpp b/core/libs/prx/libkernel/Pthread/src/Thread.cpp
+index d4c9fda9d6..550204d611 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Thread.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Thread.cpp
+@@ -738,7 +738,7 @@ static void finishThread(PthreadPrivate* self, void* retval) {
+ #ifdef _WIN32
+ static void HoldStackUntilCollected(PthreadPrivate* self) {
+     std::unique_lock<std::mutex> lk(self->_join_mtx);
+-    while (!self->_detached && !self->_joined.load(std::memory_order_acquire)) self->_join_cv.Wait(lk);
++    self->_collected_cv.wait(lk, [self] { return self->_detached.load(std::memory_order_acquire) || self->_joined.load(std::memory_order_acquire); });
+ }
+ #endif
+ 
+@@ -1136,7 +1136,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
+         if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
+     }
+ #ifdef _WIN32
+-    thread->_join_cv.NotifyAll();
++    thread->_collected_cv.notify_all();
+     if (WaitForSingleObject(thread->nativeHandle, INFINITE) != WAIT_OBJECT_0)
+         throw std::system_error(GetLastError(), std::system_category(), "Joining guest thread");
+     if (retval) *retval = thread->_retval;
+@@ -1163,7 +1163,7 @@ int APS5_VABI scePthreadDetach(Pthread thread) {
+         thread->_detached = true;
+     }
+ #ifdef _WIN32
+-    thread->_join_cv.NotifyAll();
++    thread->_collected_cv.notify_all();
+     ReleaseThread(thread);
+ #else
+     if (const int result = pthread_detach(thread->hostThread); result != 0)
+diff --git a/core/libs/tests/GuestPthreadStackUntilJoin.cpp b/core/libs/tests/GuestPthreadStackUntilJoin.cpp
+index 4e9d7f0e0a..c1dfed13d7 100644
+--- a/core/libs/tests/GuestPthreadStackUntilJoin.cpp
++++ b/core/libs/tests/GuestPthreadStackUntilJoin.cpp
+@@ -1,4 +1,5 @@
+ #include "prx/libkernel/include/Api.hpp"
++#include "prx/libkernel/Pthread/include/Pthread.hpp"
+ #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
+ #include "SceTypes.hpp"
+ #include <atomic>
+@@ -10,6 +11,7 @@
+ 
+ static constexpr int SCE_OK = 0;
+ static constexpr std::size_t LOCAL_BYTES = 256;
++static constexpr auto GUEST_END_LIMIT = std::chrono::seconds(10);
+ static constexpr auto HOST_EXIT_GRACE = std::chrono::milliseconds(200);
+ 
+ static void Require(bool value) { if (!value) std::abort(); }
+@@ -42,8 +44,13 @@ static void RequireCommitted(const void* address) {
+ 
+ static const void* StartAndWaitForEnd(Pthread* thread, Probe* probe) {
+     Require(scePthreadCreate(thread, nullptr, Worker, probe, nullptr) == SCE_OK);
+-    const void* local = nullptr;
+-    while ((local = probe->local.load(std::memory_order_acquire)) == nullptr) std::this_thread::yield();
++    const auto deadline = std::chrono::steady_clock::now() + GUEST_END_LIMIT;
++    while (!(*thread)->_finished.load(std::memory_order_acquire)) {
++        Require(std::chrono::steady_clock::now() < deadline);
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    const void* local = probe->local.load(std::memory_order_acquire);
++    Require(local != nullptr);
+     std::this_thread::sleep_for(HOST_EXIT_GRACE);
+     return local;
+ }
+-- 
+2.56.1.windows.2
+

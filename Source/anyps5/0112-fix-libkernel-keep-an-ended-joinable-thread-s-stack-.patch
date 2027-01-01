@@ -1,0 +1,167 @@
+From 65e548bd8e5a46fe2f93346e5876d0be5416dcf0 Mon Sep 17 00:00:00 2001
+From: Bobic1983 <202459606+Bobic1983@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:57:37 +0100
+Subject: [PATCH 112/129] fix(libkernel): keep an ended joinable thread's stack
+ until join or detach on Windows
+
+Windows releases a thread's stack as soon as the host thread returns. A
+joinable guest thread that ended but was not joined yet therefore lost its
+stack, while on the console (and with POSIX threads) it stays valid until
+join or detach. The ended host thread now waits on its own stack until the
+guest thread is joined or detached.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit f705be52c756870c92e7aa93eb2be7556b0bec28)
+---
+ .../libs/prx/libkernel/Pthread/src/Thread.cpp | 11 +++
+ ...guest_pthread_stack_until_join_tests.cmake |  9 +++
+ .../libs/tests/GuestPthreadStackUntilJoin.cpp | 71 +++++++++++++++++++
+ 3 files changed, 91 insertions(+)
+ create mode 100644 core/libs/prx/libkernel/tests/cmake/guest_pthread_stack_until_join_tests.cmake
+ create mode 100644 core/libs/tests/GuestPthreadStackUntilJoin.cpp
+
+diff --git a/core/libs/prx/libkernel/Pthread/src/Thread.cpp b/core/libs/prx/libkernel/Pthread/src/Thread.cpp
+index cac1ed99dc..d4c9fda9d6 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Thread.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Thread.cpp
+@@ -735,6 +735,13 @@ static void finishThread(PthreadPrivate* self, void* retval) {
+     self->_join_cv.NotifyAll();
+ }
+ 
++#ifdef _WIN32
++static void HoldStackUntilCollected(PthreadPrivate* self) {
++    std::unique_lock<std::mutex> lk(self->_join_mtx);
++    while (!self->_detached && !self->_joined.load(std::memory_order_acquire)) self->_join_cv.Wait(lk);
++}
++#endif
++
+ bool ThreadCancel::Requested() {
+     return CurrentGuestState().current && !CurrentGuestState().exiting && CurrentGuestState().cancelState == GUEST_CANCEL_ENABLE && CurrentGuestState().current->cancelPending.load();
+ }
+@@ -920,6 +927,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
+     auto guest = std::move(args->guest);
+     args.reset();
+     RunThread(std::move(guest));
++    HoldStackUntilCollected(self);
+     CurrentGuestState().current = nullptr;
+     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
+     ReleaseThread(self);
+@@ -1128,6 +1136,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
+         if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
+     }
+ #ifdef _WIN32
++    thread->_join_cv.NotifyAll();
+     if (WaitForSingleObject(thread->nativeHandle, INFINITE) != WAIT_OBJECT_0)
+         throw std::system_error(GetLastError(), std::system_category(), "Joining guest thread");
+     if (retval) *retval = thread->_retval;
+@@ -1154,6 +1163,7 @@ int APS5_VABI scePthreadDetach(Pthread thread) {
+         thread->_detached = true;
+     }
+ #ifdef _WIN32
++    thread->_join_cv.NotifyAll();
+     ReleaseThread(thread);
+ #else
+     if (const int result = pthread_detach(thread->hostThread); result != 0)
+@@ -1174,6 +1184,7 @@ void APS5_VABI scePthreadExit(void* retval) {
+     CurrentGuestState().current = nullptr;
+     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
+ #ifdef _WIN32
++    HoldStackUntilCollected(self);
+     ReleaseThread(self);
+     _endthreadex(0);
+ #else
+diff --git a/core/libs/prx/libkernel/tests/cmake/guest_pthread_stack_until_join_tests.cmake b/core/libs/prx/libkernel/tests/cmake/guest_pthread_stack_until_join_tests.cmake
+new file mode 100644
+index 0000000000..fae64077ca
+--- /dev/null
++++ b/core/libs/prx/libkernel/tests/cmake/guest_pthread_stack_until_join_tests.cmake
+@@ -0,0 +1,9 @@
++if(WIN32)
++    add_test_executable(guest_pthread_stack_until_join_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadStackUntilJoin.cpp)
++    target_include_directories(guest_pthread_stack_until_join_tests PRIVATE ${LIBS_INCLUDE_DIR})
++    target_link_libraries(guest_pthread_stack_until_join_tests PRIVATE libkernel libc)
++    configure_windows_unwind(guest_pthread_stack_until_join_tests)
++    add_test(NAME guest_pthread_stack_until_join COMMAND guest_pthread_stack_until_join_tests)
++    set_tests_properties(guest_pthread_stack_until_join PROPERTIES TIMEOUT 20
++        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
++endif()
+diff --git a/core/libs/tests/GuestPthreadStackUntilJoin.cpp b/core/libs/tests/GuestPthreadStackUntilJoin.cpp
+new file mode 100644
+index 0000000000..4e9d7f0e0a
+--- /dev/null
++++ b/core/libs/tests/GuestPthreadStackUntilJoin.cpp
+@@ -0,0 +1,71 @@
++#include "prx/libkernel/include/Api.hpp"
++#include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
++#include "SceTypes.hpp"
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdlib>
++#include <thread>
++#include <windows.h>
++
++static constexpr int SCE_OK = 0;
++static constexpr std::size_t LOCAL_BYTES = 256;
++static constexpr auto HOST_EXIT_GRACE = std::chrono::milliseconds(200);
++
++static void Require(bool value) { if (!value) std::abort(); }
++
++enum class Ending { Return, Exit };
++
++struct Probe {
++    Ending ending;
++    std::atomic<const void*> local{nullptr};
++};
++
++static void* APS5_VABI Worker(void* arg) {
++    auto* probe = static_cast<Probe*>(arg);
++    volatile unsigned char local[LOCAL_BYTES];
++    for (std::size_t i = 0; i < LOCAL_BYTES; ++i) local[i] = static_cast<unsigned char>(i);
++    probe->local.store(const_cast<const unsigned char*>(local), std::memory_order_release);
++    if (probe->ending == Ending::Exit) scePthreadExit(nullptr);
++    return nullptr;
++}
++
++static void RequireCommitted(const void* address) {
++    MEMORY_BASIC_INFORMATION info{};
++    Require(VirtualQuery(address, &info, sizeof(info)) == sizeof(info));
++    Require(info.State == MEM_COMMIT);
++    Require((info.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0);
++    Require((info.Protect & PAGE_GUARD) == 0);
++    volatile const unsigned char byte = *static_cast<const volatile unsigned char*>(address);
++    static_cast<void>(byte);
++}
++
++static const void* StartAndWaitForEnd(Pthread* thread, Probe* probe) {
++    Require(scePthreadCreate(thread, nullptr, Worker, probe, nullptr) == SCE_OK);
++    const void* local = nullptr;
++    while ((local = probe->local.load(std::memory_order_acquire)) == nullptr) std::this_thread::yield();
++    std::this_thread::sleep_for(HOST_EXIT_GRACE);
++    return local;
++}
++
++static void CheckJoined(Ending ending) {
++    Probe probe{ending};
++    Pthread thread = nullptr;
++    const void* local = StartAndWaitForEnd(&thread, &probe);
++    RequireCommitted(local);
++    Require(scePthreadJoin(thread, nullptr) == SCE_OK);
++}
++
++static void CheckDetached() {
++    Probe probe{Ending::Return};
++    Pthread thread = nullptr;
++    const void* local = StartAndWaitForEnd(&thread, &probe);
++    RequireCommitted(local);
++    Require(scePthreadDetach(thread) == SCE_OK);
++}
++
++int main() {
++    CheckJoined(Ending::Return);
++    CheckJoined(Ending::Exit);
++    CheckDetached();
++}
+-- 
+2.56.1.windows.2
+

@@ -1,0 +1,56 @@
+From 99661e18bad7a7776c653028b7220b41893f3d12 Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 04:04:02 +0000
+Subject: [PATCH 075/129] fix(libScePad): make the open handle tables safe for
+ concurrent opens
+
+g_opened, g_everOpened, g_remoteOpened and g_specialUsers are plain globals
+that scePadRead, scePadGetHandle and KnownHandle read on one guest thread
+while scePadOpen and scePadClose write them on another, which is a data race.
+The special handle slot was also claimed with a check followed by a store, so
+two threads opening special pads for different users could pick the same slot
+and one user was silently lost.
+
+The tables are atomics now and a special slot is claimed with a compare and
+exchange, so each concurrent open gets its own slot.
+
+(cherry picked from commit a17f645ffeeb93e3918302ec960cf16c425af480)
+---
+ core/libs/prx/libScePad/Export.cpp | 14 ++++++--------
+ 1 file changed, 6 insertions(+), 8 deletions(-)
+
+diff --git a/core/libs/prx/libScePad/Export.cpp b/core/libs/prx/libScePad/Export.cpp
+index 293ca10f0a..effdc7bc46 100644
+--- a/core/libs/prx/libScePad/Export.cpp
++++ b/core/libs/prx/libScePad/Export.cpp
+@@ -41,10 +41,10 @@ constexpr int PAD_ERROR_INVALID_PORT_INDEX = static_cast<int>(0x809b0003);
+ constexpr int PAD_ERROR_NOT_PERMITTED = static_cast<int>(0x80920101);
+ constexpr int PAD_USER_ID_INVALID = -1;
+ 
+-std::array<bool, PAD_MAX_CONTROLLERS> g_opened{false};
+-std::array<bool, PAD_MAX_CONTROLLERS> g_everOpened{false};
+-bool g_remoteOpened = false;
+-std::array<int, PAD_SPECIAL_HANDLE_COUNT> g_specialUsers{};
++std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> g_opened{};
++std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> g_everOpened{};
++std::atomic_bool g_remoteOpened{false};
++std::array<std::atomic<int>, PAD_SPECIAL_HANDLE_COUNT> g_specialUsers{};
+ std::atomic_bool g_initialized{false};
+ 
+ bool SpecialHandle(int handle) {
+@@ -275,10 +275,8 @@ int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void
+  if (type == PAD_PORT_TYPE_SPECIAL) {
+   if (SpecialHandleOf(userId) != PAD_ERROR_DEVICE_NO_HANDLE) return PAD_ERROR_ALREADY_OPENED;
+   for (int slot = 0; slot < PAD_SPECIAL_HANDLE_COUNT; ++slot) {
+-   if (g_specialUsers[slot] == 0) {
+-    g_specialUsers[slot] = userId;
+-    return PAD_SPECIAL_HANDLE + slot;
+-   }
++   int free = 0;
++   if (g_specialUsers[slot].compare_exchange_strong(free, userId)) return PAD_SPECIAL_HANDLE + slot;
+   }
+   return PAD_ERROR_UNKNOWN_USER;
+  }
+-- 
+2.56.1.windows.2
+

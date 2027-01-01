@@ -1,0 +1,79 @@
+From 5c1f5185de8bcaed56c1163de7c503e5c7d0c608 Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 03:09:29 +0000
+Subject: [PATCH 123/129] fix(libSceJpegDec): reject progressive headers whose
+ coefficient size overflows
+
+fillImageInfo computed mcuColumns * mcuRows * blocksPerMcu * 128 + 64 in
+uint32. A progressive header with huge dimensions wrapped the result, so
+sceJpegDecParseHeader reported a small coefficient_mem_size and the
+coefficient memory check in sceJpegDecDecode was bypassed.
+
+Compute the size in uint64 and fail with the coefficient memory error
+(0x80650005, already returned when the supplied coefficient memory is too
+small) when it does not fit in uint32.
+
+(cherry picked from commit 59a1857e4d9579263fdb2cc442407afb9b5f409a)
+---
+ core/libs/prx/libSceJpegDec/Export.cpp | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/core/libs/prx/libSceJpegDec/Export.cpp b/core/libs/prx/libSceJpegDec/Export.cpp
+index d7d11c7277..90a1918e2f 100644
+--- a/core/libs/prx/libSceJpegDec/Export.cpp
++++ b/core/libs/prx/libSceJpegDec/Export.cpp
+@@ -22,6 +22,7 @@ namespace {
+ constexpr std::int32_t SCE_JPEG_DEC_ERROR_INVALID_ADDR = static_cast<std::int32_t>(0x80650001);
+ constexpr std::int32_t SCE_JPEG_DEC_ERROR_INVALID_SIZE = static_cast<std::int32_t>(0x80650002);
+ constexpr std::int32_t SCE_JPEG_DEC_ERROR_INVALID_PARAM = static_cast<std::int32_t>(0x80650003);
++constexpr std::int32_t SCE_JPEG_DEC_ERROR_COEFFICIENT_MEMORY = static_cast<std::int32_t>(0x80650005);
+ constexpr std::int32_t SCE_JPEG_DEC_ERROR_INVALID_HANDLE = static_cast<std::int32_t>(0x80650004);
+ constexpr std::int32_t SCE_JPEG_DEC_ERROR_IMAGE_TOO_WIDE = static_cast<std::int32_t>(0x80650006);
+ constexpr std::int32_t SCE_JPEG_DEC_ERROR_INVALID_DATA = static_cast<std::int32_t>(0x80650010);
+@@ -85,7 +86,7 @@ Context* toContext(void* handle) {
+     return context->self == context ? context : nullptr;
+ }
+ 
+-void fillImageInfo(const Decoder::Jpeg::Header& header, std::uint32_t downScale, JpegDecImageInfo* info) {
++bool fillImageInfo(const Decoder::Jpeg::Header& header, std::uint32_t downScale, JpegDecImageInfo* info) {
+     *info = {};
+     info->image_width = header.width;
+     info->image_height = header.height;
+@@ -110,10 +111,13 @@ void fillImageInfo(const Decoder::Jpeg::Header& header, std::uint32_t downScale,
+     if (header.progressive) {
+         const std::uint32_t mcuColumns = (header.width + 8 * maxHorizontal - 1) / (8 * maxHorizontal);
+         const std::uint32_t mcuRows = (header.height + 8 * maxVertical - 1) / (8 * maxVertical);
+-        info->coefficient_mem_size = mcuColumns * mcuRows * blocksPerMcu * 128 + 64;
++        const std::uint64_t coefficientSize = std::uint64_t{mcuColumns} * mcuRows * blocksPerMcu * 128 + 64;
++        if (coefficientSize > UINT32_MAX) return false;
++        info->coefficient_mem_size = static_cast<std::uint32_t>(coefficientSize);
+     }
+     info->output_image_width = Decoder::Jpeg::ScaledDimension(header.width, downScale);
+     info->output_image_height = Decoder::Jpeg::ScaledDimension(header.height, downScale);
++    return true;
+ }
+ 
+ std::uint32_t rowBufferSize(const Decoder::Jpeg::Header& header, std::uint32_t downScale) {
+@@ -179,8 +183,8 @@ int32_t APS5_VABI sceJpegDecDecode(void* handle, const JpegDecDecodeParam* param
+     const std::optional<Decoder::Jpeg::Header> header = Decoder::Jpeg::ParseHeader(jpeg);
+     if (!header) return SCE_JPEG_DEC_ERROR_INVALID_DATA;
+     JpegDecImageInfo parsedInfo{};
+-    fillImageInfo(*header, downScale, &parsedInfo);
+-    if (parsedInfo.coefficient_mem_size != 0 && (!param->coefficient_mem_addr || param->coefficient_mem_size < parsedInfo.coefficient_mem_size)) return static_cast<std::int32_t>(0x80650005);
++    if (!fillImageInfo(*header, downScale, &parsedInfo)) return SCE_JPEG_DEC_ERROR_COEFFICIENT_MEMORY;
++    if (parsedInfo.coefficient_mem_size != 0 && (!param->coefficient_mem_addr || param->coefficient_mem_size < parsedInfo.coefficient_mem_size)) return SCE_JPEG_DEC_ERROR_COEFFICIENT_MEMORY;
+     if (parsedInfo.color_space == COLOR_SPACE_UNKNOWN) return static_cast<std::int32_t>(0x80650011);
+     const std::uint32_t outputWidth = Decoder::Jpeg::ScaledDimension(header->width, downScale);
+     const std::uint32_t outputHeight = Decoder::Jpeg::ScaledDimension(header->height, downScale);
+@@ -241,7 +245,7 @@ int32_t APS5_VABI sceJpegDecParseHeader(const JpegDecParseParam* param, JpegDecI
+     const std::uint32_t downScale = param->down_scale;
+     const std::optional<Decoder::Jpeg::Header> header = Decoder::Jpeg::ParseHeader(toBytes(param->jpeg_mem_addr, param->jpeg_mem_size));
+     if (!header) return SCE_JPEG_DEC_ERROR_INVALID_DATA;
+-    fillImageInfo(*header, downScale, imageInfo);
++    if (!fillImageInfo(*header, downScale, imageInfo)) return SCE_JPEG_DEC_ERROR_COEFFICIENT_MEMORY;
+     return 0;
+ }
+ 
+-- 
+2.56.1.windows.2
+

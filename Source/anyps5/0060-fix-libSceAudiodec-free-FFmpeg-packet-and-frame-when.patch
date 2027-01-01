@@ -1,0 +1,85 @@
+From 16ebeb3ba979727dad324c12e6fa8dc6994cceae Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 03:10:12 +0000
+Subject: [PATCH 060/129] fix(libSceAudiodec): free FFmpeg packet and frame
+ when the sample format is unsupported
+
+decodePacket allocated the AVPacket and AVFrame as raw pointers and only
+released them at the end of the function, so the std::runtime_error thrown
+for an unconverted sample format leaked both.
+
+Hold them in unique_ptr with av_packet_free/av_frame_free deleters so
+every exit path releases them. Behaviour is otherwise unchanged.
+
+(cherry picked from commit 6ddccfe33b5f91f9b6c35fc38cac740f425e2ebd)
+---
+ core/libs/prx/libSceAudiodec/src/Codecs.cpp | 27 ++++++++++++---------
+ 1 file changed, 15 insertions(+), 12 deletions(-)
+
+diff --git a/core/libs/prx/libSceAudiodec/src/Codecs.cpp b/core/libs/prx/libSceAudiodec/src/Codecs.cpp
+index c3324c3b1a..cb91a87bdf 100644
+--- a/core/libs/prx/libSceAudiodec/src/Codecs.cpp
++++ b/core/libs/prx/libSceAudiodec/src/Codecs.cpp
+@@ -9,6 +9,7 @@ extern "C" {
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <memory>
+ #include <stdexcept>
+ #include <string>
+ #include <vector>
+@@ -28,6 +29,14 @@ void writeSample(float value, std::int32_t wordSize, std::uint8_t* out) {
+     std::memcpy(out, &sample, sizeof(sample));
+ }
+ 
++struct PacketDeleter {
++    void operator()(AVPacket* packet) const { av_packet_free(&packet); }
++};
++
++struct FrameDeleter {
++    void operator()(AVFrame* frame) const { av_frame_free(&frame); }
++};
++
+ class FfmpegDecoder : public Decoder {
+ public:
+     FfmpegDecoder(AVCodecID id, std::int32_t wordSize, std::vector<std::uint8_t> extradata = {}) : wordSize(wordSize), extradata(std::move(extradata)), id(id) {
+@@ -42,19 +51,15 @@ public:
+ 
+ protected:
+     DecodeResult decodePacket(const std::uint8_t* data, std::size_t size, std::uint8_t* pcm, std::size_t pcmSize) {
+-        AVPacket* packet = av_packet_alloc();
+-        AVFrame* frame = av_frame_alloc();
+-        if (!packet || !frame) {
+-            av_packet_free(&packet);
+-            av_frame_free(&frame);
+-            throw std::bad_alloc();
+-        }
++        const std::unique_ptr<AVPacket, PacketDeleter> packet(av_packet_alloc());
++        const std::unique_ptr<AVFrame, FrameDeleter> frame(av_frame_alloc());
++        if (!packet || !frame) throw std::bad_alloc();
+         packet->data = const_cast<std::uint8_t*>(data);
+         packet->size = static_cast<int>(size);
+         DecodeResult result{};
+         result.consumed = size;
+-        if (avcodec_send_packet(context, packet) < 0) result.status = DecodeStatus::InvalidData;
+-        while (result.status == DecodeStatus::Ok && avcodec_receive_frame(context, frame) == 0) {
++        if (avcodec_send_packet(context, packet.get()) < 0) result.status = DecodeStatus::InvalidData;
++        while (result.status == DecodeStatus::Ok && avcodec_receive_frame(context, frame.get()) == 0) {
+             const auto format = static_cast<AVSampleFormat>(frame->format);
+             if (format != AV_SAMPLE_FMT_FLTP && format != AV_SAMPLE_FMT_S16P) throw std::runtime_error("libSceAudiodec: FFmpeg sample format " + std::to_string(frame->format) + " is not converted");
+             const auto channels = static_cast<std::size_t>(frame->ch_layout.nb_channels);
+@@ -75,10 +80,8 @@ protected:
+             result.channels = static_cast<std::uint32_t>(channels);
+             result.sampleRate = static_cast<std::uint32_t>(frame->sample_rate);
+             result.highEfficiency = context->profile == AV_PROFILE_AAC_HE || context->profile == AV_PROFILE_AAC_HE_V2;
+-            av_frame_unref(frame);
++            av_frame_unref(frame.get());
+         }
+-        av_packet_free(&packet);
+-        av_frame_free(&frame);
+         return result;
+     }
+ 
+-- 
+2.56.1.windows.2
+

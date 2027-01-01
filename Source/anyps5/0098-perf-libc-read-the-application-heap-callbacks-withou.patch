@@ -1,0 +1,177 @@
+From f5fa7d5c50bd941e01e10713c0059b3e26d4ccac Mon Sep 17 00:00:00 2001
+From: Simon GAY <simnkrystal@gmail.com>
+Date: Thu, 19 Nov 2026 00:46:15 +0100
+Subject: [PATCH 098/129] perf(libc): read the application heap callbacks
+ without the heap mutex (#18389)
+
+(cherry picked from commit 877e69cabec9a9ecc2ece15f09d8f2117d604b71)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: docs/dev/debt hunk not carried.
+---
+ core/libs/prx/libc/CMakeLists.txt          |  3 +-
+ core/libs/prx/libc/src/ApplicationHeap.cpp | 14 +++++--
+ core/libs/tests/ApplicationHeap.cpp        | 47 ++++++++++++++++++++++
+ 3 files changed, 60 insertions(+), 4 deletions(-)
+
+diff --git a/core/libs/prx/libc/CMakeLists.txt b/core/libs/prx/libc/CMakeLists.txt
+index 5235cad706..55adcde987 100644
+--- a/core/libs/prx/libc/CMakeLists.txt
++++ b/core/libs/prx/libc/CMakeLists.txt
+@@ -1137,6 +1137,7 @@ if(BUILD_TESTING)
+     add_test(NAME application_heap_exit_order COMMAND application_heap_tests exit-order)
+     add_test(NAME application_heap_scripting COMMAND application_heap_tests scripting)
+     add_test(NAME application_heap_lazy COMMAND application_heap_tests lazy)
++    add_test(NAME application_heap_threads COMMAND application_heap_tests threads)
+     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+         add_library(guest_sdk_heap_fixture MODULE ${LIBS_INCLUDE_DIR}/tests/GuestSdkHeap.cpp)
+         add_library(guest_sdk_heap_partial_fixture MODULE ${LIBS_INCLUDE_DIR}/tests/GuestSdkHeap.cpp)
+@@ -1148,7 +1149,7 @@ if(BUILD_TESTING)
+         add_test(NAME application_heap_guest_sdk_default COMMAND application_heap_tests sdk-default $<TARGET_FILE:guest_sdk_heap_fixture>)
+     endif()
+     if(WIN32)
+-        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy
++        set_tests_properties(application_heap_replacement application_heap_invalid_metadata application_heap_default application_heap_exit_order application_heap_scripting application_heap_lazy application_heap_threads
+             PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+     endif()
+     add_test_executable(guest_allocator_failures_tests ${LIBS_INCLUDE_DIR}/tests/GuestAllocatorFailures.cpp)
+diff --git a/core/libs/prx/libc/src/ApplicationHeap.cpp b/core/libs/prx/libc/src/ApplicationHeap.cpp
+index af64afc313..8e4271c7f4 100644
+--- a/core/libs/prx/libc/src/ApplicationHeap.cpp
++++ b/core/libs/prx/libc/src/ApplicationHeap.cpp
+@@ -29,6 +29,7 @@ using UsableSize = std::size_t (APS5_VABI *)(void*);
+ 
+ std::mutex heapMutex;
+ std::array<void*, 10> heapApi{};
++std::atomic<const std::array<void*, 10>*> publishedApi{nullptr};
+ std::atomic<int> heapKind{0};
+ std::once_flag heapInitialization;
+ std::exception_ptr heapFailure;
+@@ -91,13 +92,17 @@ void ensureInitialized(std::unique_lock<std::mutex>& lock) {
+ 
+ template<typename TCallback>
+ TCallback callback(std::size_t index) {
++    static_assert(sizeof(TCallback) == sizeof(void*));
++    TCallback result;
++    if (const auto* api = publishedApi.load(std::memory_order_acquire); api != nullptr && (*api)[index] != nullptr) {
++        std::memcpy(&result, &(*api)[index], sizeof(result));
++        return result;
++    }
+     std::unique_lock lock(heapMutex);
+     ensureInitialized(lock);
+     if (heapFailure) std::rethrow_exception(heapFailure);
+     if (heapFinalized) throw std::runtime_error("application heap: allocator has been finalized");
+     if (heapApi[index] == nullptr) throw std::runtime_error("application heap: allocator API is not registered");
+-    static_assert(sizeof(TCallback) == sizeof(void*));
+-    TCallback result;
+     std::memcpy(&result, &heapApi[index], sizeof(result));
+     return result;
+ }
+@@ -121,6 +126,7 @@ void finalize() {
+     if (finalizeCallback != nullptr) finalizeCallback();
+     std::lock_guard lock(heapMutex);
+     heapFinalized = true;
++    publishedApi.store(nullptr, std::memory_order_release);
+ }
+ 
+ struct HeapFinalizerRegistration {
+@@ -147,8 +153,9 @@ void ApplicationHeapRegister_nid_no_patch(void* const* api) {
+     if (heapFailure) std::rethrow_exception(heapFailure);
+     if (heapFinalized) throw std::runtime_error("application heap: allocator has been finalized");
+     if (heapApi[0] != nullptr && heapApi != replacement) throw std::runtime_error("application heap: cannot replace an active allocator");
+-    heapApi = replacement;
++    if (heapApi[0] == nullptr) heapApi = replacement;
+     heapKind.store(replacement == defaultApi() ? 1 : 2, std::memory_order_release);
++    publishedApi.store(&heapApi, std::memory_order_release);
+ }
+ 
+ bool ApplicationHeapDefault_nid_no_patch() {
+@@ -187,6 +194,7 @@ void ApplicationHeapInitialize_nid_no_patch(const void* processParameters) {
+         } catch (...) {
+             std::lock_guard lock(heapMutex);
+             heapFailure = std::current_exception();
++            publishedApi.store(nullptr, std::memory_order_release);
+         }
+     });
+     std::lock_guard lock(heapMutex);
+diff --git a/core/libs/tests/ApplicationHeap.cpp b/core/libs/tests/ApplicationHeap.cpp
+index 62f136df73..0544907139 100644
+--- a/core/libs/tests/ApplicationHeap.cpp
++++ b/core/libs/tests/ApplicationHeap.cpp
+@@ -2,6 +2,7 @@
+ #include "prx/libc/include/ApplicationHeap.hpp"
+ #include "prx/libc/include/general/VabiMacros.hpp"
+ #include <array>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -10,6 +11,8 @@
+ #include <new>
+ #include <stdexcept>
+ #include <source_location>
++#include <thread>
++#include <vector>
+ #ifdef _WIN32
+ #ifndef NOMINMAX
+ #define NOMINMAX
+@@ -107,6 +110,16 @@ void installProcessParameters() {
+ #endif
+ }
+ 
++thread_local std::uint64_t threadAllocations = 0;
++thread_local std::uint64_t threadFrees = 0;
++
++void* APS5_VABI threadAllocate(std::size_t) {
++    ++threadAllocations;
++    return storage.data();
++}
++
++void APS5_VABI threadRelease(void*) { ++threadFrees; }
++
+ template<typename TAction>
+ void reject(TAction action) {
+     bool rejected = false;
+@@ -241,6 +254,40 @@ int main(int argc, char** argv) {
+         return 0;
+     }
+ #endif
++    if (argc > 1 && std::strcmp(argv[1], "threads") == 0) {
++        constexpr unsigned threadCount = 4;
++        constexpr std::uint64_t pairs = 200000;
++        write(replacement, 0x20, &threadAllocate);
++        write(replacement, 0x28, &threadRelease);
++        ApplicationHeapInitialize_nid_no_patch(process.data());
++        require(initializes == 1);
++        std::array<std::uint64_t, threadCount> allocations{};
++        std::array<std::uint64_t, threadCount> releases{};
++        std::array<bool, threadCount> failed{};
++        const auto start = std::chrono::steady_clock::now();
++        {
++            std::vector<std::thread> threads;
++            for (unsigned thread = 0; thread < threadCount; ++thread) {
++                threads.emplace_back([&, thread] {
++                    try {
++                        for (std::uint64_t pair = 0; pair < pairs; ++pair) {
++                            if (ApplicationHeapAllocate_nid_no_patch(16) != storage.data()) throw std::runtime_error("application heap test failed");
++                            ApplicationHeapFree_nid_no_patch(storage.data());
++                        }
++                    } catch (const std::exception&) {
++                        failed[thread] = true;
++                    }
++                    allocations[thread] = threadAllocations;
++                    releases[thread] = threadFrees;
++                });
++            }
++            for (auto& thread : threads) thread.join();
++        }
++        const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
++        for (unsigned thread = 0; thread < threadCount; ++thread) require(!failed[thread] && allocations[thread] == pairs && releases[thread] == pairs);
++        std::printf("application heap: %u threads, %llu allocate and free pairs each, %.1f ns per pair\n", threadCount, static_cast<unsigned long long>(pairs), static_cast<double>(nanoseconds) / static_cast<double>(pairs * threadCount));
++        return 0;
++    }
+     if (argc > 1 && std::strcmp(argv[1], "lazy") == 0) {
+         installProcessParameters();
+         require(initializes == 0);
+-- 
+2.56.1.windows.2
+

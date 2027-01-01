@@ -1,0 +1,106 @@
+From d331b9815358ce882f5a44a43308f790bd1a71e7 Mon Sep 17 00:00:00 2001
+From: RTGG <103034489+gurtgg@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:45:11 +0100
+Subject: [PATCH 106/129] fix(libSceAudioOut): avoid self-deadlock when
+ shutdown triggers inside AudioOutCall
+
+Track per-thread active AudioOutCall depth in thread_local threadDepth so Stop() waits only while inside exceeds the shutdown thread's own active frames, and wake waiting Stop() callers in Leave() whenever stopping is set.
+
+(cherry picked from commit 8e9729ca5ae48eef6899b30bb7cc8241c666538b)
+---
+ .../libSceAudioOut/src/AudioOutShutdown.cpp   |  8 +++--
+ .../prx/libSceAudioOut/tests/AudioOutEx.cpp   | 30 +++++++++++++++++++
+ 2 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.cpp b/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.cpp
+index d980fd22fc..4231cdc682 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOutShutdown.cpp
+@@ -7,14 +7,15 @@ namespace {
+ 
+ std::atomic<std::uint32_t> inside{0};
+ std::atomic<bool> stopping{false};
++thread_local std::uint32_t threadDepth{0};
+ 
+ void Leave() {
+-    if (inside.fetch_sub(1) == 1) inside.notify_all();
++    if (inside.fetch_sub(1) == 1 || stopping.load()) inside.notify_all();
+ }
+ 
+ void Stop() {
+     stopping.store(true);
+-    for (auto count = inside.load(); count != 0; count = inside.load()) inside.wait(count);
++    for (auto count = inside.load(); count > threadDepth; count = inside.load()) inside.wait(count);
+ }
+ 
+ }
+@@ -22,13 +23,16 @@ void Stop() {
+ AudioOutCall::AudioOutCall() {
+     static const bool registered = (LibcRegisterShutdown_nid_postfix(Stop), true);
+     static_cast<void>(registered);
++    ++threadDepth;
+     inside.fetch_add(1);
+     if (stopping.load() || LibcShutdownToken_nid_postfix().stop_requested()) {
++        --threadDepth;
+         Leave();
+         throw ProcessShutdown{};
+     }
+ }
+ 
+ AudioOutCall::~AudioOutCall() {
++    --threadDepth;
+     Leave();
+ }
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp
+index 0242fe8839..23f40571c7 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOutEx.cpp
+@@ -1,9 +1,14 @@
+ #include "prx/libSceAudioOut/include/AudioOut.hpp"
++#include "prx/libSceAudioOut/src/AudioOutShutdown.hpp"
++#include "prx/libc/include/Shutdown.hpp"
+ #include "prx/libc/include/general/VabiMacros.hpp"
+ 
++#include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <cstdio>
+ #include <stdexcept>
++#include <thread>
+ #include <vector>
+ 
+ static constexpr int SYSTEM_USER = 0xFF;
+@@ -56,5 +61,30 @@ int main() {
+     Require(sceAudioOutExClose(ac3) == 0, "close the mode 0 port");
+     Require(Throws([ac3] { sceAudioOutExClose(ac3); }), "a closed port throws");
+     Require(sceAudioOutExClose(eac3) == 0, "close the mode 4 port");
++
++    {
++        const AudioOutCall mainCall;
++        std::atomic<bool> workerEntered{false};
++        std::atomic<bool> workerDone{false};
++        std::thread worker([&] {
++            const AudioOutCall workerCall;
++            workerEntered.store(true);
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            workerDone.store(true);
++        });
++        while (!workerEntered.load()) std::this_thread::yield();
++        LibcRunShutdown_nid_postfix();
++        Require(workerDone.load(), "shutdown returned before worker AudioOutCall exited");
++        worker.join();
++    }
++
++    bool shutdownThrown = false;
++    try {
++        const AudioOutCall afterShutdown;
++    } catch (const ProcessShutdown&) {
++        shutdownThrown = true;
++    }
++    Require(shutdownThrown, "AudioOutCall after shutdown throws ProcessShutdown");
++
+     return failed ? 1 : 0;
+ }
+-- 
+2.56.1.windows.2
+

@@ -1,0 +1,175 @@
+From b89ce0e2798db4cf1ee2eb1fffe7ab9678de4a91 Mon Sep 17 00:00:00 2001
+From: klosixgaming-arch <klosixgaming-arch@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 01:49:48 -0600
+Subject: [PATCH 115/129] perf(libkernel): build Windows wait conditions
+ without heap allocations
+
+Port of simnJS/AnyPS5 commit d62f9abdb5 onto boykopovar/AnyPS5 main, using an inline SRWLOCK for QueueLock and initializing the coarse std::condition_variable_any lazily only when coarse timed waits are enabled.
+
+Co-Authored-By: fogydes <zeherop2@gmail.com>
+(cherry picked from commit 653822c4ef30a72b98ce91875d311b507b22bc8f)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: changes TimedWait::Condition's layout (as coarseWaiters already did): every AnyPS5 module must be rebuilt together; the pin's coarse waits keep no errno save.
+
+AstroHybrid: GuestPthreadCondContention's Condition layout mirror follows the new members; every AnyPS5 module is rebuilt with this layout.
+---
+ core/libs/prx/libkernel/Time/TimedWait.cpp    | 18 ++++++++++---
+ .../prx/libkernel/Time/include/TimedWait.hpp  | 27 ++++++++++++++-----
+ .../libs/tests/GuestPthreadCondContention.cpp |  5 ++--
+ 3 files changed, 37 insertions(+), 13 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Time/TimedWait.cpp b/core/libs/prx/libkernel/Time/TimedWait.cpp
+index f7643400cf..3ff790ef8b 100644
+--- a/core/libs/prx/libkernel/Time/TimedWait.cpp
++++ b/core/libs/prx/libkernel/Time/TimedWait.cpp
+@@ -279,6 +279,16 @@ bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
+ 
+ }  // namespace
+ 
++static_assert(sizeof(SRWLOCK) == sizeof(void*) && alignof(SRWLOCK) <= alignof(void*));
++
++void QueueLock::lock() noexcept {
++    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&state));
++}
++
++void QueueLock::unlock() noexcept {
++    ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&state));
++}
++
+ Waiter* Condition::enqueue() {
+     Waiter* waiter = AcquireWaiter();
+     std::lock_guard lock(queueLock);
+@@ -323,7 +333,7 @@ bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
+ 
+ void Condition::NotifyOne() {
+     if (Coarse()) {
+-        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_one();
++        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_one();
+         return;
+     }
+     if (std::atomic_ref<Waiter*>(head).load(std::memory_order_seq_cst) == nullptr) return;
+@@ -338,7 +348,7 @@ void Condition::NotifyOne() {
+ 
+ void Condition::NotifyAll() {
+     if (Coarse()) {
+-        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_all();
++        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_all();
+         return;
+     }
+     if (std::atomic_ref<Waiter*>(head).load(std::memory_order_seq_cst) == nullptr) return;
+@@ -464,11 +474,11 @@ void Unpark(const void* key) {
+ #else
+ 
+ void Condition::NotifyOne() {
+-    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_one();
++    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_one();
+ }
+ 
+ void Condition::NotifyAll() {
+-    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_all();
++    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_all();
+ }
+ 
+ namespace {
+diff --git a/core/libs/prx/libkernel/Time/include/TimedWait.hpp b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+index e37e97d85e..ba58e7ba98 100644
+--- a/core/libs/prx/libkernel/Time/include/TimedWait.hpp
++++ b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+@@ -6,6 +6,7 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <mutex>
++#include <optional>
+ 
+ #ifdef __APPLE__
+ #include <dispatch/dispatch.h>
+@@ -76,9 +77,22 @@ bool AcquireUntil(const void* key, std::uint64_t deadlineNanos, TTryLock tryLock
+     return tryLockFor(WaitMicros(deadlineNanos));
+ }
+ 
++#ifdef _WIN32
++class QueueLock {
++public:
++    void lock() noexcept;
++    void unlock() noexcept;
++
++private:
++    void* state = nullptr;
++};
++#endif
++
+ class Condition {
+ public:
+-    Condition() = default;
++    Condition() {
++        if (Coarse()) coarse.emplace();
++    }
+     ~Condition() = default;
+     Condition(const Condition&) = delete;
+     Condition& operator=(const Condition&) = delete;
+@@ -98,7 +112,7 @@ public:
+         }
+ #endif
+         CoarseWaiter registered{coarseWaiters};
+-        coarse.wait(lock);
++        coarse->wait(lock);
+     }
+ 
+     template <class TLock>
+@@ -113,7 +127,7 @@ public:
+         }
+ #endif
+         CoarseWaiter registered{coarseWaiters};
+-        return coarse.wait_for(lock, std::chrono::microseconds(WaitMicros(deadlineNanos))) == std::cv_status::no_timeout;
++        return coarse->wait_for(lock, std::chrono::microseconds(WaitMicros(deadlineNanos))) == std::cv_status::no_timeout;
+     }
+ 
+     template <class TLock, class TPredicate>
+@@ -142,14 +156,13 @@ private:
+     void waitSignal(Waiter* waiter);
+     bool waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos);
+ 
+-    std::mutex queueLock;
+-    // Precompiled PRXs embed Condition by value. Keep this original layout;
+-    // the empty-queue fast path publishes head through atomic_ref in the DLL.
++    // Every AnyPS5 module embedding Condition by value is rebuilt with this layout (AstroHybrid ships them together).
++    QueueLock queueLock;
+     Waiter* head = nullptr;
+     Waiter* tail = nullptr;
+ #endif
+     std::atomic<std::uint32_t> coarseWaiters{0};
+-    std::condition_variable_any coarse;
++    std::optional<std::condition_variable_any> coarse;
+ };
+ 
+ #ifdef _WIN32
+diff --git a/core/libs/tests/GuestPthreadCondContention.cpp b/core/libs/tests/GuestPthreadCondContention.cpp
+index a2e1487d38..5292bc3b52 100644
+--- a/core/libs/tests/GuestPthreadCondContention.cpp
++++ b/core/libs/tests/GuestPthreadCondContention.cpp
+@@ -13,6 +13,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <new>
++#include <optional>
+ #include <thread>
+ #include <vector>
+ 
+@@ -24,12 +25,12 @@ namespace {
+ // together, never mixed with libraries built with another layout.
+ struct LegacyConditionLayout {
+ #ifdef _WIN32
+-    std::mutex queueLock;
++    TimedWait::QueueLock queueLock;
+     TimedWait::Waiter* head = nullptr;
+     TimedWait::Waiter* tail = nullptr;
+ #endif
+     std::atomic<std::uint32_t> coarseWaiters{0};
+-    std::condition_variable_any coarse;
++    std::optional<std::condition_variable_any> coarse;
+ };
+ static_assert(sizeof(TimedWait::Condition) == sizeof(LegacyConditionLayout),
+               "Condition changed layout: rebuild every AnyPS5 module and update this mirror");
+-- 
+2.56.1.windows.2
+
