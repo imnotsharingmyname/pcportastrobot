@@ -401,6 +401,9 @@ namespace AstroHybrid.App.ViewModels
             {
                 if (!await EnsureGameLinkAsync())
                     return;
+                if (!await ClearPreviousGameAsync())
+                    return;
+                var launchStartedUtc = DateTime.UtcNow;
                 // Determine which launcher to use based on settings
                 int exitCode;
                 if (Settings.FrameGenMode != 0)
@@ -419,12 +422,17 @@ namespace AstroHybrid.App.ViewModels
                 StatusMessage = exitCode == 0 ? "Game exited normally" : $"Game exited with code {exitCode}";
                 if (exitCode != 0)
                 {
-                    var detail = DescribeExitFailure(exitCode);
+                    var detail = DescribeExitFailure(exitCode, _launcherService.LastLaunchStartedUtc ?? launchStartedUtc);
                     if (!string.IsNullOrEmpty(detail))
                     {
                         MessageBox.Show(detail, "AstroHybrid - Game Exited With Error", MessageBoxButton.OK, MessageBoxImage.Warning);
                     }
                 }
+            }
+            catch (GameInstanceException ex)
+            {
+                StatusMessage = ex.Message.Split('\n')[0];
+                MessageBox.Show(ex.Message, "AstroHybrid", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
@@ -436,6 +444,44 @@ namespace AstroHybrid.App.ViewModels
                 IsLaunching = false;
                 _ = RefreshHeroImageAsync();
             }
+        }
+
+        // A game of this installation that is already running stays as it is unless the player asks to end it
+        // (#629: a frozen game left behind). Returns false when the start is off.
+        private async Task<bool> ClearPreviousGameAsync()
+        {
+            bool closing = false;
+            var game = await Task.Run(() => _launcherService.DescribeGame(out closing));
+            if (game == null) return true;
+            if (closing)
+            {
+                StatusMessage = "Waiting for Windows to finish closing the previous game...";
+                return true; // LaunchGameAsync waits for it, for a limited time.
+            }
+            var answer = MessageBox.Show(
+                $"Astro Bot is already running from this folder ({game}).\n\n" +
+                "If it is frozen, AstroHybrid can end it and start it again. Progress since the last save is lost.\n\nEnd the running game?",
+                "AstroHybrid", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (answer != MessageBoxResult.Yes)
+            {
+                StatusMessage = "Astro Bot is already running";
+                return false;
+            }
+            StatusMessage = "Ending the running game...";
+            await Task.Run(() => _launcherService.EndRunningGames());
+            StatusMessage = "Launching Astro Bot...";
+            return true;
+        }
+
+        // Why files of this installation cannot be replaced now, or null.
+        private string? GameInTheWay(string action)
+        {
+            if (!IsLaunching)
+            {
+                if (_launcherService.DescribeGame(out bool closing) == null) return null;
+                if (closing) return $"Windows is still closing Astro Bot. Wait a moment, or restart Windows, before {action}";
+            }
+            return $"Close Astro Bot before {action}";
         }
 
         private void ApplyBestSettings()
@@ -821,7 +867,7 @@ namespace AstroHybrid.App.ViewModels
         private async Task DownloadAndInstallUpdateAsync()
         {
             if (_releaseOperation || _updateService == null || UpdateState.IsDownloading || UpdateState.IsInstalling || UpdateState.IsReadyToRestart) return;
-            if (IsLaunching || _launcherService.IsGameRunning()) { StatusMessage = "Close Astro Bot before updating"; return; }
+            if (GameInTheWay("updating") is string busy) { StatusMessage = busy; return; }
 
             var updateInfo = UpdateState.LatestUpdate ?? UpdateState.IgnoredUpdate;
             if (updateInfo == null) return;
@@ -877,7 +923,7 @@ namespace AstroHybrid.App.ViewModels
         {
             var release = SelectedRelease;
             if (_releaseOperation || _updateService == null || release == null || UpdateState.IsDownloading || UpdateState.IsInstalling || UpdateState.IsReadyToRestart) return;
-            if (IsLaunching || _launcherService.IsGameRunning()) { StatusMessage = "Close Astro Bot before changing builds"; return; }
+            if (GameInTheWay("changing builds") is string busy) { StatusMessage = busy; return; }
             if (UpdateService.IsManagedByRecompLauncher()) { StatusMessage = "Change builds through RecompLauncher for this managed installation"; return; }
             if (MessageBox.Show($"Install {release.ReleaseName}?\n\nThis replaces the launcher and runtime after restart. Your game dump and saves are retained. Older builds may not support your current settings or saves. Back up saves before downgrading.",
                 "Change AstroHybrid build", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
@@ -891,9 +937,9 @@ namespace AstroHybrid.App.ViewModels
         private async Task RestartToUpdateAsync()
         {
             if (_updateService == null) return;
-            if (IsLaunching || _launcherService.IsGameRunning())
+            if (GameInTheWay("finishing the update") is string busy)
             {
-                MessageBox.Show("Close Astro Bot first, then press Restart launcher to finish the update.",
+                MessageBox.Show(busy + ", then press Restart launcher.",
                     "AstroHybrid", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
@@ -944,16 +990,26 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        private string DescribeExitFailure(int exitCode)
+        private string DescribeExitFailure(int exitCode, DateTime launchStartedUtc) =>
+            DescribeExitFailure(_rootDirectory, exitCode, Settings.GameVersion, launchStartedUtc);
+
+        internal static string DescribeExitFailure(string rootDirectory, int exitCode, string? gameVersion, DateTime launchStartedUtc)
         {
+            var attemptStartUtc = launchStartedUtc.Kind == DateTimeKind.Local
+                ? launchStartedUtc.ToUniversalTime()
+                : DateTime.SpecifyKind(launchStartedUtc, DateTimeKind.Utc);
+
             string logSnippet = "";
             foreach (var logName in new[] { "hybrid-run.err.log", "hybrid-run.out.log" })
             {
                 try
                 {
-                    var path = Path.Combine(_rootDirectory, "Logs", logName);
+                    var path = Path.Combine(rootDirectory, "Logs", logName);
                     if (!File.Exists(path)) continue;
-                    var hint = HintFromLog(ReadCrashLogSample(path), Settings.GameVersion, out bool wholeMessage);
+                    // Only inspect logs written during the current launch attempt; keep older logs
+                    // untouched on disk for support bundles when a launch aborts before rewriting them.
+                    if (File.GetLastWriteTimeUtc(path) < attemptStartUtc) continue;
+                    var hint = HintFromLog(ReadCrashLogSample(path), gameVersion, out bool wholeMessage);
                     if (hint == null) continue;
                     if (wholeMessage) return hint;
                     logSnippet = hint;
@@ -964,7 +1020,7 @@ namespace AstroHybrid.App.ViewModels
             }
 
             if (string.IsNullOrEmpty(logSnippet))
-                logSnippet = DescribeKnownExitCode(exitCode, Path.Combine(_rootDirectory, "Build", "RunHybrid"));
+                logSnippet = DescribeKnownExitCode(exitCode, Path.Combine(rootDirectory, "Build", "RunHybrid"));
 
             if (string.IsNullOrEmpty(logSnippet)) return "";
             return $"Astro Bot exited with code {exitCode}.\n\n{logSnippet}\n\nLogs are in Logs\\hybrid-run.out.log and Logs\\hybrid-run.err.log (or use 'Export Support Logs' on the Installation page).";
@@ -1096,6 +1152,16 @@ namespace AstroHybrid.App.ViewModels
             return null;
         }
 
+        // CreateEntryFromFile refuses a log that a running game, or one Windows cannot close, still writes to.
+        internal static void AddToArchive(ZipArchive archive, string file)
+        {
+            using var source = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var entry = archive.CreateEntry(Path.GetFileName(file));
+            entry.LastWriteTime = File.GetLastWriteTime(file);
+            using var target = entry.Open();
+            source.CopyTo(target);
+        }
+
         private void ExportSupportLogs()
         {
             try
@@ -1111,6 +1177,7 @@ namespace AstroHybrid.App.ViewModels
                         Path.Combine(logsDir, "setup-relinker.log"),
                         Path.Combine(logsDir, "hybrid-run.out.log"),
                         Path.Combine(logsDir, "hybrid-run.err.log"),
+                        Path.Combine(logsDir, "astrohybrid-debug.log"),
                         Path.Combine(_rootDirectory, "Build", "astrohybrid-settings.json"),
                         Path.Combine(_rootDirectory, "Build", "RunHybrid", "astrohybrid-game.json")
                     };
@@ -1118,7 +1185,7 @@ namespace AstroHybrid.App.ViewModels
                     {
                         if (File.Exists(file))
                         {
-                            archive.CreateEntryFromFile(file, Path.GetFileName(file));
+                            AddToArchive(archive, file);
                         }
                     }
                 }
