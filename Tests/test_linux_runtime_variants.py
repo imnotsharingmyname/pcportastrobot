@@ -88,7 +88,7 @@ class RuntimeVariantTests(unittest.TestCase):
 
     def test_progress_guards_keep_the_code_size(self):
         guards = self.progress_guards()
-        self.assertEqual([(len(old), len(new)) for old, new in guards], [(35, 35), (96, 96), (123, 123), (123, 123)])
+        self.assertEqual([(len(old), len(new)) for old, new in guards], [(8, 8), (35, 35), (96, 96), (123, 123), (123, 123)])
 
     def test_setup_adds_the_progress_guards_to_every_variant(self):
         guards = self.progress_guards()

@@ -896,6 +896,9 @@ namespace AstroHybrid.App.Services
         // 0x97C00000 (2428 MiB), below the 2564 MiB the same routine picks on its other path.
         private const string GarlicPool = "B80000C08748C785";
         private const string GarlicPoolRaised = "B80000C09748C785";
+        // 01.007.000 asks for 0x87400000 (2164 MiB), so the pattern above never matched it (#713).
+        private const string GarlicPool0107 = "B80000408748C785";
+        private const string GarlicPool0107Raised = "B80000409748C785";
         // An animated level object restarts its animation when Astro respawns and reads the current entry of its
         // animation list ([r13+0xC18] + index * 0xA0) without checking the list. A section that is being unloaded
         // has already emptied it: the read at address 0x57 kills the game's RoomLoad thread and the reload screen
@@ -1178,8 +1181,15 @@ namespace AstroHybrid.App.Services
         }
 
         // New setups: the larger Garlic pool, with the 16 MiB command buffers (see GarlicPool).
-        private static bool ApplyGarlicPoolPatch(byte[] data, Action<string> log) =>
-            ApplyAll(data, new[] { ("garlic_pool_plus_256mib", GarlicPool, GarlicPoolRaised) }, log);
+        private static bool ApplyGarlicPoolPatch(byte[] data, Action<string> log)
+        {
+            FindUnique(data, Hex(GarlicPool0107), out int is0107);
+            return ApplyAll(data, new[]
+            {
+                is0107 == 1 ? ("garlic_pool_plus_256mib", GarlicPool0107, GarlicPool0107Raised)
+                            : ("garlic_pool_plus_256mib", GarlicPool, GarlicPoolRaised),
+            }, log);
+        }
 
         // The game bugs that block progress (see RespawnAnimation, BossResumeWait and SoftBodySteps).
         private static bool ApplyProgressGuards(byte[] data, Action<string> log)
@@ -1207,6 +1217,7 @@ namespace AstroHybrid.App.Services
             if (!File.Exists(path)) return false;
             var bytes = File.ReadAllBytes(path);
             bool patched = ApplyProgressGuards(bytes, log);
+            patched |= ApplyGarlicPoolPatch(bytes, log); // 01.007.000 never got it (#713)
             if (patched) File.WriteAllBytes(path, bytes);
             File.AppendAllLines(marker, new[] { exeName });
             return patched;

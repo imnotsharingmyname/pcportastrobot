@@ -284,6 +284,23 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void ProgressUpgradeRaisesTheMemoryPoolOf0107()
+        {
+            // Game 01.007.000 (#713): an older launcher has ticked this executable off without changing it.
+            string exe = Path.Combine(_runHybrid, "AstroBot.exe");
+            File.WriteAllLines(Path.Combine(_runHybrid, "astrohybrid-upgrades-1.2.7.txt"), new[] { "AstroBot.exe" });
+            var data = new byte[4096];
+            byte[] pool = Hex("B80000408748C785"), raised = Hex("B80000409748C785");
+            Buffer.BlockCopy(pool, 0, data, 1234, pool.Length);
+            File.WriteAllBytes(exe, data);
+            var expected = (byte[])data.Clone();
+            Buffer.BlockCopy(raised, 0, expected, 1234, raised.Length);
+
+            Assert.True(new GameSetup(_root).UpgradeProgressGuards("AstroBot.exe"));
+            Assert.Equal(expected, File.ReadAllBytes(exe));
+        }
+
+        [Fact]
         public void ProgressUpgradeLeavesAnUnknownVersionAlone()
         {
             string exe = Path.Combine(_runHybrid, "AstroBot.exe");
