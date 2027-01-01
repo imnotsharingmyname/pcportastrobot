@@ -1,0 +1,336 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] perf: copy streamed textures to staging on several workers
+
+Entering a level refreshes 1-2 GB of textures in one or two guest frames. A single StagingCopier worker moves about 5 GB/s, so the recording thread waits for space in the staging ring while the GPU is starved. Spread the jobs over KYTY_TEXTURE_STAGING_THREADS workers (1 to 8; default a quarter of the logical processors, 1 to 4). Jobs write disjoint ring ranges; OrderedCompletion publishes a value only when every earlier job has finished, so submits never see a gap. KYTY_TEXTURE_STAGING_THREADS=1 keeps the single worker.
+---
+ CMakeLists.txt                                |  5 +
+ .../renderer/image/orderedCompletion.h        | 37 ++++++++
+ .../host_gpu/renderer/image/stagingCopier.cpp | 44 +++++++--
+ .../host_gpu/renderer/image/stagingCopier.h   | 15 ++-
+ tests/OrderedCompletionTests.cpp              | 95 +++++++++++++++++++
+ 5 files changed, 185 insertions(+), 11 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/image/orderedCompletion.h
+ create mode 100644 tests/OrderedCompletionTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2ef5dae..7d70f81 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -887,6 +887,9 @@ add_executable(range_set_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RangeSetTests
+ target_link_libraries(range_set_tests common)
+ target_include_directories(range_set_tests PRIVATE ${inc_headers})
+ 
++add_executable(ordered_completion_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/OrderedCompletionTests.cpp")
++target_include_directories(ordered_completion_tests PRIVATE ${inc_headers})
++
+ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+@@ -1294,6 +1297,7 @@ if(BUILD_TESTING)
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-box-downscale-only)
+ 	add_test(NAME swapchain_acquire COMMAND $<TARGET_FILE:swapchain_acquire_tests>)
+ 	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
++	add_test(NAME ordered_completion COMMAND $<TARGET_FILE:ordered_completion_tests>)
+ 	add_test(NAME image_gpu_keep_device
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
+ 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
+@@ -2539,6 +2543,7 @@ if(BUILD_TESTING)
+ 		resolution_stats_tests
+ 		clear_register_decode_tests
+ 		range_set_tests
++		ordered_completion_tests
+ 		memory_tracker_tests
+ 		page_manager_tests
+ 		archive_file_tests
+diff --git a/src/graphics/host_gpu/renderer/image/orderedCompletion.h b/src/graphics/host_gpu/renderer/image/orderedCompletion.h
+new file mode 100644
+index 0000000..14df7a3
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/image/orderedCompletion.h
+@@ -0,0 +1,37 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_ORDEREDCOMPLETION_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_ORDEREDCOMPLETION_H_
++
++#include <algorithm>
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++namespace Libs::Graphics {
++
++// Jobs numbered 1, 2, 3, ... finish in any order; the completed value is the highest one below
++// which every job has finished, so waiting for a value covers every job up to it. Not
++// synchronised: the owner serialises Finish.
++class OrderedCompletion {
++public:
++	// Returns the new completed value (unchanged while an earlier job is still running).
++	uint64_t Finish(uint64_t value) {
++		m_early.push_back(value);
++		std::push_heap(m_early.begin(), m_early.end(), std::greater<> {});
++		while (!m_early.empty() && m_early.front() == m_completed + 1) {
++			++m_completed;
++			std::pop_heap(m_early.begin(), m_early.end(), std::greater<> {});
++			m_early.pop_back();
++		}
++		return m_completed;
++	}
++
++	[[nodiscard]] uint64_t Completed() const noexcept { return m_completed; }
++
++private:
++	std::vector<uint64_t> m_early; // finished values above m_completed (min-heap)
++	uint64_t              m_completed = 0;
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_ORDEREDCOMPLETION_H_
+diff --git a/src/graphics/host_gpu/renderer/image/stagingCopier.cpp b/src/graphics/host_gpu/renderer/image/stagingCopier.cpp
+index ddaae1f..06c473d 100644
+--- a/src/graphics/host_gpu/renderer/image/stagingCopier.cpp
++++ b/src/graphics/host_gpu/renderer/image/stagingCopier.cpp
+@@ -10,10 +10,25 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <thread>
+ 
+ namespace Libs::Graphics {
+ 
++namespace {
++
++uint32_t StagingThreads() {
++	const auto* value = std::getenv("KYTY_TEXTURE_STAGING_THREADS");
++	if (value == nullptr || value[0] == '\0') {
++		return std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u);
++	}
++	return static_cast<uint32_t>(std::clamp<unsigned long>(std::strtoul(value, nullptr, 10), 1, 8));
++}
++
++} // namespace
++
+ StagingCopier::StagingCopier(GraphicContext& graphics): m_graphics(graphics) {
+ 	if (SubmitWaitBeforeSignal()) {
+ 		vk::SemaphoreTypeCreateInfo type_info {};
+@@ -24,7 +39,13 @@ StagingCopier::StagingCopier(GraphicContext& graphics): m_graphics(graphics) {
+ 		const auto result = m_graphics.device.createSemaphore(&create_info, nullptr, &m_semaphore);
+ 		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || m_semaphore == nullptr);
+ 	}
+-	m_worker = std::jthread([this](std::stop_token stop) { Worker(stop); });
++	const auto threads = StagingThreads();
++	m_workers.reserve(threads);
++	for (uint32_t index = 0; index < threads; ++index) {
++		m_workers.emplace_back([this] { Worker(); });
++	}
++	std::printf("Kyty texture staging: %u copy workers (KYTY_TEXTURE_STAGING_THREADS)\n", threads);
++	std::fflush(stdout);
+ }
+ 
+ StagingCopier::~StagingCopier() {
+@@ -33,8 +54,8 @@ StagingCopier::~StagingCopier() {
+ 		m_stopping = true;
+ 	}
+ 	m_available.notify_all();
+-	if (m_worker.joinable()) {
+-		m_worker.join();
++	for (auto& worker: m_workers) {
++		worker.join();
+ 	}
+ 	if (m_semaphore != nullptr) {
+ 		m_graphics.device.destroySemaphore(m_semaphore, nullptr);
+@@ -90,7 +111,7 @@ void StagingCopier::Run(Job& job) {
+ 				// The range was mapped when the refresh was recorded; unmapping drains the GPU
+ 				// (and so this job) first. Never leave a submission waiting on a failed copy.
+ 				std::memset(dst, 0, bytes);
+-				if (++m_read_failures <= 16) {
++				if (m_read_failures.fetch_add(1, std::memory_order_relaxed) < 16) {
+ 					LOGF("StagingCopier: failed to read guest image backing 0x%016" PRIx64
+ 					     " size=0x%" PRIx64 "\n",
+ 					     src, bytes);
+@@ -104,9 +125,8 @@ void StagingCopier::Run(Job& job) {
+ 	}
+ }
+ 
+-void StagingCopier::Worker(std::stop_token stop) {
++void StagingCopier::Worker() {
+ 	KYTY_PROFILER_THREAD("Texture staging copies");
+-	(void)stop;
+ 	bool priority_raised = false;
+ 	SyncAsyncUploadWorkerPriority(priority_raised);
+ 	for (;;) {
+@@ -122,13 +142,21 @@ void StagingCopier::Worker(std::stop_token stop) {
+ 		}
+ 		SyncAsyncUploadWorkerPriority(priority_raised);
+ 		Run(job);
+-		m_completed.store(job.value, std::memory_order_release);
++		// Under the lock: published values (and the semaphore's, which must only grow) stay in
++		// order, and every earlier job's host writes happen-before the publication.
++		std::scoped_lock finish(m_finish_mutex);
++		const auto       previous  = m_order.Completed();
++		const auto       completed = m_order.Finish(job.value);
++		if (completed == previous) {
++			continue; // an earlier job is still copying; its worker publishes this one too
++		}
++		m_completed.store(completed, std::memory_order_release);
+ 		m_completed.notify_all();
+ 		if (m_semaphore != nullptr) {
+ 			// KYTY_SUBMIT_WAIT_BEFORE_SIGNAL=1 only: batches already queued may wait for it.
+ 			vk::SemaphoreSignalInfo signal {};
+ 			signal.semaphore = m_semaphore;
+-			signal.value     = job.value;
++			signal.value     = completed;
+ 			const auto result = m_graphics.device.signalSemaphore(&signal);
+ 			EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+ 		}
+diff --git a/src/graphics/host_gpu/renderer/image/stagingCopier.h b/src/graphics/host_gpu/renderer/image/stagingCopier.h
+index da541fd..ab086e4 100644
+--- a/src/graphics/host_gpu/renderer/image/stagingCopier.h
++++ b/src/graphics/host_gpu/renderer/image/stagingCopier.h
+@@ -3,6 +3,7 @@
+ 
+ #include "common/common.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
++#include "graphics/host_gpu/renderer/image/orderedCompletion.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
+ #include <atomic>
+@@ -29,6 +30,12 @@ class Buffer;
+ // The source pages are write-protected by the refreshed image before the job is queued. A
+ // guest write racing with the copy faults and dirties its chunk (TextureCache), so the next
+ // refresh replaces whatever the copy saw of that chunk.
++//
++// KYTY_TEXTURE_STAGING_THREADS (startup, 1 to 8; default a quarter of the logical processors, 1 to
++// 4; =1: a single worker, as before): copy workers. A level's textures arrive as 1-2 GB of
++// refreshes in one or two guest frames; one worker moves about 5 GB/s, and the recording thread
++// then waits for ring space with the GPU starved. Jobs write disjoint ring ranges, so they may run
++// at once; a value is published only when every earlier job has finished.
+ class StagingCopier final: public SubmitDependency {
+ public:
+ 	struct Range {
+@@ -67,7 +74,7 @@ private:
+ 		uint64_t           value        = 0;
+ 	};
+ 
+-	void Worker(std::stop_token stop);
++	void Worker();
+ 	void Run(Job& job);
+ 
+ 	GraphicContext&         m_graphics;
+@@ -78,8 +85,10 @@ private:
+ 	uint64_t                m_enqueued = 0; // recording thread
+ 	std::atomic<uint64_t>   m_completed {0};
+ 	bool                    m_stopping = false;
+-	uint64_t                m_read_failures = 0; // worker thread
+-	std::jthread            m_worker;
++	std::atomic<uint64_t>   m_read_failures {0};
++	std::mutex              m_finish_mutex; // m_order, and the order of publications
++	OrderedCompletion       m_order;
++	std::vector<std::jthread> m_workers;
+ };
+ 
+ } // namespace Libs::Graphics
+diff --git a/tests/OrderedCompletionTests.cpp b/tests/OrderedCompletionTests.cpp
+new file mode 100644
+index 0000000..e2133fc
+--- /dev/null
++++ b/tests/OrderedCompletionTests.cpp
+@@ -0,0 +1,95 @@
++#include "graphics/host_gpu/renderer/image/orderedCompletion.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <numeric>
++#include <thread>
++#include <vector>
++
++using Libs::Graphics::OrderedCompletion;
++
++namespace {
++
++void Check(bool condition, const char* what) {
++	if (!condition) {
++		std::fprintf(stderr, "FAILED: %s\n", what);
++		std::exit(1);
++	}
++}
++
++// Every finishing order of six jobs: the completed value is always the finished prefix.
++void TestAllOrders() {
++	std::vector<uint64_t> order(6);
++	std::iota(order.begin(), order.end(), 1);
++	do {
++		OrderedCompletion completion;
++		std::vector<bool> done(order.size() + 2, false);
++		for (const auto value: order) {
++			done[value]     = true;
++			uint64_t prefix = 0;
++			while (done[prefix + 1]) {
++				++prefix;
++			}
++			Check(completion.Finish(value) == prefix, "completed value is the finished prefix");
++			Check(completion.Completed() == prefix, "Completed matches Finish");
++		}
++		Check(completion.Completed() == order.size(), "every job completes");
++	} while (std::next_permutation(order.begin(), order.end()));
++}
++
++// Workers taking jobs in order and finishing out of order, as StagingCopier does: a published
++// value never covers a job whose bytes are missing, and publications only grow.
++void TestWorkers() {
++	constexpr uint64_t    Jobs = 20000;
++	OrderedCompletion     completion;
++	std::mutex            mutex;
++	std::atomic<uint64_t> next {1};
++	std::atomic<uint64_t> published {0};
++	std::vector<uint8_t>  bytes(Jobs + 1, 0);
++	std::vector<std::thread> workers;
++	for (int index = 0; index < 4; ++index) {
++		workers.emplace_back([&] {
++			for (;;) {
++				const auto value = next.fetch_add(1);
++				if (value > Jobs) {
++					return;
++				}
++				if (value % 7 == 0) {
++					std::this_thread::yield();
++				}
++				bytes[value] = 1;
++				std::scoped_lock lock(mutex);
++				const auto       previous  = completion.Completed();
++				const auto       completed = completion.Finish(value);
++				Check(completed >= previous, "publications only grow");
++				if (completed != previous) {
++					published.store(completed, std::memory_order_release);
++				}
++			}
++		});
++	}
++	uint64_t checked = 0;
++	while (checked < Jobs) {
++		const auto value = published.load(std::memory_order_acquire);
++		for (; checked < value; ++checked) {
++			Check(bytes[checked + 1] == 1, "a published value covers only finished jobs");
++		}
++	}
++	for (auto& worker: workers) {
++		worker.join();
++	}
++	Check(completion.Completed() == Jobs, "all jobs published");
++}
++
++} // namespace
++
++int main() {
++	TestAllOrders();
++	TestWorkers();
++	std::puts("ordered completion: ok");
++	return 0;
++}

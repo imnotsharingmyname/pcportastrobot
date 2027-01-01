@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(hybrid): retry write faults on GPU-owned pages through
+ side copies
+
+Mark faults taken by the hybrid bridge as retried, as kyty_emulator's handler does. The bridge resumes the faulting instruction, so KYTY_READBACK_SIDE_WRITES (default on) can serve a guest write to GPU-owned bytes with a side copy and a second fault instead of a drain that holds the command processor until the GPU finishes all queued work. KYTY_READBACK_SIDE_WRITES=0 keeps the drain.
+---
+ src/hybrid/kytyGpuBridge.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index bbefbba..1538ef1 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -585,6 +585,12 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+ 	if (Libs::Graphics::FaultCost::MapEnabled()) {
+ 		Libs::Graphics::FaultCost::SetFaultInstruction(info.exception_address);
+ 	}
++	// A handled fault returns EXCEPTION_CONTINUE_EXECUTION, so the faulting instruction runs again,
++	// as in kyty_emulator's handler (runtimeLinker.cpp). Marking it lets KYTY_READBACK_SIDE_WRITES
++	// (default on) serve a write to GPU-owned bytes with a side copy and a second fault instead of a
++	// drain that holds the command processor until the GPU finishes everything queued before it.
++	// KYTY_READBACK_SIDE_WRITES=0 keeps the drain.
++	const Libs::Graphics::FaultCost::RetriedFaultScope retried;
+ 	// ASTROHYBRID_GUEST_LOAD_FAULTS=1 (default off): a read fault taken by the game's own code (an
+ 	// instruction inside the AstroBot executable image) publishes its native context, as
+ 	// kyty_emulator's handler does for guest code (runtimeLinker.cpp), so KYTY_READ_FAULT_PUBLISHED
