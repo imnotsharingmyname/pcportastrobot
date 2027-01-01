@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:17:14 -0300
+Subject: [PATCH] fix(renderer): opt-in KYTY_DYNAMIC_STATE_ALL for depth bias
+ and stencil
+
+Kyty's pipelines declare depth bias and the stencil values as dynamic, but
+it only sets them while depth bias or the stencil test is on. Vulkan asks for
+every dynamic state to be set before a draw, also when the feature is off
+(VUID-vkCmdDraw-None-07848). Kyty int22 and TheCruZ/KytyPS5-GTA 828e0e19 set
+them always.
+
+KYTY_DYNAMIC_STATE_ALL=1 (off by default) does the same here.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |  5 ++
+ .../host_gpu/renderer/dynamicState.cpp        | 20 +++++-
+ .../host_gpu/renderer/dynamicStatePolicy.h    | 27 ++++++++
+ tests/DynamicStatePolicyTests.cpp             | 62 +++++++++++++++++++
+ 4 files changed, 112 insertions(+), 2 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/dynamicStatePolicy.h
+ create mode 100644 tests/DynamicStatePolicyTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431be..4f73a95 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -800,6 +800,10 @@ add_executable(lru_cache_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/LruCacheTests.cpp"
+ )
+ target_include_directories(lru_cache_tests PRIVATE ${inc_headers})
++add_executable(dynamic_state_policy_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/DynamicStatePolicyTests.cpp"
++)
++target_include_directories(dynamic_state_policy_tests PRIVATE ${inc_headers})
+ 
+ # KYTY_FUNCTION_ARRAY_SHRINK: the SPIR-V pass that shrinks Function-storage arrays to their proven
+ # index bound (graphics/host_gpu/spirvLocalArrays.h).
+@@ -1326,6 +1330,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME lod_stats_report COMMAND $<TARGET_FILE:lod_stats_report_tests>)
+ 	add_test(NAME game_patch_filter COMMAND $<TARGET_FILE:game_patch_filter_tests>)
+ 	add_test(NAME u59_preset COMMAND $<TARGET_FILE:u59_preset_tests>)
++	add_test(NAME dynamic_state_policy COMMAND $<TARGET_FILE:dynamic_state_policy_tests>)
+ 	add_test(NAME shader_codegen
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --codegen-only)
+ 	add_test(NAME lod_stats_codegen
+diff --git a/src/graphics/host_gpu/renderer/dynamicState.cpp b/src/graphics/host_gpu/renderer/dynamicState.cpp
+index da9f696..bea599e 100644
+--- a/src/graphics/host_gpu/renderer/dynamicState.cpp
++++ b/src/graphics/host_gpu/renderer/dynamicState.cpp
+@@ -1,9 +1,20 @@
+ #include "graphics/host_gpu/renderer/dynamicState.h"
+ 
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/dynamicStatePolicy.h"
++
++#include <cstdlib>
+ 
+ namespace Libs::Graphics {
+ 
++// KYTY_DYNAMIC_STATE_ALL=1 (default off): emit dynamic depth bias and stencil state whenever
++// dirty even while disabled, satisfying VUID-vkCmdDraw-None-07848 on strict Vulkan drivers.
++static bool DynamicStateAllEnabled() {
++	static const bool enabled =
++	    DynamicStatePolicy::ParseAllDynamic(std::getenv("KYTY_DYNAMIC_STATE_ALL"));
++	return enabled;
++}
++
+ void DynamicState::Commit(const GraphicContext& graphics, vk::CommandBuffer cmdbuf) {
+ 	if (dirty_state.viewports) {
+ 		dirty_state.viewports = false;
+@@ -42,7 +53,12 @@ void DynamicState::Commit(const GraphicContext& graphics, vk::CommandBuffer cmdb
+ 		dirty_state.depth_bias_enabled = false;
+ 		cmdbuf.setDepthBiasEnable(depth_bias_enabled);
+ 	}
+-	if (depth_bias_enabled && dirty_state.depth_bias) {
++	// Pipelines declare depth bias and stencil state as dynamic, and Vulkan requires every dynamic
++	// state to be set in the command buffer before a draw even while depth bias or stencil test is
++	// disabled (VUID-vkCmdDraw-None-07848; TheCruZ/KytyPS5-GTA 828e0e19; Kyty int22).
++	const bool all_dynamic = DynamicStateAllEnabled();
++	if (DynamicStatePolicy::ShouldCommitDepthBias(depth_bias_enabled, dirty_state.depth_bias,
++	                                              all_dynamic)) {
+ 		dirty_state.depth_bias = false;
+ 		cmdbuf.setDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope);
+ 	}
+@@ -50,7 +66,7 @@ void DynamicState::Commit(const GraphicContext& graphics, vk::CommandBuffer cmdb
+ 		dirty_state.stencil_test_enabled = false;
+ 		cmdbuf.setStencilTestEnable(stencil_test_enabled);
+ 	}
+-	if (stencil_test_enabled) {
++	if (DynamicStatePolicy::ShouldCommitStencilState(stencil_test_enabled, all_dynamic)) {
+ 		if (dirty_state.stencil_front_ops && dirty_state.stencil_back_ops &&
+ 		    stencil_front_ops == stencil_back_ops) {
+ 			dirty_state.stencil_front_ops = false;
+diff --git a/src/graphics/host_gpu/renderer/dynamicStatePolicy.h b/src/graphics/host_gpu/renderer/dynamicStatePolicy.h
+new file mode 100644
+index 0000000..fb193b8
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dynamicStatePolicy.h
+@@ -0,0 +1,27 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DYNAMICSTATEPOLICY_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DYNAMICSTATEPOLICY_H_
++
++#include <cstring>
++
++namespace Libs::Graphics::DynamicStatePolicy {
++
++// Opt-in switch KYTY_DYNAMIC_STATE_ALL (default off). When enabled (=1), depth bias and stencil
++// dynamic states are committed into the command buffer whenever dirty even while depth bias or
++// stencil testing is disabled, satisfying Vulkan dynamic-state validity rules
++// (VUID-vkCmdDraw-None-07848; TheCruZ/KytyPS5-GTA 828e0e19; Kyty int22).
++inline bool ParseAllDynamic(const char* value) {
++	return value != nullptr && std::strcmp(value, "1") == 0;
++}
++
++inline constexpr bool ShouldCommitDepthBias(bool depth_bias_enabled, bool dirty_depth_bias,
++                                            bool all_dynamic) {
++	return dirty_depth_bias && (depth_bias_enabled || all_dynamic);
++}
++
++inline constexpr bool ShouldCommitStencilState(bool stencil_test_enabled, bool all_dynamic) {
++	return stencil_test_enabled || all_dynamic;
++}
++
++} // namespace Libs::Graphics::DynamicStatePolicy
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DYNAMICSTATEPOLICY_H_
+diff --git a/tests/DynamicStatePolicyTests.cpp b/tests/DynamicStatePolicyTests.cpp
+new file mode 100644
+index 0000000..4dc4145
+--- /dev/null
++++ b/tests/DynamicStatePolicyTests.cpp
+@@ -0,0 +1,62 @@
++#include "graphics/host_gpu/renderer/dynamicStatePolicy.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace {
++
++void Check(bool condition, const char* expr, int line) {
++	if (!condition) {
++		std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
++		std::exit(1);
++	}
++}
++
++#define CHECK(expr) Check((expr), #expr, __LINE__)
++
++void TestParseAllDynamic() {
++	using Libs::Graphics::DynamicStatePolicy::ParseAllDynamic;
++	CHECK(!ParseAllDynamic(nullptr));
++	CHECK(!ParseAllDynamic(""));
++	CHECK(!ParseAllDynamic("0"));
++	CHECK(!ParseAllDynamic("false"));
++	CHECK(!ParseAllDynamic("true"));
++	CHECK(!ParseAllDynamic("10"));
++	CHECK(ParseAllDynamic("1"));
++}
++
++void TestDepthBiasCommitPolicy() {
++	using Libs::Graphics::DynamicStatePolicy::ShouldCommitDepthBias;
++	// Legacy (all_dynamic = false): commit only when enabled and dirty.
++	CHECK(!ShouldCommitDepthBias(false, false, false));
++	CHECK(!ShouldCommitDepthBias(false, true, false));
++	CHECK(!ShouldCommitDepthBias(true, false, false));
++	CHECK(ShouldCommitDepthBias(true, true, false));
++
++	// Vulkan-compliant (all_dynamic = true): commit whenever dirty, even while disabled.
++	CHECK(!ShouldCommitDepthBias(false, false, true));
++	CHECK(ShouldCommitDepthBias(false, true, true));
++	CHECK(!ShouldCommitDepthBias(true, false, true));
++	CHECK(ShouldCommitDepthBias(true, true, true));
++}
++
++void TestStencilCommitPolicy() {
++	using Libs::Graphics::DynamicStatePolicy::ShouldCommitStencilState;
++	// Legacy (all_dynamic = false): commit only while stencil test is enabled.
++	CHECK(!ShouldCommitStencilState(false, false));
++	CHECK(ShouldCommitStencilState(true, false));
++
++	// Vulkan-compliant (all_dynamic = true): commit dirty stencil state even while disabled.
++	CHECK(ShouldCommitStencilState(false, true));
++	CHECK(ShouldCommitStencilState(true, true));
++}
++
++} // namespace
++
++int main() {
++	TestParseAllDynamic();
++	TestDepthBiasCommitPolicy();
++	TestStencilCommitPolicy();
++	std::printf("DynamicStatePolicyTests: all checks passed\n");
++	return 0;
++}
