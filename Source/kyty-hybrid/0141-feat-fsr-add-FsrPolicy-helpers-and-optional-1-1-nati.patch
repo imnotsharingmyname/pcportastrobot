@@ -1,0 +1,330 @@
+From 8246a9fd21ba598fa28b9d6436b3560520e42621 Mon Sep 17 00:00:00 2001
+From: LLMLevi <368773057+LLMLevi@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:24:44 -0500
+Subject: [PATCH] feat(fsr): add FsrPolicy helpers and optional 1:1 native-pass
+ bypass
+
+Extract ASTROHYBRID_FSR_VERSION, ASTROHYBRID_FSR_SHARPNESS, and the new
+opt-in ASTROHYBRID_FSR_SKIP_1TO1=1 predicate into pure header fsrPolicy.h
+covered by unit test fsr_policy_tests.
+
+When ASTROHYBRID_FSR_SKIP_1TO1=1 is set and Astro Bot renders a 1:1
+native-resolution temporal pass (in == out), TryFsrUpscale keeps the
+game's own temporal AA pass instead of running FSR (e.g. FSR 4 INT8 on
+RDNA3/RDNA2) at 1:1, reporting native-1to1=<N> in the FSR 10s summary.
+Default behavior (ASTROHYBRID_FSR_SKIP_1TO1 unset or 0) is unchanged.
+---
+ CMakeLists.txt                             |  3 +
+ src/graphics/host_gpu/renderer/dlss.cpp    |  1 +
+ src/graphics/host_gpu/renderer/dlss.h      |  6 +-
+ src/graphics/host_gpu/renderer/fsr.inc     | 34 +++++----
+ src/graphics/host_gpu/renderer/fsrPolicy.h | 74 ++++++++++++++++++++
+ tests/FsrPolicyTests.cpp                   | 80 ++++++++++++++++++++++
+ 6 files changed, 183 insertions(+), 15 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/fsrPolicy.h
+ create mode 100644 tests/FsrPolicyTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431beb..35a551aa 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2847,6 +2847,9 @@ if(BUILD_TESTING)
+     add_executable(dlss_startup_tests tests/DlssStartupTests.cpp)
+     target_include_directories(dlss_startup_tests PRIVATE src)
+     add_test(NAME dlss_startup COMMAND dlss_startup_tests)
++    add_executable(fsr_policy_tests tests/FsrPolicyTests.cpp)
++    target_include_directories(fsr_policy_tests PRIVATE src)
++    add_test(NAME fsr_policy COMMAND fsr_policy_tests)
+     add_test(NAME virtual_memory_backing_alias_cache
+         COMMAND virtual_memory_allocation_tests --backing-transfers-only)
+     set_tests_properties(virtual_memory_backing_alias_cache PROPERTIES
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index 7f55b66c..3beecca5 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -3,6 +3,7 @@
+ #include "graphics/host_gpu/renderer/upscalerViewCache.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/fsrPolicy.h"
+ #include "graphics/host_gpu/renderer/upscalerPaths.h"
+ #include "graphics/host_gpu/renderer/upscalerCamera.h"
+ #include "graphics/host_gpu/renderer/upscalerStats.h"
+diff --git a/src/graphics/host_gpu/renderer/dlss.h b/src/graphics/host_gpu/renderer/dlss.h
+index ec708e20..35b1961a 100644
+--- a/src/graphics/host_gpu/renderer/dlss.h
++++ b/src/graphics/host_gpu/renderer/dlss.h
+@@ -54,8 +54,10 @@ void ReleaseCachedViews(VkDevice device);
+ // temporal upscale pass (RenderExecutor::TryFsrUpscale, fsr.inc), through the AMD FSR SDK 2.4 runtime
+ // (amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll in ASTROHYBRID_FSR_PATH).
+ // ASTROHYBRID_FSR_VERSION=auto|4|3|2 (default auto: FSR 4.1.2 where the device supports it, else 3.1.6,
+-// else 2.3.4); ASTROHYBRID_FSR_SHARPNESS=0..1 (default 0). It shares ASTROHYBRID_DLSS_PASS,
+-// _JITTER_SIGN and _DEPTH_INVERTED. DLSS wins when both are requested. One "FSR 10s:" line every 10 s.
++// else 2.3.4); ASTROHYBRID_FSR_SHARPNESS=0..1 (default 0); ASTROHYBRID_FSR_SKIP_1TO1=1 (default 0:
++// bypass FSR on 1:1 native-resolution passes where in == out and keep the game's temporal AA pass).
++// It shares ASTROHYBRID_DLSS_PASS, _JITTER_SIGN and _DEPTH_INVERTED. DLSS wins when both are requested.
++// One "FSR 10s:" line every 10 s.
+ namespace Libs::Graphics::Fsr {
+ 
+ [[nodiscard]] bool Requested();
+diff --git a/src/graphics/host_gpu/renderer/fsr.inc b/src/graphics/host_gpu/renderer/fsr.inc
+index fbee33ab..17832304 100644
+--- a/src/graphics/host_gpu/renderer/fsr.inc
++++ b/src/graphics/host_gpu/renderer/fsr.inc
+@@ -41,6 +41,7 @@ struct FsrState {
+ 	std::string              wanted     = "auto"; // auto, 4, 3, 2
+ 	int                      quality    = 0;      // 0 quality .. 3 native (only for the report)
+ 	float                    sharpness  = 0.0f;
++	bool                     skip_1to1  = false;
+ #if KYTY_FFX
+ 	HMODULE                  module     = nullptr;
+ 	ffxFunctions             api {};
+@@ -58,6 +59,7 @@ struct FsrState {
+ 	uint32_t                 last_frame   = 0;
+ 	int64_t                  last_eval_ns = 0;
+ 	uint64_t                 evaluations  = 0;
++	uint64_t                 native_bypassed = 0;
+ 	UpscalerStats::ResolutionHistogram histogram;
+ 	std::array<uint64_t, static_cast<size_t>(Fallback::Count)> fallbacks {};
+ 	int64_t                  print_ns = 0;
+@@ -73,12 +75,9 @@ FsrState& GetFsr() {
+ 			s.debug_fail_create_after = std::strtoll(value, nullptr, 10);
+ 		}
+ #endif
+-		if (const char* value = std::getenv("ASTROHYBRID_FSR_VERSION"); value != nullptr && value[0] != '\0') {
+-			s.wanted = value;
+-		}
+-		if (const char* value = std::getenv("ASTROHYBRID_FSR_SHARPNESS"); value != nullptr) {
+-			s.sharpness = std::clamp(std::strtof(value, nullptr), 0.0f, 1.0f);
+-		}
++		s.wanted    = FsrPolicy::NormalizeVersionChoice(std::getenv("ASTROHYBRID_FSR_VERSION"));
++		s.sharpness = FsrPolicy::ParseSharpness(std::getenv("ASTROHYBRID_FSR_SHARPNESS"));
++		s.skip_1to1 = FsrPolicy::ParseSkipNative1To1(std::getenv("ASTROHYBRID_FSR_SKIP_1TO1"));
+ 		return s;
+ 	}();
+ 	return state;
+@@ -100,15 +99,19 @@ void FsrSummary(FsrState& s) {
+ 			text += " " + std::string(FALLBACK_NAMES[i]) + "=" + std::to_string(s.fallbacks[i]);
+ 		}
+ 	}
++	if (s.native_bypassed != 0) {
++		text += " native-1to1=" + std::to_string(s.native_bypassed);
++	}
+ 	const auto sizes = s.histogram.Format(s.in_w, s.in_h, s.out_w, s.out_h);
+ 	std::printf("FSR 10s: %s, evaluations %llu (%s) | game pass kept:%s\n",
+ 	            s.version_used.empty() ? "not created" : s.version_used.c_str(),
+ 	            static_cast<unsigned long long>(s.evaluations), sizes.c_str(),
+ 	            text.empty() ? " none" : text.c_str());
+ 	std::fflush(stdout);
+-	s.evaluations = 0;
++	s.evaluations     = 0;
++	s.native_bypassed = 0;
+ 	s.histogram.Clear();
+-	s.fallbacks   = {};
++	s.fallbacks       = {};
+ }
+ 
+ bool FsrFail(FsrState& s, Fallback reason) {
+@@ -173,16 +176,16 @@ bool FsrLoad(FsrState& s, GraphicContext& graphics) {
+ 		const std::string name = names[i] != nullptr ? names[i] : "?";
+ 		offered += (i == 0 ? "" : ", ") + name;
+ 		// "auto": every version; "4" / "3" / "2": that major version and older ones as fallbacks.
+-		const int major = name.empty() ? 0 : name[0] - '0';
+-		if (s.wanted != "auto" && major > std::atoi(s.wanted.c_str())) {
++		if (!FsrPolicy::VersionAllowed(s.wanted, name)) {
+ 			continue;
+ 		}
+ 		s.version_ids.push_back(ids[i]);
+ 		s.version_names.push_back(name);
+ 	}
+-	std::printf("FSR: runtime loaded, upscaler versions %s; trying %s first (ASTROHYBRID_FSR_VERSION=%s)\n",
+-	            offered.c_str(), s.version_names.empty() ? "none" : s.version_names[0].c_str(),
+-	            s.wanted.c_str());
++	std::printf(
++	    "FSR: runtime loaded, upscaler versions %s; trying %s first (ASTROHYBRID_FSR_VERSION=%s, sharpness=%.2f, skip_1to1=%d)\n",
++	    offered.c_str(), s.version_names.empty() ? "none" : s.version_names[0].c_str(), s.wanted.c_str(),
++	    static_cast<double>(s.sharpness), s.skip_1to1 ? 1 : 0);
+ 	std::fflush(stdout);
+ 	return !s.version_ids.empty();
+ }
+@@ -231,6 +234,11 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 	if (cb[13] == 0) {
+ 		return FsrFail(s, Fallback::NoMotionVectors);
+ 	}
++	if (FsrPolicy::ShouldBypassNativePass(s.skip_1to1, in_w, in_h, out_w, out_h)) {
++		s.native_bypassed++;
++		FsrSummary(s);
++		return false;
++	}
+ 	auto&      cache    = m_context.GetTextureCache();
+ 	const auto mv_id    = pixel.images[0].image_id;
+ 	const auto color_id = pixel.images[1].image_id;
+diff --git a/src/graphics/host_gpu/renderer/fsrPolicy.h b/src/graphics/host_gpu/renderer/fsrPolicy.h
+new file mode 100644
+index 00000000..c0be4b4f
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/fsrPolicy.h
+@@ -0,0 +1,74 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRPOLICY_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRPOLICY_H_
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <string_view>
++
++namespace Libs::Graphics::FsrPolicy {
++
++// Normalizes ASTROHYBRID_FSR_VERSION: accepts "4", "3", "2" (or "fsr4"/"fsr3"/"fsr2");
++// everything else falls back to "auto".
++[[nodiscard]] inline std::string NormalizeVersionChoice(const char* value) {
++	if (value == nullptr || *value == '\0') {
++		return "auto";
++	}
++	std::string lower;
++	for (const char* p = value; *p != '\0'; ++p) {
++		const auto ch = static_cast<unsigned char>(*p);
++		if (!std::isspace(ch)) {
++			lower.push_back(static_cast<char>(std::tolower(ch)));
++		}
++	}
++	if (lower == "4" || lower == "fsr4") return "4";
++	if (lower == "3" || lower == "fsr3") return "3";
++	if (lower == "2" || lower == "fsr2") return "2";
++	return "auto";
++}
++
++// Parses ASTROHYBRID_FSR_SHARPNESS into [0.0, 1.0]; invalid or non-finite input yields 0.0.
++[[nodiscard]] inline float ParseSharpness(const char* value) noexcept {
++	if (value == nullptr || *value == '\0') {
++		return 0.0f;
++	}
++	char*       end    = nullptr;
++	const float parsed = std::strtof(value, &end);
++	if (end == value || !std::isfinite(parsed)) {
++		return 0.0f;
++	}
++	return std::clamp(parsed, 0.0f, 1.0f);
++}
++
++// ASTROHYBRID_FSR_SKIP_1TO1=1 (default off): bypass AMD FSR on 1:1 native-resolution passes
++// (in_w == out_w && in_h == out_h) and keep the game's own temporal AA pass.
++[[nodiscard]] inline bool ParseSkipNative1To1(const char* value) noexcept {
++	return value != nullptr && std::strcmp(value, "1") == 0;
++}
++
++// Whether a runtime-offered FSR version string (e.g. "4.1.2", "3.1.6", "2.3.4") satisfies
++// a normalized choice ("auto", "4", "3", "2").
++[[nodiscard]] inline bool VersionAllowed(std::string_view wanted, std::string_view runtime_name) noexcept {
++	if (runtime_name.empty()) {
++		return false;
++	}
++	if (wanted == "auto") {
++		return true;
++	}
++	const int major = (runtime_name[0] >= '0' && runtime_name[0] <= '9') ? (runtime_name[0] - '0') : 0;
++	const int cap   = (!wanted.empty() && wanted[0] >= '0' && wanted[0] <= '9') ? (wanted[0] - '0') : 0;
++	return major > 0 && cap > 0 && major <= cap;
++}
++
++[[nodiscard]] inline bool ShouldBypassNativePass(bool skip_1to1, uint32_t in_w, uint32_t in_h,
++                                                 uint32_t out_w, uint32_t out_h) noexcept {
++	return skip_1to1 && in_w != 0u && in_h != 0u && in_w == out_w && in_h == out_h;
++}
++
++} // namespace Libs::Graphics::FsrPolicy
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRPOLICY_H_
+diff --git a/tests/FsrPolicyTests.cpp b/tests/FsrPolicyTests.cpp
+new file mode 100644
+index 00000000..462ab779
+--- /dev/null
++++ b/tests/FsrPolicyTests.cpp
+@@ -0,0 +1,80 @@
++#include "graphics/host_gpu/renderer/fsrPolicy.h"
++
++#include <cmath>
++#include <cstdio>
++
++namespace {
++
++int g_failed = 0;
++
++void Check(bool ok, const char* expr, int line) {
++	if (!ok) {
++		std::fprintf(stderr, "FsrPolicyTests:%d FAILED: %s\n", line, expr);
++		g_failed++;
++	}
++}
++
++#define CHECK(expr) Check((expr), #expr, __LINE__)
++
++} // namespace
++
++int main() {
++	using namespace Libs::Graphics::FsrPolicy;
++
++	// Version normalization.
++	CHECK(NormalizeVersionChoice(nullptr) == "auto");
++	CHECK(NormalizeVersionChoice("") == "auto");
++	CHECK(NormalizeVersionChoice("auto") == "auto");
++	CHECK(NormalizeVersionChoice("4") == "4");
++	CHECK(NormalizeVersionChoice("3") == "3");
++	CHECK(NormalizeVersionChoice("2") == "2");
++	CHECK(NormalizeVersionChoice("FSR4") == "4");
++	CHECK(NormalizeVersionChoice(" fsr3 ") == "3");
++	CHECK(NormalizeVersionChoice("fsr2") == "2");
++	CHECK(NormalizeVersionChoice("5") == "auto");
++	CHECK(NormalizeVersionChoice("invalid") == "auto");
++
++	// Sharpness parsing and clamping.
++	CHECK(ParseSharpness(nullptr) == 0.0f);
++	CHECK(ParseSharpness("") == 0.0f);
++	CHECK(ParseSharpness("nan") == 0.0f);
++	CHECK(ParseSharpness("inf") == 0.0f);
++	CHECK(ParseSharpness("abc") == 0.0f);
++	CHECK(ParseSharpness("-0.5") == 0.0f);
++	CHECK(ParseSharpness("1.8") == 1.0f);
++	CHECK(std::fabs(ParseSharpness("0.35") - 0.35f) < 1e-5f);
++
++	// Optional 1:1 bypass parsing (strictly opt-in).
++	CHECK(!ParseSkipNative1To1(nullptr));
++	CHECK(!ParseSkipNative1To1(""));
++	CHECK(!ParseSkipNative1To1("0"));
++	CHECK(!ParseSkipNative1To1("true"));
++	CHECK(!ParseSkipNative1To1("2"));
++	CHECK(ParseSkipNative1To1("1"));
++
++	// Version filtering against runtime-offered version strings.
++	CHECK(VersionAllowed("auto", "4.1.2"));
++	CHECK(VersionAllowed("auto", "3.1.6"));
++	CHECK(VersionAllowed("4", "4.1.2"));
++	CHECK(VersionAllowed("4", "3.1.6"));
++	CHECK(!VersionAllowed("3", "4.1.2"));
++	CHECK(VersionAllowed("3", "3.1.6"));
++	CHECK(VersionAllowed("3", "2.3.4"));
++	CHECK(!VersionAllowed("2", "3.1.6"));
++	CHECK(VersionAllowed("2", "2.3.4"));
++	CHECK(!VersionAllowed("auto", ""));
++
++	// 1:1 native pass bypass predicate.
++	CHECK(ShouldBypassNativePass(true, 3840, 2160, 3840, 2160));
++	CHECK(ShouldBypassNativePass(true, 3840, 1080, 3840, 1080));
++	CHECK(!ShouldBypassNativePass(false, 3840, 2160, 3840, 2160));
++	CHECK(!ShouldBypassNativePass(true, 3328, 1872, 3840, 2160));
++	CHECK(!ShouldBypassNativePass(true, 2048, 576, 2304, 648));
++	CHECK(!ShouldBypassNativePass(true, 0, 0, 0, 0));
++
++	if (g_failed != 0) {
++		std::fprintf(stderr, "FsrPolicyTests: %d check(s) failed\n", g_failed);
++		return 1;
++	}
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
