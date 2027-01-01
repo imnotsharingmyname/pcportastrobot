@@ -232,7 +232,8 @@ namespace AstroHybrid.App.Models
             }
         }
 
-        // VSync (Vulkan FIFO presentation) instead of immediate presentation: no tearing.
+        // VSync (Vulkan Mailbox presentation, or FIFO with StrictVSync) instead of immediate presentation: no tearing,
+        // except while DLSS Frame Generation runs, which does not follow it on Vulkan (#628).
         [JsonPropertyName("vsync")]
         public bool VSync { get; set; } = true;
 

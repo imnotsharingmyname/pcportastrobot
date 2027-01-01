@@ -3,6 +3,7 @@ using System.IO;
 using System.Text.Json;
 using AstroHybrid.App.Models;
 using AstroHybrid.App.Services;
+using AstroHybrid.App.ViewModels;
 using Xunit;
 
 namespace AstroHybrid.App.Tests
@@ -21,6 +22,20 @@ namespace AstroHybrid.App.Tests
             Assert.Equal("0", env["ASTROHYBRID_UPSCALER_VIEW_CACHE"]);
             Assert.Equal("0", env["ASTROHYBRID_DLSSG_DISPLAY_FIT"]);
             Assert.Equal("0", env["ASTROHYBRID_DLSSG_DISPLAY_CAP"]);
+        }
+
+        // #628: NVIDIA's frame generation does not follow VSync on Vulkan, so the note must not promise it.
+        [Theory]
+        [InlineData(false, false, true)]
+        [InlineData(false, true, true)]
+        [InlineData(true, false, false)]
+        public void VSyncNotePromisesNoTearingOnlyWhereVSyncApplies(bool dlssFrameGen, bool fsrFrameGen, bool noTearing)
+        {
+            var note = GraphicsSettingsViewModel.VSyncNoteFor(dlssFrameGen, fsrFrameGen);
+
+            Assert.Equal(noTearing, note.Contains("(no tearing)"));
+            Assert.Equal(!noTearing, note.Contains("can tear"));
+            Assert.Equal(dlssFrameGen, note.Contains("at or below your screen's refresh rate"));
         }
 
         [Theory]
