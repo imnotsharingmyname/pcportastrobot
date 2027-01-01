@@ -99,6 +99,11 @@ namespace AstroHybrid.App.ViewModels
              DownloadUpdateCommand = new RelayCommand(async () => await DownloadAndInstallUpdateAsync(), () => HasUpdateAction && !UpdateState.IsDownloading && !UpdateState.IsInstalling);
             IgnoreUpdateCommand = new RelayCommand(IgnoreUpdate);
             DismissUpdateNotificationCommand = new RelayCommand(() => ShowUpdateNotification = false);
+            DismissExternalStutterAdvisoryCommand = new RelayCommand(() =>
+            {
+                _externalStutterAdvisoryDismissed = true;
+                OnPropertyChanged(nameof(HasExternalStutterAdvisory));
+            });
             RestartToUpdateCommand = new RelayCommand(async () => await RestartToUpdateAsync(), () => UpdateState.IsReadyToRestart);
             LoadReleaseHistoryCommand = new RelayCommand(async () => await LoadReleaseHistoryAsync());
             InstallSelectedReleaseCommand = new RelayCommand(async () => await InstallSelectedReleaseAsync());
@@ -286,7 +291,34 @@ namespace AstroHybrid.App.ViewModels
         public ICommand DownloadUpdateCommand { get; }
         public ICommand IgnoreUpdateCommand { get; }
         public ICommand DismissUpdateNotificationCommand { get; }
+        public ICommand DismissExternalStutterAdvisoryCommand { get; }
         public ICommand RestartToUpdateCommand { get; }
+
+        private string _externalStutterAdvisorySummary = string.Empty;
+        private bool _externalStutterAdvisoryDismissed;
+
+        public string ExternalStutterAdvisorySummary
+        {
+            get => _externalStutterAdvisorySummary;
+            private set
+            {
+                if (SetProperty(ref _externalStutterAdvisorySummary, value))
+                    OnPropertyChanged(nameof(HasExternalStutterAdvisory));
+            }
+        }
+
+        public bool HasExternalStutterAdvisory =>
+            !_externalStutterAdvisoryDismissed && !string.IsNullOrEmpty(_externalStutterAdvisorySummary);
+
+        private void RefreshExternalStutterAdvisories()
+        {
+            var advisories = ExternalStutterAdvisor.DetectCurrent();
+            ExternalStutterAdvisorySummary = ExternalStutterAdvisor.FormatSummary(advisories);
+            if (advisories.Count > 0)
+            {
+                Debug.WriteLine($"[ExternalStutterAdvisor] {ExternalStutterAdvisorySummary.Replace(Environment.NewLine, " | ")}");
+            }
+        }
 
         private async Task InitializeAsync()
         {
@@ -309,6 +341,9 @@ namespace AstroHybrid.App.ViewModels
 
                 // Detect controllers
                 await RefreshControllersAsync();
+
+                // Detect external stutter sources (animated wallpapers, overlays, Power Saver) without closing anything
+                await Task.Run(RefreshExternalStutterAdvisories);
 
                 // Apply best settings if first run
                 if (Settings.ApplyBestOnStart && InstallationState?.IsInstalled == true)
