@@ -39,6 +39,38 @@
             </Border>
 
             <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,20,0">
+                        <TextBlock Text="{Binding UnlockAll.Label}" Style="{StaticResource BodyTextStyle}"
+                                   FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        <TextBlock Text="{Binding UnlockAll.Help}" Style="{StaticResource MutedTextStyle}"
+                                   TextWrapping="Wrap" Margin="0,3,0,0"/>
+                        <TextBlock Text="{Binding UnlockAll.Note}" Style="{StaticResource MutedTextStyle}"
+                                   TextWrapping="Wrap" Margin="0,3,0,0"/>
+                        <TextBlock Text="{Binding UnlockAll.Status}" Foreground="{StaticResource WarningBrush}"
+                                   FontSize="11.5" TextWrapping="Wrap" Margin="0,3,0,0"
+                                   Visibility="{Binding UnlockAll.IsAvailable, Converter={StaticResource InverseBooleanToVisibilityConverter}}"/>
+                    </StackPanel>
+
+                    <ComboBox Grid.Row="0" Grid.Column="1"
+                              ItemsSource="{Binding UnlockAll.Labels}"
+                              SelectedIndex="{Binding UnlockAll.SelectedIndex, Mode=TwoWay}"
+                              IsEnabled="{Binding UnlockAll.IsAvailable}"
+                              Style="{StaticResource ModernComboBoxStyle}"
+                              MinWidth="120" MaxWidth="180" VerticalAlignment="Top"/>
+                </Grid>
+            </Border>
+
+            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
                 <StackPanel>
                     <ItemsControl ItemsSource="{Binding Rows}">
                         <ItemsControl.ItemTemplate>

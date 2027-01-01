@@ -38,6 +38,7 @@ struct Site {
     int8_t rip_displacement = -1;  // offset of a rel32 operand to move with the copy, -1 for none
     uint8_t relative_branch = 0;   // a call/jmp rel32 whose displacement starts at byte 1
     std::array<uint8_t, kAtomicBlock> original{};
+    bool skip_returns = false;
 };
 
 // What a stub saves before it calls its handler, lowest address first. The handler may change any
@@ -111,6 +112,7 @@ inline void Vectors(Emit& e, bool load) {
 inline size_t BuildStub(uint8_t* stub, size_t capacity, const uint8_t* image, const Site& site, Handler handler) {
     using internal::Emit;
     if (stub == nullptr || image == nullptr || handler == nullptr || site.length < 5 || site.length > kAtomicBlock) return 0;
+    if (site.skip_returns && (site.relative_branch == 0 || site.length != 5 || site.original[0] != 0xe9)) return 0;
     Emit e{stub, stub + capacity};
     const uint8_t* back = image + site.rva + site.length;
     e.Op(0x48, 0x8d, 0x64, 0x24, 0x80);  // lea rsp, [rsp - 0x80]: the red zone stays untouched
@@ -159,7 +161,11 @@ inline size_t BuildStub(uint8_t* stub, size_t capacity, const uint8_t* image, co
     uint8_t* skipped = e.at;
     e.Op(0x9d);
     e.Op(0x48, 0x8d, 0xa4, 0x24, 0x88, 0x00, 0x00, 0x00);
-    if (!internal::Jmp(e, back)) return 0;
+    if (site.skip_returns) {
+        e.Op(0xc3);
+    } else if (!internal::Jmp(e, back)) {
+        return 0;
+    }
     while (e.at != nullptr && (reinterpret_cast<uintptr_t>(e.at) & 7u) != 0) e.Op(0xcc);
     uint8_t* slot = e.at;
     e.Bytes(reinterpret_cast<const uint8_t*>(&handler), sizeof(handler));

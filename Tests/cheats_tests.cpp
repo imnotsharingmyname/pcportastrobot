@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -52,19 +53,22 @@ void TestRegistry() {
     Check(Info(Cheat::JumpHeight).cheat == Cheat::JumpHeight, "jump lookup");
     Check(Info(Cheat::CoinMultiplier).cheat == Cheat::CoinMultiplier, "coin lookup");
     for (const CheatInfo& info : kCheats) {
+        const int expected_off = info.cheat == Cheat::TimerMultiplier ? 1 : 0;
+        const std::string_view expected_saved = info.cheat == Cheat::TimerMultiplier ? "1" : "0";
+        const std::string_view expected_label = info.cheat == Cheat::TimerMultiplier ? "1x - Normal Time" : "Off";
         Check(info.choices.size() >= 2, "at least Off and one value");
-        Same(0, info.choices[0].value, "first choice Off");
-        Same(std::string_view("0"), std::string_view(info.choices[0].saved), "Off saved");
-        Same(std::string_view("Off"), std::string_view(info.choices[0].label), "Off label");
+        Same(expected_off, info.choices[0].value, "first choice default");
+        Same(expected_saved, std::string_view(info.choices[0].saved), "default saved");
+        Same(expected_label, std::string_view(info.choices[0].label), "default label");
         Check(std::string_view(info.environment).starts_with("ASTROHYBRID_CHEAT_"), "env name");
         Check(std::string_view(info.key).size() > 0, "key");
         Check(std::string_view(info.label).size() > 0, "label");
         Check(std::string_view(info.help).size() > 0, "help");
-        Same(0, OffValue(info.cheat), "default Off");
-        Check(IsOff(info.cheat, 0), "IsOff");
+        Same(expected_off, OffValue(info.cheat), "default OffValue");
+        Check(IsOff(info.cheat, expected_off), "IsOff");
         Check(!IsListed(info.cheat, 12345), "invalid not listed");
-        Same(0, Listed(info.cheat, 12345), "invalid listed as Off");
-        Same(0, ValueFromSaved(info.cheat, "12345"), "invalid saved as Off");
+        Same(expected_off, Listed(info.cheat, 12345), "invalid listed as default");
+        Same(expected_off, ValueFromSaved(info.cheat, "12345"), "invalid saved as default");
         Same(info.choices[0].value, NextValue(info.cheat, info.choices[info.choices.size() - 1].value, 0),
              "next wraps");
         for (size_t i = 0; i < info.choices.size(); ++i) {
@@ -82,8 +86,31 @@ void TestRegistry() {
          "Invincibility env preserved");
     Check(CheatAtRow(0) == Cheat::InfiniteHealth && CheatAtRow(1) == Cheat::InfiniteGlide &&
               CheatAtRow(2) == Cheat::JumpHeight && CheatAtRow(3) == Cheat::MovementSpeed &&
-              CheatAtRow(4) == Cheat::CoinMultiplier,
-          "display order: Invincibility, Infinite Glide, Jump Height, Movement Speed, Coin Multiplier");
+              CheatAtRow(4) == Cheat::CoinMultiplier && CheatAtRow(5) == Cheat::InfiniteAirJumps &&
+              CheatAtRow(6) == Cheat::NoClip && CheatAtRow(7) == Cheat::CoinMagnet &&
+              CheatAtRow(8) == Cheat::InfiniteTime && CheatAtRow(9) == Cheat::TimerMultiplier &&
+              CheatAtRow(10) == Cheat::OneHitKill,
+          "F10 display order: eleven conventional gameplay cheats");
+    Same(size_t{12}, kCheatCount, "twelve cheats in the registry");
+    Same(size_t{11}, kMenuCheatCount, "eleven cheats in the F10 menu");
+    Same(size_t{11}, menu::kRowCount, "eleven F10 menu rows");
+    Same(uint32_t{0xfff}, kAllCheats, "the full mask has twelve bits");
+    Same(uint32_t{0xeff}, kMenuCheats, "the F10 menu mask has eleven bits");
+    Same(uint32_t{0x100}, Bit(Cheat::UnlockAllLevels), "Unlock All takes bit 8; the first eight keep theirs");
+    Check(IsStartupOnly(Cheat::UnlockAllLevels), "Unlock All is startup-only");
+    for (Cheat cheat : kDisplayOrder) Check(!IsStartupOnly(cheat) && cheat != Cheat::UnlockAllLevels, "F10 menu excludes Unlock All");
+    Same(std::string_view("Unlock All Planets & Levels"), std::string_view(Info(Cheat::UnlockAllLevels).label), "Unlock All label");
+    Same(std::string_view("cheatUnlockAllLevels"), std::string_view(Info(Cheat::UnlockAllLevels).key), "Unlock All key");
+    Same(std::string_view("ASTROHYBRID_CHEAT_UNLOCK_ALL_LEVELS"), std::string_view(Info(Cheat::UnlockAllLevels).environment),
+         "Unlock All env");
+    Check(IsToggle(Cheat::UnlockAllLevels), "Unlock All is Off/On");
+    Same(1, ValueFromSaved(Cheat::UnlockAllLevels, "1"), "Unlock All saved on");
+    Same(0, ValueFromSaved(Cheat::UnlockAllLevels, "2"), "Unlock All saved invalid is Off");
+    Same(340.0f, menu::kMenuWidth, "F10 menu width is restored to 340px");
+    size_t longest = 0;
+    for (Cheat cheat : kDisplayOrder) longest = std::max(longest, std::string_view(Info(cheat).label).size());
+    Check((static_cast<float>(longest + std::string_view(kUnavailable).size()) + 4.0f) * 8.6f + 20.0f <= menu::kMenuWidth,
+          "the longest F10 label fits beside its value in the 340px menu");
     Same(1, ValueFromSaved(Cheat::InfiniteGlide, "1"), "glide saved on");
     Same(1, ValueFromSaved(Cheat::InfiniteGlide, "true"), "glide saved true");
     Same(0, ValueFromSaved(Cheat::InfiniteGlide, "yes?"), "glide saved invalid");
@@ -123,6 +150,14 @@ void TestSession() {
     Check(!session.Overridden(Cheat::InfiniteGlide), "reset clears override");
     session.Set(Cheat::CoinMultiplier, 10, 50);
     Same(50, session.Effective(Cheat::CoinMultiplier, 10), "explicit session value");
+    Same(0, session.Change(Cheat::UnlockAllLevels, 0, 0), "startup-only Unlock ignores Change from Off");
+    Same(0, session.Effective(Cheat::UnlockAllLevels, 0), "startup-only Unlock stays Off");
+    Check(!session.Overridden(Cheat::UnlockAllLevels), "startup-only Unlock is never overridden");
+    session.Set(Cheat::UnlockAllLevels, 0, 1);
+    Same(0, session.Effective(Cheat::UnlockAllLevels, 0), "startup-only Unlock ignores Set to On");
+    Same(1, session.Change(Cheat::UnlockAllLevels, 1, 0), "startup-only Unlock ignores Change from On");
+    session.Set(Cheat::UnlockAllLevels, 1, 0);
+    Same(1, session.Effective(Cheat::UnlockAllLevels, 1), "startup-only Unlock ignores Set to Off");
 }
 
 void TestGating() {
@@ -170,7 +205,7 @@ void TestCoins() {
 
 void TestBuilds() {
     Same(kAllCheats, SupportedForBuild("PPSA21567", "01.019.000"), "01.019 supports every cheat");
-    Same(kAllCheats, SupportedForBuild("PPSA21564", "01.007.000"), "01.007 supports every cheat");
+    Same(kPpsa21564Cheats, SupportedForBuild("PPSA21564", "01.007.000"), "01.007 supports its nine verified cheats");
     Same(0u, SupportedForBuild("UNKNOWN", "01.019.000"), "unknown title");
     Same(0u, SupportedForBuild("PPSA21567", "01.007.000"), "wrong version");
     Same(0u, SupportedForBuild("PPSA21564", "01.019.000"), "the other build's version");
@@ -182,8 +217,9 @@ void TestBuilds() {
               ProfileFor("UNKNOWN", "01.019.000") == nullptr && ProfileFor("PPSA21564", "") == nullptr,
           "any other build has none");
     for (const BuildProfile& profile : kProfiles) {
-        Same(kAllCheats, SupportedForBuild(profile.title, std::string(profile.version_prefix) + ".000"),
-             "a profile's build offers every cheat to the launcher");
+        const uint32_t expected = profile.title == "PPSA21564" ? kPpsa21564Cheats : kAllCheats;
+        Same(expected, SupportedForBuild(profile.title, std::string(profile.version_prefix) + ".000"),
+             "a profile's build offers its verified cheats to the launcher");
     }
     // The builds share the code: only addresses, vtable slots and struct offsets differ, never a check's name or size.
     for (size_t i = 0; i < std::size(kImageChecks); ++i) {
@@ -193,13 +229,28 @@ void TestBuilds() {
               "the 01.007 image checks match the 01.019 ones row for row");
     }
     for (size_t i = 0; i < std::size(kHookChecks); ++i) {
+        Check(Present(kHookChecks[i]), "every 01.019 detour check is present");
+        if (!Present(kHookChecks21564[i])) {
+            Check(MayBeAbsent(kHookChecks21564[i]), "01.007 lacks only the Winter Wonder checks");
+            continue;
+        }
         Check(std::string_view(kHookChecks[i].bytes.name) == kHookChecks21564[i].bytes.name &&
                   kHookChecks[i].bytes.bytes.size() == kHookChecks21564[i].bytes.bytes.size(),
               "the 01.007 detour checks match the 01.019 ones row for row");
     }
     for (size_t i = 0; i < kHookCount; ++i) {
-        Check(std::memcmp(kHookSites[i].site.original.data(), kHookSites21564[i].site.original.data(), kHookSites[i].site.length) == 0 &&
-                  kHookSites[i].site.length == kHookSites21564[i].site.length,
+        Check(Present(kHookSites[i].site), "every 01.019 site is present");
+        if (!Present(kHookSites21564[i].site)) {
+            Check(MayBeAbsent(static_cast<HookId>(i)), "01.007 lacks only the Winter Wonder sites");
+            continue;
+        }
+        const UnlockSite kind = UnlockSiteOf(static_cast<HookId>(i));
+        const bool moves = kHookSites[i].site.relative_branch != 0 || kind == UnlockSite::IdSetter || kind == UnlockSite::FinalFlag;
+        const size_t same = !moves ? kHookSites[i].site.length : kHookSites[i].site.relative_branch != 0 ? 1 : 3;
+        Check(std::memcmp(kHookSites[i].site.original.data(), kHookSites21564[i].site.original.data(), same) == 0 &&
+                  kHookSites[i].site.length == kHookSites21564[i].site.length &&
+                  kHookSites[i].site.skip_returns == kHookSites21564[i].site.skip_returns &&
+                  std::string_view(kHookSites[i].name) == kHookSites21564[i].name,
               "each 01.007 site is the same instruction as in 01.019");
     }
 }
@@ -572,13 +623,20 @@ void TestHookTables() {
             features |= FeatureBit(check.feature);
             Check(check.bytes.bytes.size() + (check.bytes.global_rva != 0 ? 4 : 0) <= 96, "hook check fits the runtime read buffer");
         }
-        Same(FeatureBit(HookFeature::AirJumps) | FeatureBit(HookFeature::AirJumpHeight) | FeatureBit(HookFeature::NoClip) |
-                 FeatureBit(HookFeature::CoinMagnet),
-             features, "every detour feature has its own checks");
+        Same((uint32_t{1} << kHookFeatureCount) - 1u, features, "every detour feature has its own checks");
         for (const HookSite& hook : profile.sites) {
+            if (!Present(hook.site)) continue;
             Check(hook.site.length >= 5 && hook.site.rva % detour::kAtomicBlock + hook.site.length <= detour::kAtomicBlock,
                   "each site is one jump inside one aligned block");
-            Check(hook.site.relative_branch == 0 || hook.site.original[0] == 0xe8, "a moved branch is a call rel32");
+            Check(hook.site.relative_branch == 0 || hook.site.original[0] == (hook.site.skip_returns ? 0xe9 : 0xe8),
+                  "a moved branch is a call rel32, or a tail jmp rel32 the stub can return from");
+        }
+        for (size_t i = 0; i < kHookCount; ++i) {
+            for (size_t j = i + 1; j < kHookCount; ++j) {
+                if (!Present(profile.sites[i].site) || !Present(profile.sites[j].site)) continue;
+                Check(profile.sites[i].site.rva / detour::kAtomicBlock != profile.sites[j].site.rva / detour::kAtomicBlock,
+                      "no two sites share an aligned block");
+            }
         }
         // The air-jump type call keeps calling the build's own SecondJump.Type() from its stub.
         const detour::Site& type = Site(profile, HookId::AirJumpType).site;
@@ -591,6 +649,64 @@ void TestHookTables() {
         }
         Check(getter_follows, "the type call reaches the SecondJump.Type getter of the same build");
     }
+}
+
+void TestUnlockGuard() {
+    using W = GuardWrite;
+    const auto verdict = [](bool on, bool practice, W write, bool unlocked, bool from_map) {
+        const GuardVerdict v = DecideGuard(on, practice, write, unlocked, from_map);
+        return (v.block ? 2 : 0) | (v.practice ? 1 : 0);
+    };
+    for (W write : {W::Unlock, W::Progress, W::Entry, W::Collect}) {
+        for (bool unlocked : {false, true}) {
+            Same(0, verdict(false, false, write, unlocked, false), "with the cheat Off and no practice the game saves as usual");
+            Same(3, verdict(false, true, write, unlocked, false), "a cheat-reached level records nothing, even after Off");
+            Same(3, verdict(true, true, write, unlocked, false), "practice with cheat On records nothing");
+        }
+    }
+    Same(3, verdict(true, false, W::Entry, false, true), "entering a locked planet from the map starts practice and blocks");
+    Same(3, verdict(true, false, W::Progress, false, false), "clearing a locked level is blocked");
+    Same(3, verdict(true, false, W::Entry, false, false), "an entry flag of a locked level is blocked");
+    Same(0, verdict(true, false, W::Progress, true, false), "progress in a legitimately unlocked level is kept with cheat On");
+    Same(0, verdict(true, false, W::Unlock, false, false), "a legitimate unlock earned with cheat On is kept");
+    Same(0, verdict(true, false, W::Collect, true, false), "collectibles from a legitimate level are kept with cheat On");
+    Same(0, verdict(true, true, W::Entry, true, true), "entering an unlocked planet from the map ends practice");
+    Same(0, verdict(false, true, W::Entry, true, true), "entering an unlocked planet from the map with cheat Off ends practice");
+    Same(0, verdict(false, true, W::Entry, false, true), "with cheat Off a map entry ends practice");
+    Same(3, verdict(true, true, W::Entry, false, true), "entering another locked planet keeps practice");
+    Check(PracticeOnLoad(true, false, true) && !PracticeOnLoad(true, false, false) && !PracticeOnLoad(false, false, true) &&
+              PracticeOnLoad(false, true, false) && PracticeOnLoad(true, true, false),
+          "loading a cheat-unlocked level starts practice before any write");
+    Check(GrantQuery(true, true) && !GrantQuery(true, false) && !GrantQuery(false, true),
+          "a query is granted only when On and the save has a record");
+
+    Same(FeatureBit(HookFeature::UnlockQueries) | FeatureBit(HookFeature::UnlockGuard), HookFeaturesOf(Cheat::UnlockAllLevels),
+         "Unlock All needs queries and save guard");
+    Same(FeatureBit(HookFeature::NoClip), HookFeaturesOf(Cheat::NoClip), "No Clip needs only its own feature");
+    Same(0u, HookFeaturesOf(Cheat::JumpHeight), "a tree cheat needs no detour");
+    size_t queries = 0;
+    size_t guards = 0;
+    for (size_t i = 0; i < kHookCount; ++i) {
+        const HookId id = static_cast<HookId>(i);
+        const HookFeature feature = kHookSites[i].feature;
+        const UnlockSite site = UnlockSiteOf(id);
+        const bool query = site == UnlockSite::LevelQuery || site == UnlockSite::WorldQuery || site == UnlockSite::ClearedRequirement;
+        Check((feature == HookFeature::UnlockQueries) == query, "every query site has a query handler");
+        Check((feature == HookFeature::UnlockGuard) == (site != UnlockSite::None && !query), "every guard site has a guard handler");
+        queries += query ? 1 : 0;
+        guards += feature == HookFeature::UnlockGuard ? 1 : 0;
+    }
+    Same(size_t{12}, queries, "12 unlock query sites including Winter Wonder event and select trigger");
+    Check(UnlockSiteOf(HookId::UnlockXmasEvent) == UnlockSite::LevelQuery, "Winter Wonder event is a level query");
+    Check(UnlockSiteOf(HookId::UnlockXmasSelect) == UnlockSite::ClearedRequirement, "Winter Wonder select is a cleared requirement");
+    Check(Present(Site(kProfiles[0], HookId::UnlockXmasEvent).site) && !Present(Site(kProfiles[1], HookId::UnlockXmasEvent).site) &&
+              Present(Site(kProfiles[0], HookId::UnlockXmasSelect).site) && !Present(Site(kProfiles[1], HookId::UnlockXmasSelect).site),
+          "only PPSA21567 has Winter Wonder sites");
+    Same(size_t{29}, guards, "29 save guard sites");
+    Check(Site(kProfiles[0], HookId::UnlockPlanetSequence).site.skip_returns &&
+              Site(kProfiles[0], HookId::UnlockSequencePlayedTail).site.skip_returns &&
+              !Site(kProfiles[0], HookId::UnlockPlanet).site.skip_returns,
+          "only tail-jump query sites return from their stub");
 }
 
 // The engine on a private executable page: refusals write nothing and an installed site restores exactly.
@@ -615,6 +731,13 @@ void TestDetourEngine() {
     Check(!detour::Prepare(&hook, page - 0x100000000ll, site, stub), "a stub out of rel32 reach is refused");
     Check(detour::BuildStub(stub, detour::kStubSize, page - 0x100000000ll, site, handler) == 0,
           "a relocation out of rel32 reach is refused");
+    detour::Site returning = site;
+    returning.skip_returns = true;
+    Check(detour::BuildStub(stub, detour::kStubSize, page, returning, handler) == 0, "only a tail jmp can return from its stub");
+    returning.original[0] = 0xe9;
+    Check(detour::BuildStub(stub, detour::kStubSize, page, returning, handler) > 0, "a tail jmp can return from its stub");
+    returning.relative_branch = 0;
+    Check(detour::BuildStub(stub, detour::kStubSize, page, returning, handler) == 0, "tail jmp requires relative_branch");
 
     Check(detour::Prepare(&hook, page, site, stub), "prepare");
     Same(0, detour::State(hook), "original before install");
@@ -699,6 +822,61 @@ void TestMagnetTable() {
           "a bad reach or position is ignored");
 }
 
+// No Clip keeps the horizontal lanes of the target and of the velocity the resolver slid, never the vertical one.
+void TestNoClipMath() {
+    const auto same = [](const Vec4& a, const Vec4& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    Check(Finite({1, 2, 3, nan}) && !Finite({nan, 2, 3, 0}) && !Finite({1, nan, 3, 0}) && !Finite({1, 2, nan, 0}),
+          "only the three spatial lanes are validated; padding bits are ignored");
+    NoClipStep step = NoClipResolve({1, -0.5f, 0, 0}, {0, 0, 0, 0});
+    Check(step.lateral_ignored && same(step.value, {1, 0, 0, 0}), "a wall is ignored and the floor's lane kept");
+    step = NoClipResolve({1, -0.5f, 2, nan}, {0, 0.4f, 0, 7});
+    Check(step.lateral_ignored && step.value.x == 1 && step.value.y == 0.4f && step.value.z == 2 && step.value.w == 7,
+          "spatial lanes come from the request and the resolver; the padding lane stays the resolver's");
+    step = NoClipResolve({0, 5, 0, 0}, {0, 0, 0, 0});
+    Check(!step.lateral_ignored, "a ceiling alone is not a wall");
+    step = NoClipVelocity({3, 0, 3, 0}, {3, 0, 0, 0});
+    Check(step.lateral_ignored && same(step.value, {3, 0, 3, 0}), "a slide along a wall gets its velocity back");
+    step = NoClipVelocity({2, 0, 0, nan}, {1.8f, 0.4f, 0, 5});
+    Check(step.lateral_ignored && step.value.x == 2 && step.value.y == 0.4f && step.value.z == 0 && step.value.w == 5,
+          "a velocity slide ignores the padding lane");
+    step = NoClipVelocity({2, 0, 0, 0}, {1.8f, 0.4f, 0, 0});
+    Check(step.lateral_ignored && same(step.value, {2, 0.4f, 0, 0}), "a ramp keeps the resolver's lift");
+    step = NoClipVelocity({2, -5, 0, 0}, {2, 0, 0, 0});
+    Check(!step.lateral_ignored, "a landing only changes the vertical lane");
+    step = NoClipVelocity({1, 0, 0, 0}, {-6, 3, 0, 0});
+    Check(!step.lateral_ignored && same(step.value, {-6, 3, 0, 0}), "a longer velocity is not a slide");
+
+    NoClipFrames frames;
+    Vec4 velocity{};
+    frames.Save(0x1000, 0x2000, {4, 0, 0, 0}, {1, 0, 0, nan});
+    Check(frames.Take(0x1000, 0x2000, {1, 0, 0, 9}, &velocity) == NoClipFrame::Found && same(velocity, {4, 0, 0, 0}),
+          "a captured step matches on spatial lanes even when padding differs");
+    Check(frames.Take(0x1000, 0x2000, {1, 0, 0, 0}, &velocity) == NoClipFrame::Missing, "once");
+    frames.Save(0x1000, 0x2000, {4, 0, 0, 0}, {1, 0, 0, 0});
+    Check(frames.Take(0x1000, 0x2008, {1, 0, 0, 0}, &velocity) == NoClipFrame::Missing, "another controller is another step");
+    Check(frames.Take(0x1000, 0x2000, {2, 0, 0, 0}, &velocity) == NoClipFrame::Changed && frames.Count() == 0,
+          "another target is another step, and the stale capture is dropped");
+    frames.Save(0x1000, 0x2000, {4, 0, 0, 0}, {1, 0, 0, 0});
+    frames.Drop(0x1000, 0x2008);
+    Same(size_t{1}, frames.Count(), "Drop ignores another controller's capture");
+    frames.Drop(0x1000, 0x2000);
+    Check(frames.Take(0x1000, 0x2000, {1, 0, 0, 0}, &velocity) == NoClipFrame::Missing, "Drop forgets the capture");
+    frames.Save(0x1000, 0x2000, {4, 0, 0, 0}, {1, 0, 0, 0});
+    frames.Save(0x1000, 0x2008, {5, 0, 0, 0}, {1, 0, 0, 0});
+    frames.DropFrame(0x1000);
+    Same(size_t{0}, frames.Count(), "DropFrame forgets every controller on that frame");
+    for (uintptr_t frame = 1; frame <= NoClipFrames::kCapacity + 3; ++frame) frames.Save(frame * 16, 0x2000, {1, 0, 0, 0}, {});
+    Same(NoClipFrames::kCapacity, frames.Count(), "captures never outgrow the table");
+    Check(frames.Take(16, 0x2000, {}, &velocity) == NoClipFrame::Missing &&
+              frames.Take((NoClipFrames::kCapacity + 3) * 16, 0x2000, {}, &velocity) == NoClipFrame::Found,
+          "the oldest capture gives way to the newest");
+    frames.Clear();
+    Same(size_t{0}, frames.Count(), "Clear forgets every capture");
+    frames.Save(0, 0x2000, {1, 0, 0, 0}, {});
+    Check(frames.Take(0, 0x2000, {}, &velocity) == NoClipFrame::Missing, "a null frame is never matched");
+}
+
 void TestAvailabilityReasons() {
     Check(AvailabilityFor(0) == Availability::TreeNotReady, "no resolved cheat is a tree not ready");
     Check(AvailabilityFor(Bit(Cheat::CoinMultiplier)) == Availability::Partial, "the title screen is partial");
@@ -717,8 +895,8 @@ void TestAvailabilityReasons() {
 }
 
 void TestMenuList() {
-    Same(kCheatCount, menu::kRowCount, "F10 menu has one row per cheat (no Reset All Cheats row)");
-    const uint32_t all = (uint32_t{1} << kCheatCount) - 1u;
+    Same(kMenuCheatCount, menu::kRowCount, "F10 menu has one row per gameplay cheat (11 rows, no Unlock All)");
+    const uint32_t all = kAllCheats;
     menu::MenuList list;
     list.Open(all);
     Same(0, list.selected, "opens on the first row (Invincibility)");
@@ -727,9 +905,13 @@ void TestMenuList() {
     list.Step(-1, all);
     Same(0, list.selected, "up returns to first row");
     list.Step(-1, all);
-    Same(static_cast<int>(kCheatCount - 1), list.selected, "up wraps to last row (Coin Multiplier)");
+    Same(static_cast<int>(kMenuCheatCount - 1), list.selected, "up wraps to last F10 row (One Hit Kill)");
+    Same(static_cast<int>(Cheat::OneHitKill), static_cast<int>(CheatAtRow(static_cast<size_t>(list.selected))),
+         "wrapped last F10 row is One Hit Kill");
     list.Step(1, all);
     Same(0, list.selected, "down wraps back to first row (Invincibility)");
+    list.Open(Bit(Cheat::UnlockAllLevels));
+    Same(-1, list.selected, "Unlock All alone does not open any F10 row");
 
     const uint32_t only_coin = Bit(Cheat::CoinMultiplier);
     list.Open(only_coin);
@@ -1005,6 +1187,37 @@ void TestLayout() {
     Same(0.0f, menu::ScrollToShowRow(10.0f, 30.0f, 0.0f, 100.0f), "a visible row does not scroll");
     Same(-5.0f, menu::ScrollToShowRow(-5.0f, 15.0f, 0.0f, 100.0f), "a row above scrolls up");
     Same(20.0f, menu::ScrollToShowRow(90.0f, 120.0f, 0.0f, 100.0f), "a row below scrolls down");
+
+    // Static layout and 11-row navigation validation for 100%, 150%, and 225% display scales.
+    struct ScaleCase {
+        const char* name;
+        float width;
+        float height;
+        float overlay_bottom;
+    };
+    const ScaleCase cases[] = {
+        {"100%", 1920.0f, 1080.0f, 130.0f},
+        {"150%", 2880.0f, 1620.0f, 195.0f},
+        {"225%", 4320.0f, 2430.0f, 292.5f},
+    };
+    for (const ScaleCase& sc : cases) {
+        const auto l = ComputeLayout(sc.width, sc.height, sc.overlay_bottom);
+        Check(l.x >= l.margin && l.x + l.width <= sc.width - l.margin + 0.001f, sc.name);
+        Check(l.top >= sc.overlay_bottom + l.gap - 0.001f && l.top + l.max_height <= sc.height - l.margin + 0.001f, sc.name);
+        const float estimated_rows_height = (static_cast<float>(menu::kRowCount) * 26.0f + 120.0f) * l.scale;
+        Check(estimated_rows_height <= l.max_height, sc.name);
+    }
+    menu::MenuList nav_list;
+    nav_list.Open(kAllCheats);
+    Same(0, nav_list.selected, "11-row F10 navigation starts at row 0");
+    for (size_t i = 1; i < menu::kRowCount; ++i) {
+        nav_list.Step(1, kAllCheats);
+        Same(static_cast<int>(i), nav_list.selected, "11-row F10 navigation steps through every row");
+    }
+    Same(static_cast<int>(Cheat::OneHitKill), static_cast<int>(CheatAtRow(static_cast<size_t>(nav_list.selected))),
+         "last F10 row is One Hit Kill");
+    nav_list.Step(1, kAllCheats);
+    Same(0, nav_list.selected, "11-row F10 navigation wraps back to row 0");
 }
 
 bool ReadFile(const std::string& path, std::vector<unsigned char>* data) {
@@ -1493,7 +1706,11 @@ void TestStaticImage(const std::string& path) {
         if (section.virtual_address == 0x10000u) code_segment = &section;
     }
     Check(code_segment != nullptr, "the guest code starts 0x10000 above the image base");
+    size_t hooks_present = 0;
+    size_t sites_present = 0;
     for (const HookCheck& hook : profile->hook_checks) {
+        if (!Present(hook)) continue;
+        ++hooks_present;
         const ImageBytes& check = hook.bytes;
         const size_t length = CheckLength(check);
         const ImageSection* code = SectionHolding(layout, check.rva, length, image.size_of_image);
@@ -1514,14 +1731,15 @@ void TestStaticImage(const std::string& path) {
     }
     Check(no_conversion_jump, "no detour window jumps into converted code");
     for (const HookSite& hook : profile->sites) {
+        if (!Present(hook.site)) continue;
+        ++sites_present;
         const ImageSection* code = SectionHolding(layout, hook.site.rva, hook.site.length, image.size_of_image);
         const int64_t offset = image.Offset(hook.site.rva);
         Check(code != nullptr && offset >= 0 &&
                   std::memcmp(image.data.data() + offset, hook.site.original.data(), hook.site.length) == 0,
               "each detour site holds its instruction");
     }
-    std::printf("HOOKS|%s|signatures=%d/%zu|sites=%zu\n", path.c_str(), hooks_matched, profile->hook_checks.size(),
-                profile->sites.size());
+    std::printf("HOOKS|%s|signatures=%d/%zu|sites=%zu\n", path.c_str(), hooks_matched, hooks_present, sites_present);
 
     // DoubleJump{VelocityY (+0x50)}: the double-jump action reads its launch speed from this node only.
     const ImageBytes* velocity_getter = HookCheckNamed(*profile, "DoubleJump.VelocityY getter");
@@ -1539,6 +1757,11 @@ void TestStaticImage(const std::string& path) {
     }
     Same(facts->resolver_calls[2] + 10, Site(*profile, HookId::NoClipCollision).site.rva,
          "the No Clip site follows the last resolver call");
+    Same(facts->resolver_calls[0] - 0x34, Site(*profile, HookId::NoClipVelocity).site.rva,
+         "the No Clip capture site leads into the first resolver call");
+    const ImageBytes* resolver_velocity = HookCheckNamed(*profile, "Collision resolver velocity");
+    Check(resolver_velocity != nullptr && resolver_velocity->rva > facts->resolver && resolver_velocity->rva - facts->resolver < 0x1000,
+          "the velocity pointer the resolver slides is set up inside the resolver");
 
     // PriCoin and the classes derived from it share GetPosition, SetPosition and CheckPlayerGot; the
     // magnet site is inside CheckPlayerGot.
@@ -1554,6 +1777,18 @@ void TestStaticImage(const std::string& path) {
     const uint32_t magnet = Site(*profile, HookId::CoinMagnet).site.rva;
     Check(magnet > coin.check_player_got_rva && magnet - coin.check_player_got_rva < 0x200, "the magnet site is in CheckPlayerGot");
 
+    const detour::Site& xmas = Site(*profile, HookId::UnlockXmasEvent).site;
+    const detour::Site& xmas_select = Site(*profile, HookId::UnlockXmasSelect).site;
+    if (profile->title == "PPSA21567") {
+        Check(Present(xmas) && Present(xmas_select) && image.FindString("XmasStartEventFlag"),
+              "PPSA21567 has Winter Wonder event and select trigger sites");
+        Same(profile->unlock.level_unlocked, CallTarget(image, xmas.rva), "Winter Wonder event calls LevelUnlocked");
+        Same(0x04d46af0u, CallTarget(image, xmas_select.rva - 7), "Winter Wonder select follows LevelCleared");
+    } else {
+        Check(!Present(xmas) && !Present(xmas_select) && !image.FindString("XmasStartEventFlag"),
+              "PPSA21564 has no Winter Wonder sites or XmasStartEventFlag");
+    }
+
     for (const char* name : {"Hero", "Move", "Speed", "BaseSpeed", "MaxSpeed", "Jump", "HeightMin", "HeightMax",
                              "MaxSpeedY", "Hover", "Debug", "Invincible", "Continuous", "MaxDuration",
                              "CoinCounter::StoreCoins", "SecondJump", "OnlyOnce", "DoubleJump", "VelocityY",
@@ -1563,6 +1798,172 @@ void TestStaticImage(const std::string& path) {
     std::printf("MATRIX|%.*s|%s|%s|%s|PASS_REAL_BINARY\n", static_cast<int>(profile->title.size()), profile->title.data(),
                 image.elf ? "ELF" : "PE", has_amdstub ? "amdstub" : "no-amdstub", path.c_str());
     std::printf("STATIC %s\n", path.c_str());
+}
+
+void TestTimerAndCombat() {
+    // Defaults and allowed values.
+    Same(0, OffValue(Cheat::InfiniteTime), "Infinite Time defaults to Off");
+    Same(1, OffValue(Cheat::TimerMultiplier), "Extra Time defaults to 1");
+    Same(0, OffValue(Cheat::OneHitKill), "One Hit Kill defaults to Off");
+    Same(std::string_view("Extra Time"), std::string_view(Info(Cheat::TimerMultiplier).label), "Extra Time visible label");
+    Same(std::string_view("cheatTimerMultiplier"), std::string_view(Info(Cheat::TimerMultiplier).key), "Extra Time key preserved");
+    Same(std::string_view("ASTROHYBRID_CHEAT_TIMER_MULTIPLIER"), std::string_view(Info(Cheat::TimerMultiplier).environment),
+         "Extra Time env preserved");
+    Same(std::string_view("1x - Normal Time"), std::string_view(Label(Cheat::TimerMultiplier, 1)), "Extra Time 1x label");
+    Same(std::string_view("2x - Double Time"), std::string_view(Label(Cheat::TimerMultiplier, 2)), "Extra Time 2x label");
+    Same(std::string_view("5x - 5x More Time"), std::string_view(Label(Cheat::TimerMultiplier, 5)), "Extra Time 5x label");
+    Same(std::string_view("10x - 10x More Time"), std::string_view(Label(Cheat::TimerMultiplier, 10)), "Extra Time 10x label");
+    Same(std::string_view("Get more time to complete speedrun challenges and rescue the Bots without rushing."),
+         std::string_view(Info(Cheat::TimerMultiplier).help), "Extra Time description");
+    Same(std::string_view("Take as long as you want to finish speedrun challenges. The timer and racing birds will stop, allowing you to finish with zero time on the clock."),
+         std::string_view(Info(Cheat::InfiniteTime).help), "Infinite Time description");
+    Same(std::string_view("Defeat enemies with a single hit. Bosses still require their normal weak points and battle stages."),
+         std::string_view(Info(Cheat::OneHitKill).help), "One Hit Kill description");
+    Same(1, ValueFromSaved(Cheat::TimerMultiplier, "0"), "Extra Time 0 sanitizes to 1");
+    Same(2, ValueFromSaved(Cheat::TimerMultiplier, "2"), "Extra Time 2x");
+    Same(5, ValueFromSaved(Cheat::TimerMultiplier, "5"), "Extra Time 5x");
+    Same(10, ValueFromSaved(Cheat::TimerMultiplier, "10"), "Extra Time 10x");
+    Same(FeatureBit(HookFeature::Timer), HookFeaturesOf(Cheat::InfiniteTime), "Infinite Time uses Timer feature");
+    Same(FeatureBit(HookFeature::Timer), HookFeaturesOf(Cheat::TimerMultiplier), "Timer Multiplier uses Timer feature");
+    Same(FeatureBit(HookFeature::OneHitKill), HookFeaturesOf(Cheat::OneHitKill), "One Hit Kill uses OneHitKill feature");
+    Same(0u, HookFeaturesOf(Cheat::JumpHeight) | HookFeaturesOf(Cheat::InfiniteGlide) |
+                 HookFeaturesOf(Cheat::InfiniteHealth) | HookFeaturesOf(Cheat::MovementSpeed) |
+                 HookFeaturesOf(Cheat::CoinMultiplier),
+         "parameter and coin cheats have no detour feature");
+
+    // Timer scale: 1x, 2x, 5x, 10x and Infinite Time priority.
+    Check(std::fabs(TimerDeltaScale(false, 1) - 1.0f) < 1e-6f, "1x timer scale is 1.0");
+    Check(std::fabs(TimerDeltaScale(false, 2) - 0.5f) < 1e-6f, "2x timer scale is 0.5");
+    Check(std::fabs(TimerDeltaScale(false, 5) - 0.2f) < 1e-6f, "5x timer scale is 0.2");
+    Check(std::fabs(TimerDeltaScale(false, 10) - 0.1f) < 1e-6f, "10x timer scale is 0.1");
+    Check(TimerDeltaScale(true, 1) == 0.0f && TimerDeltaScale(true, 10) == 0.0f, "Infinite Time overrides Timer Multiplier");
+
+    // Effective challenge time for a 30s challenge: 30s, 60s, 150s, 300s.
+    const float dt = 1.0f;
+    float elapsed = 0.0f;
+    for (int s = 0; s < 30; ++s) elapsed = AdvanceChallengeTimer(elapsed, dt, false, 1);
+    Check(std::fabs(elapsed - 30.0f) < 1e-4f, "1x reaches 30s in 30 real seconds");
+    elapsed = 0.0f;
+    for (int s = 0; s < 60; ++s) elapsed = AdvanceChallengeTimer(elapsed, dt, false, 2);
+    Check(std::fabs(elapsed - 30.0f) < 1e-4f, "2x reaches 30s in 60 real seconds");
+    elapsed = 0.0f;
+    for (int s = 0; s < 150; ++s) elapsed = AdvanceChallengeTimer(elapsed, dt, false, 5);
+    Check(std::fabs(elapsed - 30.0f) < 1e-4f, "5x reaches 30s in 150 real seconds");
+    elapsed = 0.0f;
+    for (int s = 0; s < 300; ++s) elapsed = AdvanceChallengeTimer(elapsed, dt, false, 10);
+    Check(std::fabs(elapsed - 30.0f) < 1e-4f, "10x reaches 30s in 300 real seconds");
+
+    // Turning Infinite Time Off mid-run resumes at the selected multiplier with no instant jump.
+    elapsed = 12.0f;
+    for (int s = 0; s < 20; ++s) elapsed = AdvanceChallengeTimer(elapsed, dt, true, 5);
+    Check(std::fabs(elapsed - 12.0f) < 1e-6f, "Infinite Time holds elapsed time steady");
+    elapsed = AdvanceChallengeTimer(elapsed, 1.0f, false, 5);
+    Check(std::fabs(elapsed - 12.2f) < 1e-5f, "disabling Infinite Time resumes at 5x without expiration jump");
+
+    // Bird timer scaling is restricted strictly to active racing (state 1); landing (state 2) and
+    // idle/finished states (0, 3) always run natively.
+    Check(ShouldScaleBirdTimer(kTimeAttackBirdStateRacing, true, true, 1), "Infinite Time scales racing birds during active race");
+    Check(ShouldScaleBirdTimer(kTimeAttackBirdStateRacing, true, false, 2), "Extra Time 2x scales racing birds during active race");
+    Check(ShouldScaleBirdTimer(kTimeAttackBirdStateRacing, true, false, 5), "Extra Time 5x scales racing birds during active race");
+    Check(ShouldScaleBirdTimer(kTimeAttackBirdStateRacing, true, false, 10), "Extra Time 10x scales racing birds during active race");
+    Check(!ShouldScaleBirdTimer(kTimeAttackBirdStateRacing, true, false, 1), "1x leaves racing birds unscaled");
+    Check(!ShouldScaleBirdTimer(kTimeAttackBirdStateRacing, false, true, 1), "post-finish race_active=false leaves birds unscaled");
+    Check(!ShouldScaleBirdTimer(kTimeAttackBirdStateWaiting, true, true, 1), "bird state 0 (waiting) is never scaled");
+    Check(!ShouldScaleBirdTimer(kTimeAttackBirdStateLanding, true, true, 1), "bird state 2 (post-race landing) is never scaled");
+    Check(!ShouldScaleBirdTimer(kTimeAttackBirdStateLanding, true, false, 10), "bird state 2 is never scaled by Extra Time 10x");
+    Check(!ShouldScaleBirdTimer(kTimeAttackBirdStateFinished, true, true, 1), "bird state 3 (finished) is never scaled");
+
+    // Leaderboard guard persists across mid-run disable at 0.0s, post-finish disable before RecordScore,
+    // and resets cleanly on race restart, RecordScore completion, or return to map.
+    LeaderboardGuard guard{};
+    constexpr uintptr_t kMgrA = 0x100000u;
+    constexpr uintptr_t kMgrB = 0x200000u;
+
+    guard.OnRaceStart(kMgrA, TimerCheatActive(false, 1));
+    guard.OnTimerTick(kMgrA, 0.0f, TimerCheatActive(false, 1));
+    Check(guard.RaceActive() && !guard.ShouldBlock(kMgrA, TimerCheatActive(false, 1)), "clean run is not blocked");
+
+    // Race started with Infinite Time, then disabled mid-run while elapsed is still 0.0s.
+    guard.OnRaceStart(kMgrA, TimerCheatActive(true, 1));
+    guard.OnTimerTick(kMgrA, 0.0f, TimerCheatActive(true, 1));
+    guard.OnTimerTick(kMgrA, 0.0f, TimerCheatActive(false, 1));
+    Check(guard.Dirty() && guard.ShouldBlock(kMgrA, TimerCheatActive(false, 1)),
+          "disabling Infinite Time at 0.0s mid-run keeps leaderboard guard armed");
+    guard.OnTimerTick(kMgrA, 0.016f, TimerCheatActive(false, 1));
+    Check(guard.Dirty() && guard.ShouldBlock(kMgrA, TimerCheatActive(false, 1)),
+          "continuing assisted run past 0.0s stays blocked");
+    guard.OnRaceFinish(kMgrA, TimerCheatActive(false, 1));
+    Check(!guard.RaceActive() && guard.Dirty(), "finish ends active race while preserving leaderboard guard");
+    Check(guard.OnRecordScore(kMgrA, TimerCheatActive(false, 1)), "RecordScore blocks previously assisted run");
+    Check(!guard.Dirty() && !guard.RaceActive(), "RecordScore clears dirty flag after blocking completed run");
+
+    // Disabling cheats after finish line but before RecordScore still blocks.
+    guard.OnRaceStart(kMgrA, TimerCheatActive(false, 5));
+    guard.OnTimerTick(kMgrA, 3.0f, TimerCheatActive(false, 5));
+    guard.OnRaceFinish(kMgrA, TimerCheatActive(false, 5));
+    Check(guard.OnRecordScore(kMgrA, TimerCheatActive(false, 1)), "disabling Extra Time after finish still blocks RecordScore");
+
+    // Level restart (Retry) clears dirty flag for a fresh unassisted run.
+    guard.OnRaceStart(kMgrA, TimerCheatActive(true, 1));
+    guard.OnTimerTick(kMgrA, 0.0f, TimerCheatActive(true, 1));
+    guard.OnRaceStart(kMgrA, TimerCheatActive(false, 1));
+    Check(!guard.Dirty() && guard.RaceActive() && !guard.ShouldBlock(kMgrA, TimerCheatActive(false, 1)),
+          "restarting race cleanly clears dirty flag for next unassisted attempt");
+
+    // Returning to map cleans all timer guard state and next race initializes cleanly.
+    guard.OnTimerTick(kMgrA, 2.0f, TimerCheatActive(false, 2));
+    Check(guard.Dirty(), "Timer Multiplier 2x marks run dirty");
+    guard.OnLevelExit();
+    Check(!guard.Dirty() && !guard.RaceActive() && guard.Manager() == 0, "OnLevelExit cleans timer guard state");
+    guard.OnRaceStart(kMgrB, TimerCheatActive(false, 1));
+    Check(guard.Manager() == kMgrB && !guard.OnRecordScore(kMgrB, TimerCheatActive(false, 1)),
+          "next clean race after returning to map is not blocked");
+
+    // Switching to a new manager instance without OnLevelExit does not carry stale taint.
+    guard.OnTimerTick(kMgrA, 0.0f, TimerCheatActive(true, 1));
+    guard.OnTimerTick(kMgrB, 0.0f, TimerCheatActive(false, 1));
+    Check(!guard.Dirty(), "new manager instance clears stale taint when cheats are off");
+    guard.Reset();
+    Check(!guard.ShouldBlock(TimerCheatActive(false, 1)), "Reset clears dirty flag");
+
+    // Finish timer never emits 0.0s under Infinite Time; preserves native frame delta or positive floor.
+    Check(std::fabs(AdvanceFinishTimer(0.0f, 0.021f, true, 1) - 0.021f) < 1e-6f,
+          "Infinite Time finish uses native final-frame delta when elapsed was held at 0.0s");
+    Check(std::fabs(AdvanceFinishTimer(0.0f, 0.021f, true, 2) - 0.021f) < 1e-6f,
+          "Infinite Time + Extra Time 2x simultaneously still yields positive finish time");
+    Check(AdvanceFinishTimer(0.0f, 0.0f, true, 1) >= kMinPositiveFinishSeconds,
+          "Infinite Time finish falls back to positive floor when dt is 0.0s");
+    Check(std::fabs(AdvanceFinishTimer(12.5f, 0.021f, true, 1) - 12.5f) < 1e-6f,
+          "Infinite Time finish preserves already-positive elapsed time");
+    Check(std::fabs(AdvanceFinishTimer(10.0f, 1.0f, false, 5) - 10.2f) < 1e-5f,
+          "Extra Time 5x finish applies scaled delta");
+
+    // One Hit Kill actor classification: only player attacks on non-friendly enemies.
+    const uint32_t hero_types[] = {kTypeHashHero, kTypeHashPlayer};
+    const uint32_t enemy_types[] = {kTypeHashEnemy};
+    const uint32_t bot_types[] = {kTypeHashEnemy, kTypeHashBot};
+    const uint32_t lost_bot_types[] = {kTypeHashEnemy, kTypeHashLostBot};
+    const uint32_t npc_types[] = {kTypeHashEnemy, kTypeHashNpc};
+    const uint32_t puzzle_types[] = {kTypeHashEnemy, kTypeHashPhysicalObject};
+    const auto count_of = [](const auto& arr) { return static_cast<int32_t>(std::size(arr)); };
+    Check(IsPlayerAttacker(hero_types, count_of(hero_types)), "Hero/Player is recognized as player attacker");
+    Check(!IsPlayerAttacker(enemy_types, count_of(enemy_types)), "Enemy is not a player attacker");
+    Check(IsOneHitKillTarget(enemy_types, count_of(enemy_types)), "Enemy is a valid One Hit Kill target");
+    Check(!IsOneHitKillTarget(hero_types, count_of(hero_types)), "Astro (Hero/Player) is never a One Hit Kill target");
+    Check(!IsOneHitKillTarget(bot_types, count_of(bot_types)) && !IsOneHitKillTarget(lost_bot_types, count_of(lost_bot_types)),
+          "Bots are never One Hit Kill targets");
+    Check(!IsOneHitKillTarget(npc_types, count_of(npc_types)), "NPCs are never One Hit Kill targets");
+    Check(!IsOneHitKillTarget(puzzle_types, count_of(puzzle_types)), "PhysicalObject/puzzle props are never One Hit Kill targets");
+
+    // Damage boost and boss weak-point phase completion.
+    Same(kOneHitKillDamage, OneHitKillDamageAmount(1, true, true, true), "valid enemy hit boosted to 9999");
+    Same(1, OneHitKillDamageAmount(1, false, true, true), "Off leaves damage unchanged");
+    Same(1, OneHitKillDamageAmount(1, true, false, true), "non-player attacker leaves damage unchanged");
+    Same(1, OneHitKillDamageAmount(1, true, true, false), "excluded target leaves damage unchanged");
+    Same(0, OneHitKillDamageAmount(0, true, true, true), "zero-damage probe stays zero");
+    Same(0, OneHitKillBossPartHp(20, true), "boss weak point drops to 0 to trigger native phase transition");
+    Same(20, OneHitKillBossPartHp(20, false), "boss weak point unchanged when Off");
+    Same(-1, OneHitKillBossPartHp(-1, true), "already-depleted boss weak point stays unchanged");
 }
 
 void PrintParity() {
@@ -1595,9 +1996,11 @@ int main(int argc, char** argv) {
     TestImageBytes();
     TestImageLayout();
     TestHookTables();
+    TestUnlockGuard();
     TestDetourEngine();
     TestAirJumpTracker();
     TestMagnetTable();
+    TestNoClipMath();
     TestAvailabilityReasons();
     TestMenuList();
     TestControllerPrompts();
@@ -1605,6 +2008,7 @@ int main(int argc, char** argv) {
     TestLifecycle();
     TestHeldInputs();
     TestLayout();
+    TestTimerAndCombat();
 
     if (argc > 1) {
         for (int i = 1; i < argc; ++i) TestStaticImage(argv[i]);

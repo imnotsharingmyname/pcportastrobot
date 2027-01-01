@@ -180,7 +180,9 @@ struct FakeImage {
         Commit(0, 0x1000);
         WriteHeaders(size_of_image);
         for (const cheats::ImageBytes& check : profile.image_checks) Place(check);
-        for (const cheats::HookCheck& check : profile.hook_checks) Place(check.bytes);
+        for (const cheats::HookCheck& check : profile.hook_checks) {
+            if (cheats::Present(check)) Place(check.bytes);
+        }
         const cheats::BuildGlobals& g = profile.globals;
         for (const uint32_t rva : {g.hero, g.move, g.speed, g.jump, g.hover, g.game_manager, g.second_jump, profile.double_jump}) {
             Commit(rva, 8);
@@ -263,6 +265,7 @@ struct FakeImage {
     // 1 the site jumps to a stub, 0 it holds the game's instruction, -1 anything else.
     int Hook(cheats::HookId id) const {
         const cheats::detour::Site& site = SiteOf(id);
+        if (!cheats::Present(site)) return 0;
         const uint8_t* at = base + site.rva;
         if (std::memcmp(at, site.original.data(), site.length) == 0) return 0;
         return at[0] == 0xe9 ? 1 : -1;

@@ -15,7 +15,7 @@
 
 namespace astro::cheats::menu {
 
-inline constexpr size_t kRowCount = kCheatCount;
+inline constexpr size_t kRowCount = kMenuCheatCount;
 
 constexpr bool RowUsable(size_t row, uint32_t supported) {
     return row < kRowCount && (supported & Bit(CheatAtRow(row))) != 0;

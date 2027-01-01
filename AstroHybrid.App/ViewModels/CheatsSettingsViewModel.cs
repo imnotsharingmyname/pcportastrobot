@@ -20,12 +20,14 @@ namespace AstroHybrid.App.ViewModels
             Id = id;
             Label = info.Label;
             Help = info.Help;
+            Note = info.Note;
             Labels = CheatCatalog.Labels(id);
         }
 
         public CheatId Id { get; }
         public string Label { get; }
         public string Help { get; }
+        public string Note { get; }
         public string[] Labels { get; }
 
         public int SelectedIndex
@@ -65,6 +67,9 @@ namespace AstroHybrid.App.ViewModels
         {
             _mainViewModel = mainViewModel;
             _mainViewModel.PropertyChanged += (sender, e) => OnPropertyChanged(string.Empty);
+            UnlockAll = new CheatRowViewModel(this, CheatId.UnlockAllLevels,
+                () => _mainViewModel.Settings.GetCheat(CheatId.UnlockAllLevels),
+                value => _mainViewModel.Settings.SetCheat(CheatId.UnlockAllLevels, value));
             Rows = new ObservableCollection<CheatRowViewModel>();
             foreach (var id in CheatCatalog.DisplayOrder)
             {
@@ -75,6 +80,7 @@ namespace AstroHybrid.App.ViewModels
             ResetAllCommand = new RelayCommand(ResetAll);
         }
 
+        public CheatRowViewModel UnlockAll { get; }
         public ObservableCollection<CheatRowViewModel> Rows { get; }
         public ICommand ResetAllCommand { get; }
 
@@ -104,6 +110,7 @@ namespace AstroHybrid.App.ViewModels
         {
             get
             {
+                if (!UnlockAll.IsAvailable) return true;
                 foreach (var row in Rows)
                 {
                     if (!row.IsAvailable) return true;
@@ -120,6 +127,7 @@ namespace AstroHybrid.App.ViewModels
         private void ResetAll()
         {
             foreach (var info in CheatCatalog.All) _mainViewModel.Settings.SetCheat(info.Id, CheatCatalog.OffValue(info.Id));
+            UnlockAll.Refresh();
             foreach (var row in Rows) row.Refresh();
             Commit();
         }
