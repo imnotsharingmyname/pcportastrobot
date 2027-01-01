@@ -1,0 +1,32 @@
+From 15664fd82a1a18b6f8b7dc011396d464c6d3ed68 Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Mon, 2 Nov 2026 10:09:01 +0000
+Subject: [PATCH 078/129] fix(libSceNpTrophy2): ignore an unknown listener id
+ in RemoveUnlockListener
+
+NpTrophy2RemoveUnlockListener is an extern "C" void export. For an id that
+is not registered (already removed, or never added) it threw
+std::invalid_argument, which crossed the C ABI into the title. The export has
+no status to return, so an unknown id is now a no-op, as removing a listener
+that is absent should be.
+
+(cherry picked from commit ad7a9b960eb2922301b5d955e86ae3abb8767d62)
+---
+ core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp b/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp
+index d4f3404960..f3876bd2a5 100644
+--- a/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp
++++ b/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp
+@@ -271,6 +271,5 @@ extern "C" void NpTrophy2RemoveUnlockListener_nid_no_patch(std::uint64_t id) {
+     auto& registry = NpTrophy2::listeners();
+     std::lock_guard dispatching(registry.dispatch);
+     std::lock_guard lock(registry.mutex);
+-    const auto removed = std::erase_if(registry.entries, [id](const NpTrophy2::Listener& entry) { return entry.id == id; });
+-    if (removed == 0) throw std::invalid_argument("no trophy unlock listener has id " + std::to_string(id));
++    std::erase_if(registry.entries, [id](const NpTrophy2::Listener& entry) { return entry.id == id; });
+ }
+-- 
+2.56.1.windows.2
+

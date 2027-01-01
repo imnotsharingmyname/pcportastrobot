@@ -1,0 +1,241 @@
+From b79154265fb3556fca961dba73d3fefb013342a4 Mon Sep 17 00:00:00 2001
+From: RTGG <103034489+gurtgg@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 20:25:45 +0100
+Subject: [PATCH 101/129] fix(libc): preserve Win32 last error and TEB memory
+ ordering in HostThreadSlot
+
+(cherry picked from commit 7daf2851d58731146394a1da062f32106d3c2d08)
+---
+ core/libs/prx/libc/include/HostThreadSlot.hpp |  16 +-
+ core/libs/prx/libc/tests/HostThreadSlot.cpp   | 149 ++++++++++++++++++
+ .../cmake/libc_host_thread_slot_tests.cmake   |  11 ++
+ 3 files changed, 173 insertions(+), 3 deletions(-)
+ create mode 100644 core/libs/prx/libc/tests/HostThreadSlot.cpp
+ create mode 100644 core/libs/prx/libc/tests/cmake/libc_host_thread_slot_tests.cmake
+
+diff --git a/core/libs/prx/libc/include/HostThreadSlot.hpp b/core/libs/prx/libc/include/HostThreadSlot.hpp
+index 39e0e0804d..4276ba5147 100644
+--- a/core/libs/prx/libc/include/HostThreadSlot.hpp
++++ b/core/libs/prx/libc/include/HostThreadSlot.hpp
+@@ -9,6 +9,7 @@
+ #if defined(_WIN32) && defined(__x86_64__) && defined(__GNUC__)
+ #define HOST_THREAD_SLOT_TEB 1
+ #include <processthreadsapi.h>
++#include <errhandlingapi.h>
+ #endif
+ 
+ template<typename TValue, typename TTag>
+@@ -37,8 +38,10 @@ private:
+ 
+     static unsigned long index() noexcept {
+         static const unsigned long allocated = [] {
++            const auto lastError = GetLastError();
+             const auto value = TlsAlloc();
+             if (value == 0xffffffffu) std::abort();
++            SetLastError(lastError);
+             return value;
+         }();
+         return allocated;
+@@ -46,7 +49,7 @@ private:
+ 
+     static std::uintptr_t readTeb(std::uintptr_t offset) noexcept {
+         std::uintptr_t value;
+-        __asm__ __volatile__("movq %%gs:(%1), %0" : "=r"(value) : "r"(offset));
++        __asm__ __volatile__("movq %%gs:(%1), %0" : "=r"(value) : "r"(offset) : "memory");
+         return value;
+     }
+ 
+@@ -61,9 +64,16 @@ private:
+         const auto slot = index();
+         if (slot < DirectSlots) {
+             __asm__ __volatile__("movq %0, %%gs:(%1)" : : "r"(bits), "r"(DirectSlotsOffset + slot * sizeof(void*)) : "memory");
+-        } else if (!TlsSetValue(slot, reinterpret_cast<void*>(bits))) {
+-            std::abort();
++            return;
+         }
++        auto* expansion = reinterpret_cast<std::uintptr_t*>(readTeb(ExpansionSlotsOffset));
++        if (expansion != nullptr) {
++            expansion[slot - DirectSlots] = bits;
++            return;
++        }
++        const auto lastError = GetLastError();
++        if (!TlsSetValue(slot, reinterpret_cast<void*>(bits))) std::abort();
++        SetLastError(lastError);
+     }
+ #else
+     static std::uintptr_t& bitsOfThread() noexcept {
+diff --git a/core/libs/prx/libc/tests/HostThreadSlot.cpp b/core/libs/prx/libc/tests/HostThreadSlot.cpp
+new file mode 100644
+index 0000000000..11e8eff2b5
+--- /dev/null
++++ b/core/libs/prx/libc/tests/HostThreadSlot.cpp
+@@ -0,0 +1,149 @@
++#include "prx/libc/include/HostThreadSlot.hpp"
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <thread>
++#ifdef HOST_THREAD_SLOT_TEB
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++static void Check(bool value, int line) {
++    if (!value) {
++        std::fprintf(stderr, "HostThreadSlot check failed at line %d\n", line);
++        std::abort();
++    }
++}
++
++#define Require(value) Check((value), __LINE__)
++
++static void CheckHostThreadSlot() {
++    struct PrimaryTag {};
++    using PrimarySlot = HostThreadSlot<std::uintptr_t, PrimaryTag>;
++    constexpr std::uintptr_t mainValue = static_cast<std::uintptr_t>(0x1122334455667788ULL);
++    Require(PrimarySlot::Get() == 0);
++    PrimarySlot::Set(mainValue);
++    Require(PrimarySlot::Get() == mainValue);
++
++    struct SubWordValue {
++        std::uint16_t head;
++        std::uint8_t tail;
++    };
++    struct SubWordTag {};
++    using SubWordSlot = HostThreadSlot<SubWordValue, SubWordTag>;
++    const auto initialSubWord = SubWordSlot::Get();
++    Require(initialSubWord.head == 0 && initialSubWord.tail == 0);
++    SubWordSlot::Set(SubWordValue{0x4a7bu, 0xc9u});
++    const auto roundTripSubWord = SubWordSlot::Get();
++    Require(roundTripSubWord.head == 0x4a7bu && roundTripSubWord.tail == 0xc9u);
++
++    struct ByteTag {};
++    using ByteSlot = HostThreadSlot<std::uint8_t, ByteTag>;
++    Require(ByteSlot::Get() == 0);
++    ByteSlot::Set(0x5au);
++    Require(ByteSlot::Get() == 0x5au);
++
++    std::uintptr_t workerInitial = 1;
++    std::uintptr_t workerObserved = 0;
++    std::uint8_t workerByteInitial = 1;
++    std::uint8_t workerByteObserved = 0;
++    std::thread worker([&] {
++        workerInitial = PrimarySlot::Get();
++        PrimarySlot::Set(static_cast<std::uintptr_t>(0x99aabbccddeeff00ULL));
++        workerObserved = PrimarySlot::Get();
++        workerByteInitial = ByteSlot::Get();
++        ByteSlot::Set(0x3cu);
++        workerByteObserved = ByteSlot::Get();
++    });
++    worker.join();
++    Require(workerInitial == 0);
++    Require(workerObserved == static_cast<std::uintptr_t>(0x99aabbccddeeff00ULL));
++    Require(workerByteInitial == 0);
++    Require(workerByteObserved == 0x3cu);
++    Require(PrimarySlot::Get() == mainValue);
++    Require(ByteSlot::Get() == 0x5au);
++
++#ifdef HOST_THREAD_SLOT_TEB
++    class TlsIndexReserve {
++    public:
++        TlsIndexReserve() {
++            indices.fill(TLS_OUT_OF_INDEXES);
++            for (auto& index : indices) {
++                index = TlsAlloc();
++                Require(index != TLS_OUT_OF_INDEXES);
++            }
++        }
++
++        ~TlsIndexReserve() {
++            for (const DWORD index : indices) {
++                if (index != TLS_OUT_OF_INDEXES) TlsFree(index);
++            }
++        }
++
++        TlsIndexReserve(const TlsIndexReserve&) = delete;
++        TlsIndexReserve& operator=(const TlsIndexReserve&) = delete;
++
++    private:
++        std::array<DWORD, 64> indices{};
++    };
++
++    struct ExpansionTag {};
++    using ExpansionSlot = HostThreadSlot<std::uintptr_t, ExpansionTag>;
++    TlsIndexReserve reserved;
++
++    SetLastError(ERROR_INVALID_HANDLE);
++    const auto initialExpansionValue = ExpansionSlot::Get();
++    Require(GetLastError() == ERROR_INVALID_HANDLE);
++    Require(initialExpansionValue == 0);
++
++    SetLastError(ERROR_ACCESS_DENIED);
++    ExpansionSlot::Set(0x123456789abcdef0ULL);
++    Require(GetLastError() == ERROR_ACCESS_DENIED);
++    Require(ExpansionSlot::Get() == 0x123456789abcdef0ULL);
++
++    SetLastError(ERROR_INVALID_PARAMETER);
++    ExpansionSlot::Set(0x0fedcba987654321ULL);
++    Require(GetLastError() == ERROR_INVALID_PARAMETER);
++    Require(ExpansionSlot::Get() == 0x0fedcba987654321ULL);
++
++    DWORD threadErrorAfterGet = 0;
++    DWORD threadErrorAfterFirstSet = 0;
++    DWORD threadErrorAfterSecondSet = 0;
++    std::uintptr_t threadInitialValue = 1;
++    std::uintptr_t threadFirstValue = 0;
++    std::uintptr_t threadSecondValue = 0;
++
++    std::thread expansionThread([&] {
++        SetLastError(ERROR_INVALID_HANDLE);
++        threadInitialValue = ExpansionSlot::Get();
++        threadErrorAfterGet = GetLastError();
++
++        SetLastError(ERROR_ACCESS_DENIED);
++        ExpansionSlot::Set(0x2468ace013579bdfULL);
++        threadErrorAfterFirstSet = GetLastError();
++        threadFirstValue = ExpansionSlot::Get();
++
++        SetLastError(ERROR_INVALID_PARAMETER);
++        ExpansionSlot::Set(0xfdb975310eca8642ULL);
++        threadErrorAfterSecondSet = GetLastError();
++        threadSecondValue = ExpansionSlot::Get();
++    });
++    expansionThread.join();
++
++    Require(threadInitialValue == 0);
++    Require(threadErrorAfterGet == ERROR_INVALID_HANDLE);
++    Require(threadFirstValue == 0x2468ace013579bdfULL);
++    Require(threadErrorAfterFirstSet == ERROR_ACCESS_DENIED);
++    Require(threadSecondValue == 0xfdb975310eca8642ULL);
++    Require(threadErrorAfterSecondSet == ERROR_INVALID_PARAMETER);
++    Require(ExpansionSlot::Get() == 0x0fedcba987654321ULL);
++#endif
++}
++
++int main() {
++    CheckHostThreadSlot();
++}
+diff --git a/core/libs/prx/libc/tests/cmake/libc_host_thread_slot_tests.cmake b/core/libs/prx/libc/tests/cmake/libc_host_thread_slot_tests.cmake
+new file mode 100644
+index 0000000000..aa4ae5932f
+--- /dev/null
++++ b/core/libs/prx/libc/tests/cmake/libc_host_thread_slot_tests.cmake
+@@ -0,0 +1,11 @@
++if(BUILD_TESTING)
++    add_test_executable(libc_host_thread_slot_tests tests/HostThreadSlot.cpp)
++    target_include_directories(libc_host_thread_slot_tests PRIVATE ${LIBS_INCLUDE_DIR})
++    configure_host_test_executable(libc_host_thread_slot_tests)
++    if(NOT WIN32)
++        find_package(Threads REQUIRED)
++        target_link_libraries(libc_host_thread_slot_tests PRIVATE Threads::Threads)
++    endif()
++    add_test(NAME libc_host_thread_slot COMMAND libc_host_thread_slot_tests)
++    set_tests_properties(libc_host_thread_slot PROPERTIES TIMEOUT 20)
++endif()
+-- 
+2.56.1.windows.2
+

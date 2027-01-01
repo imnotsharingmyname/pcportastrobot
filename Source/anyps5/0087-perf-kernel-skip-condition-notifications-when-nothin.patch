@@ -1,0 +1,354 @@
+From 87037d5fa83e8749f50dddf5cf0b17b526fd9882 Mon Sep 17 00:00:00 2001
+From: atinseau <arthurtinseau@live.fr>
+Date: Thu, 22 Oct 2026 16:32:22 +0200
+Subject: [PATCH 087/129] perf(kernel): skip condition notifications when
+ nothing is parked
+
+Semaphore, event flag, condition variable, rwlock and equeue signals each ended in notify_one or notify_all on a condition_variable_any, which locks its internal mutex and calls the host even when nobody waits. A condition now counts the threads that are inside its wait; a notification with a count of zero returns after one atomic load. A signal+wait pair on a kernel semaphore drops from 39 ns to 21 ns and from 1069 to 579 instructions, an event flag set+wait from 64 ns to 55 ns, and a condition signal or broadcast with no waiter from 20 ns to 10 ns.
+
+A waiter registers before it releases the caller's lock and leaves after it takes the lock back. A notifier that changed its state under that lock, the discipline of the callers reviewed (kernel semaphores, event flags, rwlocks, equeue, sync-on-address, POSIX semaphores, thread join, AvPlayer, HTTP), acquires the lock after the waiter released it inside the wait, so it observes the registration and notifies; a waiter that registers later checks its predicate after the change. For the cancel path, scePthreadCancel repeats its notification until the cancelled thread leaves the wait. A notifier that changes state outside the lock and notifies at once can lose a wakeup only inside the few nanoseconds between the waiter's predicate check and its registration, which the previous code could also lose between the predicate check and the wait entry. The Windows park queue is unchanged.
+
+The new wakeup test drives ping-pong rounds over semaphores, event flags and condition variables with five second patience, plus broadcasts to six waiters, and fails if any wakeup is missed.
+
+(cherry picked from commit 2bc9c9163e9e996c837875243237975255ba1584)
+
+AstroHybrid backport onto AnyPS5 319621b + Source/anyps5: test registration merged into the series' CMakeLists.
+
+AstroHybrid: GuestPthreadCondContention's Condition layout mirror follows the new members; every AnyPS5 module is rebuilt with this layout.
+---
+ core/libs/prx/libkernel/CMakeLists.txt        |  10 +
+ core/libs/prx/libkernel/Time/TimedWait.cpp    |   8 +-
+ .../prx/libkernel/Time/include/TimedWait.hpp  |   9 +
+ .../libs/tests/GuestPthreadCondContention.cpp |  10 +-
+ core/libs/tests/GuestSyncWakeups.cpp          | 191 ++++++++++++++++++
+ 5 files changed, 220 insertions(+), 8 deletions(-)
+ create mode 100644 core/libs/tests/GuestSyncWakeups.cpp
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index a964fcc563..5c2c06eb74 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -1095,6 +1095,16 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_pthread_timed_locks PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
++    add_test_executable(guest_sync_wakeups_tests ${LIBS_INCLUDE_DIR}/tests/GuestSyncWakeups.cpp)
++    target_include_directories(guest_sync_wakeups_tests PRIVATE ${LIBS_INCLUDE_DIR})
++    target_link_libraries(guest_sync_wakeups_tests PRIVATE libkernel libc)
++    configure_windows_unwind(guest_sync_wakeups_tests)
++    add_test(NAME guest_sync_wakeups COMMAND guest_sync_wakeups_tests)
++    set_tests_properties(guest_sync_wakeups PROPERTIES TIMEOUT 60)
++    if(WIN32)
++        set_tests_properties(guest_sync_wakeups PROPERTIES ENVIRONMENT_MODIFICATION
++            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
++    endif()
+     add_test_executable(guest_sem_canceled_wake_tests ${LIBS_INCLUDE_DIR}/tests/GuestSemCanceledWake.cpp)
+     target_include_directories(guest_sem_canceled_wake_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(guest_sem_canceled_wake_tests PRIVATE libkernel libc)
+diff --git a/core/libs/prx/libkernel/Time/TimedWait.cpp b/core/libs/prx/libkernel/Time/TimedWait.cpp
+index 06efb93ddd..b8426fbf50 100644
+--- a/core/libs/prx/libkernel/Time/TimedWait.cpp
++++ b/core/libs/prx/libkernel/Time/TimedWait.cpp
+@@ -268,7 +268,7 @@ bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
+ 
+ void Condition::NotifyOne() {
+     if (Coarse()) {
+-        coarse.notify_one();
++        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_one();
+         return;
+     }
+     if (std::atomic_ref<Waiter*>(head).load(std::memory_order_seq_cst) == nullptr) return;
+@@ -283,7 +283,7 @@ void Condition::NotifyOne() {
+ 
+ void Condition::NotifyAll() {
+     if (Coarse()) {
+-        coarse.notify_all();
++        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_all();
+         return;
+     }
+     if (std::atomic_ref<Waiter*>(head).load(std::memory_order_seq_cst) == nullptr) return;
+@@ -409,11 +409,11 @@ void Unpark(const void* key) {
+ #else
+ 
+ void Condition::NotifyOne() {
+-    coarse.notify_one();
++    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_one();
+ }
+ 
+ void Condition::NotifyAll() {
+-    coarse.notify_all();
++    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_all();
+ }
+ 
+ namespace {
+diff --git a/core/libs/prx/libkernel/Time/include/TimedWait.hpp b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+index 7186fc9dd0..311cb89da7 100644
+--- a/core/libs/prx/libkernel/Time/include/TimedWait.hpp
++++ b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+@@ -95,6 +95,7 @@ public:
+             return;
+         }
+ #endif
++        CoarseWaiter registered{coarseWaiters};
+         coarse.wait(lock);
+     }
+ 
+@@ -109,6 +110,7 @@ public:
+             return signaled;
+         }
+ #endif
++        CoarseWaiter registered{coarseWaiters};
+         return coarse.wait_for(lock, std::chrono::microseconds(RemainingMicros(deadlineNanos))) == std::cv_status::no_timeout;
+     }
+ 
+@@ -126,6 +128,12 @@ public:
+     }
+ 
+ private:
++    struct CoarseWaiter {
++        std::atomic<std::uint32_t>& count;
++        explicit CoarseWaiter(std::atomic<std::uint32_t>& counter) : count(counter) { count.fetch_add(1, std::memory_order_seq_cst); }
++        ~CoarseWaiter() { count.fetch_sub(1, std::memory_order_release); }
++    };
++
+ #ifdef _WIN32
+     Waiter* enqueue();
+     void unlink(Waiter* waiter);
+@@ -138,6 +146,7 @@ private:
+     Waiter* head = nullptr;
+     Waiter* tail = nullptr;
+ #endif
++    std::atomic<std::uint32_t> coarseWaiters{0};
+     std::condition_variable_any coarse;
+ };
+ 
+diff --git a/core/libs/tests/GuestPthreadCondContention.cpp b/core/libs/tests/GuestPthreadCondContention.cpp
+index 8e03897842..a2e1487d38 100644
+--- a/core/libs/tests/GuestPthreadCondContention.cpp
++++ b/core/libs/tests/GuestPthreadCondContention.cpp
+@@ -18,19 +18,21 @@
+ 
+ namespace {
+ 
+-// Layout used by already-built libSceAvPlayer/libSceRudp/libSceZlib. This mirror
+-// deliberately does not follow Condition's future members: adding queuedCount
+-// before `coarse` once moved the embedded object's boundary and corrupted PRXs.
++// Layout every AnyPS5 module of this build embeds (libSceAvPlayer, libSceRudp,
++// libSceZlib hold Condition by value). The mirror pins it: a change here moves
++// the embedded object's boundary, so all modules must be rebuilt and shipped
++// together, never mixed with libraries built with another layout.
+ struct LegacyConditionLayout {
+ #ifdef _WIN32
+     std::mutex queueLock;
+     TimedWait::Waiter* head = nullptr;
+     TimedWait::Waiter* tail = nullptr;
+ #endif
++    std::atomic<std::uint32_t> coarseWaiters{0};
+     std::condition_variable_any coarse;
+ };
+ static_assert(sizeof(TimedWait::Condition) == sizeof(LegacyConditionLayout),
+-              "Condition must retain the layout embedded in precompiled PRXs");
++              "Condition changed layout: rebuild every AnyPS5 module and update this mirror");
+ static_assert(alignof(TimedWait::Condition) == alignof(LegacyConditionLayout));
+ #ifdef _WIN32
+ static_assert(std::atomic_ref<TimedWait::Waiter*>::required_alignment <= alignof(TimedWait::Waiter*));
+diff --git a/core/libs/tests/GuestSyncWakeups.cpp b/core/libs/tests/GuestSyncWakeups.cpp
+new file mode 100644
+index 0000000000..0942744874
+--- /dev/null
++++ b/core/libs/tests/GuestSyncWakeups.cpp
+@@ -0,0 +1,191 @@
++#include "prx/libkernel/include/Api.hpp"
++#include "prx/libkernel/Pthread/include/Cond.hpp"
++#include "prx/libkernel/Pthread/include/Mutex.hpp"
++#include "prx/libkernel/Semaphore/include/Semaphore.hpp"
++#include "SceTypes.hpp"
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <thread>
++#include <vector>
++
++namespace {
++
++constexpr int Rounds = 5000;
++constexpr KernelUseconds Patience = 5000000;
++constexpr uint32_t WaitOr = 0x02;
++constexpr uint32_t ClearPattern = 0x20;
++constexpr uint32_t MultipleWaiters = 0x20;
++
++void Require(bool value, const char* message) {
++    if (!value) {
++        std::fprintf(stderr, "%s\n", message);
++        std::abort();
++    }
++}
++
++struct Task {
++    void (*body)(Task*) = nullptr;
++    KernelSema first = nullptr;
++    KernelSema second = nullptr;
++    KernelEventFlag flag = nullptr;
++    PthreadMutex mutex = nullptr;
++    PthreadCond cond = nullptr;
++    int* turn = nullptr;
++    int self = 0;
++    std::atomic<int>* waiting = nullptr;
++    std::atomic<int>* released = nullptr;
++};
++
++void* APS5_VABI Entry(void* opaque) {
++    auto* task = static_cast<Task*>(opaque);
++    task->body(task);
++    return nullptr;
++}
++
++Pthread Start(Task& task) {
++    Pthread thread = nullptr;
++    Require(scePthreadCreate(&thread, nullptr, Entry, &task, nullptr) == 0, "thread create");
++    return thread;
++}
++
++void Join(Pthread thread) {
++    Require(scePthreadJoin(thread, nullptr) == 0, "thread join");
++}
++
++void SemaphoreEcho(Task* task) {
++    for (int round = 0; round < Rounds; ++round) {
++        KernelUseconds patience = Patience;
++        Require(sceKernelWaitSema(task->first, 1, &patience) == 0, "echo missed a semaphore signal");
++        Require(sceKernelSignalSema(task->second, 1) == 0, "echo signal");
++    }
++}
++
++void CheckSemaphores() {
++    Task task;
++    task.body = SemaphoreEcho;
++    Require(sceKernelCreateSema(&task.first, "request", 0, 0, 1, nullptr) == 0, "create request semaphore");
++    Require(sceKernelCreateSema(&task.second, "reply", 0, 0, 1, nullptr) == 0, "create reply semaphore");
++    const Pthread thread = Start(task);
++    for (int round = 0; round < Rounds; ++round) {
++        Require(sceKernelSignalSema(task.first, 1) == 0, "request signal");
++        KernelUseconds patience = Patience;
++        Require(sceKernelWaitSema(task.second, 1, &patience) == 0, "a semaphore reply was lost");
++    }
++    Join(thread);
++    Require(sceKernelDeleteSema(task.first) == 0, "delete request semaphore");
++    Require(sceKernelDeleteSema(task.second) == 0, "delete reply semaphore");
++}
++
++void EventFlagEcho(Task* task) {
++    for (int round = 0; round < Rounds; ++round) {
++        KernelUseconds patience = Patience;
++        uint64_t result = 0;
++        Require(sceKernelWaitEventFlag(task->flag, 1, WaitOr | ClearPattern, &result, &patience) == 0, "echo missed an event flag");
++        Require(sceKernelSetEventFlag(task->flag, 2) == 0, "echo set");
++    }
++}
++
++void CheckEventFlags() {
++    Task task;
++    task.body = EventFlagEcho;
++    Require(sceKernelCreateEventFlag(&task.flag, "echo", MultipleWaiters, 0, nullptr) == 0, "create event flag");
++    const Pthread thread = Start(task);
++    for (int round = 0; round < Rounds; ++round) {
++        Require(sceKernelSetEventFlag(task.flag, 1) == 0, "request set");
++        KernelUseconds patience = Patience;
++        uint64_t result = 0;
++        Require(sceKernelWaitEventFlag(task.flag, 2, WaitOr | ClearPattern, &result, &patience) == 0, "an event flag reply was lost");
++        Require(result == 2, "unexpected event flag pattern");
++    }
++    Join(thread);
++    Require(sceKernelDeleteEventFlag(task.flag) == 0, "delete event flag");
++}
++
++void ConditionEcho(Task* task) {
++    for (int round = 0; round < Rounds; ++round) {
++        Require(scePthreadMutexLock(&task->mutex) == 0, "echo lock");
++        while (*task->turn != 1)
++            Require(scePthreadCondTimedwait(&task->cond, &task->mutex, Patience) == 0, "echo missed a condition signal");
++        *task->turn = 0;
++        Require(scePthreadCondSignal(&task->cond) == 0, "echo signal");
++        Require(scePthreadMutexUnlock(&task->mutex) == 0, "echo unlock");
++    }
++}
++
++void CheckCondition() {
++    Task task;
++    int turn = 0;
++    task.body = ConditionEcho;
++    task.turn = &turn;
++    Require(scePthreadMutexInit(&task.mutex, nullptr, nullptr) == 0, "mutex init");
++    Require(scePthreadCondInit(&task.cond, nullptr, nullptr) == 0, "cond init");
++    const Pthread thread = Start(task);
++    for (int round = 0; round < Rounds; ++round) {
++        Require(scePthreadMutexLock(&task.mutex) == 0, "lock");
++        turn = 1;
++        Require(scePthreadCondSignal(&task.cond) == 0, "signal");
++        while (turn != 0)
++            Require(scePthreadCondTimedwait(&task.cond, &task.mutex, Patience) == 0, "a condition reply was lost");
++        Require(scePthreadMutexUnlock(&task.mutex) == 0, "unlock");
++    }
++    Join(thread);
++    Require(scePthreadCondDestroy(&task.cond) == 0, "cond destroy");
++    Require(scePthreadMutexDestroy(&task.mutex) == 0, "mutex destroy");
++}
++
++void BroadcastWaiter(Task* task) {
++    Require(scePthreadMutexLock(&task->mutex) == 0, "waiter lock");
++    task->waiting->fetch_add(1);
++    while (*task->turn == 0)
++        Require(scePthreadCondTimedwait(&task->cond, &task->mutex, Patience) == 0, "a waiter missed the broadcast");
++    task->released->fetch_add(1);
++    Require(scePthreadMutexUnlock(&task->mutex) == 0, "waiter unlock");
++}
++
++void CheckBroadcast() {
++    for (int round = 0; round < 40; ++round) {
++        PthreadMutex mutex = nullptr;
++        PthreadCond cond = nullptr;
++        Require(scePthreadMutexInit(&mutex, nullptr, nullptr) == 0, "mutex init");
++        Require(scePthreadCondInit(&cond, nullptr, nullptr) == 0, "cond init");
++        int turn = 0;
++        std::atomic<int> waiting{0};
++        std::atomic<int> released{0};
++        std::vector<Task> tasks(6);
++        std::vector<Pthread> threads;
++        for (auto& task : tasks) {
++            task.body = BroadcastWaiter;
++            task.mutex = mutex;
++            task.cond = cond;
++            task.turn = &turn;
++            task.waiting = &waiting;
++            task.released = &released;
++            threads.push_back(Start(task));
++        }
++        while (waiting.load() != static_cast<int>(tasks.size()))
++            std::this_thread::yield();
++        Require(scePthreadMutexLock(&mutex) == 0, "lock");
++        turn = 1;
++        Require(scePthreadMutexUnlock(&mutex) == 0, "unlock");
++        const auto begin = std::chrono::steady_clock::now();
++        Require(scePthreadCondBroadcast(&cond) == 0, "broadcast");
++        for (auto thread : threads)
++            Join(thread);
++        Require(std::chrono::steady_clock::now() - begin < std::chrono::seconds(4), "a broadcast waited for a timeout");
++        Require(released.load() == static_cast<int>(tasks.size()), "a waiter was not released");
++        Require(scePthreadCondDestroy(&cond) == 0, "cond destroy");
++        Require(scePthreadMutexDestroy(&mutex) == 0, "mutex destroy");
++    }
++}
++
++}
++
++int main() {
++    CheckSemaphores();
++    CheckEventFlags();
++    CheckCondition();
++    CheckBroadcast();
++}
+-- 
+2.56.1.windows.2
+

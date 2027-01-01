@@ -1,0 +1,147 @@
+From e140d2eecb9fc617b31b5bd9ce5f65167a990678 Mon Sep 17 00:00:00 2001
+From: cocoa55 <284489448+cocoa55@users.noreply.github.com>
+Date: Fri, 30 Oct 2026 23:37:35 -0400
+Subject: [PATCH 069/129] test(libkernel): count the yields a woken condition
+ variable wait makes
+
+The mutex yield step counts each yield in a counter that
+MutexYieldsForTest_nid_no_patch reads. With no spins and a yield count
+of 5, a waiter woken while another thread holds its mutex must yield
+exactly 5 times before it blocks, for each mutex type and for the outer
+level of a recursive mutex held twice. With WakingLock::lock calling
+the native lock directly the count stays 0 and the test aborts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8c4cdf84a270c357eabe3a71584bbffc87148c36)
+---
+ core/libs/prx/libkernel/Pthread/src/Mutex.cpp | 11 +++-
+ core/libs/tests/GuestPthreadMutexSpin.cpp     | 55 +++++++++++++++++++
+ 2 files changed, 65 insertions(+), 1 deletion(-)
+
+diff --git a/core/libs/prx/libkernel/Pthread/src/Mutex.cpp b/core/libs/prx/libkernel/Pthread/src/Mutex.cpp
+index 02af612149..4ae1b0cf56 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Mutex.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Mutex.cpp
+@@ -63,6 +63,8 @@ PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize) {
+     return created;
+ }
+ 
++std::atomic<std::uint64_t> g_mutexYields{0};
++
+ template<typename TNative>
+ bool spinAcquire(PthreadMutex mutex, TNative& native) {
+     static const bool multiprocessor = std::thread::hardware_concurrency() > 1;
+@@ -73,7 +75,10 @@ bool spinAcquire(PthreadMutex mutex, TNative& native) {
+ #if defined(__x86_64__) || defined(_M_X64)
+         _mm_pause();
+ #endif
+-    }, [] { std::this_thread::yield(); });
++    }, [] {
++        g_mutexYields.fetch_add(1, std::memory_order_relaxed);
++        std::this_thread::yield();
++    });
+ }
+ 
+ template<typename TAcquire>
+@@ -311,6 +316,10 @@ int APS5_VABI scePthreadMutexSetyieldloops(PthreadMutex* mutex, int count) {
+     return 0;
+ }
+ 
++std::uint64_t MutexYieldsForTest_nid_no_patch() {
++    return g_mutexYields.load(std::memory_order_relaxed);
++}
++
+ int APS5_VABI pthread_mutex_setname_np_nid_postfix(PthreadMutex* mutex, const char* name) {
+     if (!mutex)
+         throw std::invalid_argument("pthread_mutex_setname_np: null mutex");
+diff --git a/core/libs/tests/GuestPthreadMutexSpin.cpp b/core/libs/tests/GuestPthreadMutexSpin.cpp
+index bc351d8bb8..e5e391fa58 100644
+--- a/core/libs/tests/GuestPthreadMutexSpin.cpp
++++ b/core/libs/tests/GuestPthreadMutexSpin.cpp
+@@ -3,14 +3,19 @@
+ #include "prx/libkernel/Pthread/include/Mutex.hpp"
+ #include "SceTypes.hpp"
+ #include <atomic>
++#include <chrono>
++#include <cstdint>
+ #include <cstdlib>
+ #include <initializer_list>
++#include <thread>
+ 
+ static constexpr int SCE_OK = 0;
+ static constexpr int THREADS = 4;
+ static constexpr int ROUNDS = 2000;
+ static constexpr int TURNS = 300;
+ 
++extern "C" std::uint64_t MutexYieldsForTest_nid_no_patch();
++
+ static void Require(bool value) { if (!value) std::abort(); }
+ 
+ struct Counts {
+@@ -148,6 +153,53 @@ static void CheckCondRelock(PthreadMutexattr* attr, int type, int spins, int yie
+     Require(scePthreadMutexDestroy(&ring.mutex) == SCE_OK);
+ }
+ 
++struct Wake {
++    PthreadMutex mutex = nullptr;
++    PthreadCond cond = nullptr;
++    std::atomic<bool> waiting{false};
++    bool signaled = false;
++    int depth = 1;
++};
++
++static void* APS5_VABI WaitForSignal(void* arg) {
++    auto& wake = *static_cast<Wake*>(arg);
++    for (int level = 0; level < wake.depth; ++level)
++        Require(scePthreadMutexLock(&wake.mutex) == SCE_OK);
++    wake.waiting.store(true);
++    while (!wake.signaled)
++        Require(scePthreadCondWait(&wake.cond, &wake.mutex) == SCE_OK);
++    for (int level = 0; level < wake.depth; ++level)
++        Require(scePthreadMutexUnlock(&wake.mutex) == SCE_OK);
++    return nullptr;
++}
++
++static void CheckCondRelockYields(PthreadMutexattr* attr, int type, int depth) {
++    constexpr std::uint64_t YIELDS = 5;
++    Wake wake;
++    wake.depth = depth;
++    Require(scePthreadMutexattrSettype(attr, type) == SCE_OK);
++    Require(scePthreadMutexInit(&wake.mutex, attr, "wake") == SCE_OK);
++    Require(scePthreadMutexSetspinloops(&wake.mutex, 0) == SCE_OK);
++    Require(scePthreadMutexSetyieldloops(&wake.mutex, static_cast<int>(YIELDS)) == SCE_OK);
++    Require(scePthreadCondInit(&wake.cond, nullptr, "wake") == SCE_OK);
++    Pthread thread = nullptr;
++    Require(scePthreadCreate(&thread, nullptr, WaitForSignal, &wake, nullptr) == SCE_OK);
++    while (!wake.waiting.load())
++        std::this_thread::yield();
++    Require(scePthreadMutexLock(&wake.mutex) == SCE_OK);
++    const auto before = MutexYieldsForTest_nid_no_patch();
++    wake.signaled = true;
++    Require(scePthreadCondSignal(&wake.cond) == SCE_OK);
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++    while (MutexYieldsForTest_nid_no_patch() - before < YIELDS && std::chrono::steady_clock::now() < deadline)
++        std::this_thread::yield();
++    Require(scePthreadMutexUnlock(&wake.mutex) == SCE_OK);
++    Require(scePthreadJoin(thread, nullptr) == SCE_OK);
++    Require(MutexYieldsForTest_nid_no_patch() - before == YIELDS);
++    Require(scePthreadCondDestroy(&wake.cond) == SCE_OK);
++    Require(scePthreadMutexDestroy(&wake.mutex) == SCE_OK);
++}
++
+ static void CheckRecursiveRelock(PthreadMutexattr* attr) {
+     PthreadMutex mutex = nullptr;
+     Require(scePthreadMutexattrSettype(attr, 2) == SCE_OK);
+@@ -167,6 +219,9 @@ int main() {
+     PthreadMutexattr attr = nullptr;
+     Require(scePthreadMutexattrInit(&attr) == SCE_OK);
+     CheckRecursiveRelock(&attr);
++    for (const int type : {1, 2, 3, 4})
++        CheckCondRelockYields(&attr, type, 1);
++    CheckCondRelockYields(&attr, 2, 2);
+     for (const int type : {1, 2, 3, 4}) {
+         CheckContention(&attr, type, 2000, 0);
+         CheckContention(&attr, type, 0, 4);
+-- 
+2.56.1.windows.2
+

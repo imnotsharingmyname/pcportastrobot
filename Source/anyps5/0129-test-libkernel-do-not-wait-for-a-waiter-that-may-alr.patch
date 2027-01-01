@@ -1,0 +1,28 @@
+From e448969bf6f9a443521c0611c948dea5a2f231fe Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Tue, 27 Oct 2026 07:22:21 +0000
+Subject: [PATCH 129/129] test(libkernel): do not wait for a waiter that may
+ already have timed out
+
+The 1 ms timeout can expire and unlink the waiter before the parent polls the waiter count, so WaitForWaiters reached its deadline with a count of 0. The join already orders the timeout result before the later set.
+
+(cherry picked from commit 6e493059767cc04b90787b188586df102cbb7a43)
+---
+ core/libs/tests/GuestEventFlagReleasedWaiter.cpp | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/core/libs/tests/GuestEventFlagReleasedWaiter.cpp b/core/libs/tests/GuestEventFlagReleasedWaiter.cpp
+index 5b6bf2d368..2ca5a0913c 100644
+--- a/core/libs/tests/GuestEventFlagReleasedWaiter.cpp
++++ b/core/libs/tests/GuestEventFlagReleasedWaiter.cpp
+@@ -98,7 +98,6 @@ static void RequireTimeoutWinsBeforeSet() {
+         std::uint64_t pattern = UINT64_MAX;
+         KernelUseconds timeout = 1000;
+         std::thread waiter([&] { result = sceKernelWaitEventFlag(flag, 1, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_PAT, &pattern, &timeout); });
+-        WaitForWaiters(flag, 1);
+         waiter.join();
+         Require(result == SCE_KERNEL_ERROR_ETIMEDOUT);
+         Require(pattern == 0);
+-- 
+2.56.1.windows.2
+

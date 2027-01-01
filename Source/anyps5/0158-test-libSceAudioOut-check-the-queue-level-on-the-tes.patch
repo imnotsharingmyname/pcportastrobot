@@ -1,0 +1,135 @@
+From baa14db3cbc0741418c90de3bfca3859c9d3b2f6 Mon Sep 17 00:00:00 2001
+From: zaryabzip <110787259+zaryabzip@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:30:33 +0500
+Subject: [PATCH 158/159] test(libSceAudioOut): check the queue level on the
+ test clock
+
+(cherry picked from commit 1be60b02d808662d5ec5c55e9068ef31d7023bba)
+
+AstroHybrid backport: Add the upstream test clock to queue accounting. Device retry deadlines still use the host clock.
+---
+ .../libSceAudioOut/src/AudioOut2Context.cpp   | 12 +++++++----
+ .../libSceAudioOut/src/AudioOut2Internal.hpp  |  2 ++
+ .../tests/AudioOut2DefaultOutput.cpp          | 21 ++++++++++++++-----
+ 3 files changed, 26 insertions(+), 9 deletions(-)
+
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+index edb0e4a6ab..a0df776c7c 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+@@ -62,6 +62,10 @@ static AudioOut2Context* FromHandle(AudioOut2ContextHandle ctx) {
+     return reinterpret_cast<AudioOut2Context*>(ctx);
+ }
+ 
++static Clock::time_point Now(const AudioOut2Context& context) {
++    return context.clockForTest ? *context.clockForTest : Clock::now();
++}
++
+ static Clock::duration GrainDuration(const AudioOut2Context& context) {
+     return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(static_cast<double>(context.grain) / AUDIO_OUT2_SAMPLE_RATE));
+ }
+@@ -434,7 +438,7 @@ int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint3
+         }
+     }
+     std::lock_guard lock(context->lock);
+-    const auto level = std::min(context->queueDepth, QueueLevel(*context, Clock::now()) + static_cast<std::uint32_t>(context->advancedGrains.size()));
++    const auto level = std::min(context->queueDepth, QueueLevel(*context, Now(*context)) + static_cast<std::uint32_t>(context->advancedGrains.size()));
+     if (queue_level) *queue_level = level;
+     if (available_queue) *available_queue = context->queueDepth - level;
+     context->queueLevelPolls++;
+@@ -450,7 +454,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
+     UpdateMainDevice(*context);
+     std::unique_lock lock(context->lock);
+     const QueueLevelPublisher publication{*context, lock};
+-    auto now = Clock::now();
++    auto now = Now(*context);
+     const auto waitStart = now;
+     while (QueueLevel(*context, now) >= context->queueDepth) {
+         if (!blocking) {
+@@ -462,12 +466,12 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
+         lock.unlock();
+         PreciseSleepUs(std::chrono::microseconds(FULL_WAIT_STEP).count());
+         lock.lock();
+-        now = Clock::now();
++        now = Now(*context);
+     }
+     if (context->advancedMode && context->advancedGrains.empty()) {
+         if (!blocking) throw std::runtime_error("AudioOut2: a non-blocking push without a rendered grain is not implemented");
+         if (!context->grainReady.wait(lock, LibcShutdownToken_nid_postfix(), [&] { return !context->advancedGrains.empty(); })) throw ProcessShutdown{};
+-        now = Clock::now();
++        now = Now(*context);
+         Drain(*context, now);
+     }
+     context->queued++;
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+index bf6a1155d0..95ab965550 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+@@ -10,6 +10,7 @@
+ #include <cstdio>
+ #include <deque>
+ #include <mutex>
++#include <optional>
+ #include <stop_token>
+ #include <string>
+ #include <utility>
+@@ -97,6 +98,7 @@ struct AudioOut2Context {
+     // drains as the wall clock advances. With a device the unplayed grains are the hardware queue.
+     std::uint32_t queued = 0;
+     std::chrono::steady_clock::time_point playHead;
++    std::optional<std::chrono::steady_clock::time_point> clockForTest;
+     SDL_AudioDeviceID device = 0;
+     std::mutex deviceLock;
+     std::string defaultOutput;
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp
+index a72ae2daba..aefadc32d1 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp
+@@ -1,6 +1,7 @@
+ #include "prx/libSceAudioOut/libSceAudioOut.hpp"
+ #include "SDL.h"
+ #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
++#include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
+@@ -8,6 +9,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <memory>
++#include <mutex>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
+@@ -39,17 +41,26 @@ void CheckOutputThatAppearsLater() {
+     Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+     params.queue_depth = 64;
+     AudioOut2ContextHandle context = 0;
+-    failNextOpens = 1;
++    failNextOpens = 1000;
+     Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0 && failedOpens == 1 && opened == 0, "a context without an output was not created");
+     const auto failedAt = lastFailedOpen;
++    auto& state = *reinterpret_cast<AudioOut2Context*>(context);
++    {
++        std::lock_guard lock(state.lock);
++        state.playHead = std::chrono::steady_clock::now();
++        state.clockForTest = state.playHead;
++    }
+     for (int push = 0; push < 32; ++push) Require(sceAudioOut2ContextPush(context, 0) == 0, "a push without an output failed");
+     std::uint32_t level = 0;
+     std::uint32_t available = 0;
+-    const auto played = std::chrono::milliseconds(170);
+-    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level + available == 64 &&
+-                (level > 0 || std::chrono::steady_clock::now() - failedAt >= played),
++    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == 32 && available == 32,
+             "a context without an output did not report the grains it was pushed");
+-    Require(opened == 0 || SecondPassedSince(failedAt), "the first open was retried within a second");
++    Require(failedOpens == 1 || SecondPassedSince(failedAt), "the first open was retried within a second");
++    {
++        std::lock_guard lock(state.lock);
++        state.clockForTest.reset();
++    }
++    failNextOpens = 0;
+     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+     Require(sceAudioOut2ContextPush(context, 0) == 0, "a push after an output appeared failed");
+     Require(opened == 1 && openedName == "Main speakers", "a context created without an output did not open one that appeared later");

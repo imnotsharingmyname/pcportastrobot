@@ -1,0 +1,66 @@
+From 03d089ade15154e8cd561a30394dac889c93a78d Mon Sep 17 00:00:00 2001
+From: MarcZX10 <67475268+MarcZX10@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 04:13:21 +0000
+Subject: [PATCH 063/129] perf(libc): resize a default heap block in place when
+ it already has the room
+
+GuestHeapReallocate and GuestHeapRealign allocated a new block, copied and freed
+the old one for every non-zero request, even when the request fit in the block
+the pointer already owns (a shrink, or growth inside the size class slack or the
+64 KiB granule of a large block). A guest loop growing a buffer a few bytes at a
+time copied the whole buffer on every call and took the allocation registry's
+mutation lock twice.
+
+When the new size fits in the bytes the block owns from the pointer on, and for
+reallocalign the pointer already has the requested alignment, the registry range
+is re-registered with the new size and the pointer is returned. The block, its
+header and the in-use accounting are unchanged.
+
+(cherry picked from commit a7d808df0582e66dda5b14f43d8222125d6875f8)
+---
+ core/libs/prx/libc/src/GuestHeap.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/core/libs/prx/libc/src/GuestHeap.cpp b/core/libs/prx/libc/src/GuestHeap.cpp
+index 6277174a21..abbf3fec41 100644
+--- a/core/libs/prx/libc/src/GuestHeap.cpp
++++ b/core/libs/prx/libc/src/GuestHeap.cpp
+@@ -286,6 +286,18 @@ void* emptyInPlace(GuestAllocations::Mutation& mutation, void* pointer, bool gpu
+     return pointer;
+ }
+ 
++std::size_t ownedBytes(const void* pointer) {
++    const auto raw = reinterpret_cast<std::uintptr_t>(reinterpret_cast<void* const*>(pointer)[-2]);
++    const auto blockBytes = reinterpret_cast<const std::size_t*>(pointer)[-1];
++    return raw + blockBytes - reinterpret_cast<std::uintptr_t>(pointer);
++}
++
++void* resizeInPlace(GuestAllocations::Mutation& mutation, void* pointer, std::size_t bytes, bool gpu) {
++    mutation.Remove(pointer);
++    mutation.Add(pointer, bytes, true, true, gpu);
++    return pointer;
++}
++
+ void free(GuestAllocations::Mutation& mutation, void* pointer) {
+     mutation.Remove(pointer);
+     const auto blockBytes = reinterpret_cast<std::size_t*>(pointer)[-1];
+@@ -314,6 +326,7 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
+     const auto range = mutation.Find(pointer);
+     mutation.RequireUnpinned(pointer, range.bytes);
+     if (bytes == 0) return emptyInPlace(mutation, pointer, range.gpu);
++    if (bytes <= ownedBytes(pointer)) return resizeInPlace(mutation, pointer, bytes, range.gpu);
+     void* result = allocate(mutation, MinimumAlignment, bytes, range.gpu);
+     std::memcpy(result, pointer, std::min(bytes, range.bytes));
+     free(mutation, pointer);
+@@ -331,6 +344,8 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
+             throw std::invalid_argument("reallocalign to 0 bytes with an alignment the block does not have is not measured on the console");
+         return emptyInPlace(mutation, pointer, range.gpu);
+     }
++    if (alignment != 0 && (alignment & (alignment - 1)) == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && bytes <= ownedBytes(pointer))
++        return resizeInPlace(mutation, pointer, bytes, range.gpu);
+     void* result = allocate(mutation, alignment, bytes, range.gpu);
+     std::memcpy(result, pointer, std::min(bytes, range.bytes));
+     free(mutation, pointer);
+-- 
+2.56.1.windows.2
+

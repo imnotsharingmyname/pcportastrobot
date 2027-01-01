@@ -1,0 +1,44 @@
+From 80cce925b34c13ab6018e647895a96dd05d676ab Mon Sep 17 00:00:00 2001
+From: Gagan <gag21friendz@gmail.com>
+Date: Sat, 28 Nov 2026 14:01:13 +0530
+Subject: [PATCH 154/159] docs(libSceAudioOut): fold the default-output reopen
+ into the output retry fragment
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 6906c686545a4001e5a91ada44494ad68918f347)
+
+AstroHybrid backport: Carry the upstream documentation consolidation onto the pinned tree.
+---
+ docs/dev/debt/changes/fix-audio-output-retry.md          | 5 +++++
+ .../changes/fix-audioout-open-default-device-by-name.md  | 9 ---------
+ 2 files changed, 5 insertions(+), 9 deletions(-)
+ create mode 100644 docs/dev/debt/changes/fix-audio-output-retry.md
+ delete mode 100644 docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
+
+diff --git a/docs/dev/debt/changes/fix-audio-output-retry.md b/docs/dev/debt/changes/fix-audio-output-retry.md
+new file mode 100644
+index 0000000000..d6867f8896
+--- /dev/null
++++ b/docs/dev/debt/changes/fix-audio-output-retry.md
+@@ -0,0 +1,5 @@
++# libSceAudioOut
++
++## change [Host output reopen]
++
++- [Host output reopen](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - the console's behaviour when a port's output disappears or the system output changes is not measured. Here a port opens the host's default output by its name, not as SDL's default device, so SDL never moves an open port itself; before an output, at most once a second, a port opened on the default output whose name no longer matches the host's default closes and reopens on the new default, dropping its queued audio. A port whose host device SDL reports as stopped reopens the default output of that moment, or its controller sound card, before its next output. Both are host policies with no console counterpart. Failed default-output reopens are retried on output calls at two-second intervals. A port whose initial open fails, or whose controller sound card reopen fails, stays virtual for the rest of its life
+diff --git a/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md b/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
+deleted file mode 100644
+index dc7afa32c2..0000000000
+--- a/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
++++ /dev/null
+@@ -1,9 +0,0 @@
+-# libSceAudioOut
+-
+-## change [Host output reopen]
+-
+-- [Host output reopen](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - the console's behaviour when a port's output disappears or the system output changes is not measured. Here a port opens the host's default output by its name, not as SDL's default device, so SDL never moves an open port itself; before an output, at most once a second, a port opened on the default output whose name no longer matches the host's default closes and reopens on the new default, dropping its queued audio. A port whose host device SDL reports as stopped reopens the default output of that moment, or its controller sound card, before its next output. Both are host policies with no console counterpart. When a reopen fails, the port runs as a virtual port for the rest of its life and is not retried
+-
+-## change [AudioOut2 main output]
+-
+-- [AudioOut2 main output](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp) (libSceAudioOut) - a context opens the host's default output by its name, not as SDL's default device. Before a push, a context whose device SDL reports as stopped, or whose default output's name no longer matches the host's default (checked at most once a second), closes it and opens the host's default of that moment; its mixed but unplayed audio stays queued for the new device. When that open fails, the context runs without a device for the rest of its life. The console's behaviour when its output disappears or changes is not measured

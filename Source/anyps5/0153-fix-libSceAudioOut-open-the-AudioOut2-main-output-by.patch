@@ -1,0 +1,279 @@
+From dc63129dcee74024c145c01639740c7c60b61ab7 Mon Sep 17 00:00:00 2001
+From: Gagan <gag21friendz@gmail.com>
+Date: Wed, 18 Nov 2026 03:56:00 +0530
+Subject: [PATCH 153/159] fix(libSceAudioOut): open the AudioOut2 main output
+ by name and reopen it
+
+An AudioOut2 context opened its main output as SDL's default device, which
+SDL moves to a new default with the scratch-buffer overrun the AudioOut ports
+avoided, and never reopened it when it went away. It now opens the default by
+name and, before a push, reopens on the host's current default when its device
+stopped or the default changed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 3dd1835060ff79bc2e7b5b88575bec3e667b3018)
+
+AstroHybrid backport: Use the pinned context API and preserve its pad-device path. The later lifetime PR protects a reopen from concurrent destroy.
+---
+ core/libs/prx/libSceAudioOut/CMakeLists.txt   | 11 +++
+ .../libSceAudioOut/src/AudioOut2Context.cpp   | 54 ++++++++++--
+ .../libSceAudioOut/src/AudioOut2Internal.hpp  |  4 +
+ .../tests/AudioOut2DefaultOutput.cpp          | 85 +++++++++++++++++++
+ ...ix-audioout-open-default-device-by-name.md |  4 +
+ 5 files changed, 149 insertions(+), 9 deletions(-)
+ create mode 100644 core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp
+
+diff --git a/core/libs/prx/libSceAudioOut/CMakeLists.txt b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+index 43538f2f68..d1fe44dca3 100644
+--- a/core/libs/prx/libSceAudioOut/CMakeLists.txt
++++ b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+@@ -243,6 +243,17 @@ if(BUILD_TESTING)
+         set_tests_properties(audio_out2_port_buffers PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
+     endif()
++    add_test_executable(audio_out2_default_output_tests tests/AudioOut2DefaultOutput.cpp src/AudioOut.cpp src/AudioOut2Context.cpp src/AudioOut2Low.cpp src/AudioOut2PadMix.cpp src/AudioOut2Port.cpp src/AudioOut2SpeakerArray.cpp src/AudioOut2User.cpp src/AudioOut2Mastering.cpp src/AudioOut2System.cpp src/AudioOutShutdown.cpp)
++    target_compile_definitions(audio_out2_default_output_tests PRIVATE SDL_MAIN_HANDLED)
++    target_include_directories(audio_out2_default_output_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
++    target_link_libraries(audio_out2_default_output_tests PRIVATE libc libkernel libScePad)
++    configure_windows_unwind(audio_out2_default_output_tests)
++    add_test(NAME audio_out2_default_output COMMAND audio_out2_default_output_tests)
++    set_tests_properties(audio_out2_default_output PROPERTIES TIMEOUT 10)
++    if(WIN32)
++        set_tests_properties(audio_out2_default_output PROPERTIES ENVIRONMENT_MODIFICATION
++            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
++    endif()
+     add_test_executable(audio_out2_device_state_tests tests/AudioOut2DeviceState.cpp)
+     target_include_directories(audio_out2_device_state_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(audio_out2_device_state_tests PRIVATE libSceAudioOut libc)
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+index 0a1e90b224..21ed43a3f3 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+@@ -120,14 +120,16 @@ struct QueueLevelPublisher {
+ 
+ static void DeviceCallback(void* userdata, Uint8* stream, int length);
+ 
+-static void OpenDevice(AudioOut2Context& context) {
++static constexpr auto DEFAULT_OUTPUT_CHECK = std::chrono::seconds(1);
++
++static SDL_AudioDeviceID OpenDevice(AudioOut2Context& context) {
+     if (InitializeSdlAudio_nid_no_patch() < 0) {
+         AUDIOOUT2_TRACE("SDL audio init failed: %s\n", SDL_GetError());
+-        return;
++        return 0;
+     }
+     if (SdlAudioReportsNoOutputEndpoint(SDL_GetCurrentAudioDriver(), SDL_GetNumAudioDevices(0))) {
+         AUDIOOUT2_TRACE("SDL reports no WASAPI output endpoint\n");
+-        return;
++        return 0;
+     }
+     SDL_AudioSpec desired{};
+     desired.freq = static_cast<int>(AUDIO_OUT2_SAMPLE_RATE);
+@@ -139,19 +141,51 @@ static void OpenDevice(AudioOut2Context& context) {
+     SDL_AudioSpec obtained{};
+     // No format change is allowed: SDL converts to the device's native format itself, so the callback
+     // always writes stereo float at 48 kHz.
+-    context.device = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
+-    if (context.device == 0) {
++    const auto name = SdlDefaultOutputDeviceName();
++    const auto device = SDL_OpenAudioDevice(name.empty() ? nullptr : name.c_str(), 0, &desired, &obtained, 0);
++    if (device == 0) {
+         AUDIOOUT2_TRACE("SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+-        return;
++        return 0;
+     }
+-    SDL_PauseAudioDevice(context.device, 0);
+-    AUDIOOUT2_TRACE("SDL device %u opened: %d Hz, format 0x%x, %u channels, %u samples\n", context.device, obtained.freq, obtained.format, obtained.channels, obtained.samples);
++    context.defaultOutput = name;
++    context.nextDefaultOutputCheck = Clock::now() + DEFAULT_OUTPUT_CHECK;
++    SDL_PauseAudioDevice(device, 0);
++    AUDIOOUT2_TRACE("SDL device %u opened: %d Hz, format 0x%x, %u channels, %u samples\n", device, obtained.freq, obtained.format, obtained.channels, obtained.samples);
++    return device;
+ }
+ 
+ static void CloseDevice(SDL_AudioDeviceID device) {
+     if (device != 0 && SDL_WasInit(SDL_INIT_AUDIO) != 0) SDL_CloseAudioDevice(device);
+ }
+ 
++static void UpdateMainDevice(AudioOut2Context& context) {
++    if (!context.deviceBacked) return;
++    std::lock_guard deviceLock(context.deviceLock);
++    SDL_AudioDeviceID current = 0;
++    {
++        std::lock_guard lock(context.lock);
++        current = context.device;
++    }
++    if (current == 0) return;
++    bool replace = SDL_GetAudioDeviceStatus(current) == SDL_AUDIO_STOPPED;
++    const auto now = Clock::now();
++    if (!replace && !context.defaultOutput.empty() && now >= context.nextDefaultOutputCheck) {
++        context.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK;
++        const auto name = SdlDefaultOutputDeviceName();
++        replace = !name.empty() && name != context.defaultOutput;
++    }
++    if (!replace) return;
++    {
++        std::lock_guard lock(context.lock);
++        context.device = 0;
++    }
++    CloseDevice(current);
++    context.defaultOutput.clear();
++    const auto device = OpenDevice(context);
++    std::lock_guard lock(context.lock);
++    context.device = device;
++}
++
+ static void OpenPadDevice(AudioOut2Context& context) {
+     if (SDL_WasInit(SDL_INIT_AUDIO) == 0 && InitializeSdlAudio_nid_no_patch() < 0) return;
+     const int count = SDL_GetNumAudioDevices(0);
+@@ -352,7 +386,7 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
+     AUDIOOUT2_TRACE("t=%.3f ContextCreate: max_ports=%u max_object_ports=%u guarantee_object_ports=%u queue_depth=%u num_grains=%u flags=0x%x buffer=%p size=%zu -> ctx %p: %u-sample grains (%.2f ms), %u queued, %u Hz stereo float output\n",
+         AudioOut2TraceSeconds(), params->max_ports, params->max_object_ports, params->guarantee_object_ports, params->queue_depth, params->num_grains, params->flags, buffer, buffer_size,
+         static_cast<void*>(context), context->grain, 1000.0 * context->grain / AUDIO_OUT2_SAMPLE_RATE, context->queueDepth, AUDIO_OUT2_SAMPLE_RATE);
+-    OpenDevice(*context);
++    context->device = OpenDevice(*context);
+     context->deviceBacked = context->device != 0;
+     *ctx = reinterpret_cast<AudioOut2ContextHandle>(context);
+     return 0;
+@@ -365,6 +399,7 @@ int APS5_VABI sceAudioOut2ContextDestroy(AudioOut2ContextHandle ctx) try {
+     AUDIOOUT2_TRACE("t=%.3f ContextDestroy ctx %p after %llu pushes\n", AudioOut2TraceSeconds(), static_cast<void*>(context), static_cast<unsigned long long>(context->pushes));
+     SDL_AudioDeviceID device = 0;
+     {
++        std::lock_guard deviceLock(context->deviceLock);
+         std::lock_guard lock(context->lock);
+         device = std::exchange(context->device, 0);
+         ClosePadDevice(*context);
+@@ -400,6 +435,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
+     const AudioOutCall call;
+     auto* context = FromHandle(ctx);
+     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
++    UpdateMainDevice(*context);
+     std::unique_lock lock(context->lock);
+     const QueueLevelPublisher publication{*context, lock};
+     auto now = Clock::now();
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+index abfddf312a..db80e1868d 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+@@ -11,6 +11,7 @@
+ #include <deque>
+ #include <mutex>
+ #include <stop_token>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -97,6 +98,9 @@ struct AudioOut2Context {
+     std::uint32_t queued = 0;
+     std::chrono::steady_clock::time_point playHead;
+     SDL_AudioDeviceID device = 0;
++    std::mutex deviceLock;
++    std::string defaultOutput;
++    std::chrono::steady_clock::time_point nextDefaultOutputCheck;
+     // Stereo float mix of the ports for one grain.
+     std::vector<float> mix;
+     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp
+new file mode 100644
+index 0000000000..8b6fba46ab
+--- /dev/null
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOut2DefaultOutput.cpp
+@@ -0,0 +1,85 @@
++#include "prx/libSceAudioOut/libSceAudioOut.hpp"
++#include "SDL.h"
++#include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <thread>
++
++namespace {
++const char* defaultName = "Main speakers";
++std::string openedName;
++SDL_AudioDeviceID device = 0;
++bool unplugged = false;
++int opened = 0;
++int closed = 0;
++
++void Require(bool value, const char* message) {
++    if (!value) throw std::runtime_error(message);
++}
++}
++
++int InitializeSdlAudio_nid_no_patch() { return 0; }
++bool WasapiDefaultOutputAbsent_nid_no_patch() { return false; }
++extern "C" Uint32 SDLCALL SDL_WasInit(Uint32) { return SDL_INIT_AUDIO; }
++extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return 2; }
++extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) { return "Main speakers"; }
++extern "C" int SDLCALL SDL_GetAudioDeviceSpec(int, int, SDL_AudioSpec* spec) { *spec = {}; spec->channels = 2; return 0; }
++extern "C" const char* SDLCALL SDL_GetCurrentAudioDriver() { return "wasapi"; }
++extern "C" const char* SDLCALL SDL_GetError() { return "test error"; }
++extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
++    Require(capture == 0 && spec != nullptr, "the default output was not queried as an output");
++    const auto bytes = std::strlen(defaultName) + 1;
++    *name = static_cast<char*>(std::malloc(bytes));
++    std::memcpy(*name, defaultName, bytes);
++    return 0;
++}
++extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
++extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
++    Require(capture == 0 && name != nullptr && std::string_view(name) == defaultName, "the main output was not opened on the default output by name");
++    openedName = name;
++    ++opened;
++    device = static_cast<SDL_AudioDeviceID>(10 + opened);
++    unplugged = false;
++    *obtained = *desired;
++    return device;
++}
++extern "C" void SDLCALL SDL_PauseAudioDevice(SDL_AudioDeviceID, int) {}
++extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID id) {
++    Require(id == device, "the wrong output was closed");
++    ++closed;
++}
++extern "C" SDL_AudioStatus SDLCALL SDL_GetAudioDeviceStatus(SDL_AudioDeviceID id) { return id == device && !unplugged ? SDL_AUDIO_PLAYING : SDL_AUDIO_STOPPED; }
++extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID) { return 0; }
++extern "C" int SDLCALL SDL_QueueAudio(SDL_AudioDeviceID, const void*, Uint32) { return 0; }
++extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {}
++
++int main() {
++    try {
++        Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
++        AudioOut2ContextParam params{};
++        Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
++        params.queue_depth = 64;
++        AudioOut2ContextHandle context = 0;
++        Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "the context was not created");
++        Require(opened == 1 && openedName == "Main speakers", "the context did not open the default output by name");
++        defaultName = "Headset";
++        Require(sceAudioOut2ContextPush(context, 0) == 0 && opened == 1, "the default output was checked again within a second");
++        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
++        Require(sceAudioOut2ContextPush(context, 0) == 0, "a push after the host changed its default output failed");
++        Require(opened == 2 && closed == 1 && openedName == "Headset", "the context did not follow the new default output");
++        unplugged = true;
++        Require(sceAudioOut2ContextPush(context, 0) == 0, "a push after the output went away failed");
++        Require(opened == 3 && closed == 2, "the context did not reopen a stopped output");
++        Require(sceAudioOut2ContextDestroy(context) == 0 && closed == 3, "the output was not closed with its context");
++        std::puts("AudioOut2 default output tests passed");
++        return 0;
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "%s\n", error.what());
++        return 1;
++    }
++}
+diff --git a/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md b/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
+index 96e5db8b43..dc7afa32c2 100644
+--- a/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
++++ b/docs/dev/debt/changes/fix-audioout-open-default-device-by-name.md
+@@ -3,3 +3,7 @@
+ ## change [Host output reopen]
+ 
+ - [Host output reopen](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - the console's behaviour when a port's output disappears or the system output changes is not measured. Here a port opens the host's default output by its name, not as SDL's default device, so SDL never moves an open port itself; before an output, at most once a second, a port opened on the default output whose name no longer matches the host's default closes and reopens on the new default, dropping its queued audio. A port whose host device SDL reports as stopped reopens the default output of that moment, or its controller sound card, before its next output. Both are host policies with no console counterpart. When a reopen fails, the port runs as a virtual port for the rest of its life and is not retried
++
++## change [AudioOut2 main output]
++
++- [AudioOut2 main output](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp) (libSceAudioOut) - a context opens the host's default output by its name, not as SDL's default device. Before a push, a context whose device SDL reports as stopped, or whose default output's name no longer matches the host's default (checked at most once a second), closes it and opens the host's default of that moment; its mixed but unplayed audio stays queued for the new device. When that open fails, the context runs without a device for the rest of its life. The console's behaviour when its output disappears or changes is not measured

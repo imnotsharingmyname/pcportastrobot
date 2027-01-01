@@ -1,0 +1,568 @@
+From 961d24d560542b0650691562259c63f5669afcee Mon Sep 17 00:00:00 2001
+From: Nawid3333 <102778966+Nawid3333@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:13:52 +0100
+Subject: [PATCH 159/159] fix(libSceAudioOut): keep an AudioOut2 context alive
+ while other threads use it (#32267)
+
+* fix(libSceAudioOut): keep an AudioOut2 context alive while other threads use it
+* fix(libSceAudioOut): close the device of a context whose creation fails
+* fix(libSceAudioOut): roll back a failed context create without the public destroy
+* fix(libSceAudioOut): register an AudioOut2 context only after its handle was written
+* fix(libSceAudioOut): set the opened device and trace the push count under the context lock
+
+(cherry picked from commit eefd67ca6ffaa56a4b38eecf688f12b563f59848)
+
+AstroHybrid backport: Keep pinned push pacing and API validation. Guard port registration with the existing context-to-port lock order. Adapt the pinned timing fixture to create and destroy a registered context.
+---
+ core/libs/prx/libSceAudioOut/CMakeLists.txt   |  13 ++
+ .../libSceAudioOut/src/AudioOut2Context.cpp   |  80 +++++---
+ .../libSceAudioOut/src/AudioOut2Internal.hpp  |   4 +
+ .../prx/libSceAudioOut/src/AudioOut2Port.cpp  |   7 +-
+ .../tests/AudioOut2DestroyInUse.cpp           | 180 ++++++++++++++++++
+ .../libSceAudioOut/tests/AudioOut2Timing.cpp  |  25 ++-
+ .../fix-audioout2-destroy-while-in-use.md     |  13 ++
+ 7 files changed, 289 insertions(+), 33 deletions(-)
+ create mode 100644 core/libs/prx/libSceAudioOut/tests/AudioOut2DestroyInUse.cpp
+ create mode 100644 docs/dev/debt/changes/fix-audioout2-destroy-while-in-use.md
+
+diff --git a/core/libs/prx/libSceAudioOut/CMakeLists.txt b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+index 245b0d4164..5c193ed391 100644
+--- a/core/libs/prx/libSceAudioOut/CMakeLists.txt
++++ b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+@@ -273,6 +273,19 @@ if(BUILD_TESTING)
+         set_tests_properties(audio_out2_timing PROPERTIES RUN_SERIAL TRUE ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
+     endif()
++    add_test_executable(audio_out2_destroy_in_use_tests tests/AudioOut2DestroyInUse.cpp)
++    target_include_directories(audio_out2_destroy_in_use_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
++    target_compile_definitions(audio_out2_destroy_in_use_tests PRIVATE SDL_MAIN_HANDLED)
++    target_link_libraries(audio_out2_destroy_in_use_tests PRIVATE libSceAudioOut libc)
++    configure_windows_unwind(audio_out2_destroy_in_use_tests)
++    foreach(case room-after room-before advanced-grain churn)
++        add_test(NAME audio_out2_destroy_in_use_${case} COMMAND audio_out2_destroy_in_use_tests --${case})
++        set_tests_properties(audio_out2_destroy_in_use_${case} PROPERTIES TIMEOUT 60)
++        if(WIN32)
++            set_tests_properties(audio_out2_destroy_in_use_${case} PROPERTIES ENVIRONMENT_MODIFICATION
++                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
++        endif()
++    endforeach()
+     add_test_executable(audio_out_shutdown_tests tests/AudioOutShutdown.cpp)
+     target_include_directories(audio_out_shutdown_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(audio_out_shutdown_tests PRIVATE libSceAudioOut libkernel libc)
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+index a0df776c7c..f6e55bd274 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+@@ -7,7 +7,9 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <memory>
+ #include <mutex>
++#include <unordered_map>
+ #include <string>
+ #include <thread>
+ #include <utility>
+@@ -58,8 +60,13 @@ double AudioOut2TraceSeconds() {
+     return std::chrono::duration<double>(Clock::now() - start).count();
+ }
+ 
+-static AudioOut2Context* FromHandle(AudioOut2ContextHandle ctx) {
+-    return reinterpret_cast<AudioOut2Context*>(ctx);
++static std::mutex g_contextsLock;
++static std::unordered_map<AudioOut2ContextHandle, std::shared_ptr<AudioOut2Context>> g_contexts;
++
++std::shared_ptr<AudioOut2Context> AudioOut2FindContext(AudioOut2ContextHandle ctx) {
++    std::lock_guard lock(g_contextsLock);
++    const auto found = g_contexts.find(ctx);
++    return found == g_contexts.end() ? nullptr : found->second;
+ }
+ 
+ static Clock::time_point Now(const AudioOut2Context& context) {
+@@ -170,6 +177,7 @@ static void UpdateMainDevice(AudioOut2Context& context) {
+     SDL_AudioDeviceID current = 0;
+     {
+         std::lock_guard lock(context.lock);
++        if (context.destroyed) return;
+         current = context.device;
+     }
+     const auto now = Clock::now();
+@@ -360,9 +368,10 @@ extern "C" {
+ 
+ int APS5_VABI sceAudioOut2ContextAdvance(AudioOut2ContextHandle ctx) try {
+     const AudioOutCall call;
+-    auto* context = FromHandle(ctx);
++    const auto context = AudioOut2FindContext(ctx);
+     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+     std::unique_lock lock(context->lock);
++    if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+     const QueueLevelPublisher publication{*context, lock};
+     if (context->device != 0 && !context->advancedMode) {
+         while (!context->pendingGrains.empty()) {
+@@ -380,7 +389,7 @@ int APS5_VABI sceAudioOut2ContextAdvance(AudioOut2ContextHandle ctx) try {
+     }
+     context->advances++;
+     context->summaryAdvances++;
+-    if (context->advances <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Advance ctx %p (pushes so far %llu)\n", AudioOut2TraceSeconds(), static_cast<void*>(context), static_cast<unsigned long long>(context->pushes));
++    if (context->advances <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Advance ctx %p (pushes so far %llu)\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), static_cast<unsigned long long>(context->pushes));
+     return 0;
+ } catch (const ProcessShutdown&) {
+     LibcAwaitExit_nid_postfix();
+@@ -388,46 +397,63 @@ int APS5_VABI sceAudioOut2ContextAdvance(AudioOut2ContextHandle ctx) try {
+ 
+ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, void* buffer, size_t buffer_size, AudioOut2ContextHandle* ctx) {
+     if (!params || !ctx) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+-    auto* context = new AudioOut2Context();
++    const std::shared_ptr<AudioOut2Context> context(new AudioOut2Context(), [](AudioOut2Context* unused) {
++        CloseDevice(unused->device);
++        delete unused;
++    });
+     context->grain = params->num_grains ? params->num_grains : AUDIO_OUT2_DEFAULT_GRAIN;
+     context->queueDepth = params->queue_depth ? params->queue_depth : 1;
+     context->playHead = Clock::now();
+     context->mix.assign(static_cast<std::size_t>(context->grain) * AUDIO_OUT2_OUTPUT_CHANNELS, 0.0f);
+     AUDIOOUT2_TRACE("t=%.3f ContextCreate: max_ports=%u max_object_ports=%u guarantee_object_ports=%u queue_depth=%u num_grains=%u flags=0x%x buffer=%p size=%zu -> ctx %p: %u-sample grains (%.2f ms), %u queued, %u Hz stereo float output\n",
+         AudioOut2TraceSeconds(), params->max_ports, params->max_object_ports, params->guarantee_object_ports, params->queue_depth, params->num_grains, params->flags, buffer, buffer_size,
+-        static_cast<void*>(context), context->grain, 1000.0 * context->grain / AUDIO_OUT2_SAMPLE_RATE, context->queueDepth, AUDIO_OUT2_SAMPLE_RATE);
+-    context->device = OpenDevice(*context);
+-    context->deviceBacked = true;
+-    if (context->device == 0) {
+-        context->nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
+-        context->publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
++        static_cast<void*>(context.get()), context->grain, 1000.0 * context->grain / AUDIO_OUT2_SAMPLE_RATE, context->queueDepth, AUDIO_OUT2_SAMPLE_RATE);
++    const auto device = OpenDevice(*context);
++    {
++        std::lock_guard deviceState(context->lock);
++        context->device = device;
++        context->deviceBacked = true;
++        if (device == 0) {
++            context->nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
++            context->publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
++        }
+     }
+-    *ctx = reinterpret_cast<AudioOut2ContextHandle>(context);
++    const auto handle = reinterpret_cast<AudioOut2ContextHandle>(context.get());
++    std::lock_guard lock(g_contextsLock);
++    if (!GuestCopyOut_nid_no_patch(ctx, &handle, sizeof(handle))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
++    g_contexts.emplace(handle, context);
+     return 0;
+ }
+ 
+ int APS5_VABI sceAudioOut2ContextDestroy(AudioOut2ContextHandle ctx) try {
+     const AudioOutCall call;
+-    auto* context = FromHandle(ctx);
+-    if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+-    AUDIOOUT2_TRACE("t=%.3f ContextDestroy ctx %p after %llu pushes\n", AudioOut2TraceSeconds(), static_cast<void*>(context), static_cast<unsigned long long>(context->pushes));
++    std::shared_ptr<AudioOut2Context> context;
++    {
++        std::lock_guard lock(g_contextsLock);
++        const auto found = g_contexts.find(ctx);
++        if (found == g_contexts.end()) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
++        context = std::move(found->second);
++        g_contexts.erase(found);
++    }
+     SDL_AudioDeviceID device = 0;
+     {
+         std::lock_guard deviceLock(context->deviceLock);
+         std::lock_guard lock(context->lock);
++        AUDIOOUT2_TRACE("t=%.3f ContextDestroy ctx %p after %llu pushes\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), static_cast<unsigned long long>(context->pushes));
++        context->destroyed = true;
+         device = std::exchange(context->device, 0);
+         ClosePadDevice(*context);
++        context->grainReady.notify_all();
+     }
+     CloseDevice(device);
+     AudioOut2ReleasePorts(*context);
+-    delete context;
+     return 0;
+ } catch (const ProcessShutdown&) {
+     LibcAwaitExit_nid_postfix();
+ }
+ 
+ int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint32_t* queue_level, uint32_t* available_queue) {
+-    auto* context = FromHandle(ctx);
++    const auto context = AudioOut2FindContext(ctx);
+     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+     if (context->deviceBacked && !AudioOut2TraceEnabled()) {
+         const auto level = context->publishedQueueLevel.load(std::memory_order_acquire);
+@@ -443,23 +469,24 @@ int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint3
+     if (available_queue) *available_queue = context->queueDepth - level;
+     context->queueLevelPolls++;
+     context->summaryPolls++;
+-    if (context->queueLevelPolls <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f GetQueueLevel ctx %p -> level %u, available %u\n", AudioOut2TraceSeconds(), static_cast<void*>(context), level, context->queueDepth - level);
++    if (context->queueLevelPolls <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f GetQueueLevel ctx %p -> level %u, available %u\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), level, context->queueDepth - level);
+     return 0;
+ }
+ 
+ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t blocking) try {
+     const AudioOutCall call;
+-    auto* context = FromHandle(ctx);
++    const auto context = AudioOut2FindContext(ctx);
+     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+     UpdateMainDevice(*context);
+     std::unique_lock lock(context->lock);
++    if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+     const QueueLevelPublisher publication{*context, lock};
+     auto now = Now(*context);
+     const auto waitStart = now;
+-    while (QueueLevel(*context, now) >= context->queueDepth) {
++    while (!context->destroyed && QueueLevel(*context, now) >= context->queueDepth) {
+         if (!blocking) {
+             context->fullRejects++;
+-            if (context->fullRejects <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Push ctx %p non-blocking on a full queue (%u): rejected\n", AudioOut2TraceSeconds(), static_cast<void*>(context), context->queueDepth);
++            if (context->fullRejects <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Push ctx %p non-blocking on a full queue (%u): rejected\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), context->queueDepth);
+             return SCE_AUDIO_OUT2_ERROR_QUEUE_FULL;
+         }
+         if (now - waitStart > FULL_WAIT_TIMEOUT) break;
+@@ -468,9 +495,11 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
+         lock.lock();
+         now = Now(*context);
+     }
++    if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+     if (context->advancedMode && context->advancedGrains.empty()) {
+         if (!blocking) throw std::runtime_error("AudioOut2: a non-blocking push without a rendered grain is not implemented");
+-        if (!context->grainReady.wait(lock, LibcShutdownToken_nid_postfix(), [&] { return !context->advancedGrains.empty(); })) throw ProcessShutdown{};
++        if (!context->grainReady.wait(lock, LibcShutdownToken_nid_postfix(), [&] { return context->destroyed || !context->advancedGrains.empty(); })) throw ProcessShutdown{};
++        if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+         now = Now(*context);
+         Drain(*context, now);
+     }
+@@ -497,6 +526,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
+                 lock.unlock();
+                 while (Clock::now() < readAt) std::this_thread::yield();
+                 lock.lock();
++                if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+                 continue;
+             }
+             QueuePendingGrain(*context);
+@@ -506,7 +536,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
+     context->summaryPushes++;
+     if (blocking) context->blockingPushes++;
+     if (context->pushes <= CALL_TRACE_FULL) {
+-        AUDIOOUT2_TRACE("t=%.3f Push ctx %p blocking=%u: grain from %u ports, hw queue %u/%u, unread %u ms\n", AudioOut2TraceSeconds(), static_cast<void*>(context), blocking,
++        AUDIOOUT2_TRACE("t=%.3f Push ctx %p blocking=%u: grain from %u ports, hw queue %u/%u, unread %u ms\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), blocking,
+             mixed, QueueLevel(*context, now), context->queueDepth, PendingMs(*context));
+     }
+     TraceSummary(*context, now);
+@@ -531,11 +561,11 @@ int APS5_VABI sceAudioOut2ContextResetParam(AudioOut2ContextParam* params) {
+ }
+ 
+ int APS5_VABI sceAudioOut2ContextSetAttributes(AudioOut2ContextHandle ctx, const AudioOut2Attribute* attributes, uint32_t num) {
+-    auto* context = FromHandle(ctx);
++    const auto context = AudioOut2FindContext(ctx);
+     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+     if (!attributes && num != 0) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+     for (uint32_t index = 0; index < num; index++) {
+-        AUDIOOUT2_TRACE("t=%.3f ContextSetAttributes ctx %p: id=0x%x size=%zu value=%p (ignored)\n", AudioOut2TraceSeconds(), static_cast<void*>(context), attributes[index].attribute_id, attributes[index].value_size, attributes[index].value);
++        AUDIOOUT2_TRACE("t=%.3f ContextSetAttributes ctx %p: id=0x%x size=%zu value=%p (ignored)\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), attributes[index].attribute_id, attributes[index].value_size, attributes[index].value);
+     }
+     return 0;
+ }
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+index 95ab965550..38c56d643a 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Internal.hpp
+@@ -9,6 +9,7 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <deque>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <stop_token>
+@@ -59,6 +60,8 @@ struct AudioOut2CapturedPort {
+     std::array<float, AUDIO_OUT2_PORT_CHANNELS_MAX> volume{};
+ };
+ 
++std::shared_ptr<AudioOut2Context> AudioOut2FindContext(AudioOut2ContextHandle ctx);
++
+ using AudioOut2Grain = std::vector<AudioOut2CapturedPort>;
+ 
+ struct AudioOut2QueuedData {
+@@ -91,6 +94,7 @@ struct AudioOut2Port {
+ 
+ struct AudioOut2Context {
+     std::mutex lock;
++    bool destroyed = false;
+     std::uint32_t grain = AUDIO_OUT2_DEFAULT_GRAIN;
+     std::uint32_t queueDepth = 1;
+     // Fallback hardware queue model for a context without an SDL device: pushes that have not
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp
+index 1ad0c9fb01..98988d7725 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp
+@@ -208,7 +208,8 @@ extern "C" {
+ 
+ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2PortParam* params, AudioOut2PortHandle* port) try {
+     const AudioOutCall call;
+-    if (!ctx) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
++    const auto context = AudioOut2FindContext(ctx);
++    if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+     if (!params || !port) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+     const auto channels = (params->data_format >> FORMAT_CHANNELS_SHIFT) & FORMAT_CHANNELS_MASK;
+     const auto sampleType = params->data_format & FORMAT_TYPE_MASK;
+@@ -223,6 +224,8 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
+             return PORT_ERROR_UNSUPPORTED_FORMAT;
+         }
+     }
++    std::lock_guard contextState(context->lock);
++    if (context->destroyed) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+     std::lock_guard lock(g_portsLock);
+     std::size_t index = 0;
+     while (index < g_ports.size() && g_ports[index].used) index++;
+@@ -231,7 +234,7 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
+     entry = AudioOut2Port{};
+     entry.used = true;
+     entry.generation = ++g_portGeneration;
+-    entry.context = reinterpret_cast<AudioOut2Context*>(ctx);
++    entry.context = context.get();
+     entry.type = params->port_type;
+     entry.dataFormat = params->data_format;
+     entry.samplingFreq = params->sampling_freq;
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOut2DestroyInUse.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOut2DestroyInUse.cpp
+new file mode 100644
+index 0000000000..c0a85aa8ad
+--- /dev/null
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOut2DestroyInUse.cpp
+@@ -0,0 +1,180 @@
++#include "prx/libSceAudioOut/include/AudioOut2.hpp"
++#include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
++#include "SceTypes.hpp"
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <future>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <utility>
++
++namespace {
++
++constexpr std::uint32_t queueDepth = 2;
++constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
++constexpr int queueFull = static_cast<int>(0x80260507);
++constexpr std::chrono::seconds returnLimit{10};
++constexpr std::chrono::milliseconds settle{50};
++constexpr int churnRounds = 3000;
++
++void Require(bool value, const char* message) {
++    if (value) return;
++    std::fprintf(stderr, "%s\n", message);
++    std::fflush(stderr);
++    std::_Exit(1);
++}
++
++void SetEnvironment(const char* name, const std::string& value) {
++#ifdef _WIN32
++    _putenv_s(name, value.c_str());
++#else
++    setenv(name, value.c_str(), 1);
++#endif
++}
++
++AudioOut2ContextHandle CreateContext() {
++    AudioOut2ContextParam params{};
++    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
++    params.queue_depth = queueDepth;
++    AudioOut2ContextHandle handle = 0;
++    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &handle) == 0, "the context was not created");
++    return handle;
++}
++
++void StopClock(AudioOut2ContextHandle handle) {
++    auto& context = *reinterpret_cast<AudioOut2Context*>(handle);
++    std::lock_guard lock(context.lock);
++    Require(context.device == 0, "the context has an output device");
++    context.playHead = std::chrono::steady_clock::now();
++    context.clockForTest = context.playHead;
++}
++
++template<class Predicate>
++void WaitForContext(AudioOut2ContextHandle handle, Predicate predicate, const char* message) {
++    auto& context = *reinterpret_cast<AudioOut2Context*>(handle);
++    const auto deadline = std::chrono::steady_clock::now() + returnLimit;
++    for (;;) {
++        {
++            std::lock_guard lock(context.lock);
++            if (predicate(context)) return;
++        }
++        Require(std::chrono::steady_clock::now() < deadline, message);
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++}
++
++std::future<int> StartBlockingPush(AudioOut2ContextHandle handle) {
++    std::promise<void> started;
++    auto running = started.get_future();
++    auto push = std::async(std::launch::async, [handle, started = std::move(started)]() mutable {
++        started.set_value();
++        return sceAudioOut2ContextPush(handle, 1);
++    });
++    running.wait();
++    return push;
++}
++
++void DestroyUnderPush(AudioOut2ContextHandle handle, std::future<int>& push, const char* name) {
++    std::this_thread::sleep_for(settle);
++    Require(push.wait_for(std::chrono::seconds(0)) == std::future_status::timeout, "the push did not block");
++    auto destroy = std::async(std::launch::async, [handle] { return sceAudioOut2ContextDestroy(handle); });
++    if (destroy.wait_for(returnLimit) != std::future_status::ready) {
++        std::fprintf(stderr, "%s: ", name);
++        Require(false, "the destroy did not return");
++    }
++    Require(destroy.get() == 0, "the context was not destroyed");
++    if (push.wait_for(returnLimit) != std::future_status::ready) {
++        std::fprintf(stderr, "%s: ", name);
++        Require(false, "the blocked push did not return after its context was destroyed");
++    }
++    const int result = push.get();
++    if (result != errorInvalidHandle) {
++        std::fprintf(stderr, "%s: result 0x%x: ", name, static_cast<unsigned>(result));
++        Require(false, "the blocked push did not report the destroyed context");
++    }
++}
++
++void PushWaitsForRoomAfterItsGrain() {
++    const auto handle = CreateContext();
++    StopClock(handle);
++    for (std::uint32_t grain = 0; grain < queueDepth; ++grain)
++        Require(sceAudioOut2ContextPush(handle, 0) == 0, "a push into a free slot failed");
++    auto push = StartBlockingPush(handle);
++    WaitForContext(handle, [](const AudioOut2Context& context) { return context.queued == queueDepth; }, "the blocking push did not queue its grain");
++    DestroyUnderPush(handle, push, "room after the grain");
++}
++
++void PushWaitsForRoomBeforeItsGrain() {
++    const auto handle = CreateContext();
++    StopClock(handle);
++    for (std::uint32_t grain = 0; grain < queueDepth; ++grain) Require(sceAudioOut2ContextPush(handle, 0) == 0, "a push into a free slot failed");
++    auto push = StartBlockingPush(handle);
++    DestroyUnderPush(handle, push, "room before the grain");
++}
++
++void PushWaitsForAnAdvancedGrain() {
++    const auto handle = CreateContext();
++    Require(sceAudioOut2ContextAdvance(handle) == 0, "the advance failed");
++    Require(sceAudioOut2ContextPush(handle, 1) == 0, "the push of the advanced grain failed");
++    auto push = StartBlockingPush(handle);
++    DestroyUnderPush(handle, push, "advanced grain");
++}
++
++void CallsWhileContextsComeAndGo() {
++    std::atomic<AudioOut2ContextHandle> current{0};
++    std::atomic<bool> stop{false};
++    const auto use = [&](auto call) {
++        return std::thread([&, call] {
++            while (!stop.load()) {
++                const auto handle = current.load();
++                if (handle == 0) continue;
++                const int result = call(handle);
++                Require(result == 0 || result == queueFull || result == errorInvalidHandle, "a call on a context that is being destroyed returned an unknown result");
++            }
++        });
++    };
++    std::array<std::thread, 3> users{
++        use([](AudioOut2ContextHandle handle) { return sceAudioOut2ContextPush(handle, 0); }),
++        use([](AudioOut2ContextHandle handle) {
++            std::uint32_t level = 0;
++            std::uint32_t available = 0;
++            return sceAudioOut2ContextGetQueueLevel(handle, &level, &available);
++        }),
++        use([](AudioOut2ContextHandle handle) {
++            AudioOut2PortParam params{};
++            params.data_format = 2u << 8;
++            params.sampling_freq = AUDIO_OUT2_SAMPLE_RATE;
++            AudioOut2PortHandle port = 0;
++            return sceAudioOut2PortCreate(handle, &params, &port);
++        }),
++    };
++    for (int round = 0; round < churnRounds; ++round) {
++        const auto handle = CreateContext();
++        current.store(handle);
++        std::this_thread::yield();
++        Require(sceAudioOut2ContextDestroy(handle) == 0, "a context in use was not destroyed");
++    }
++    stop.store(true);
++    for (auto& user : users) user.join();
++}
++
++}
++
++int main(int argc, char** argv) {
++    const std::string name = argc == 2 ? argv[1] : "";
++    SetEnvironment("SDL_AUDIODRIVER", name == "--advanced-grain" ? "dummy" : "disk");
++    SetEnvironment("SDL_DISKAUDIOFILE", std::filesystem::temp_directory_path().string());
++    if (name == "--room-after") PushWaitsForRoomAfterItsGrain();
++    else if (name == "--room-before") PushWaitsForRoomBeforeItsGrain();
++    else if (name == "--advanced-grain") PushWaitsForAnAdvancedGrain();
++    else if (name == "--churn") CallsWhileContextsComeAndGo();
++    else Require(false, "usage: audio_out2_destroy_in_use_tests --room-after | --room-before | --advanced-grain | --churn");
++    return 0;
++}
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOut2Timing.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOut2Timing.cpp
+index d0b85c57cc..3b51851008 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOut2Timing.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOut2Timing.cpp
+@@ -187,18 +187,31 @@ void TestDeviceLevelDoesNotWaitForTheContext(bool low) {
+ }
+ 
+ void TestLevelWithoutADeviceUsesThePlaybackClock() {
+-    AudioOut2Context context;
+-    context.queueDepth = queueDepth;
+-    context.queued = queueDepth;
+-    context.playHead = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+-    const auto handle = reinterpret_cast<AudioOut2ContextHandle>(&context);
++    SetEnvironment("SDL_DISKAUDIOFILE", std::filesystem::temp_directory_path().string());
++    AudioOut2ContextParam params{};
++    Require(sceAudioOut2ContextResetParam(&params) == 0);
++    params.queue_depth = queueDepth;
++    AudioOut2ContextHandle handle = 0;
++    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &handle) == 0);
++    auto& context = *reinterpret_cast<AudioOut2Context*>(handle);
++    const auto now = std::chrono::steady_clock::now();
++    {
++        std::lock_guard lock(context.lock);
++        Require(context.device == 0);
++        context.queued = queueDepth;
++        context.playHead = now + std::chrono::seconds(5);
++    }
+     std::uint32_t level = 99;
+     std::uint32_t available = 99;
+     Require(sceAudioOut2ContextGetQueueLevel(handle, &level, &available) == 0);
+     Require(level == queueDepth && available == 0);
+-    context.playHead = std::chrono::steady_clock::now() - std::chrono::seconds(5);
++    {
++        std::lock_guard lock(context.lock);
++        context.playHead = now - std::chrono::seconds(5);
++    }
+     Require(sceAudioOut2LoContextGetQueueLevel(handle, &level, &available) == 0);
+     Require(level == 0 && available == queueDepth);
++    Require(sceAudioOut2ContextDestroy(handle) == 0);
+ }
+ 
+ void TestPrimingAfterRunningDry() {
+diff --git a/docs/dev/debt/changes/fix-audioout2-destroy-while-in-use.md b/docs/dev/debt/changes/fix-audioout2-destroy-while-in-use.md
+new file mode 100644
+index 0000000000..cac06107f6
+--- /dev/null
++++ b/docs/dev/debt/changes/fix-audioout2-destroy-while-in-use.md
+@@ -0,0 +1,13 @@
++# libSceAudioOut
++
++## change [sceAudioOut2ContextPush](
++
++- [sceAudioOut2ContextPush](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp) (libSceAudioOut) - a blocking Push waits for room before it queues its grain and again after, so it returns once fewer grains than the queue depth wait to be played (each wait ends after at most 200 ms, so on a queue that never drains a blocking Push returns after up to 400 ms). Inferred from PPSA02530, whose sound engine pushes one grain per call from a feeder thread and wakes its renderer after each push: while Push returned as soon as the grain was queued, the renderer found the queue full and slept until the next rendered frame. When the console's blocking Push returns is unmeasured. A push that is waiting when another thread destroys its context stops waiting and returns 0x80260503, the code of a handle that is not live; what the console does with such a push is unknown.
++
++## change [AudioOut2 context handles]
++
++- [AudioOut2 context handles](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp) (libSceAudioOut) are the context's host address, checked against the set of live contexts. A call keeps the context it found alive until it returns; `sceAudioOut2ContextDestroy` on another thread closes its devices and releases its ports at once, and a `Push` or `Advance` that takes the context lock after that returns 0x80260503. A destroyed handle becomes valid again if a later `sceAudioOut2ContextCreate` gets the same allocation. What the console returns for a reused or concurrently destroyed handle is unknown.
++
++## change [sceAudioOut2ContextAdvance and sceAudioOut2ContextPush](
++
++- [sceAudioOut2ContextAdvance and sceAudioOut2ContextPush](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp) (libSceAudioOut) - console buffer ownership, read timing, backlog limit and empty-queue errors are unverified. With an SDL device, Advance completes a grain from each port's PCM and gain: a buffer given by a set plays the copy taken at that set (PPSA02433, Wwise, clears its mix buffers after setting them and before Advance); a repeated buffer is read at Advance (PPSA26358 rewrites one 12-channel buffer in place on a producer thread and pushes on another). Push consumes completed grains in order; a blocking Push waits for Advance, a nonblocking one without a completed grain throws (runtime restriction). In 39 local titles, 66 direct Push calls pass blocking 0 (19), 1 (43), not constant (4). Unconsumed grains stay queued, so memory grows with the backlog. Without an SDL device the wall-clock path remains
