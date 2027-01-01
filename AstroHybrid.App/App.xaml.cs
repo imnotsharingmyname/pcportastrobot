@@ -106,6 +106,7 @@ namespace AstroHybrid.App
                     LogDebug("Showing SetupWizard...");
                     // The wizard is the only window for a while: closing it must not end the app.
                     ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                    ShowMessages(null);
                     var setupWizard = new SetupWizard(GetRootDirectory());
                     var result = setupWizard.ShowDialog();
                     LogDebug($"SetupWizard closed with result: {result}");
@@ -257,6 +258,22 @@ namespace AstroHybrid.App
             LogDebug("ShowMainWindow: calling Show()...");
             mainWindow.Show();
             LogDebug("ShowMainWindow: visible.");
+            // Once the window is drawn, so the messages open over it.
+            Dispatcher.BeginInvoke(new Action(() => ShowMessages(mainWindow)), System.Windows.Threading.DispatcherPriority.ContextIdle);
+        }
+
+        // The developer's letter, then what the update fixed. Never in the way of the launcher: one that cannot be shown
+        // is only logged.
+        private void ShowMessages(Window? owner)
+        {
+            try { DeveloperMessageWindow.ShowIfUnread(GetRootDirectory(), owner); }
+            catch (Exception ex) { LogException(ex); }
+            try
+            {
+                if (owner == null) new WhatsNew(GetRootDirectory()).SkipOnFirstInstall();
+                else WhatsNewWindow.ShowIfNew(GetRootDirectory(), owner);
+            }
+            catch (Exception ex) { LogException(ex); }
         }
 
         private void InitializeApplication()

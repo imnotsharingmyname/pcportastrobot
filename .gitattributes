@@ -1,6 +1,11 @@
 # Shell scripts run on Linux: keep LF line endings in every checkout (CRLF breaks bash).
 *.sh text eol=lf
 
+# cmd.exe can miss labels and lines in batch files with LF line endings.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
 # git am --keep-cr needs LF patch files, including on Git for Windows.
 *.patch text eol=lf
 # Pipeline lists (keys and hashes only, no game code) are binary.

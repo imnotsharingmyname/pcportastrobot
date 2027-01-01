@@ -81,6 +81,14 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
+    <Page Include="Views\DeveloperMessageWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Page Include="Views\WhatsNewWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
     <Page Include="Views\HomeView.xaml">
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
@@ -124,6 +132,8 @@
     <Compile Include="Models\InstallationState.cs" />
     <Compile Include="Models\UpdateInfo.cs" />
     <Compile Include="Services\SettingsManager.cs" />
+    <Compile Include="Services\DeveloperMessage.cs" />
+    <Compile Include="Services\WhatsNew.cs" />
     <Compile Include="Services\ControllerPrompts.cs" />
     <Compile Include="Services\RenderResolutionPatcher.cs" />
     <Compile Include="Services\GameValidator.cs" />
@@ -174,6 +184,13 @@
     </Compile>
     <Compile Include="Views\MainWindow.xaml.cs">
       <DependentUpon>MainWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="Views\RainySky.cs" />
+    <Compile Include="Views\DeveloperMessageWindow.xaml.cs">
+      <DependentUpon>DeveloperMessageWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="Views\WhatsNewWindow.xaml.cs">
+      <DependentUpon>WhatsNewWindow.xaml</DependentUpon>
     </Compile>
     <Compile Include="Views\HomeView.xaml.cs">
       <DependentUpon>HomeView.xaml</DependentUpon>

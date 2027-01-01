@@ -1,0 +1,23 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="AstroHybrid.App.Avalonia.WhatsNewWindow"
+        Title="What's fixed"
+        Width="580" SizeToContent="Height" MaxHeight="680" CanResize="False" ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        Background="#101722"
+        FontFamily="{DynamicResource AppFont}">
+  <Grid RowDefinitions="Auto,*,Auto">
+    <StackPanel Margin="32,26,32,14" Spacing="4">
+      <TextBlock x:Name="UpdatedTo" FontSize="13" FontWeight="SemiBold" Foreground="#A9C5E8" />
+      <TextBlock Text="What we fixed" FontSize="28" FontWeight="SemiBold" Foreground="#F5F8FF" />
+    </StackPanel>
+    <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+      <StackPanel x:Name="Fixes" Margin="32,0,32,4" Spacing="17" />
+    </ScrollViewer>
+    <Border Grid.Row="2" BorderBrush="#1EFFFFFF" BorderThickness="0,1,0,0" Padding="30,18,30,21">
+      <Button x:Name="CloseButton" Content="Close" Click="Dismiss" IsDefault="True" IsCancel="True" Cursor="Hand"
+              HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Padding="14" CornerRadius="11" FontSize="14" FontWeight="SemiBold"
+              Background="#2C5280" Foreground="#F2F7FF" BorderBrush="#63799FD7" BorderThickness="1" />
+    </Border>
+  </Grid>
+</Window>

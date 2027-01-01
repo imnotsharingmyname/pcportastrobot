@@ -1,1904 +1,1994 @@
 {
   ".github/workflows/build-linux.yml": {
-    "mtime": 1796858673.6386204,
-    "seen": 1796858719.2690449,
-    "ast_hash": "0088342277767d40388bdcccb6095357",
+    "mtime": 1798831913.7343674,
+    "seen": 1798832090.0365102,
+    "ast_hash": "c4dc33d27252f429c952e1b443e61411",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/App.axaml.cs": {
-    "mtime": 1796673294.4848132,
-    "seen": 1796673329.0575302,
-    "ast_hash": "40c82bdfa3902bfff01911edde895fa2",
+    "mtime": 1798831663.612926,
+    "seen": 1798832090.0365167,
+    "ast_hash": "603ab2790625a6b08080d92cb957d735",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/AstroHybrid.App.Avalonia.csproj": {
-    "mtime": 1796858531.8890748,
-    "seen": 1796858598.8204749,
-    "ast_hash": "bfb929c42798836b1041b9e2fc100ea9",
+    "mtime": 1798831913.7333627,
+    "seen": 1798832090.0365202,
+    "ast_hash": "9c3cdad0e367d34341af035a1582396c",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/MainWindow.axaml.cs": {
-    "mtime": 1796763769.6362891,
-    "seen": 1796763901.5817978,
-    "ast_hash": "aa0d3d7f68b6d661a82abe2817cdf35d",
+    "mtime": 1798831913.888026,
+    "seen": 1798832090.0365243,
+    "ast_hash": "fc16ac95e904b499f6fe7becec474e89",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Program.cs": {
-    "mtime": 1796673294.4967983,
-    "seen": 1796673329.057536,
-    "ast_hash": "2f91ec6137bebdcdb0db993f4f273e6c",
+    "mtime": 1798831663.6177835,
+    "seen": 1798832090.0365255,
+    "ast_hash": "f511a4a89445584d15b2dacaac6996fc",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Services/Backend.cs": {
-    "mtime": 1796799052.4120986,
-    "seen": 1796799219.5715182,
-    "ast_hash": "01337a1f9b276c336d8d389136c8ed8d",
+    "mtime": 1798831664.2316074,
+    "seen": 1798832090.036527,
+    "ast_hash": "577825de122c0d16820ee7013b90e139",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Services/DisplaySizes.cs": {
-    "mtime": 1796673294.4988098,
-    "seen": 1796673329.0575385,
-    "ast_hash": "9a0fae22c1e34e6d2bb44c1e64610dc5",
+    "mtime": 1798831663.618653,
+    "seen": 1798832090.036528,
+    "ast_hash": "8f9b93b869e5a2257a4f9a221d03854b",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Services/UpdateService.cs": {
-    "mtime": 1796762887.4556618,
-    "seen": 1796763901.5818126,
-    "ast_hash": "9b29ca463024ad2831af84489d3f0b39",
+    "mtime": 1798831663.619113,
+    "seen": 1798832090.0365298,
+    "ast_hash": "42edbb3c1085f13264d3b82b3a07ffe9",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Services/VulkanDevices.cs": {
-    "mtime": 1796673294.5008373,
-    "seen": 1796673329.057541,
-    "ast_hash": "d27470b6d10e0fd4349507f7bfac594c",
+    "mtime": 1798831663.619113,
+    "seen": 1798832090.036531,
+    "ast_hash": "fcbac5986e8788c931c4b874972d3377",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/SetupWindow.axaml.cs": {
-    "mtime": 1796673294.5025852,
-    "seen": 1796673329.057542,
-    "ast_hash": "8d2497a3ea29a21348dfc4d5526088db",
+    "mtime": 1798831663.619113,
+    "seen": 1798832090.0365322,
+    "ast_hash": "3a7871edfebd144045a614e5980a39b6",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/AdvancedView.axaml.cs": {
-    "mtime": 1796673294.508178,
-    "seen": 1796673329.0575433,
-    "ast_hash": "73c3927b0961c1fcf30b6c3cca821706",
+    "mtime": 1798831664.2326086,
+    "seen": 1798832090.0365338,
+    "ast_hash": "95ec442fc4da9fa61375b854cbc6458d",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/CheatsView.axaml.cs": {
-    "mtime": 1796766743.434218,
-    "seen": 1796767479.8638132,
-    "ast_hash": "b7be681f9a196ba0f1121886b2ed231e",
+    "mtime": 1798831663.6214702,
+    "seen": 1798832090.0365348,
+    "ast_hash": "15c4d68f7328f89e319d81aa652801c9",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/ControllerView.axaml.cs": {
-    "mtime": 1796677877.0761952,
-    "seen": 1796678786.1725564,
-    "ast_hash": "6fdb13d299c29943f45dda6df51ca241",
+    "mtime": 1798831663.6226687,
+    "seen": 1798832090.036536,
+    "ast_hash": "e8b5b1806532dd1407dd2d630a69a36f",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/GraphicsView.axaml.cs": {
-    "mtime": 1796799052.4120986,
-    "seen": 1796799219.571532,
-    "ast_hash": "501d2a583b8355e0f255295ce4ba5f55",
+    "mtime": 1798831663.6237354,
+    "seen": 1798832090.0365374,
+    "ast_hash": "49ac0e0fcb93146b0f9c3e8f98167ed4",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/HomeView.axaml.cs": {
-    "mtime": 1796764209.3610625,
-    "seen": 1796767479.863821,
-    "ast_hash": "00e979510d57166737cff759f2cd4a8c",
+    "mtime": 1798831663.6237354,
+    "seen": 1798832090.0365386,
+    "ast_hash": "ea3c3078ae6bc87df03daaea6e59802d",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/IPageRefresh.cs": {
-    "mtime": 1796673294.5164409,
-    "seen": 1796673329.057549,
-    "ast_hash": "4bbe5175f9e529b381230c3716ad3d2f",
+    "mtime": 1798831663.6237354,
+    "seen": 1798832090.0365398,
+    "ast_hash": "fbfa3d422d40d1ddf5765c5805c418cd",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/InstallationView.axaml.cs": {
-    "mtime": 1796673294.51895,
-    "seen": 1796673329.0575504,
-    "ast_hash": "b766c675cb8b41472f33099ceed0a0a6",
+    "mtime": 1798831663.6250322,
+    "seen": 1798832090.0365412,
+    "ast_hash": "a452fae5bea0c3a78f77902aef4cc35a",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/SetupView.axaml.cs": {
-    "mtime": 1796673294.5199916,
-    "seen": 1796673329.0575514,
-    "ast_hash": "1bfe92b64120440d8c5b9eda578dd620",
+    "mtime": 1798831663.6250322,
+    "seen": 1798832090.0365427,
+    "ast_hash": "29c5da05eaa77f10684dab13363de99b",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/TrophiesView.axaml.cs": {
-    "mtime": 1796673294.5219858,
-    "seen": 1796673329.0575526,
-    "ast_hash": "5ec21f356727d2c04e7bb133dc232b2e",
+    "mtime": 1798831663.626033,
+    "seen": 1798832090.0365438,
+    "ast_hash": "294e82f15a52289a00b1f2c61a8b8b1f",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Views/TrophyPreviewWindow.cs": {
-    "mtime": 1796673294.5219858,
-    "seen": 1796673329.057554,
-    "ast_hash": "405ad7b5f7fdf21e149a8763c6c1bf28",
+    "mtime": 1798831663.626033,
+    "seen": 1798832090.036545,
+    "ast_hash": "e0b4090ed73e98171676370996650709",
     "semantic_hash": ""
   },
   "AstroHybrid.App/App.xaml": {
-    "mtime": 1796673294.5262132,
-    "seen": 1796673329.057555,
-    "ast_hash": "0a20a1f34eb4df6f071f4f8864c57a07",
+    "mtime": 1798831663.6270342,
+    "seen": 1798832090.0365484,
+    "ast_hash": "e95144b1dacefad069ef7a1446821217",
     "semantic_hash": ""
   },
   "AstroHybrid.App/App.xaml.cs": {
-    "mtime": 1796673294.5273557,
-    "seen": 1796673329.057556,
-    "ast_hash": "29ec96780a20dfea2e004c106983a30a",
+    "mtime": 1798831913.7333627,
+    "seen": 1798832090.0365498,
+    "ast_hash": "b41f30b51a8da8b3077c1a185735b22b",
     "semantic_hash": ""
   },
   "AstroHybrid.App/AstroHybrid.App.csproj": {
-    "mtime": 1796799052.4120986,
-    "seen": 1796799219.5715451,
-    "ast_hash": "d2a6558e0699b2876a37415214f46395",
+    "mtime": 1798831913.7323592,
+    "seen": 1798832090.0365512,
+    "ast_hash": "9addd00909d56b46de255a07333f12d4",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Converters.cs": {
-    "mtime": 1796673294.5288694,
-    "seen": 1796673329.0575588,
-    "ast_hash": "0587a31eb3ba04e5daccf2e620b7b1bb",
+    "mtime": 1798831663.6281729,
+    "seen": 1798832090.0365524,
+    "ast_hash": "da16d0908b3a0fd27947531d7fb47f28",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Models/AppSettings.cs": {
-    "mtime": 1796799052.4120986,
-    "seen": 1796799219.571548,
-    "ast_hash": "a4091c301cbeaa6d5861592195344037",
+    "mtime": 1798831664.2336094,
+    "seen": 1798832090.0365536,
+    "ast_hash": "f740da0812e95240cb66ae83b522ae75",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Models/CheatCatalog.cs": {
-    "mtime": 1796766743.4372444,
-    "seen": 1796767479.8638551,
-    "ast_hash": "51465dd81bffe6f460660a31b6c8d189",
+    "mtime": 1798831663.6291754,
+    "seen": 1798832090.036555,
+    "ast_hash": "6a8388ac015f2bd83c32c0ec71476ae9",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Models/GameInfo.cs": {
-    "mtime": 1796673294.5320058,
-    "seen": 1796673329.0575624,
-    "ast_hash": "98cbbdb1bf442acaddd6f8cfd9d9144e",
+    "mtime": 1798831663.6291754,
+    "seen": 1798832090.0365562,
+    "ast_hash": "6aeca798125d1dca2878f378c4a4f34b",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Models/HardwareInfo.cs": {
-    "mtime": 1796673294.5330505,
-    "seen": 1796673329.0575633,
-    "ast_hash": "c026b5bb5c9c7bc9622a7a5ac6286b68",
+    "mtime": 1798831663.6302238,
+    "seen": 1798832090.036558,
+    "ast_hash": "75b429ba410f6e30c2e98754b33bd3be",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Models/InstallationState.cs": {
-    "mtime": 1796673294.5330505,
-    "seen": 1796673329.0575647,
-    "ast_hash": "4fd948da6a1ee4dc3e78f98b3607d71a",
+    "mtime": 1798831663.6302238,
+    "seen": 1798832090.036559,
+    "ast_hash": "c5c770111cb86b548678491a154dff5c",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Models/UpdateInfo.cs": {
-    "mtime": 1796675060.741097,
-    "seen": 1796678786.1725788,
-    "ast_hash": "68df13a55cd0b9d7675b779c7e47dd10",
+    "mtime": 1798831663.6302238,
+    "seen": 1798832090.0365617,
+    "ast_hash": "17a782d05c81ae6dbbfa5b170c7e8109",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Models/WindowSizeOptions.cs": {
-    "mtime": 1796673294.5350597,
-    "seen": 1796673329.0575666,
-    "ast_hash": "e76986492443b7702d3888c6fea97ada",
+    "mtime": 1798831663.63126,
+    "seen": 1798832090.036563,
+    "ast_hash": "06f5e4cdd6deacdc548c889c8eb227d3",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Properties/AssemblyInfo.cs": {
-    "mtime": 1796858531.884617,
-    "seen": 1796858598.8205173,
-    "ast_hash": "4bd9aa2b7c84b77d595294f09668e2ee",
+    "mtime": 1798831913.7333627,
+    "seen": 1798832090.036564,
+    "ast_hash": "cdca7ebc8619a4a31973b74817db63f8",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Properties/Resources.Designer.cs": {
-    "mtime": 1796673294.5370858,
-    "seen": 1796673329.057569,
-    "ast_hash": "a83c43bab9ce587b02ffc14cc9158b03",
+    "mtime": 1798831663.63126,
+    "seen": 1798832090.0365655,
+    "ast_hash": "4a8ace63c27e09b3bd879e9beea3e576",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Resources/Styles.xaml": {
-    "mtime": 1796673294.540137,
-    "seen": 1796673329.0575702,
-    "ast_hash": "551aa02983c98ea7192fb912957f82ab",
+    "mtime": 1798831663.6322803,
+    "seen": 1798832090.0365667,
+    "ast_hash": "2aecc536511251731269da5535a4e296",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Resources/Theme.xaml": {
-    "mtime": 1796673294.5411582,
-    "seen": 1796673329.0575714,
-    "ast_hash": "508a9536ed01fcf99bf2ec10b1f70d7e",
+    "mtime": 1798831663.6334484,
+    "seen": 1798832090.0365682,
+    "ast_hash": "75ee1afdc1bad0855fea5350cb18dd22",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/Bc7.cs": {
-    "mtime": 1796673294.5490212,
-    "seen": 1796673329.0575726,
-    "ast_hash": "54c31ef957e269981f1f4fabc0f4a0b7",
+    "mtime": 1798831663.6369407,
+    "seen": 1798832090.0365694,
+    "ast_hash": "eb9dc3a14f76d0538620f228afca96ea",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/BuildManager.cs": {
-    "mtime": 1796673294.5490212,
-    "seen": 1796673329.0575736,
-    "ast_hash": "454fc7abd73e44b2a4feec29239ea667",
+    "mtime": 1798831663.6369407,
+    "seen": 1798832090.0365705,
+    "ast_hash": "0ccc64bcf089ac5a53768875fcc09b29",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/ControllerDetector.cs": {
-    "mtime": 1796673294.5501604,
-    "seen": 1796673329.057575,
-    "ast_hash": "38e97e145dec67c0ae1ed3014d7ea511",
+    "mtime": 1798831663.6369407,
+    "seen": 1798832090.036572,
+    "ast_hash": "46e42bdc5a3f01f99b7f6beb6a6887c0",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/ControllerPrompts.cs": {
-    "mtime": 1796673294.5511644,
-    "seen": 1796673329.057576,
-    "ast_hash": "3dff73c19a50716af61a638d3a0b226b",
+    "mtime": 1798831663.6379437,
+    "seen": 1798832090.0365734,
+    "ast_hash": "85e1bb2a09cc1cf8aa5a68c4f9064afe",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/GameSetup.cs": {
-    "mtime": 1796858530.9756167,
-    "seen": 1796858598.8205283,
-    "ast_hash": "ef12cbc1c53a1c9223825f7d30d5d638",
+    "mtime": 1798831678.7591424,
+    "seen": 1798832090.036576,
+    "ast_hash": "8f79a490fa5599d62a8b2a82be1a9a04",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/GameSource.cs": {
-    "mtime": 1796673294.5532873,
-    "seen": 1796673329.057578,
-    "ast_hash": "e08e67b054c8df238e8b21b608577f8e",
+    "mtime": 1798831663.6389458,
+    "seen": 1798832090.0365772,
+    "ast_hash": "12c20dc1347c7c910fdfd0073e03d0a8",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/GameValidator.cs": {
-    "mtime": 1796673294.5543041,
-    "seen": 1796673329.0575793,
-    "ast_hash": "1f468d6c46f0e0d66b0431242a30d95a",
+    "mtime": 1798831663.6389458,
+    "seen": 1798832090.036579,
+    "ast_hash": "867d2ce5e0cba12fe79e69022d1ee97a",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/HardwareDetector.cs": {
-    "mtime": 1796799052.4120986,
-    "seen": 1796799219.571579,
-    "ast_hash": "23b2928ee27f4e0139b87b79594505b0",
+    "mtime": 1798831663.6399996,
+    "seen": 1798832090.036582,
+    "ast_hash": "d9b8ee6a36044d2695a794b0186024f9",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/HeadlessProcessLifetime.cs": {
-    "mtime": 1796673294.5563269,
-    "seen": 1796673329.0575821,
-    "ast_hash": "00672be3ac4ddfa65f4263bb51750aa3",
+    "mtime": 1798831663.6399996,
+    "seen": 1798832090.0365832,
+    "ast_hash": "478f5cb0ae801aaefdcf382ec837ad10",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/InlineProgress.cs": {
-    "mtime": 1796673294.5573268,
-    "seen": 1796673329.057583,
-    "ast_hash": "c817eeb25117646ed3cd3c242c42d24f",
+    "mtime": 1798831663.6410034,
+    "seen": 1798832090.0365844,
+    "ast_hash": "d15a23347c2b629caff4cab8815fb33e",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/InstallationManager.cs": {
-    "mtime": 1796673294.5573268,
-    "seen": 1796673329.0575843,
-    "ast_hash": "7f78b5145da7698b7b417cf1f18948d4",
+    "mtime": 1798831663.6410034,
+    "seen": 1798832090.0365858,
+    "ast_hash": "a2ced732160b4ccad500bcd8d449e060",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/KeyBindings.cs": {
-    "mtime": 1796673294.558831,
-    "seen": 1796673329.0575855,
-    "ast_hash": "87fb747b68d5efb2a0e941844e0458ce",
+    "mtime": 1798831663.6410034,
+    "seen": 1798832090.036587,
+    "ast_hash": "2507c8b17818c65b826c83b60d75d479",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/KeyboardPrompts.cs": {
-    "mtime": 1796673294.5598438,
-    "seen": 1796673329.0575867,
-    "ast_hash": "63832d6e305f4afcd00c63061ff6f3d6",
+    "mtime": 1798831663.6420069,
+    "seen": 1798832090.0365882,
+    "ast_hash": "0a2bccc24c34b22ad2435ce9f1c9ff71",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/LauncherService.cs": {
-    "mtime": 1796858478.2978554,
-    "seen": 1796858598.8205414,
-    "ast_hash": "ea1c8038e9f7251389c1da5c90a80fdf",
+    "mtime": 1798831664.2348106,
+    "seen": 1798832090.0365896,
+    "ast_hash": "860005bdc5b7aaa96af01b4e5d6863d5",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/PackageReader.cs": {
-    "mtime": 1796673294.5624015,
-    "seen": 1796673329.0575888,
-    "ast_hash": "3c5adf0de3ae4fad11a90ace92d73c80",
+    "mtime": 1798831663.6420069,
+    "seen": 1798832090.0365908,
+    "ast_hash": "f6451e8dd9a90bb7c258fcc94291e64d",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/Patch0107.cs": {
-    "mtime": 1796673294.5628574,
-    "seen": 1796673329.05759,
-    "ast_hash": "d669f29a7f3df736413dcb61526178d3",
+    "mtime": 1798831663.6431568,
+    "seen": 1798832090.0365922,
+    "ast_hash": "56aa79596fbe33ef8edf2543db093244",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/RenderResolutionPatcher.cs": {
-    "mtime": 1796673294.5637105,
-    "seen": 1796673329.057591,
-    "ast_hash": "bdc899e7382d7973b2707d610bd08105",
+    "mtime": 1798831663.6431568,
+    "seen": 1798832090.0365934,
+    "ast_hash": "192ac1a0c0a012cc8a34c0aa632a28a3",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/RumbleSetting.cs": {
-    "mtime": 1796673294.564215,
-    "seen": 1796673329.0575924,
-    "ast_hash": "bf4a51f8c605e24451d4231aedbacf9d",
+    "mtime": 1798831663.6431568,
+    "seen": 1798832090.0365946,
+    "ast_hash": "9aa9c4e1ca72ff6c201da813ed3301e8",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/SelfUnwrapper.cs": {
-    "mtime": 1796673294.5657454,
-    "seen": 1796673329.0575933,
-    "ast_hash": "9391e2da5390914979125638131b0674",
+    "mtime": 1798831663.6431568,
+    "seen": 1798832090.0365975,
+    "ast_hash": "932d8efd034fc44cbebdba822d6f4e2a",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/SettingsManager.cs": {
-    "mtime": 1796673294.5663674,
-    "seen": 1796673329.0576031,
-    "ast_hash": "e9732505b14b13ef9bdbddc42f305b0a",
+    "mtime": 1798831663.644235,
+    "seen": 1798832090.0365987,
+    "ast_hash": "855c2885022bb7692777b4deb799624b",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/ShaderPrep.cs": {
-    "mtime": 1796673294.5681934,
-    "seen": 1796673329.0576046,
-    "ast_hash": "6647afd1e983a915a92aa54a6e52ab0d",
+    "mtime": 1798831663.644235,
+    "seen": 1798832090.0366,
+    "ast_hash": "1192a4d2bda5a4d9fbebb7b4c92d3b14",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/Trophies/TrophyArchive.cs": {
-    "mtime": 1796673294.5687141,
-    "seen": 1796673329.057606,
-    "ast_hash": "a223fdeed21da45989e1f9c1202f2d1d",
+    "mtime": 1798831663.644235,
+    "seen": 1798832090.0366013,
+    "ast_hash": "1b6d8c28f5d7a2330ed61ca2b9073f3f",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/Trophies/TrophyCatalog.cs": {
-    "mtime": 1796673294.5697684,
-    "seen": 1796673329.0576072,
-    "ast_hash": "711c4891976461354ac0cb27ec250134",
+    "mtime": 1798831663.644235,
+    "seen": 1798832090.036603,
+    "ast_hash": "a8eac233e0f8f1090722f976e792fb65",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/Trophies/TrophyNotificationOptions.cs": {
-    "mtime": 1796673294.5712745,
-    "seen": 1796673329.0576086,
-    "ast_hash": "2d0c6df5709ba21bdd043622745a1154",
+    "mtime": 1798831663.645243,
+    "seen": 1798832090.0366044,
+    "ast_hash": "a7689164f95d8c2c48c782fa3462b534",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/Trophies/TrophyNotifications.cs": {
-    "mtime": 1796673294.5719435,
-    "seen": 1796673329.0576098,
-    "ast_hash": "5f0e992a2e60095296eee6405b6ee0d8",
+    "mtime": 1798831663.645243,
+    "seen": 1798832090.0366056,
+    "ast_hash": "570b537745642783623d3201098d1e6f",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/Trophies/TrophyPackage.cs": {
-    "mtime": 1796673294.572448,
-    "seen": 1796673329.0576108,
-    "ast_hash": "792ec43497b4f15b38747ca1bc8063d6",
+    "mtime": 1798831663.645243,
+    "seen": 1798832090.0366073,
+    "ast_hash": "bee641e79268c0db3c118515b1939faf",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/Trophies/TrophyProgress.cs": {
-    "mtime": 1796673294.5730817,
-    "seen": 1796673329.0576117,
-    "ast_hash": "82fac05850f2b95074e7fe01244ef34f",
+    "mtime": 1798831663.645243,
+    "seen": 1798832090.0366085,
+    "ast_hash": "5c2e5f2e8768200b54218e63a8d86a40",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/Trophies/TrophySoundPlayer.cs": {
-    "mtime": 1796673294.5741465,
-    "seen": 1796673329.057613,
-    "ast_hash": "c6d733b2317d1ada9249534e4dd35008",
+    "mtime": 1798831663.6462467,
+    "seen": 1798832090.03661,
+    "ast_hash": "f1d31f6e4bedf04412b6c1a03c149175",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/UpdateService.cs": {
-    "mtime": 1796763156.1571426,
-    "seen": 1796763901.581984,
-    "ast_hash": "fe65ef9ca89fe158f6db2c0a2c257fe6",
+    "mtime": 1798831663.6462467,
+    "seen": 1798832090.036611,
+    "ast_hash": "e1eee1f961d07867adc8c67909e2f8b1",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/ZArchiveReader.cs": {
-    "mtime": 1796673294.576181,
-    "seen": 1796673329.0576153,
-    "ast_hash": "545b68399c7c25374405d4f6bf4d7510",
+    "mtime": 1798831663.6462467,
+    "seen": 1798832090.036614,
+    "ast_hash": "545bf0433860accf06046fa345a89378",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/AdvancedSettingsViewModel.cs": {
-    "mtime": 1796673294.5771806,
-    "seen": 1796673329.0576165,
-    "ast_hash": "78583ca8172caeb064ecb70aa34d4401",
+    "mtime": 1798831664.2348106,
+    "seen": 1798832090.0366151,
+    "ast_hash": "6a398fabe21674c196488282ebbde191",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/CheatsSettingsViewModel.cs": {
-    "mtime": 1796766743.440283,
-    "seen": 1796767479.8639932,
-    "ast_hash": "a729172e52393f01886bd6131aaf589c",
+    "mtime": 1798831663.6472502,
+    "seen": 1798832090.0366166,
+    "ast_hash": "f9d385361aa97cef011a3d3d4af884a5",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/ControllerSettingsViewModel.cs": {
-    "mtime": 1796766138.3486683,
-    "seen": 1796767479.8639956,
-    "ast_hash": "ce2846ab351e88331515490356d8e211",
+    "mtime": 1798831663.6472502,
+    "seen": 1798832090.0366178,
+    "ast_hash": "de00ae258da038c9803f09bc501e1c61",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/GraphicsSettingsViewModel.cs": {
-    "mtime": 1796799052.4120986,
-    "seen": 1796799219.5716186,
-    "ast_hash": "04455ab465c45177439b0c7d39195652",
+    "mtime": 1798831663.6472502,
+    "seen": 1798832090.0366192,
+    "ast_hash": "cf43863f72b4c38ba8cefe9ec253785e",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/HomeViewModel.cs": {
-    "mtime": 1796673294.581209,
-    "seen": 1796673329.057621,
-    "ast_hash": "947c0b22ac547dccd30acc1e5fd82a8d",
+    "mtime": 1798831663.648254,
+    "seen": 1798832090.0366206,
+    "ast_hash": "9ea337b94a13b573671cb57d4eb2e2bf",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/InstallationViewModel.cs": {
-    "mtime": 1796673294.582226,
-    "seen": 1796673329.0576222,
-    "ast_hash": "f8c1ad229e05574c871c5037f963fa82",
+    "mtime": 1798831663.648254,
+    "seen": 1798832090.0366218,
+    "ast_hash": "e83c86a68d90c2fd1d882552d317e76b",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/MainWindowViewModel.cs": {
-    "mtime": 1796799052.4120986,
-    "seen": 1796799219.5716224,
-    "ast_hash": "8bf0b975fec7019d3a9b7982b7754518",
+    "mtime": 1798831663.648254,
+    "seen": 1798832090.036623,
+    "ast_hash": "a376e04ccd8e3d55c131179bbb91bd2a",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/RelayCommand.cs": {
-    "mtime": 1796763516.2032263,
-    "seen": 1796763901.5820088,
-    "ast_hash": "e39aa3ecadedf417428d0925e1bb31e4",
+    "mtime": 1798831663.648254,
+    "seen": 1798832090.0366247,
+    "ast_hash": "53e37b8c5b0f5d42f445fb6cf0f0cc50",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/SetupWizardViewModel.cs": {
-    "mtime": 1796673294.5862246,
-    "seen": 1796673329.0576258,
-    "ast_hash": "87bad3e73707f7100e475d06b602a38b",
+    "mtime": 1798831663.6495132,
+    "seen": 1798832090.0366259,
+    "ast_hash": "3fe40b7991a4de77f9ebbb23e36eb583",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/TrophiesViewModel.cs": {
-    "mtime": 1796673294.5872245,
-    "seen": 1796673329.057627,
-    "ast_hash": "5a59a2d2517f53a2468e24d379ac0dfa",
+    "mtime": 1798831663.6495132,
+    "seen": 1798832090.0366275,
+    "ast_hash": "ed12f37312d5500c13df1ae158032aa5",
     "semantic_hash": ""
   },
   "AstroHybrid.App/ViewModels/ViewModelBase.cs": {
-    "mtime": 1796673294.5887272,
-    "seen": 1796673329.0576282,
-    "ast_hash": "dc5cec905879346ecec254acdfc7be73",
+    "mtime": 1798831663.6495132,
+    "seen": 1798832090.0366287,
+    "ast_hash": "8b351288c3f7bd0741f82c99c182f118",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/AdvancedSettingsView.xaml": {
-    "mtime": 1796673294.5892303,
-    "seen": 1796673329.057629,
-    "ast_hash": "91b6dc5b0844aa67083d97033ee18afd",
+    "mtime": 1798831664.2358115,
+    "seen": 1798832090.0366302,
+    "ast_hash": "8aa44e80b498c36d784e2400c4b1be04",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/AdvancedSettingsView.xaml.cs": {
-    "mtime": 1796673294.590242,
-    "seen": 1796673329.0576305,
-    "ast_hash": "668060579954e1ba23b8d236ee60ff56",
+    "mtime": 1798831663.6505318,
+    "seen": 1798832090.0366316,
+    "ast_hash": "6e2c286b5b67ae1a3e05373aa060dfc4",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/CheatsSettingsView.xaml": {
-    "mtime": 1796673294.5912523,
-    "seen": 1796673329.0576315,
-    "ast_hash": "c5cb82e80fbadf519c2ac75dbe90858f",
+    "mtime": 1798831663.6505318,
+    "seen": 1798832090.0366328,
+    "ast_hash": "0e5ea2635e331f624f5edabb201327cc",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/CheatsSettingsView.xaml.cs": {
-    "mtime": 1796673294.5922644,
-    "seen": 1796673329.0576327,
-    "ast_hash": "56809fd5d6d0ab82a99d81a532393a1e",
+    "mtime": 1798831663.6505318,
+    "seen": 1798832090.0366342,
+    "ast_hash": "efd6720b679291d668dc1ea6ae0960de",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/ControllerSettingsView.xaml": {
-    "mtime": 1796677877.074114,
-    "seen": 1796678786.172649,
-    "ast_hash": "02a8926c8da068134429db589d078d82",
+    "mtime": 1798831663.6515324,
+    "seen": 1798832090.0366354,
+    "ast_hash": "8a41768cccdf82c2d5244d6b54379d9a",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/ControllerSettingsView.xaml.cs": {
-    "mtime": 1796673294.5942786,
-    "seen": 1796673329.0576353,
-    "ast_hash": "12cfceac8c0b16da44a648ff155d581f",
+    "mtime": 1798831663.6515324,
+    "seen": 1798832090.0366366,
+    "ast_hash": "2e24717545e5c0e0948efc8c56fddeb8",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/Converters.cs": {
-    "mtime": 1796673294.5942786,
-    "seen": 1796673329.0576363,
-    "ast_hash": "8eadb28a1d8393b78f9bef2d88345ba1",
+    "mtime": 1798831663.6521409,
+    "seen": 1798832090.0366383,
+    "ast_hash": "ae83096e64d3e08b913603fecb512fa4",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/GraphicsSettingsView.xaml": {
-    "mtime": 1796799052.422525,
-    "seen": 1796799219.5716393,
-    "ast_hash": "96363f8af42f33e57f5a0b446f3da825",
+    "mtime": 1798831663.6521409,
+    "seen": 1798832090.0366428,
+    "ast_hash": "7e72cb6b2fb0c9478f633f54dcbc5af6",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/GraphicsSettingsView.xaml.cs": {
-    "mtime": 1796673294.596293,
-    "seen": 1796673329.0576386,
-    "ast_hash": "6c1ca06a2e9956fa6d3f594103a335d4",
+    "mtime": 1798831663.6521409,
+    "seen": 1798832090.036644,
+    "ast_hash": "70c48c07e9365c8b636840c35a16f1c8",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/HomeView.xaml": {
-    "mtime": 1796762851.436707,
-    "seen": 1796763901.5820465,
-    "ast_hash": "0904098ee53894c8df22a1e0bbe87a1a",
+    "mtime": 1798831663.6521409,
+    "seen": 1798832090.0366454,
+    "ast_hash": "4af0393c2cbf76ed6957a42a75b9ddc9",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/HomeView.xaml.cs": {
-    "mtime": 1796673294.5983176,
-    "seen": 1796673329.0576417,
-    "ast_hash": "f388bf0d7907780224fe2b141d65c666",
+    "mtime": 1798831663.6532917,
+    "seen": 1798832090.0366466,
+    "ast_hash": "cf5842d31df3e7841808b1fb181ce131",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/InstallationView.xaml": {
-    "mtime": 1796673294.5988288,
-    "seen": 1796673329.057643,
-    "ast_hash": "e849795353eace5a1fb6525c76c0314b",
+    "mtime": 1798831663.6532917,
+    "seen": 1798832090.036648,
+    "ast_hash": "569428ef382510c5e5acfbf2a3d2b89b",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/InstallationView.xaml.cs": {
-    "mtime": 1796673294.5998414,
-    "seen": 1796673329.0576444,
-    "ast_hash": "03b7f794ec2308aaafd7a1e7035f890b",
+    "mtime": 1798831663.6532917,
+    "seen": 1798832090.0366495,
+    "ast_hash": "c00b9b502219c451017d4689847df7fd",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/MainWindow.xaml": {
-    "mtime": 1796673294.601147,
-    "seen": 1796673329.0576453,
-    "ast_hash": "ef52275e7ea840b0ac72e2beebd46fd5",
+    "mtime": 1798831663.6532917,
+    "seen": 1798832090.0366507,
+    "ast_hash": "0db18f8385ef2a5a0cbe76548516582f",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/MainWindow.xaml.cs": {
-    "mtime": 1796673294.6020617,
-    "seen": 1796673329.0576465,
-    "ast_hash": "f29f5733f8ef1f6948f52dbd4c001d33",
+    "mtime": 1798831663.6532917,
+    "seen": 1798832090.036652,
+    "ast_hash": "69e8382bde85a628aa7910ffc64d2cdc",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/SetupWizard.xaml": {
-    "mtime": 1796673294.603195,
-    "seen": 1796673329.0576477,
-    "ast_hash": "afc2e29c19e009153e4db31c11eaf7d0",
+    "mtime": 1798831663.6545591,
+    "seen": 1798832090.0366547,
+    "ast_hash": "c72e6b5050e6d671665c1fc01c6d3c13",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/SetupWizard.xaml.cs": {
-    "mtime": 1796673294.603195,
-    "seen": 1796673329.057649,
-    "ast_hash": "e0cc023e9c30825ff961e319de043bf8",
+    "mtime": 1798831663.6545591,
+    "seen": 1798832090.0366561,
+    "ast_hash": "4f294e20c8352afed5ff392c36005774",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/ShaderPrepWindow.cs": {
-    "mtime": 1796673294.603195,
-    "seen": 1796673329.0576499,
-    "ast_hash": "abfab2d3cc8a4e11a1f730739a65eb5b",
+    "mtime": 1798831663.6545591,
+    "seen": 1798832090.0366573,
+    "ast_hash": "298dbdbe77d7b5e1ab3c2bb6365b55c3",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/TrophiesView.xaml": {
-    "mtime": 1796673294.605245,
-    "seen": 1796673329.0576513,
-    "ast_hash": "3a39c80aa8fb2edd0c010af629c3c2f5",
+    "mtime": 1798831663.6545591,
+    "seen": 1798832090.0366588,
+    "ast_hash": "3aa6e78fb76e3be51c16d5b45b4b5ae3",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/TrophiesView.xaml.cs": {
-    "mtime": 1796673294.605245,
-    "seen": 1796673329.0576522,
-    "ast_hash": "5316494d33f1d5282822caa3248b7fad",
+    "mtime": 1798831663.6555774,
+    "seen": 1798832090.0366602,
+    "ast_hash": "1ca73d635c3afe733fc0aa2e29d9958c",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Views/TrophyPreviewWindow.cs": {
-    "mtime": 1796673294.605245,
-    "seen": 1796673329.0576534,
-    "ast_hash": "04ea7f28324ebafa724db7f8b944f15a",
+    "mtime": 1798831663.6555774,
+    "seen": 1798832090.0366614,
+    "ast_hash": "7e99f754730928a4f0b19a3d800d07c1",
     "semantic_hash": ""
   },
   "AstroHybrid.App/packages.lock.json": {
-    "mtime": 1796673294.6082606,
-    "seen": 1796673329.0576549,
-    "ast_hash": "7fdabc807c09d528c7cbbcf1312d97d9",
+    "mtime": 1798831663.6555774,
+    "seen": 1798832090.0366657,
+    "ast_hash": "ed2c8afa89e206a50c2b9db9f8fc1714",
     "semantic_hash": ""
   },
   "Run-AstroHybrid-Linux.sh": {
-    "mtime": 1796673294.6325967,
-    "seen": 1796673329.0576558,
+    "mtime": 1798831663.6648035,
+    "seen": 1798832090.0366673,
     "ast_hash": "631960405b5ee4c3a2311e0499bffcf0",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astroCheatMenu.cpp": {
-    "mtime": 1796763621.5182273,
-    "seen": 1796763901.58209,
-    "ast_hash": "2127c621147339f249aab95eeda85893",
+    "mtime": 1798831663.6863115,
+    "seen": 1798832090.036669,
+    "ast_hash": "264c12fa1786eb3bc45add7eed1c7d74",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astroCheatMenu.h": {
-    "mtime": 1796673294.6987562,
-    "seen": 1796673329.0576582,
-    "ast_hash": "f3af50eeebb68e9eeb0eb5154ca99eb1",
+    "mtime": 1798831663.6863115,
+    "seen": 1798832090.0366702,
+    "ast_hash": "b6a9f949f74ed1dbf1c394b607c683c2",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astroCheatRuntime.cpp": {
-    "mtime": 1796766743.444363,
-    "seen": 1796767479.8641007,
-    "ast_hash": "58698fc575b699839bfe97624ee4c545",
+    "mtime": 1798831663.6870651,
+    "seen": 1798832090.0366714,
+    "ast_hash": "961492ac036ddce0a591115bba6d2b89",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astroCheatRuntime.h": {
-    "mtime": 1796766743.445366,
-    "seen": 1796767479.8641038,
-    "ast_hash": "2873a8774fc8bdc6a0f1bd5603090a92",
+    "mtime": 1798831663.6870651,
+    "seen": 1798832090.0366728,
+    "ast_hash": "8fb3e6c86a39b6cac2fd54af8918c6e0",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astroControlCentre.cpp": {
-    "mtime": 1796766248.2494376,
-    "seen": 1796767479.8641067,
-    "ast_hash": "43f71b5fb9c11b6dd47064d3561a6778",
+    "mtime": 1798831663.6880662,
+    "seen": 1798832090.036674,
+    "ast_hash": "4560d24eaf2f0f93a7b665e9eeb7fb19",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astroControlCentre.h": {
-    "mtime": 1796766248.2489295,
-    "seen": 1796767479.8641098,
-    "ast_hash": "c286b65e48e2e8cde731555d7e67f0ab",
+    "mtime": 1798831663.6884818,
+    "seen": 1798832090.0366752,
+    "ast_hash": "42c72a84b6b5d394043836655043e937",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astro_cheat_menu_logic.h": {
-    "mtime": 1796677706.8833299,
-    "seen": 1796678786.172683,
-    "ast_hash": "eeeae2afaff8b84cc0f8387a8268b78a",
+    "mtime": 1798831663.6884818,
+    "seen": 1798832090.036678,
+    "ast_hash": "8d257c0e23db06933d17d12beaa08970",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astro_cheats.h": {
-    "mtime": 1796766743.4473982,
-    "seen": 1796767479.8641205,
-    "ast_hash": "6bbdd406716c4969f0738a8772b1ec1c",
+    "mtime": 1798831663.6894832,
+    "seen": 1798832090.0366795,
+    "ast_hash": "ab48863bdf38f711fdbe500dc3f0664b",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astro_param_tree.h": {
-    "mtime": 1796766743.4505262,
-    "seen": 1796767479.8641307,
-    "ast_hash": "a30c5f411a955e204627e98c8392e8ba",
+    "mtime": 1798831663.6905594,
+    "seen": 1798832090.0366836,
+    "ast_hash": "2d28087d2e1aa61744e785316f027e4b",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/ArchiveSetupTests.cs": {
-    "mtime": 1796673294.8689146,
-    "seen": 1796673329.057667,
-    "ast_hash": "bf4bda8d02697f7eeaa13a7e9bf9ca2b",
+    "mtime": 1798831663.7478895,
+    "seen": 1798832090.0366848,
+    "ast_hash": "b92148c245a96499a96f399943d523c6",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/AstroHybrid.App.Tests.csproj": {
-    "mtime": 1796858478.2978554,
-    "seen": 1796858598.820627,
-    "ast_hash": "3404b0649d9908bd5a731b2f15995b02",
+    "mtime": 1798831913.7323592,
+    "seen": 1798832090.0366862,
+    "ast_hash": "4ddef367ab6e15909d8f91f62fc88090",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/AsyncStagingTests.cs": {
-    "mtime": 1796673294.870962,
-    "seen": 1796673329.0576694,
-    "ast_hash": "a5b0ac84f21b519cdcf4bfbf55cbf4e4",
+    "mtime": 1798831663.7478895,
+    "seen": 1798832090.0366876,
+    "ast_hash": "c5cec0aeac0edcf75fa543cc2ad9d435",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/Batch2MaintenanceTests.cs": {
-    "mtime": 1796673294.8720844,
-    "seen": 1796673329.0576704,
-    "ast_hash": "9e6c02285ae4102a315dbfca2562a538",
+    "mtime": 1798831663.7478895,
+    "seen": 1798832090.0366888,
+    "ast_hash": "6e5f4d9436df1bb47b7bf2f1c14c7e82",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/BuildManagerTests.cs": {
-    "mtime": 1796673294.8730967,
-    "seen": 1796673329.0576718,
-    "ast_hash": "d409ecb4867e3388b782f0262f4c2daa",
+    "mtime": 1798831663.7478895,
+    "seen": 1798832090.0366902,
+    "ast_hash": "d4d6882d01bfaf9d3f98a8636ee916b4",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/ControlCentreSettingsTests.cs": {
-    "mtime": 1796677973.446864,
-    "seen": 1796678786.1726937,
-    "ast_hash": "abf87e50e281214d5d8405179db43bca",
+    "mtime": 1798831663.7478895,
+    "seen": 1798832090.0366914,
+    "ast_hash": "34e4ad4bd2d17447a41deab4a060f156",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/ControllerDetectorTests.cs": {
-    "mtime": 1796673294.8751094,
-    "seen": 1796673329.057674,
-    "ast_hash": "67cfc6fc0d90c14d0e2cca5d45256d0c",
+    "mtime": 1798831663.7493272,
+    "seen": 1798832090.0366926,
+    "ast_hash": "33d3b4d780d00ccf7cd19e2ad9bd8d1c",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/ControllerPromptsTests.cs": {
-    "mtime": 1796673294.8761752,
-    "seen": 1796673329.0576751,
-    "ast_hash": "90b3f973553c992f6e295004ddc0b167",
+    "mtime": 1798831663.7493272,
+    "seen": 1798832090.0366943,
+    "ast_hash": "af343170694cac61dcd5725d2a5a1355",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/CrashLogTests.cs": {
-    "mtime": 1796763245.2915764,
-    "seen": 1796763901.5821471,
-    "ast_hash": "d30ddf5e5ad04574814dfb3551076e83",
+    "mtime": 1798831663.7493272,
+    "seen": 1798832090.0366955,
+    "ast_hash": "3dc7c3995fd4acc684e8ace1f0cd51ee",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/FrameGenLaunchTests.cs": {
-    "mtime": 1796673294.8773055,
-    "seen": 1796673329.0576773,
-    "ast_hash": "8b7f0157492a44aa577fce7c910cf531",
+    "mtime": 1798831663.7493272,
+    "seen": 1798832090.036698,
+    "ast_hash": "4f4a3ffb9becd67e67cac6ef4bc954b7",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/GameSetupPatchTests.cs": {
-    "mtime": 1796673294.8783064,
-    "seen": 1796673329.0576787,
-    "ast_hash": "36b4ca644682123a4f3706b3baec96ec",
+    "mtime": 1798831678.7679584,
+    "seen": 1798832090.0367012,
+    "ast_hash": "d848210656b19e617082eae8fd30b975",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/GameSourceTests.cs": {
-    "mtime": 1796673294.8789163,
-    "seen": 1796673329.0576797,
-    "ast_hash": "7350869c509a16b07145794e7ed4bf15",
+    "mtime": 1798831663.7503464,
+    "seen": 1798832090.0367024,
+    "ast_hash": "437b9ce4cb34163a63eca7b5348008e5",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/GameValidatorArchiveTests.cs": {
-    "mtime": 1796673294.8789163,
-    "seen": 1796673329.0576808,
-    "ast_hash": "f187564f50f7124d6d12141d2b2da7e1",
+    "mtime": 1798831663.7503464,
+    "seen": 1798832090.0367038,
+    "ast_hash": "5c073c2e4744c80ad62b87f6ba380696",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/GameValidatorFolderTests.cs": {
-    "mtime": 1796673294.8799505,
-    "seen": 1796673329.0576823,
-    "ast_hash": "8970b2dd5299e90b476a5fc4fcc9a58d",
+    "mtime": 1798831663.7503464,
+    "seen": 1798832090.036705,
+    "ast_hash": "2eeff37e97f379ffe382497a7f5695ac",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/HardwareDetectorTests.cs": {
-    "mtime": 1796799052.422525,
-    "seen": 1796799219.5716975,
-    "ast_hash": "c8322f5467c381770a8e91e471121dd9",
+    "mtime": 1798831663.7503464,
+    "seen": 1798832090.0367062,
+    "ast_hash": "88fe009ca78ad3e00073edbb72376b94",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/InstallationManagerTests.cs": {
-    "mtime": 1796673294.8809507,
-    "seen": 1796673329.0576906,
-    "ast_hash": "febcbce8e1b46a92da522d15c5c0b4e7",
+    "mtime": 1798831663.751788,
+    "seen": 1798832090.0367076,
+    "ast_hash": "a670c073e795c61ef891662c2c90d8bd",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/KeyboardPromptsTests.cs": {
-    "mtime": 1796673294.8824368,
-    "seen": 1796673329.0576916,
-    "ast_hash": "fc265070944228a0db1c93824886067e",
+    "mtime": 1798831663.751788,
+    "seen": 1798832090.0367088,
+    "ast_hash": "b5e4cbd9911b4dd8e3038dbd78b52022",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/PackageSourceTests.cs": {
-    "mtime": 1796673294.8824368,
-    "seen": 1796673329.057693,
-    "ast_hash": "66ca538b9a127c36d81882752b80d15a",
+    "mtime": 1798831663.751788,
+    "seen": 1798832090.036712,
+    "ast_hash": "0b7e874b69bc4e63f022d27497c48160",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/RenderResolutionPatcherTests.cs": {
-    "mtime": 1796673294.88344,
-    "seen": 1796673329.057694,
-    "ast_hash": "fb409fcb48e046b25c889b28a50ed043",
+    "mtime": 1798831663.7531507,
+    "seen": 1798832090.036716,
+    "ast_hash": "8321e522997805c150b7d01121b42933",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/SettingsPersistenceTests.cs": {
-    "mtime": 1796673294.8844614,
-    "seen": 1796673329.057695,
-    "ast_hash": "5aed773f1640b96ebd9738adad8102df",
+    "mtime": 1798831663.7531507,
+    "seen": 1798832090.0367188,
+    "ast_hash": "3afa01304039563badf84cd154c57146",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/SetupWizardViewModelTests.cs": {
-    "mtime": 1796673294.8844614,
-    "seen": 1796673329.0576963,
-    "ast_hash": "359b823fa378c31aee2347e00cc26bcd",
+    "mtime": 1798831663.7531507,
+    "seen": 1798832090.03672,
+    "ast_hash": "124ac780d37b5ae45b024450a93d00f0",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/ShaderPrepTests.cs": {
-    "mtime": 1796673294.8854618,
-    "seen": 1796673329.0576973,
-    "ast_hash": "f7e122be5927ea59b9dab0890336ca6d",
+    "mtime": 1798831663.7531507,
+    "seen": 1798832090.0367217,
+    "ast_hash": "a7656cf35bb8747260f065a1052fcbcf",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/UpscalerRecommendationTests.cs": {
-    "mtime": 1796673294.8864622,
-    "seen": 1796673329.0576985,
-    "ast_hash": "5844134b66e0d22e59ea44f55a113ece",
+    "mtime": 1798831663.7531507,
+    "seen": 1798832090.0367255,
+    "ast_hash": "bcd5665f994170562e197bb0f6f13a17",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/WindowSizeTests.cs": {
-    "mtime": 1796673294.8864622,
-    "seen": 1796673329.0576997,
-    "ast_hash": "0196aab07cac458640326095e3fcd78d",
+    "mtime": 1798831663.754597,
+    "seen": 1798832090.0367284,
+    "ast_hash": "00668fbc0681f992823804d8644f1d04",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/XessRuntimeTests.cs": {
-    "mtime": 1796673294.8879664,
-    "seen": 1796673329.0577006,
-    "ast_hash": "a02f39683c0cad0b99f554c4b37bda08",
+    "mtime": 1798831663.754597,
+    "seen": 1798832090.0367296,
+    "ast_hash": "e9cbe6887a9334df009d4b0c1ad87f0c",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/ZArchiveFixture.cs": {
-    "mtime": 1796673294.888969,
-    "seen": 1796673329.0577018,
-    "ast_hash": "5ff0cf50beffb8c4aad49ed976c796bd",
+    "mtime": 1798831663.754597,
+    "seen": 1798832090.0367308,
+    "ast_hash": "76941f8eccdc7a062ece8b971d84e070",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/ZArchiveReaderTests.cs": {
-    "mtime": 1796673294.8894725,
-    "seen": 1796673329.057703,
-    "ast_hash": "9a9594f112c1e811433f43a5eb62fb49",
+    "mtime": 1798831663.754597,
+    "seen": 1798832090.0367322,
+    "ast_hash": "ee39abb2e03ee774f9ef0bdb5e564675",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/packages.lock.json": {
-    "mtime": 1796675151.1308568,
-    "seen": 1796678786.1727245,
+    "mtime": 1798831915.0778239,
+    "seen": 1798832090.0367334,
     "ast_hash": "4e249fcc8e1234fe03873dc779dc4d9d",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxBackend.Tests/AstroHybrid.LinuxBackend.Tests.csproj": {
-    "mtime": 1796799052.422525,
-    "seen": 1796799219.5717232,
-    "ast_hash": "9525008f11b6d9ab7665386a1a2c3fb6",
+    "mtime": 1798831664.115479,
+    "seen": 1798832090.0367348,
+    "ast_hash": "d452aee23b2fd288d269c89d031735c3",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxBackend.Tests/DisplaySizeTests.cs": {
-    "mtime": 1796673295.0290363,
-    "seen": 1796673329.0577064,
-    "ast_hash": "47ffb9902880a11b6898446517395a97",
+    "mtime": 1798831663.80195,
+    "seen": 1798832090.036736,
+    "ast_hash": "14bc41ae448aa5aebb26d8e71b7a1faf",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxBackend.Tests/FsrProviderTests.cs": {
-    "mtime": 1796673295.0290363,
-    "seen": 1796673329.0577075,
-    "ast_hash": "53a30890fb0b93bb2548c60a97c29a13",
+    "mtime": 1798831663.80195,
+    "seen": 1798832090.0367372,
+    "ast_hash": "7c8ec1944eb2b8e8a713f1ed71f9cb2a",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxBackend.Tests/Program.cs": {
-    "mtime": 1796799052.427788,
-    "seen": 1796799219.5717275,
-    "ast_hash": "15dd4461b67160f95a4290b20b674699",
+    "mtime": 1798831664.2368124,
+    "seen": 1798832090.0367386,
+    "ast_hash": "11a8bc88374f707d00ccc2744c6bba13",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxUpdater.Tests/AstroHybrid.LinuxUpdater.Tests.csproj": {
-    "mtime": 1796675122.7535577,
-    "seen": 1796678786.1727312,
-    "ast_hash": "7dd5a17ef381f304933332e9d43793ed",
+    "mtime": 1798831663.8033426,
+    "seen": 1798832090.0367398,
+    "ast_hash": "26e665eb32bfbf24d67980c3b1072bbf",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxUpdater.Tests/Program.cs": {
-    "mtime": 1796673295.032053,
-    "seen": 1796673329.057711,
-    "ast_hash": "6c747d2f5d10edbd859923f7c64c0535",
+    "mtime": 1798831663.8033426,
+    "seen": 1798832090.036741,
+    "ast_hash": "e64d1b64265072cf852149d5390135ba",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxWatchdog.Tests/AstroHybrid.LinuxWatchdog.Tests.csproj": {
-    "mtime": 1796799537.2288938,
-    "seen": 1796858598.8206785,
-    "ast_hash": "6ea3756b19ee2356b017d299c94e15b5",
+    "mtime": 1798831664.115479,
+    "seen": 1798832090.0367424,
+    "ast_hash": "cc7ede0bff1be30e7f2c0da9b12b37c5",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.LinuxWatchdog.Tests/Program.cs": {
-    "mtime": 1796673295.032053,
-    "seen": 1796673329.0577133,
-    "ast_hash": "771897d3998e61a0cdc09697f01d4a92",
+    "mtime": 1798831663.8033426,
+    "seen": 1798832090.0367436,
+    "ast_hash": "30f51d6ad0bc808a9e9beb0421a737aa",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.ValidationProbe/AstroHybrid.ValidationProbe.csproj": {
-    "mtime": 1796673295.0340695,
-    "seen": 1796673329.0577142,
-    "ast_hash": "57c7187174bc15d845dbf52af5372fb4",
+    "mtime": 1798831663.804414,
+    "seen": 1798832090.0367453,
+    "ast_hash": "f66d40de809af817e6345fb9d1f60100",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.ValidationProbe/Program.cs": {
-    "mtime": 1796673295.0340695,
-    "seen": 1796673329.0577154,
-    "ast_hash": "6522df351cd7ea2b190077b22cf22b6a",
+    "mtime": 1798831663.804414,
+    "seen": 1798832090.0367465,
+    "ast_hash": "ce9731498067f12b911d01aae3218c6b",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.ValidationProbe/packages.lock.json": {
-    "mtime": 1796673295.0360754,
-    "seen": 1796673329.0577164,
-    "ast_hash": "97096c1e70633dc7d43ba0b732505975",
+    "mtime": 1798831663.804414,
+    "seen": 1798832090.0367477,
+    "ast_hash": "081f66f8f198441e774de264262e60c3",
     "semantic_hash": ""
   },
   "Tests/Cheats.Tests/Cheats.Tests.csproj": {
-    "mtime": 1796673295.0360754,
-    "seen": 1796673329.0577178,
-    "ast_hash": "b4409108f26ad58badcff70b194b3b39",
+    "mtime": 1798831663.804414,
+    "seen": 1798832090.0367494,
+    "ast_hash": "35c4565a2bd99fc281612c082240124e",
     "semantic_hash": ""
   },
   "Tests/Cheats.Tests/Program.cs": {
-    "mtime": 1796766743.4516306,
-    "seen": 1796767479.864283,
-    "ast_hash": "d29cfaf62baf67e340c4df916db0b7e3",
+    "mtime": 1798831663.804414,
+    "seen": 1798832090.0367506,
+    "ast_hash": "89754e05cfe1a57e97897ae2485d8ee0",
     "semantic_hash": ""
   },
   "Tests/ControlCentreTests.cpp": {
-    "mtime": 1796766248.2504406,
-    "seen": 1796767479.86429,
-    "ast_hash": "9d41a5b2c5816bbfb936aafb0c458bb0",
+    "mtime": 1798831663.8057618,
+    "seen": 1798832090.0367537,
+    "ast_hash": "e281a39a4c267277da97cd0d9c8ec03c",
     "semantic_hash": ""
   },
   "Tests/Fixtures/RenderResolutionFixture.cs": {
-    "mtime": 1796673295.040321,
-    "seen": 1796673329.0577211,
-    "ast_hash": "14916c36ef8889d4a4cb8d6358a87440",
+    "mtime": 1798831663.8057618,
+    "seen": 1798832090.0367563,
+    "ast_hash": "ea78fb5f8bde1be696458c70df1b6c63",
     "semantic_hash": ""
   },
   "Tests/TrophyTests.cs": {
-    "mtime": 1796673295.041336,
-    "seen": 1796673329.0577223,
-    "ast_hash": "795443c528d3efa33de9d942aa4bb09b",
+    "mtime": 1798831663.806902,
+    "seen": 1798832090.0367577,
+    "ast_hash": "b71092cb466dcf35eda79eeada1ddba6",
     "semantic_hash": ""
   },
   "Tests/ab_bench.ps1": {
-    "mtime": 1796673295.042343,
-    "seen": 1796673329.0577233,
-    "ast_hash": "f965e487bf3666c4ff30a7c888a29942",
+    "mtime": 1798831663.806902,
+    "seen": 1798832090.0367591,
+    "ast_hash": "0cbd0ec2cd8851e868865ecd6cf7e5d5",
     "semantic_hash": ""
   },
   "Tests/cheats_tests.cpp": {
-    "mtime": 1796766743.453911,
-    "seen": 1796767479.8643076,
-    "ast_hash": "65f82bbb284649d2e97de6376baaff51",
+    "mtime": 1798831663.806902,
+    "seen": 1798832090.0367603,
+    "ast_hash": "2c1d589cad68cfde2d367dfe1a434ad9",
     "semantic_hash": ""
   },
   "Tests/fake_game.h": {
-    "mtime": 1796766743.4559298,
-    "seen": 1796767479.8643143,
-    "ast_hash": "ab58bf63f24cfb94c0d8bb88e9ffc9dc",
+    "mtime": 1798831663.806902,
+    "seen": 1798832090.0367632,
+    "ast_hash": "233a271218157f72460264382ac65a63",
     "semantic_hash": ""
   },
   "Tests/gpu_modes.ps1": {
-    "mtime": 1796673295.045355,
-    "seen": 1796673329.0577269,
-    "ast_hash": "56ff89b392df65efad9f90ee0e35a099",
+    "mtime": 1798831663.8082395,
+    "seen": 1798832090.0367658,
+    "ast_hash": "6bc0182984cf67fd942d22476e474152",
     "semantic_hash": ""
   },
   "Tests/gpu_report.py": {
-    "mtime": 1796673295.045355,
-    "seen": 1796673329.0577283,
-    "ast_hash": "382f8962bf1af11af243a884a7de6563",
+    "mtime": 1798831663.8082395,
+    "seen": 1798832090.036767,
+    "ast_hash": "90b86df4c81e3c9d10ff69a39c522e68",
     "semantic_hash": ""
   },
   "Tests/gpu_telemetry.py": {
-    "mtime": 1796673295.0463548,
-    "seen": 1796673329.0577292,
-    "ast_hash": "61442023425a38d4b98f2bea318975e7",
+    "mtime": 1798831663.8082395,
+    "seen": 1798832090.0367684,
+    "ast_hash": "c1fbe132c6d1a01eb0fc12488e3c16c3",
     "semantic_hash": ""
   },
   "Tests/hybrid_cp_batch.ps1": {
-    "mtime": 1796673295.0463548,
-    "seen": 1796673329.0577307,
-    "ast_hash": "3911cda1aebdd2612988f5e9bb27b3fa",
+    "mtime": 1798831663.8082395,
+    "seen": 1798832090.0367696,
+    "ast_hash": "02304d463543230c32c2e9fdb4b5b9db",
     "semantic_hash": ""
   },
   "Tests/hybrid_cp_report.py": {
-    "mtime": 1796673295.0473552,
-    "seen": 1796673329.0577316,
-    "ast_hash": "a5bc2b1122ba25bb936c3e45dff7a5af",
+    "mtime": 1798831663.809485,
+    "seen": 1798832090.036774,
+    "ast_hash": "98db4392df483eeeb4947014298ee7d4",
     "semantic_hash": ""
   },
   "Tests/hybrid_skygarden.ps1": {
-    "mtime": 1796673295.0483558,
-    "seen": 1796673329.0577328,
-    "ast_hash": "796c0d14aee8f0c95756366779ab6a4d",
+    "mtime": 1798831663.809485,
+    "seen": 1798832090.036775,
+    "ast_hash": "162fd1ba492bc3e2879a744e7186e1e2",
     "semantic_hash": ""
   },
   "Tests/presents.py": {
-    "mtime": 1796673295.0488596,
-    "seen": 1796673329.0577338,
-    "ast_hash": "ad03f41c93328230e08539b6fbfd4a4e",
+    "mtime": 1798831663.809485,
+    "seen": 1798832090.0367768,
+    "ast_hash": "41b334a7db9ef2057397faf7d13d59d7",
     "semantic_hash": ""
   },
   "Tests/run_test.ps1": {
-    "mtime": 1796673295.0498724,
-    "seen": 1796673329.0577352,
-    "ast_hash": "246290daefc41e7cb818b0cda8be8d9b",
+    "mtime": 1798831663.809485,
+    "seen": 1798832090.036778,
+    "ast_hash": "cabaf09827a5b63f4220c2ad0e41afd1",
     "semantic_hash": ""
   },
   "Tests/run_zar_native.py": {
-    "mtime": 1796673295.0498724,
-    "seen": 1796673329.0577362,
-    "ast_hash": "76665588051ff66376085282dfe78786",
+    "mtime": 1798831663.809485,
+    "seen": 1798832090.0367794,
+    "ast_hash": "ce628b50e5c3035c75cd90cc525168ea",
     "semantic_hash": ""
   },
   "Tests/runtime_tests.cpp": {
-    "mtime": 1796766743.4579606,
-    "seen": 1796767479.8643513,
-    "ast_hash": "242f1163a75c97ae2b7a036fbc68dbc0",
+    "mtime": 1798831663.809485,
+    "seen": 1798832090.0367806,
+    "ast_hash": "01c36230b2daf68a3bd6d66b50ef47cb",
     "semantic_hash": ""
   },
   "Tests/sample_lines.py": {
-    "mtime": 1796673295.05263,
-    "seen": 1796673329.0577385,
-    "ast_hash": "55957cd25c8086f175308596f7af43ed",
+    "mtime": 1798831663.8109798,
+    "seen": 1798832090.036782,
+    "ast_hash": "1f883dff9e3de12f79b0cd34c71e9831",
     "semantic_hash": ""
   },
   "Tests/skygarden_bench.ps1": {
-    "mtime": 1796673295.05263,
-    "seen": 1796673329.0577395,
-    "ast_hash": "6051bf0bb26374dc4886b89342a9e788",
+    "mtime": 1798831663.8109798,
+    "seen": 1798832090.0367835,
+    "ast_hash": "ea045ff91c9ff3519157d3dc1fefb5d0",
     "semantic_hash": ""
   },
   "Tests/test_cheats.ps1": {
-    "mtime": 1796766743.459432,
-    "seen": 1796767479.8643625,
-    "ast_hash": "7062c66ea4d49949d213348c4832e839",
+    "mtime": 1798831663.8119893,
+    "seen": 1798832090.0367846,
+    "ast_hash": "4df9e2ec2fec3a07799e6cd3b68a41a1",
     "semantic_hash": ""
   },
   "Tests/test_graphics_layout.py": {
-    "mtime": 1796673295.0556438,
-    "seen": 1796673329.057742,
-    "ast_hash": "1c8d5d1f2f5b925ee75f9989a485d7c4",
+    "mtime": 1798831663.8119893,
+    "seen": 1798832090.0367875,
+    "ast_hash": "5627918ef4aa19013aca57247cd6779c",
     "semantic_hash": ""
   },
   "Tests/test_hybrid_cp_report.py": {
-    "mtime": 1796673295.0566442,
-    "seen": 1796673329.0577433,
-    "ast_hash": "ebf3162457a296ac439e869480e0879d",
+    "mtime": 1798831663.8119893,
+    "seen": 1798832090.0367887,
+    "ast_hash": "6a375c98c48a5f91f086a806798534d5",
     "semantic_hash": ""
   },
   "Tests/test_hybrid_launcher.py": {
-    "mtime": 1796673295.0566442,
-    "seen": 1796673329.0577445,
-    "ast_hash": "4d2580881bffaf3113dc5c23d0c31ecb",
+    "mtime": 1798831663.8119893,
+    "seen": 1798832090.0367901,
+    "ast_hash": "9870177299705c26dde06c0a869efd81",
     "semantic_hash": ""
   },
   "Tests/test_linux_audio_routing.py": {
-    "mtime": 1796673295.0581498,
-    "seen": 1796673329.0577471,
-    "ast_hash": "bfdaae3d13c08c3d5dc15a75155f8834",
+    "mtime": 1798831663.8132944,
+    "seen": 1798832090.0367913,
+    "ast_hash": "79f8aa65ac2f3575a1203d390874a35f",
     "semantic_hash": ""
   },
   "Tests/test_linux_rebuild_source.py": {
-    "mtime": 1796673295.0581498,
-    "seen": 1796673329.0577483,
-    "ast_hash": "aed70d0c4343b556a2cfbb74fd418e3c",
+    "mtime": 1798831663.8132944,
+    "seen": 1798832090.0367928,
+    "ast_hash": "7a6289783a814668d0655201cc51791a",
     "semantic_hash": ""
   },
   "Tests/test_linux_runtime_variants.py": {
-    "mtime": 1796673295.0591528,
-    "seen": 1796673329.0577495,
-    "ast_hash": "f0574a2a3a6af06e5a198fe5de0cd389",
+    "mtime": 1798831664.2368124,
+    "seen": 1798832090.0367942,
+    "ast_hash": "a2054e28ab1e3a72fbdc045c9ae0a940",
     "semantic_hash": ""
   },
   "Tests/test_linux_shader_cache.py": {
-    "mtime": 1796673295.059657,
-    "seen": 1796673329.0577505,
-    "ast_hash": "b49a8ab6965d8f034e339449505b7797",
+    "mtime": 1798831663.8132944,
+    "seen": 1798832090.0367954,
+    "ast_hash": "3b1664efa4aaacd04aaa6796d87ea9ba",
     "semantic_hash": ""
   },
   "Tests/test_managed_dependencies.ps1": {
-    "mtime": 1796673295.0606596,
-    "seen": 1796673329.057752,
-    "ast_hash": "95ad06b7908b2cd27e76241e4664b34e",
+    "mtime": 1798831663.814297,
+    "seen": 1798832090.036797,
+    "ast_hash": "662617bbd0984bf8904184681f5c9527",
     "semantic_hash": ""
   },
   "Tests/test_managed_dependencies_regressions.ps1": {
-    "mtime": 1796673295.0616603,
-    "seen": 1796673329.0577528,
-    "ast_hash": "e02217d50a2be57164f71678979e2889",
+    "mtime": 1798831663.814297,
+    "seen": 1798832090.0367985,
+    "ast_hash": "4a7816f2d3acf225c87ae7b5f731e198",
     "semantic_hash": ""
   },
   "Tests/test_release_runtime.ps1": {
-    "mtime": 1796673295.0626607,
-    "seen": 1796673329.0577538,
-    "ast_hash": "53714e0658e8d48fcd047e096a9f21d9",
+    "mtime": 1798831663.814297,
+    "seen": 1798832090.0367997,
+    "ast_hash": "4d5aa6777eda671e0389804f4dff5796",
     "semantic_hash": ""
   },
   "Tests/test_rumble_setting.ps1": {
-    "mtime": 1796673295.0636618,
-    "seen": 1796673329.0577552,
-    "ast_hash": "1955702089dbcadcbff667a58cdc129f",
+    "mtime": 1798831663.814297,
+    "seen": 1798832090.036801,
+    "ast_hash": "828c62ae3bb6d31d7e7f3da9e7ec0fb7",
     "semantic_hash": ""
   },
   "Tests/test_trophies.ps1": {
-    "mtime": 1796673295.0646605,
-    "seen": 1796673329.0577562,
-    "ast_hash": "a65e84c96ec9a6e538d718c3206056ef",
+    "mtime": 1798831663.814297,
+    "seen": 1798832090.0368023,
+    "ast_hash": "d1ad502eb2c0781261e23c8d3f29a257",
     "semantic_hash": ""
   },
   "Tests/test_window_size.ps1": {
-    "mtime": 1796673295.0656607,
-    "seen": 1796673329.0577571,
-    "ast_hash": "3810b42e20603fb1276619edb213e04d",
+    "mtime": 1798831663.8155057,
+    "seen": 1798832090.0368035,
+    "ast_hash": "6716846195c2a80e59e80aae466fc07d",
     "semantic_hash": ""
   },
   "Tests/test_zar_layout.py": {
-    "mtime": 1796673295.0666606,
-    "seen": 1796673329.0577586,
-    "ast_hash": "d3a6024e97d58001a5772f83f8d2bb90",
+    "mtime": 1798831663.8155057,
+    "seen": 1798832090.0368052,
+    "ast_hash": "1ed86d9ae1dc31a37d0250746d5b57a6",
     "semantic_hash": ""
   },
   "Tests/thread_sampler.py": {
-    "mtime": 1796673295.0666606,
-    "seen": 1796673329.0577595,
-    "ast_hash": "9a8248745039e7b18f0fc3896cb9eb25",
+    "mtime": 1798831663.8155057,
+    "seen": 1798832090.0368063,
+    "ast_hash": "a0c8b71a5e08d7976a55d4e5fc9335ac",
     "semantic_hash": ""
   },
   "Tests/vq_probe.h": {
-    "mtime": 1796673295.0691683,
-    "seen": 1796673329.0577607,
-    "ast_hash": "ab1b71c2da6949d7cbc7e74adb73832d",
+    "mtime": 1798831663.8155057,
+    "seen": 1798832090.0368078,
+    "ast_hash": "f269592286546ac2850ad27d04b9ffaf",
     "semantic_hash": ""
   },
   "Tests/window_size/window_fit_tests.cpp": {
-    "mtime": 1796673295.0702207,
-    "seen": 1796673329.0577621,
-    "ast_hash": "7a1d55a4deafa3ed52a014c1287ac97a",
+    "mtime": 1798831663.8155057,
+    "seen": 1798832090.0368092,
+    "ast_hash": "c59e1078b1b94d050f53a4cd1d11a7f0",
     "semantic_hash": ""
   },
   "Tests/worldmap_bench.ps1": {
-    "mtime": 1796673295.0712314,
-    "seen": 1796673329.057763,
-    "ast_hash": "80a37435913c00b6fad9e28f65978f32",
+    "mtime": 1798831663.8155057,
+    "seen": 1798832090.0368104,
+    "ast_hash": "60ad902dfaef5acd6e20cc30444e6902",
     "semantic_hash": ""
   },
   "Tools/build.ps1": {
-    "mtime": 1796673295.0722427,
-    "seen": 1796673329.057764,
-    "ast_hash": "7b3dc159982b17feaf3636684d105e1d",
+    "mtime": 1798831663.816926,
+    "seen": 1798832090.036812,
+    "ast_hash": "3c9160e59ba8605f141bc550a15b6bfb",
     "semantic_hash": ""
   },
   "Tools/disasm.py": {
-    "mtime": 1796673295.073057,
-    "seen": 1796673329.0577655,
-    "ast_hash": "1e354e7fb1db6255f763e8133b373862",
+    "mtime": 1798831663.816926,
+    "seen": 1798832090.0368135,
+    "ast_hash": "26a9d93eb4e6293b576fafd10b634b38",
     "semantic_hash": ""
   },
   "Tools/dyninfo.py": {
-    "mtime": 1796673295.073057,
-    "seen": 1796673329.0577664,
-    "ast_hash": "ebfcab6fd95ab9a5b1ac3d007889c5ef",
+    "mtime": 1798831663.816926,
+    "seen": 1798832090.036815,
+    "ast_hash": "db86e09ff1b066087abe40b36f5229f9",
     "semantic_hash": ""
   },
   "Tools/fsr3/build-shaders.py": {
-    "mtime": 1796673295.0752127,
-    "seen": 1796673329.0577676,
-    "ast_hash": "e669ec176aa85f880e615f153e4e43ad",
+    "mtime": 1798831663.8179283,
+    "seen": 1798832090.0368161,
+    "ast_hash": "eb297519b72f7377f3cc7090847cdf46",
     "semantic_hash": ""
   },
   "Tools/fsr3/build.sh": {
-    "mtime": 1796673295.0762267,
-    "seen": 1796673329.0577688,
+    "mtime": 1798831663.8179283,
+    "seen": 1798832090.0368176,
     "ast_hash": "c6537fc474a0d3f01812dc11ab66d451",
     "semantic_hash": ""
   },
   "Tools/fsr3/include/Windows.h": {
-    "mtime": 1796673295.0772374,
-    "seen": 1796673329.0577714,
-    "ast_hash": "2a2e68f82a3f69fbdaf586fb39ee4074",
+    "mtime": 1798831663.8179283,
+    "seen": 1798832090.0368192,
+    "ast_hash": "d33f2362827ba1a905c94141fd2b752b",
     "semantic_hash": ""
   },
   "Tools/fsr3/include/ffx_compat.h": {
-    "mtime": 1796673295.0782375,
-    "seen": 1796673329.0577729,
-    "ast_hash": "6b8093c7cfce50d822cc7a8150c38ec0",
+    "mtime": 1798831663.819062,
+    "seen": 1798832090.0368204,
+    "ast_hash": "78f5eb831558a4da8b9af12e16bed657",
     "semantic_hash": ""
   },
   "Tools/fsr3/include/ffx_provider_external.h": {
-    "mtime": 1796673295.0793245,
-    "seen": 1796673329.057774,
-    "ast_hash": "bb62e29de275bdf2084bb9c369ccbf58",
+    "mtime": 1798831663.819062,
+    "seen": 1798832090.0368218,
+    "ast_hash": "ab1a88ead35697b6b5492359c02d141e",
     "semantic_hash": ""
   },
   "Tools/fsr3/include/fsr3_shader_blob_header.h": {
-    "mtime": 1796673295.080507,
-    "seen": 1796673329.057775,
-    "ast_hash": "7e3e9246f899b5fad776adfb51ff8931",
+    "mtime": 1798831663.819062,
+    "seen": 1798832090.036823,
+    "ast_hash": "91f2cf5a060dbb1daee680f90bbc90ed",
     "semantic_hash": ""
   },
   "Tools/fsr3/include/git_hash_branch.h": {
-    "mtime": 1796673295.080507,
-    "seen": 1796673329.0577762,
-    "ast_hash": "52c708d5e333d9266fa531394d6121dc",
+    "mtime": 1798831663.819062,
+    "seen": 1798832090.0368242,
+    "ast_hash": "be1c24de1f2be334958af77d107a9303",
     "semantic_hash": ""
   },
   "Tools/fsr3/include/miniz.h": {
-    "mtime": 1796673295.0815077,
-    "seen": 1796673329.0577774,
-    "ast_hash": "3f18eb4817664d2e5f336c24f56f450e",
+    "mtime": 1798831663.819062,
+    "seen": 1798832090.036826,
+    "ast_hash": "95b67a0615b85cce33832907cc1ef6df",
     "semantic_hash": ""
   },
   "Tools/fsr3/include/synchapi.h": {
-    "mtime": 1796673295.0815077,
-    "seen": 1796673329.0577784,
-    "ast_hash": "db153cf2e7d8f91c5839c402c2687d5e",
+    "mtime": 1798831663.8203187,
+    "seen": 1798832090.0368273,
+    "ast_hash": "b9135c653799b6f83090082a5ada2111",
     "semantic_hash": ""
   },
   "Tools/fsr3/src/provider_list.cpp": {
-    "mtime": 1796673295.0825179,
-    "seen": 1796673329.0577798,
-    "ast_hash": "9a85482d46310c4617a73268d08cd528",
+    "mtime": 1798831663.8203187,
+    "seen": 1798832090.0368288,
+    "ast_hash": "1b19b7ee26207566e2e6c211a87e51ec",
     "semantic_hash": ""
   },
   "Tools/fsr3/src/provider_list_fg.cpp": {
-    "mtime": 1796673295.0835297,
-    "seen": 1796673329.0577807,
-    "ast_hash": "186afe9d441d3dca269b6d1ca9e6756d",
+    "mtime": 1798831663.8203187,
+    "seen": 1798832090.0368297,
+    "ast_hash": "ed53e7d54c9357ff9cbff57024f04533",
     "semantic_hash": ""
   },
   "Tools/fsr3/tests/context_smoke.cpp": {
-    "mtime": 1796673295.0846217,
-    "seen": 1796673329.057782,
-    "ast_hash": "e9fea109a80b1b0e9abba4e36f78c28e",
+    "mtime": 1798831663.8203187,
+    "seen": 1798832090.036831,
+    "ast_hash": "d3213c28d9dfd81897c3a7f807eac168",
     "semantic_hash": ""
   },
   "Tools/fsr4/build.sh": {
-    "mtime": 1796673295.0866346,
-    "seen": 1796673329.0577831,
+    "mtime": 1798831663.821428,
+    "seen": 1798832090.0368326,
     "ast_hash": "5371718a46e8d1b7d8a033b701a266ac",
     "semantic_hash": ""
   },
   "Tools/hybrid/kyty_build_record.ps1": {
-    "mtime": 1796673295.090254,
-    "seen": 1796673329.0577843,
-    "ast_hash": "c13ff9c1ab531872513a4c2d4471f045",
+    "mtime": 1798831663.821428,
+    "seen": 1798832090.0368338,
+    "ast_hash": "842a966f43334dcefca484ee17737b8d",
     "semantic_hash": ""
   },
   "Tools/hybrid/launcher.ps1": {
-    "mtime": 1796673295.090254,
-    "seen": 1796673329.0577853,
-    "ast_hash": "a6050a1c4dcd56bafe7736ab7e1271dd",
+    "mtime": 1798831663.8225663,
+    "seen": 1798832090.036835,
+    "ast_hash": "eaca68c0314a04c9f7af5f7ec2064a6e",
     "semantic_hash": ""
   },
   "Tools/hybrid/launcher/AstroBotLauncher.cs": {
-    "mtime": 1796673295.091262,
-    "seen": 1796673329.0577867,
-    "ast_hash": "8737ad6f4c3eaf65005758d4642d712a",
+    "mtime": 1798831663.8225663,
+    "seen": 1798832090.0368364,
+    "ast_hash": "689f9793958b357356d327d05af48a9b",
     "semantic_hash": ""
   },
   "Tools/hybrid/launcher/build_launcher.ps1": {
-    "mtime": 1796673295.0920513,
-    "seen": 1796673329.0577877,
-    "ast_hash": "d7b4ecff5c7c044f11ec616d49a9a07b",
+    "mtime": 1798831663.8225663,
+    "seen": 1798832090.0368378,
+    "ast_hash": "7492616f661aa4681a668881508a1dce",
     "semantic_hash": ""
   },
   "Tools/hybrid/make_run_hybrid.py": {
-    "mtime": 1796673295.094206,
-    "seen": 1796673329.0577886,
-    "ast_hash": "069ac6d9356b705453f7f44b94a5fa7b",
+    "mtime": 1798831663.8225663,
+    "seen": 1798832090.0368392,
+    "ast_hash": "841247ca502d34365544c086d8457a29",
     "semantic_hash": ""
   },
   "Tools/hybrid/re/clock_callers.py": {
-    "mtime": 1796673295.0952065,
-    "seen": 1796673329.05779,
-    "ast_hash": "5fc3bfc71fdd9d692d9544f3acaed374",
+    "mtime": 1798831663.82373,
+    "seen": 1798832090.0368404,
+    "ast_hash": "5e349d08447bd8a7af37296100782a30",
     "semantic_hash": ""
   },
   "Tools/hybrid/re/dt_consts.py": {
-    "mtime": 1796673295.0962062,
-    "seen": 1796673329.057791,
-    "ast_hash": "5606f50198ac62edfdf96519dc695bf5",
+    "mtime": 1798831663.82373,
+    "seen": 1798832090.0368416,
+    "ast_hash": "908632189bd7af11229827871d38cc16",
     "semantic_hash": ""
   },
   "Tools/hybrid/re/memscan.cpp": {
-    "mtime": 1796673295.0962062,
-    "seen": 1796673329.0577922,
-    "ast_hash": "4b3471a26757d0c2de9cb8a671ce9eb9",
+    "mtime": 1798831663.82373,
+    "seen": 1798832090.036843,
+    "ast_hash": "9ce570e1bdd8c52c79f7e99251f25fdf",
     "semantic_hash": ""
   },
   "Tools/hybrid/re/speed_probe.py": {
-    "mtime": 1796673295.098233,
-    "seen": 1796673329.0577934,
-    "ast_hash": "cd1c8d8ef99c2b645abb214677f434e8",
+    "mtime": 1798831663.82373,
+    "seen": 1798832090.0368445,
+    "ast_hash": "f6a9c178061cafd4f560407a298c21c5",
     "semantic_hash": ""
   },
   "Tools/hybrid/record_kyty_build.ps1": {
-    "mtime": 1796673295.099745,
-    "seen": 1796673329.0577943,
-    "ast_hash": "e69b370e539f199ebee6399df01ab4a9",
+    "mtime": 1798831663.82373,
+    "seen": 1798832090.036846,
+    "ast_hash": "b3d7648c0a12e2160657062451c08d89",
     "semantic_hash": ""
   },
   "Tools/hybrid/record_pipeline_list.ps1": {
-    "mtime": 1796673295.1007476,
-    "seen": 1796673329.0577955,
-    "ast_hash": "70a06a208d9bcb7934935ee0840de2a6",
+    "mtime": 1798831663.825075,
+    "seen": 1798832090.0368474,
+    "ast_hash": "110d988346132414c751a5a4ca20fdb5",
     "semantic_hash": ""
   },
   "Tools/linux/astrohybrid.py": {
-    "mtime": 1796673295.1028862,
-    "seen": 1796673329.0577967,
-    "ast_hash": "ce30bca51af7915da129194e6de65bfd",
+    "mtime": 1798831664.2378132,
+    "seen": 1798832090.0368485,
+    "ast_hash": "9e20e159ac3e0f56ccb69ebca644432b",
     "semantic_hash": ""
   },
   "Tools/linux/build-anyps5.sh": {
-    "mtime": 1796673295.1028862,
-    "seen": 1796673329.057798,
+    "mtime": 1798831663.825075,
+    "seen": 1798832090.03685,
     "ast_hash": "7608442672c3dfb83ed56ed83103bb86",
     "semantic_hash": ""
   },
   "Tools/linux/build-kyty-gpu.py": {
-    "mtime": 1796673295.1050856,
-    "seen": 1796673329.0577989,
-    "ast_hash": "8df3844ee9414b85de77a4aef024b11b",
+    "mtime": 1798831663.825075,
+    "seen": 1798832090.0368512,
+    "ast_hash": "8e8ebd71992088f8215cd3d781020db4",
     "semantic_hash": ""
   },
   "Tools/linux/build-kyty.sh": {
-    "mtime": 1796673295.1050856,
-    "seen": 1796673329.0578003,
+    "mtime": 1798831663.825075,
+    "seen": 1798832090.0368526,
     "ast_hash": "27687c56f334e27e70b9231ab097fcef",
     "semantic_hash": ""
   },
   "Tools/linux/build.sh": {
-    "mtime": 1796673295.1068428,
-    "seen": 1796673329.0578012,
+    "mtime": 1798831663.8262231,
+    "seen": 1798832090.036854,
     "ast_hash": "46c4acd073bdf62df0b26a43dd9f2b22",
     "semantic_hash": ""
   },
   "Tools/linux/launch-gui.sh": {
-    "mtime": 1796673295.1068428,
-    "seen": 1796673329.0578024,
+    "mtime": 1798831663.8262231,
+    "seen": 1798832090.0368555,
     "ast_hash": "c7e3704f74cbb8560db8f7a8161d23ed",
     "semantic_hash": ""
   },
   "Tools/linux/make-run-hybrid.py": {
-    "mtime": 1796673295.108348,
-    "seen": 1796673329.0578039,
-    "ast_hash": "b7ed474e26078c3c3139ce9d3899cc35",
+    "mtime": 1798831663.8262231,
+    "seen": 1798832090.036857,
+    "ast_hash": "fc553505f3021122332c1fad60a92585",
     "semantic_hash": ""
   },
   "Tools/linux/patch_game.py": {
-    "mtime": 1796673295.1088593,
-    "seen": 1796673329.0578048,
-    "ast_hash": "94fa2a060f2ca7e365f14e1f8907fbaf",
+    "mtime": 1798831678.7601533,
+    "seen": 1798832090.0368583,
+    "ast_hash": "9af3e9aec54375d7c781228e781aa1ed",
     "semantic_hash": ""
   },
   "Tools/linux/pgo/pgo_dump.cpp": {
-    "mtime": 1796673295.1371105,
-    "seen": 1796673329.057806,
-    "ast_hash": "0cc8cccf598b18a6f7d9f58a998f1628",
+    "mtime": 1798831663.834433,
+    "seen": 1798832090.0368598,
+    "ast_hash": "a60cf9e05a3446acb55415da6f70e51f",
     "semantic_hash": ""
   },
   "Tools/linux/prepare-anyps5.sh": {
-    "mtime": 1796673295.1386156,
-    "seen": 1796673329.0578074,
+    "mtime": 1798831663.834433,
+    "seen": 1798832090.036861,
     "ast_hash": "d413f763f4a632d9015b92d95e4bd68b",
     "semantic_hash": ""
   },
   "Tools/linux/prepare-kyty.sh": {
-    "mtime": 1796673295.1391194,
-    "seen": 1796673329.0578086,
+    "mtime": 1798831663.834433,
+    "seen": 1798832090.0368624,
     "ast_hash": "0cff675f8bc709d5e9aad3c86af1b3a8",
     "semantic_hash": ""
   },
   "Tools/linux/publish-gui.sh": {
-    "mtime": 1796673295.1391194,
-    "seen": 1796673329.0578098,
+    "mtime": 1798831663.834433,
+    "seen": 1798832090.0368638,
     "ast_hash": "b2c474b813d7d27966f5b8a8e07eca6a",
     "semantic_hash": ""
   },
   "Tools/linux/reorder-needed.py": {
-    "mtime": 1796673295.1401336,
-    "seen": 1796673329.057811,
-    "ast_hash": "6659595d330daf862fe5713fe6094651",
+    "mtime": 1798831663.835841,
+    "seen": 1798832090.036865,
+    "ast_hash": "97a15223ab56b7cb755cfb0b3d3c1c77",
     "semantic_hash": ""
   },
   "Tools/linux/route-audio.py": {
-    "mtime": 1796673295.1411364,
-    "seen": 1796673329.0578122,
-    "ast_hash": "23f9ba8b2e64c4db63359cd0dc6c9b64",
+    "mtime": 1798831663.835841,
+    "seen": 1798832090.0368662,
+    "ast_hash": "e9e0e7b7de55bd2b4b3db10819839c26",
     "semantic_hash": ""
   },
   "Tools/linux/run.sh": {
-    "mtime": 1796673295.1411364,
-    "seen": 1796673329.0578134,
+    "mtime": 1798831663.835841,
+    "seen": 1798832090.0368679,
     "ast_hash": "e8049840d78fcc6b49854cc070bc08c0",
     "semantic_hash": ""
   },
   "Tools/prompts/build_controller_prompts.py": {
-    "mtime": 1796673295.1429706,
-    "seen": 1796673329.0578146,
-    "ast_hash": "e6dda365d39560d8f24ca666e978024c",
+    "mtime": 1798831663.8366802,
+    "seen": 1798832090.0368693,
+    "ast_hash": "cb9e417e7f4fd9dcaab1dc762d2b5ffa",
     "semantic_hash": ""
   },
   "Tools/rdc_actions.py": {
-    "mtime": 1796673295.1439855,
-    "seen": 1796673329.0578158,
-    "ast_hash": "350f49522292f5d169eec7c8a466a39f",
+    "mtime": 1798831663.8366802,
+    "seen": 1798832090.0368707,
+    "ast_hash": "4bc2b4ec3ef838c91c51ef9cbdfbc516",
     "semantic_hash": ""
   },
   "Tools/release/get_fonts.ps1": {
-    "mtime": 1796673295.1449854,
-    "seen": 1796673329.0578167,
-    "ast_hash": "36e07c8ea8d19dca2afc1ddf25ac790d",
+    "mtime": 1798831663.8366802,
+    "seen": 1798832090.036872,
+    "ast_hash": "f695d522d45c0b5799af973496faccd1",
     "semantic_hash": ""
   },
   "Tools/release/get_xess.ps1": {
-    "mtime": 1796673295.1459863,
-    "seen": 1796673329.0578182,
-    "ast_hash": "bd09d1406d2aea2f17a9c34506f2c058",
+    "mtime": 1798831663.8366802,
+    "seen": 1798832090.036873,
+    "ast_hash": "6e5f89adfd67f5f5c8868fe99cef530c",
     "semantic_hash": ""
   },
   "Tools/release/kyty_runtime_check.ps1": {
-    "mtime": 1796673295.146986,
-    "seen": 1796673329.0578194,
-    "ast_hash": "ba9ac94b3efd8b72f3e22e98d3d2c60b",
+    "mtime": 1798831663.8366802,
+    "seen": 1798832090.0368745,
+    "ast_hash": "675a936f580d2dc605c06aab82e38de9",
     "semantic_hash": ""
   },
   "Tools/release/make_icon.ps1": {
-    "mtime": 1796673295.1484902,
-    "seen": 1796673329.0578203,
-    "ast_hash": "46fdb58a0e59d64ffe508e772377c3c8",
+    "mtime": 1798831663.838021,
+    "seen": 1798832090.0368757,
+    "ast_hash": "5ec5726248aad18be3fa66b1c50f5999",
     "semantic_hash": ""
   },
   "Tools/release/make_release.ps1": {
-    "mtime": 1796673295.1500063,
-    "seen": 1796673329.0578218,
-    "ast_hash": "145e1202f53987df39e5e056ea8a2d6b",
+    "mtime": 1798831663.838021,
+    "seen": 1798832090.0368772,
+    "ast_hash": "2032a9e2eda7ea63c9a141e0c59f99d5",
     "semantic_hash": ""
   },
   "Tools/self2elf.py": {
-    "mtime": 1796673295.1510084,
-    "seen": 1796673329.0578227,
-    "ast_hash": "5bd4969e15a262a033358a9737c9ed5e",
+    "mtime": 1798831663.838021,
+    "seen": 1798832090.0368783,
+    "ast_hash": "be5dc6ed0b8c6682a34197fa1dcd9ccb",
     "semantic_hash": ""
   },
   "Tools/self_info.py": {
-    "mtime": 1796673295.1510084,
-    "seen": 1796673329.0578237,
-    "ast_hash": "5c69a7f362c4e12407467a9fe194ee2e",
+    "mtime": 1798831663.838021,
+    "seen": 1798832090.0368798,
+    "ast_hash": "e5ff4ec629323d7114698cf5eb03db51",
     "semantic_hash": ""
   },
   "Tools/thread_cpu.py": {
-    "mtime": 1796673295.152009,
-    "seen": 1796673329.057825,
-    "ast_hash": "3a23dba64d484217b1678039cf7e1de6",
+    "mtime": 1798831663.838021,
+    "seen": 1798832090.0368812,
+    "ast_hash": "aa94c08befd4f3f67ac91df6ed6c3225",
     "semantic_hash": ""
   },
   "Tools/xref_scan.cpp": {
-    "mtime": 1796673295.1530092,
-    "seen": 1796673329.0578263,
-    "ast_hash": "87c8228c7a5886778f8a13903703ac73",
+    "mtime": 1798831663.838021,
+    "seen": 1798832090.0368824,
+    "ast_hash": "a01cc3f3ff1cd6a1a432ffc947844ef1",
     "semantic_hash": ""
   },
   "recomplauncher.json": {
-    "mtime": 1796798518.729633,
-    "seen": 1796799021.7824228,
-    "ast_hash": "324004f46ab670e52c9a6bb814b83866",
+    "mtime": 1798831678.7689624,
+    "seen": 1798832090.0368838,
+    "ast_hash": "303293fc7a41aa44cc9728531e582a2a",
     "semantic_hash": ""
   },
   "ASTROHYBRID_BENCHMARKS.md": {
-    "mtime": 1796673294.4817958,
-    "seen": 1796673329.0578287,
-    "ast_hash": "6c1d7f315ff9070c81bc5e64d261d99f",
+    "mtime": 1798831663.611907,
+    "seen": 1798832090.0368938,
+    "ast_hash": "5a35dca5be05e658fc40441fd625de6b",
     "semantic_hash": ""
   },
   "ASTROHYBRID_FIX_REGISTRY.md": {
-    "mtime": 1796673294.4817958,
-    "seen": 1796673329.0578296,
-    "ast_hash": "817492dd9dab1f49938cb3ff423e0cb6",
+    "mtime": 1798831663.611907,
+    "seen": 1798832090.0368953,
+    "ast_hash": "1ae452d829fed869034b33a9843f9da0",
     "semantic_hash": ""
   },
   "ASTROHYBRID_PROGRESS.md": {
-    "mtime": 1796673294.4828012,
-    "seen": 1796673329.0578306,
-    "ast_hash": "85122045fdbc8075ba289e510f61c991",
+    "mtime": 1798831663.611907,
+    "seen": 1798832090.0368965,
+    "ast_hash": "a5bf63eab07c2bf4ca111a4cf0e4fb2a",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Assets/Fonts/OFL-Selawik.txt": {
-    "mtime": 1796673294.485635,
-    "seen": 1796673329.057832,
-    "ast_hash": "ac211b60e613f5e39555de5ef877b9fb",
+    "mtime": 1798831663.612926,
+    "seen": 1798832090.036898,
+    "ast_hash": "3d23e25323eae1216fb4280546c19386",
     "semantic_hash": ""
   },
   "Docs/ASYNC_COMPUTE_PLAN.md": {
-    "mtime": 1796673294.6087742,
-    "seen": 1796673329.0578332,
-    "ast_hash": "d1f09e7608464379c61a96718f424de7",
+    "mtime": 1798831663.6565793,
+    "seen": 1798832090.036899,
+    "ast_hash": "1ffc6af28116ab0246fa1e93e18df6f0",
     "semantic_hash": ""
   },
   "Docs/BUILD_INSTRUCTIONS.md": {
-    "mtime": 1796673294.6087742,
-    "seen": 1796673329.0578341,
-    "ast_hash": "11b38fa81649c4267d5937b079ecead5",
+    "mtime": 1798831663.6565793,
+    "seen": 1798832090.0369003,
+    "ast_hash": "5eae85199d29e83b7b1e05c59b14e7ea",
     "semantic_hash": ""
   },
   "Docs/CHEATS.md": {
-    "mtime": 1796766743.4412868,
-    "seen": 1796767479.8646395,
-    "ast_hash": "daffbe308b90fd876d0b6ee69b3e6f1b",
+    "mtime": 1798831663.6565793,
+    "seen": 1798832090.0369017,
+    "ast_hash": "75b8d5910af4d59e37aa710cd88a33b3",
     "semantic_hash": ""
   },
   "Docs/CONTROL_CENTRE.md": {
-    "mtime": 1796678776.550754,
-    "seen": 1796678786.172885,
-    "ast_hash": "154796a6b0f7de7e1b1f55c17eb8b001",
+    "mtime": 1798831663.6565793,
+    "seen": 1798832090.0369031,
+    "ast_hash": "b2e2e2038c7d68b4db50070633bb1817",
     "semantic_hash": ""
   },
   "Docs/GRAPHICS_PROFILES.md": {
-    "mtime": 1796673294.6131153,
-    "seen": 1796673329.0578377,
-    "ast_hash": "40690297618e0ec8c6e102be727f0e43",
+    "mtime": 1798831663.6575801,
+    "seen": 1798832090.0369058,
+    "ast_hash": "5ac96c1428ff581482ee8b843204827c",
     "semantic_hash": ""
   },
   "Docs/HYBRID_GPU_PLAN.md": {
-    "mtime": 1796673294.6131153,
-    "seen": 1796673329.0578392,
-    "ast_hash": "0c143419d54c0d562afa0435b9b4d86c",
+    "mtime": 1798831663.6575801,
+    "seen": 1798832090.0369072,
+    "ast_hash": "d3f60552fc7382848abc1689143ef4dc",
     "semantic_hash": ""
   },
   "Docs/HYBRID_M1_EXPORTS.md": {
-    "mtime": 1796673294.6145766,
-    "seen": 1796673329.05784,
-    "ast_hash": "e07b4d2726d34449d0e051ee5f5cd6c1",
+    "mtime": 1798831663.6575801,
+    "seen": 1798832090.0369089,
+    "ast_hash": "040e43cd130f44d60919a6086658db20",
     "semantic_hash": ""
   },
   "Docs/HYBRID_TUNING.md": {
-    "mtime": 1796673294.6155999,
-    "seen": 1796673329.0578413,
-    "ast_hash": "17c29f1aa09f9a40f6d49092a60c21c4",
+    "mtime": 1798831663.6575801,
+    "seen": 1798832090.03691,
+    "ast_hash": "c5238575fac0303927b591e82a12df8e",
     "semantic_hash": ""
   },
   "Docs/LINUX.md": {
-    "mtime": 1796673294.616612,
-    "seen": 1796673329.0578427,
-    "ast_hash": "ea8457f1aa4525d19e787d6406a8680c",
+    "mtime": 1798831663.6587286,
+    "seen": 1798832090.0369112,
+    "ast_hash": "cf79c09aa096914aa6a76a2997533a74",
     "semantic_hash": ""
   },
   "Docs/OVERNIGHT.md": {
-    "mtime": 1796673294.6181157,
-    "seen": 1796673329.0578437,
+    "mtime": 1798831663.659566,
+    "seen": 1798832090.036914,
     "ast_hash": "07008a4269670a430c7c344116e4cb8a",
     "semantic_hash": ""
   },
   "Docs/PERFORMANCE.md": {
-    "mtime": 1796673294.6191196,
-    "seen": 1796673329.0578482,
-    "ast_hash": "5749003925355d70bb3808de3afad1a2",
+    "mtime": 1798831663.659566,
+    "seen": 1798832090.0369155,
+    "ast_hash": "c584acce0fbef85f6ffb8b2701bf28df",
     "semantic_hash": ""
   },
   "Docs/PKG.md": {
-    "mtime": 1796673294.6196241,
-    "seen": 1796673329.0578496,
-    "ast_hash": "b35ed3046d919cb18b194b2fa262e0bb",
+    "mtime": 1798831663.659566,
+    "seen": 1798832090.0369167,
+    "ast_hash": "69110bf490a7fbba229ec7c193b403c9",
     "semantic_hash": ""
   },
   "Docs/PLAN.md": {
-    "mtime": 1796673294.620637,
-    "seen": 1796673329.0578508,
-    "ast_hash": "73451a37782056ab950c27ba00d428e6",
+    "mtime": 1798831663.660567,
+    "seen": 1798832090.036918,
+    "ast_hash": "af2fecc960265503e0e85d5ee86d593d",
     "semantic_hash": ""
   },
   "Docs/RELEASE_1.2.34.md": {
-    "mtime": 1796673294.620637,
-    "seen": 1796673329.0578518,
-    "ast_hash": "004ef4c89991d8a4a83cc20fa3b340a7",
+    "mtime": 1798831663.660567,
+    "seen": 1798832090.0369222,
+    "ast_hash": "aac762bf8d8f5bfa18c17a4ecf8cf678",
     "semantic_hash": ""
   },
   "Docs/RENDER_RESOLUTION.md": {
-    "mtime": 1796673294.6216414,
-    "seen": 1796673329.0578532,
-    "ast_hash": "d872611de306ad7fa0a52079f03eebe1",
+    "mtime": 1798831663.6615682,
+    "seen": 1798832090.0369236,
+    "ast_hash": "93d314460f058a6f19c26a1e7f2c0fdc",
     "semantic_hash": ""
   },
   "Docs/REVERSE_ENGINEERING.md": {
-    "mtime": 1796673294.6226628,
-    "seen": 1796673329.0578542,
-    "ast_hash": "d8fd37951e996865d2c02949f78a3b97",
+    "mtime": 1798831663.6615682,
+    "seen": 1798832090.0369248,
+    "ast_hash": "f15ef1a12ed92f723bb302bda478f32a",
     "semantic_hash": ""
   },
   "Docs/TROPHIES.md": {
-    "mtime": 1796673294.6230004,
-    "seen": 1796673329.0578556,
-    "ast_hash": "8d92f10e77d569bbda42b3457da1a79c",
+    "mtime": 1798831663.6615682,
+    "seen": 1798832090.0369263,
+    "ast_hash": "6d143e38cd138b158a23ceedbc284548",
     "semantic_hash": ""
   },
   "Docs/ZAR.md": {
-    "mtime": 1796673294.6230004,
-    "seen": 1796673329.0578566,
-    "ast_hash": "69d8abb22ed42db9265035cf515434d1",
+    "mtime": 1798831663.6615682,
+    "seen": 1798832090.0369275,
+    "ast_hash": "2dab0e22394c0bd87e7a7b6efd4a277d",
     "semantic_hash": ""
   },
   "Docs/superpowers/plans/2026-11-24-standalone-zar.md": {
-    "mtime": 1796673294.6250587,
-    "seen": 1796673329.0578575,
-    "ast_hash": "d1365573e1644b64e141fa29ab6193d6",
+    "mtime": 1798831663.662569,
+    "seen": 1798832090.0369291,
+    "ast_hash": "60cf1e2de6f3f3a700424dee0615f6cd",
     "semantic_hash": ""
   },
   "Docs/superpowers/specs/2026-11-24-standalone-zar-design.md": {
-    "mtime": 1796673294.6260636,
-    "seen": 1796673329.0578587,
-    "ast_hash": "d7d113aa6ac2f98111c4fc4b1f39bc52",
+    "mtime": 1798831663.662569,
+    "seen": 1798832090.0369303,
+    "ast_hash": "8fb4ebdf89c374ecc95c1a3d00cbc5ec",
     "semantic_hash": ""
   },
   "PROGRESS.md": {
-    "mtime": 1796673294.6270795,
-    "seen": 1796673329.0578601,
-    "ast_hash": "89c688d4ffd2f0cec16104a8e8ce50dd",
+    "mtime": 1798831663.662569,
+    "seen": 1798832090.0369315,
+    "ast_hash": "a75c555e4ae7030ef032bd47db5c124c",
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1796673294.6294613,
-    "seen": 1796673329.057861,
-    "ast_hash": "9cb978058bc1d69ae35b7537b3e6fae6",
+    "mtime": 1798831663.66357,
+    "seen": 1798832090.036933,
+    "ast_hash": "0c6f00481c94a2d6bfaa4141e1796d57",
     "semantic_hash": ""
   },
   "RELEASE_PROCESS.md": {
-    "mtime": 1796673294.6305945,
-    "seen": 1796673329.0578623,
-    "ast_hash": "0dea6fc46950b8e626310341bbbed497",
+    "mtime": 1798831663.66357,
+    "seen": 1798832090.0369341,
+    "ast_hash": "aa77099229229504a5ba61eae8cd25c5",
     "semantic_hash": ""
   },
   "Source/README.md": {
-    "mtime": 1796673294.635622,
-    "seen": 1796673329.0578635,
-    "ast_hash": "677193beeeb94538d9608c91957913af",
+    "mtime": 1798831663.6658044,
+    "seen": 1798832090.0369353,
+    "ast_hash": "52a33e6d480b6f62cad4b96cecd9f9e9",
     "semantic_hash": ""
   },
   "Source/fsr4/README.md": {
-    "mtime": 1796673294.6930108,
-    "seen": 1796673329.0578647,
-    "ast_hash": "2e989becabffb8b12a889049d3390f07",
+    "mtime": 1798831663.6843042,
+    "seen": 1798832090.036937,
+    "ast_hash": "81f00ddf1fc7dbab984653941ed1af91",
     "semantic_hash": ""
   },
   "TODO.md": {
-    "mtime": 1796673294.8669064,
-    "seen": 1796673329.0578656,
-    "ast_hash": "cc74426c9f82110231461521d5d20413",
+    "mtime": 1798831663.747085,
+    "seen": 1798832090.0369382,
+    "ast_hash": "91fe1069d375f42c8b92f90a713ba6c1",
     "semantic_hash": ""
   },
   "Tools/fsr3/CMakeLists.txt": {
-    "mtime": 1796673295.0742025,
-    "seen": 1796673329.057867,
-    "ast_hash": "078496ac7b994ebab6b9814300204d3a",
+    "mtime": 1798831663.8179283,
+    "seen": 1798832090.0369396,
+    "ast_hash": "9c372989a3f4d21344ca6017abe5e0e8",
     "semantic_hash": ""
   },
   "Tools/fsr4/README.md": {
-    "mtime": 1796673295.0856264,
-    "seen": 1796673329.057868,
-    "ast_hash": "deeb806cb2268ea8a1ee46ee4de92f89",
+    "mtime": 1798831663.821428,
+    "seen": 1798832090.0369408,
+    "ast_hash": "cd4a4d9c78f5ddaa914d13448376172d",
     "semantic_hash": ""
   },
   "licenses/ZstdSharp.license.txt": {
-    "mtime": 1796673295.237325,
-    "seen": 1796673329.0578692,
-    "ast_hash": "780c7166149776c646ebd460ff8afa06",
+    "mtime": 1798831663.8945506,
+    "seen": 1798832090.036942,
+    "ast_hash": "e2e2c3f341ba514f19e5a486b3b19d27",
     "semantic_hash": ""
   },
   "licenses/ps5pkg.license.txt": {
-    "mtime": 1796673295.238832,
-    "seen": 1796673329.0578704,
-    "ast_hash": "2d7b59c3db946768aeebe421e81ba11c",
+    "mtime": 1798831663.8945506,
+    "seen": 1798832090.0369437,
+    "ast_hash": "9fada8a7d096c428eddf328c690df8f6",
     "semantic_hash": ""
   },
   "verification/control-centre/ISSUE_INVENTORY.md": {
-    "mtime": 1796673295.2421608,
-    "seen": 1796673329.0578713,
-    "ast_hash": "bf0f40da5c6f18ce0575d21dfa38be83",
+    "mtime": 1798831663.897058,
+    "seen": 1798832090.036952,
+    "ast_hash": "84ab6c86c999006574ff9ed2331549b1",
     "semantic_hash": ""
   },
   "verification/control-centre/PR_REVIEW.md": {
-    "mtime": 1796673295.2432566,
-    "seen": 1796673329.0578725,
-    "ast_hash": "6de92efb0135ab9213ae625881cd99f1",
+    "mtime": 1798831663.898175,
+    "seen": 1798832090.0369577,
+    "ast_hash": "51ba4e8b36e440910540a01f89da9af5",
     "semantic_hash": ""
   },
   "verification/standalone-zar-results.md": {
-    "mtime": 1796673295.244257,
-    "seen": 1796673329.0578737,
-    "ast_hash": "29f01ac7193cc665f413e939f10f7da3",
+    "mtime": 1798831663.899184,
+    "seen": 1798832090.0369623,
+    "ast_hash": "389bc5008ac03a42dd27e36e5ef2b677",
     "semantic_hash": ""
   },
   "AstroHybrid.App.Avalonia/Assets/astrohybrid.png": {
-    "mtime": 1796673294.492756,
-    "seen": 1796673329.057875,
+    "mtime": 1798831663.6155343,
+    "seen": 1798832090.0369637,
     "ast_hash": "c0d6e51de5d60ac9f928d2ce8285aea4",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Resources/astrohybrid.png": {
-    "mtime": 1796673294.5455072,
-    "seen": 1796673329.0578759,
+    "mtime": 1798831663.6355093,
+    "seen": 1798832090.0369651,
     "ast_hash": "c0d6e51de5d60ac9f928d2ce8285aea4",
     "semantic_hash": ""
   },
   "Docs/screenshots/app-advanced.png": {
-    "mtime": 1796673295.1560812,
-    "seen": 1796673329.0578773,
+    "mtime": 1798831663.840065,
+    "seen": 1798832090.0369663,
     "ast_hash": "ab99c2d2698c77f082a7865c4e02ad62",
     "semantic_hash": ""
   },
   "Docs/screenshots/app-controller.png": {
-    "mtime": 1796673295.1580822,
-    "seen": 1796673329.0578785,
+    "mtime": 1798831663.840065,
+    "seen": 1798832090.036968,
     "ast_hash": "48afc4be42ca4863a70c677544c0e523",
     "semantic_hash": ""
   },
   "Docs/screenshots/app-graphics.png": {
-    "mtime": 1796673295.1601045,
-    "seen": 1796673329.0578794,
+    "mtime": 1798831663.841913,
+    "seen": 1798832090.0369692,
     "ast_hash": "4b0b566ce179f435ed35313476aae23b",
     "semantic_hash": ""
   },
   "Docs/screenshots/app-home.png": {
-    "mtime": 1796673295.1693616,
-    "seen": 1796673329.0578806,
+    "mtime": 1798831663.8473873,
+    "seen": 1798832090.0369704,
     "ast_hash": "c2797171cca3d1f131bfde2aeb416520",
     "semantic_hash": ""
   },
   "Docs/screenshots/gameplay-skygarden.png": {
-    "mtime": 1796673295.2353234,
-    "seen": 1796673329.0578816,
+    "mtime": 1798831663.873882,
+    "seen": 1798832090.036972,
     "ast_hash": "211af4f87dbf87ec81b36ce91f02fd64",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Services/GitHubReleaseFeed.cs": {
-    "mtime": 1796763022.095072,
-    "seen": 1796763901.5819223,
+    "mtime": 1798831663.6399996,
+    "seen": 1798832090.0365803,
     "ast_hash": "fd6d1c5e8696fecb9755ae2474a1d6ac",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astroControlCentreAudio.h": {
-    "mtime": 1796763681.3247137,
-    "seen": 1796763901.5821095,
+    "mtime": 1798831663.6884818,
+    "seen": 1798832090.036677,
     "ast_hash": "2735e18a9510d1fdb0a4c0f2a5bafc92",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/UpdateFeedTests.cs": {
-    "mtime": 1796763053.657573,
-    "seen": 1796763901.5821986,
+    "mtime": 1798831663.7531507,
+    "seen": 1798832090.0367243,
     "ast_hash": "6f31ed76dce38e9cf0bf8f81fe647d45",
     "semantic_hash": ""
   },
   "Tests/ControlCentreAudioTests.cpp": {
-    "mtime": 1796763681.3252268,
-    "seen": 1796763901.582262,
+    "mtime": 1798831663.8057618,
+    "seen": 1798832090.0367525,
     "ast_hash": "c70e21d75e851726ade30948bf06d419",
     "semantic_hash": ""
   },
   "Tests/ControllerMotionProbe.cpp": {
-    "mtime": 1796674573.8849251,
-    "seen": 1796678786.1727457,
+    "mtime": 1798831663.8057618,
+    "seen": 1798832090.0367548,
     "ast_hash": "d6cf49801ce8e03b576a60a0ef2b7ca8",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/NavigationCommandTests.cs": {
-    "mtime": 1796763516.2032263,
-    "seen": 1796763901.582176,
+    "mtime": 1798831663.751788,
+    "seen": 1798832090.0367105,
     "ast_hash": "761f4c3e8cef28b596705bd4d569ee3f",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/ReleaseInstallTests.cs": {
-    "mtime": 1796766743.2303813,
-    "seen": 1796767479.8642035,
-    "ast_hash": "a2fa9727712d41841872365aa65ec7b3",
+    "mtime": 1798831663.751788,
+    "seen": 1798832090.0367148,
+    "ast_hash": "ab8f332330c1e948e6a8b98b671a6311",
     "semantic_hash": ""
   },
   "verification/control-centre/CODE321_AUDIT.md": {
-    "mtime": 1796763624.2962387,
-    "seen": 1796763901.5826554,
-    "ast_hash": "ca65c9c4754c94e426b22d16198eb043",
-    "semantic_hash": ""
-  },
-  "verification/control-centre/RELEASE_1.2.39.md": {
-    "mtime": 1796679106.5449634,
-    "seen": 1796763901.5826657,
-    "ast_hash": "4e321b5a4d252b1906fcc3271dba7c70",
+    "mtime": 1798831663.8956995,
+    "seen": 1798832090.0369449,
+    "ast_hash": "cb53cec164f4b246a660d6b74db67188",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astro_detour.h": {
-    "mtime": 1796766743.448413,
-    "seen": 1796767479.8641238,
-    "ast_hash": "15c41c7ce86623610a8fe193d1fc1f74",
+    "mtime": 1798831663.6894832,
+    "seen": 1798832090.036681,
+    "ast_hash": "a0519558b8d7e8d64af6cc7cae7bf6bc",
     "semantic_hash": ""
   },
   "Source/hybrid/cheats/astro_hooks.h": {
-    "mtime": 1796766743.4494133,
-    "seen": 1796767479.864127,
-    "ast_hash": "d8c8d242b83b9f4d6ec537309d9dee64",
+    "mtime": 1798831663.6894832,
+    "seen": 1798832090.0366821,
+    "ast_hash": "2bca3f9c637bbdada54cf7b6294085fe",
     "semantic_hash": ""
   },
   "Tests/detour_host_tests.cpp": {
-    "mtime": 1796766743.4549296,
-    "seen": 1796767479.864311,
-    "ast_hash": "e2c3cfad8101d7edbc4f3814202430a6",
+    "mtime": 1798831663.806902,
+    "seen": 1798832090.0367615,
+    "ast_hash": "3a43cf338d600c465849c7aa771ef7ad",
     "semantic_hash": ""
   },
   "Tests/fake_image.h": {
-    "mtime": 1796766743.4569387,
-    "seen": 1796767479.8643172,
-    "ast_hash": "0ccf1e19d0d12cd04c5b8a1a3898c86c",
+    "mtime": 1798831663.8082395,
+    "seen": 1798832090.0367644,
+    "ast_hash": "f4de5550c803768c18a1af8de17786e1",
     "semantic_hash": ""
   },
   "Tests/test_cheats.sh": {
-    "mtime": 1796766743.4604447,
-    "seen": 1796767479.864366,
+    "mtime": 1798831663.8119893,
+    "seen": 1798832090.036786,
     "ast_hash": "4038ec90e09166a5a1adb1ed027f5cdf",
     "semantic_hash": ""
   },
   "Docs/CP_PARALLELISM_RESEARCH_PR542.md": {
-    "mtime": 1796766855.282596,
-    "seen": 1796767479.8646512,
-    "ast_hash": "df98bb3aa6e9a8fa6f2ec27e6503af75",
+    "mtime": 1798831663.6575801,
+    "seen": 1798832090.0369043,
+    "ast_hash": "690b7543b37d00322d649d63a4b9e33d",
     "semantic_hash": ""
   },
   "Docs/PREVIOUS_BUILDS.md": {
-    "mtime": 1796766743.2283459,
-    "seen": 1796767479.8646853,
-    "ast_hash": "3f69ff2e8ce5d48b8c7b058f8f3ed1bf",
+    "mtime": 1798831663.660567,
+    "seen": 1798832090.0369208,
+    "ast_hash": "36f658e2aca28f4b41c00fc7ad2ce336",
     "semantic_hash": ""
   },
   "verification/control-centre/PR_INTEGRATION_DEC8.md": {
-    "mtime": 1796799376.0740087,
-    "seen": 1796858598.8208852,
-    "ast_hash": "c0366bad5c2f557cea1725022e683975",
+    "mtime": 1798831663.897058,
+    "seen": 1798832090.0369563,
+    "ast_hash": "20f2ce49e71389094bd1f531845e3982",
     "semantic_hash": ""
   },
   "Docs/LOCAL_BUILD_CACHE.md": {
-    "mtime": 1796767656.9839582,
-    "seen": 1796799021.7824667,
+    "mtime": 1798831663.6587286,
+    "seen": 1798832090.0369127,
     "ast_hash": "fb562c0844fac67a387104c4de7e752d",
     "semantic_hash": ""
   },
   "verification/control-centre/ISSUE_FOLLOWUP_DEC9.md": {
-    "mtime": 1796798486.2247715,
-    "seen": 1796799021.7825363,
-    "ast_hash": "18fec7b5c6e18fcbaca978c52df5b6b8",
+    "mtime": 1798831663.8956995,
+    "seen": 1798832090.0369506,
+    "ast_hash": "b007ba59439fd7d5ce8591e305e6dd3f",
     "semantic_hash": ""
   },
   "verification/control-centre/NATIVE_AB_DEC8.md": {
-    "mtime": 1796769178.095576,
-    "seen": 1796799021.7825422,
+    "mtime": 1798831663.897058,
+    "seen": 1798832090.0369534,
     "ast_hash": "f110277e8d5b92e4b0dbf90ba6966438",
     "semantic_hash": ""
   },
   "AstroHybrid.App/Models/PresentationOptions.cs": {
-    "mtime": 1796799052.4120986,
-    "seen": 1796799219.5715554,
-    "ast_hash": "8655e8b88c3191cf81f3b796fdce4107",
+    "mtime": 1798831663.6302238,
+    "seen": 1798832090.0365603,
+    "ast_hash": "4562d13e56576e8c36257f1648622b2c",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/PresentationSettingsTests.cs": {
-    "mtime": 1796799052.422525,
-    "seen": 1796799219.5717046,
-    "ast_hash": "13c8a8b6d62572ee1962552396d1c7a7",
+    "mtime": 1798831663.751788,
+    "seen": 1798832090.0367131,
+    "ast_hash": "285d735738b6724c09dfc0fc270973f9",
     "semantic_hash": ""
   },
   "Docs/PRESENTATION_SETTINGS.md": {
-    "mtime": 1796799052.422525,
-    "seen": 1796799219.5719845,
-    "ast_hash": "a2e8999252765dec67f1a3a5ec84646e",
+    "mtime": 1798831663.660567,
+    "seen": 1798832090.0369194,
+    "ast_hash": "31fa75c6fd2c8237b61fbb8ca22820aa",
     "semantic_hash": ""
   },
   "verification/control-centre/NEW_PRS_REVIEW_DEC9.md": {
-    "mtime": 1796799173.2222102,
-    "seen": 1796799219.5720356,
+    "mtime": 1798831663.897058,
+    "seen": 1798832090.0369549,
     "ast_hash": "4fad168e1feb47d3b4c391096cf1670c",
     "semantic_hash": ""
   },
   "Tests/AstroHybrid.App.Tests/GameFilePathLengthTests.cs": {
-    "mtime": 1796858530.9756167,
-    "seen": 1796858598.8206391,
-    "ast_hash": "95b86e93a7c0c0a1e34cb18d3e12b616",
+    "mtime": 1798831663.7503464,
+    "seen": 1798832090.0366995,
+    "ast_hash": "9c1319224a4a81554fb04e8b145caf2d",
     "semantic_hash": ""
   },
   "verification/control-centre/OVERLAY_UPSCALER_SMOKE_DEC9.json": {
-    "mtime": 1796856918.3372304,
-    "seen": 1796858598.8208187,
-    "ast_hash": "eb42d17d8f3e351f56389e8cd1ea263d",
+    "mtime": 1798831663.897058,
+    "seen": 1798832090.0368867,
+    "ast_hash": "ab64063a80875ed9811c863df6a301e1",
     "semantic_hash": ""
   },
   "verification/control-centre/QUIET_NATIVE_AB_DEC9.json": {
-    "mtime": 1796856517.7292845,
-    "seen": 1796858598.8208203,
-    "ast_hash": "5b16237ee5556b7d44c30d71d5b8c875",
+    "mtime": 1798831663.898175,
+    "seen": 1798832090.0368884,
+    "ast_hash": "a0ee240ca34ded1cabe5a14d63c40cfd",
     "semantic_hash": ""
   },
   "verification/control-centre/RELEASE_1.2.40_ASSETS.json": {
-    "mtime": 1796858039.8748293,
-    "seen": 1796858598.8208213,
+    "mtime": 1798831663.898175,
+    "seen": 1798832090.0368896,
     "ast_hash": "c19058d177d0d574bb67524c7c742e2a",
     "semantic_hash": ""
   },
   "verification/control-centre/SOAK_NATIVE_DEC9.json": {
-    "mtime": 1796858039.8748293,
-    "seen": 1796858598.8208227,
+    "mtime": 1798831663.899184,
+    "seen": 1798832090.0368924,
     "ast_hash": "c92a6aa15b14f766d8531125457adb5e",
     "semantic_hash": ""
   },
   "verification/control-centre/HOST_PERFORMANCE_GATE_DEC9.md": {
-    "mtime": 1796858068.9794185,
-    "seen": 1796858598.820878,
+    "mtime": 1798831663.8956995,
+    "seen": 1798832090.036949,
     "ast_hash": "968589311aa3d962689c202dfe0423a1",
     "semantic_hash": ""
   },
   "verification/control-centre/RELEASE_1.2.40.md": {
-    "mtime": 1796858039.890898,
-    "seen": 1796858598.8208892,
+    "mtime": 1798831663.898175,
+    "seen": 1798832090.0369592,
     "ast_hash": "5e56fa324efc80d8fdb87e8c4afaae6e",
     "semantic_hash": ""
   },
   "verification/control-centre/RELEASE_1.2.41_VALIDATION.json": {
-    "mtime": 1796858986.3548405,
-    "seen": 1796860126.7144654,
-    "ast_hash": "fa7d1a7bf594cd3313bd06ddc48bbcae",
+    "mtime": 1798831663.899184,
+    "seen": 1798832090.036891,
+    "ast_hash": "2757a2c74e725aaf1e04a58ed1864669",
     "semantic_hash": ""
   },
   "verification/control-centre/RELEASE_1.2.41.md": {
-    "mtime": 1796858985.0800881,
-    "seen": 1796860126.7145355,
-    "ast_hash": "be0c8b7c7cfe7d520f8f51f82f6204f7",
+    "mtime": 1798831663.899184,
+    "seen": 1798832090.0369608,
+    "ast_hash": "f473c232aa531dc58755cba1c06bc6ba",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App.Avalonia/DeveloperMessageWindow.axaml.cs": {
+    "mtime": 1798831913.888026,
+    "seen": 1798832090.0365222,
+    "ast_hash": "bd54c43544aabd04daf90696474a1a81",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App.Avalonia/WhatsNewWindow.axaml.cs": {
+    "mtime": 1798831913.888026,
+    "seen": 1798832090.0365467,
+    "ast_hash": "02094adaba9689f0ae09f4609510eb01",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App/Services/DeveloperMessage.cs": {
+    "mtime": 1798831869.206986,
+    "seen": 1798832090.0365746,
+    "ast_hash": "899d93e1e44dcd2c9fd8cf50527fff24",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App/Services/SaveGuard.cs": {
+    "mtime": 1798831664.1144783,
+    "seen": 1798832090.0365963,
+    "ast_hash": "fee52260ecbff274f7bb140ec66bb6dd",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App/Services/WhatsNew.cs": {
+    "mtime": 1798831913.633768,
+    "seen": 1798832090.0366125,
+    "ast_hash": "d4930e6592c2a90d5795ae47b5709d73",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App/Views/DeveloperMessageWindow.xaml": {
+    "mtime": 1798831869.2302184,
+    "seen": 1798832090.0366397,
+    "ast_hash": "b952a691d12736e8d03b4caa64068d04",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App/Views/DeveloperMessageWindow.xaml.cs": {
+    "mtime": 1798831869.2362387,
+    "seen": 1798832090.0366414,
+    "ast_hash": "5fc9e9c19c0f3fa8c3627ddee84d3584",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App/Views/RainySky.cs": {
+    "mtime": 1798831869.245303,
+    "seen": 1798832090.0366533,
+    "ast_hash": "5b742efc5958b361492dc5c6de31a746",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App/Views/WhatsNewWindow.xaml": {
+    "mtime": 1798831869.3200667,
+    "seen": 1798832090.0366628,
+    "ast_hash": "41bc70ddd9cf4823768e241d568d2d60",
+    "semantic_hash": ""
+  },
+  "AstroHybrid.App/Views/WhatsNewWindow.xaml.cs": {
+    "mtime": 1798831913.6347718,
+    "seen": 1798832090.0366642,
+    "ast_hash": "943f672b3abb23a070a34b27e9a20b91",
+    "semantic_hash": ""
+  },
+  "Tests/AstroHybrid.App.Tests/DeveloperMessageTests.cs": {
+    "mtime": 1798831869.2754643,
+    "seen": 1798832090.036697,
+    "ast_hash": "427014158c17cba205aeb119d4036b8d",
+    "semantic_hash": ""
+  },
+  "Tests/AstroHybrid.App.Tests/SaveGuardTests.cs": {
+    "mtime": 1798831664.1144783,
+    "seen": 1798832090.0367174,
+    "ast_hash": "fbc022e024f5f26ec85a1c482d5ada50",
+    "semantic_hash": ""
+  },
+  "Tests/AstroHybrid.App.Tests/TriggerStateTests.cs": {
+    "mtime": 1798831664.2368124,
+    "seen": 1798832090.0367227,
+    "ast_hash": "0b7826e6b814d63722d566d13e641b86",
+    "semantic_hash": ""
+  },
+  "Tests/AstroHybrid.App.Tests/WhatsNewTests.cs": {
+    "mtime": 1798831913.6347718,
+    "seen": 1798832090.0367267,
+    "ast_hash": "18946c79a28a6e956c0a1ba7ba86ad76",
+    "semantic_hash": ""
+  },
+  "verification/control-centre/FSR_FAILURE_SOAK_DEC9.json": {
+    "mtime": 1798831663.8956995,
+    "seen": 1798832090.0368853,
+    "ast_hash": "e75f1869b8c501c92ce9cad7d6a87063",
+    "semantic_hash": ""
+  },
+  "verification/control-centre/FSR_FAILURE_RECOVERY_DEC9.md": {
+    "mtime": 1798831663.8956995,
+    "seen": 1798832090.036946,
+    "ast_hash": "42f6689c16d0c91765b3c3128663cba5",
     "semantic_hash": ""
   }
 }

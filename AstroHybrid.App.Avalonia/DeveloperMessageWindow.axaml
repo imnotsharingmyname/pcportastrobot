@@ -1,0 +1,72 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="AstroHybrid.App.Avalonia.DeveloperMessageWindow"
+        Title="A message from the developer"
+        Width="650" Height="680" CanResize="False" ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        Background="#101722"
+        FontFamily="{DynamicResource AppFont}">
+  <Window.Styles>
+    <Style Selector="TextBlock.para, TextBlock.strong">
+      <Setter Property="FontSize" Value="14.5" />
+      <Setter Property="LineHeight" Value="25" />
+      <Setter Property="Foreground" Value="#C0CADA" />
+      <Setter Property="TextWrapping" Value="Wrap" />
+      <Setter Property="Margin" Value="0,0,0,16" />
+    </Style>
+    <Style Selector="TextBlock.strong">
+      <Setter Property="Foreground" Value="#EDF3FF" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+  </Window.Styles>
+  <Grid RowDefinitions="Auto,*,Auto">
+    <Border Height="130" Padding="32,0,28,14">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%">
+          <GradientStop Color="#101E34" Offset="0" />
+          <GradientStop Color="#344966" Offset="0.5" />
+          <GradientStop Color="#101722" Offset="1" />
+        </LinearGradientBrush>
+      </Border.Background>
+      <StackPanel VerticalAlignment="Bottom" Spacing="6">
+        <TextBlock Text="From the developer" FontSize="13" FontWeight="SemiBold" Foreground="#A9C5E8" />
+        <TextBlock Text="I'm sorry for the silence." FontSize="30" FontWeight="SemiBold" Foreground="#F5F8FF" TextWrapping="Wrap" />
+      </StackPanel>
+    </Border>
+    <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+      <StackPanel Margin="32,20,32,8">
+        <TextBlock Classes="strong" Text="Hey everyone," />
+        <TextBlock Classes="para" Text="First of all, I owe you an apology. I'm genuinely sorry for the long silence, the delayed updates, the unanswered issues and the pull requests that have been waiting for my attention." />
+        <TextBlock Classes="para" Text="I know some of you have been wondering whether I've abandoned this project." />
+        <TextBlock Classes="strong" Text="The truth is, life has been incredibly difficult lately." />
+        <TextBlock Classes="para" Text="Outside of this project, I work as a flight attendant. Between early mornings, late nights, long flights and an unpredictable schedule, finding the time and energy to sit down and work on something I genuinely love has become increasingly difficult." />
+        <TextBlock Classes="para" Text="On top of that, I've been dealing with uncertainty surrounding my visa and my future, family problems, financial difficulties and personal struggles that I haven't really spoken about publicly." />
+        <Border BorderBrush="#709BD0" BorderThickness="2,0,0,0" Padding="17,3,0,3" Margin="0,8,0,24">
+          <TextBlock FontStyle="Italic" FontSize="17" LineHeight="27" Foreground="#D7E6FA" TextWrapping="Wrap"
+                     Text="There are days when I come home wanting nothing more than to open my computer and continue working on this project, but I simply don't have anything left in me." />
+        </Border>
+        <TextBlock Classes="para" Text="And honestly, it hurts. Knowing that people are waiting, that contributors have spent their own valuable time improving this project, and that I haven't been able to give them the attention they deserve." />
+        <TextBlock Classes="para" Text="I'm just one person trying to balance a passion with the responsibilities of real life." />
+        <TextBlock Classes="para" Text="To everyone who continued contributing while I was away, reporting bugs, testing builds, helping others and keeping this community alive &#x2014; thank you. You have no idea how much that means to me." />
+        <TextBlock Classes="strong" Text="I'm still here. I still care deeply about this project, and I haven't given up on it." />
+        <TextBlock Classes="para" Text="I cannot promise that life will suddenly become easier or that updates will always arrive on time. But I will continue doing what I can, whenever I can." />
+        <TextBlock Classes="strong" Text="Thank you for being patient with me, even when I gave you very little reason to be." />
+        <TextBlock Classes="para" Text="And most importantly, thank you for waiting." />
+        <TextBlock Text="With love and gratitude," FontSize="13" Foreground="#A5B5CE" Margin="0,8,0,4" />
+        <StackPanel Orientation="Horizontal" Spacing="9" Margin="0,0,0,16">
+          <TextBlock Text="imnotsharingmyname" FontSize="16" FontWeight="SemiBold" Foreground="#E6EFFF" />
+          <Path Data="M5,8 C5,8 0,5 0,2.5 C0,1 1.2,0 2.5,0 C3.6,0 4.4,0.7 5,1.6 C5.6,0.7 6.4,0 7.5,0 C8.8,0 10,1 10,2.5 C10,5 5,8 5,8 Z"
+                Fill="#EE8B9C" Width="14" Height="12" Stretch="Uniform" VerticalAlignment="Center" />
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
+    <Border Grid.Row="2" BorderBrush="#1EFFFFFF" BorderThickness="0,1,0,0" Padding="30,18,30,21">
+      <StackPanel Spacing="12">
+        <Button x:Name="CloseButton" Content="Continue to Launcher" Click="Dismiss" IsDefault="True" IsCancel="True" Cursor="Hand"
+              HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Padding="14" CornerRadius="11" FontSize="14" FontWeight="SemiBold"
+              Background="#2C5280" Foreground="#F2F7FF" BorderBrush="#63799FD7" BorderThickness="1" />
+        <TextBlock Text="This message appears only once for this release." FontSize="11" Foreground="#8291A8" HorizontalAlignment="Center" />
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>
