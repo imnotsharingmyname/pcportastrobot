@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GrimacingSoftly <364166057+GrimacingSoftly@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:17:37 +0000
+Subject: [PATCH] Avoid optional binding plans for likely read-only depth draws
+
+
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index e207ee4eb9acbb9b11f9a250003a13d3da95f017..f1840d30df6bd643f44f3a279151dc9a29aaf276 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -27,6 +27,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/renderer/renderDraw.h"
+ #include "graphics/shader/shader.h"
+ #include "graphics/shader/shaderCompiler.h"
+ #include "kernel/memory.h"
+@@ -1004,6 +1005,7 @@ struct Engine::Slot {
+ 	BindingPlan      plan;
+ 	bool             eligible        = false; // DrawReachesPrograms, decided at submission
+ 	bool             worker_prepared = false;
++	bool             omit_optional_plans = false;
+ 	// P3b diagnostics: the first draw the sequencer published after one of its stops
+ 	// (Engine::NoteStop: 1 a barrier, 2 another stop); classifies a commit wait on this slot
+ 	// (DrawPrepCommitWaitsBarrier / DrawPrepCommitWaitsStart).
+@@ -1039,7 +1041,10 @@ void HashForRepeatTrace(Engine::Slot& slot) {
+ 	}
+ 	slot.run_targets_key = 0;
+ 	slot.run_swap_key    = 0;
+-	slot.run_key = DrawRun::Enabled() ? DrawRun::StructureKey(slot.registers.context,
++	// A wrong prediction only costs the draw its optional binding plan and run key.
++	// Commit still validates its shader reads, resolves the target and checks for writes.
++	slot.omit_optional_plans = slot.prepared.ok && MightOmitDepthDraw(slot.registers.context, slot.prepared.pixel_active);
++	slot.run_key = !slot.omit_optional_plans && DrawRun::Enabled() ? DrawRun::StructureKey(slot.registers.context,
+ 	                                                          slot.registers.user_config,
+ 	                                                          slot.prepared, &slot.run_targets_key,
+ 	                                                          &slot.run_swap_key)
+@@ -1059,7 +1064,7 @@ void HashForRepeatTrace(Engine::Slot& slot) {
+ 
+ // After Prepare, on the preparing thread (KYTY_DRAW_PREP_BINDINGS): the slot's binding plan.
+ void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context) {
+-	if (slot.kind == DrawKind::Dispatch) {
++	if (slot.kind == DrawKind::Dispatch || slot.omit_optional_plans) {
+ 		return;
+ 	}
+ 	if (context.pipelines->PipelinePrefetchEnabled()) {
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 4e98c71a9755d6fa67a244447589b09eab21319c..194209126aac2fab61109113ab903b2952fb3c9b 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -2360,15 +2360,35 @@ bool DepthDrawHasNoOutput(const RenderDepthInfo& depth,
+ 	        pure(*pixel->stage.program)));
+ }
+ 
+-// Synthetic occlusion dumps publish their guest result independently of rasterization.
+-static bool ReadOnlyDepthDraw(RenderContext& context, const DrawRenderState& state,
+-                              std::span<const ShaderVertexInputInfo> vertex_stages) {
++static bool SyntheticDepthElisionEnabled() {
+ 	static const bool enabled = [] {
+ 		const auto* value = std::getenv("KYTY_READONLY_DEPTH_DRAW_ELISION");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+ 	}();
++	return enabled && !OcclusionCounter::Enabled();
++}
++
++bool MightOmitDepthDraw(const HW::Context& ctx, bool pixel_active) {
++	static const bool prepare = [] {
++		const auto* value = std::getenv("KYTY_READONLY_DEPTH_DRAW_PREP");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	if (!prepare || !SyntheticDepthElisionEnabled() || (pixel_active && ctx.GetRenderTargetMask() != 0)) {
++		return false;
++	}
++	const auto& dc = ctx.GetDepthControl();
++	const auto& rc = ctx.GetRenderControl();
++	const auto& z  = ctx.GetDepthRenderTarget();
++	return z.z_read_base_addr != 0 && dc.z_enable && (!dc.z_write_enable || z.depth_view.depth_write_disable) &&
++	       (!dc.stencil_enable || z.depth_view.stencil_write_disable) &&
++	       !rc.depth_clear_enable && !rc.stencil_clear_enable && !rc.copy_depth_to_color && !rc.copy_stencil_to_color;
++}
++
++// Synthetic occlusion dumps publish their guest result independently of rasterization.
++static bool ReadOnlyDepthDraw(RenderContext& context, const DrawRenderState& state,
++                              std::span<const ShaderVertexInputInfo> vertex_stages) {
+ 	const auto& depth = state.depth_info;
+-	if (!enabled || state.color_count != 0 || !depth.image_id || OcclusionCounter::Enabled() ||
++	if (!SyntheticDepthElisionEnabled() || state.color_count != 0 || !depth.image_id ||
+ 	    vertex_stages.size() != 1 ||
+ 	    !DepthDrawHasNoOutput(depth, vertex_stages.front().stage.program,
+ 	                          state.ps_active ? &state.ps_input_info : nullptr)) {
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.h b/src/graphics/host_gpu/renderer/renderDraw.h
+index 814ccb90c0563cf5e74347f25fd7def5f7594352..c997c663c1bd1bce51d237cc877800ab89f3663d 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.h
++++ b/src/graphics/host_gpu/renderer/renderDraw.h
+@@ -17,6 +17,9 @@ struct ShaderPixelInputInfo;
+ struct RenderDepthInfo;
+ namespace ShaderRecompiler::IR { struct CompiledShaderInfo; }
+ 
++// Only a hint for optional worker planning. Ordered target and shader checks decide elision.
++[[nodiscard]] bool MightOmitDepthDraw(const HW::Context& ctx, bool pixel_active);
++
+ // Whether the attached depth/stencil and both shader stages are read-only. The caller also
+ // checks colour targets, real occlusion queries, pending HTile clears and the draw type.
+ [[nodiscard]] bool DepthDrawHasNoOutput(const RenderDepthInfo& depth,
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index b1867139488c77bef62748b4b7e0ddcf7a04e567..11d2a262ce3d9ff20384242ae44a6a7e3abf9733 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -57841,6 +57841,39 @@ void CheckCpSeqOps(RenderContext &renderer) {
+ #include "ShaderParallelCompileTests.inc"
+ 
+ } // namespace
++static void CheckDepthPlanningHint(bool enabled) {
++  constexpr const char *name = "DepthPlanningHint";
++  HW::Context ctx{};
++  auto target = ctx.GetDepthRenderTarget();
++  target.z_read_base_addr = 0x10000;
++  ctx.SetDepthRenderTarget(target);
++  HW::DepthControl dc{};
++  dc.z_enable = true;
++  ctx.SetDepthControl(dc);
++  Require(name, "read-only depth", MightOmitDepthDraw(ctx, false) == enabled, "incorrect planning mode");
++  ctx.SetRenderTargetMask(0xf);
++  Require(name, "color shader", !MightOmitDepthDraw(ctx, true), "predicted read-only for a color draw");
++  ctx.SetRenderTargetMask(0);
++  dc.z_write_enable = true;
++  ctx.SetDepthControl(dc);
++  Require(name, "depth write", !MightOmitDepthDraw(ctx, false), "predicted read-only for a depth write");
++  dc.z_write_enable = false;
++  dc.stencil_enable = true;
++  ctx.SetDepthControl(dc);
++  Require(name, "stencil", !MightOmitDepthDraw(ctx, false), "predicted read-only for a stencil draw");
++  dc.stencil_enable = false;
++  ctx.SetDepthControl(dc);
++  auto control = ctx.GetRenderControl();
++  control.depth_clear_enable = true;
++  ctx.SetRenderControl(control);
++  Require(name, "clear", !MightOmitDepthDraw(ctx, false), "predicted read-only for a clear");
++  control.depth_clear_enable = false;
++  control.copy_depth_to_color = true;
++  ctx.SetRenderControl(control);
++  Require(name, "resolve", !MightOmitDepthDraw(ctx, false), "predicted read-only for a resolve");
++  std::printf("[host]    %-32s ok\n", name);
++}
++
+ static void CheckReadOnlyDepthDraw() {
+   using namespace ShaderRecompiler::IR;
+   constexpr const char *name = "ReadOnlyDepthDraw";
+@@ -59004,6 +59037,11 @@ int main(int argc, char **argv) {
+     CheckDepthTargetFootprints();
+     return 0;
+   }
++  if (argc == 3 && std::strcmp(argv[1], "--depth-planning-hint-only") == 0) {
++    if (std::strcmp(argv[2], "enabled") != 0 && std::strcmp(argv[2], "disabled") != 0) return 2;
++    CheckDepthPlanningHint(std::strcmp(argv[2], "enabled") == 0);
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--read-only-depth-draw-only") == 0) {
+     CheckReadOnlyDepthDraw();
+     return 0;

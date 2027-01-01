@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GrimacingSoftly <364166057+GrimacingSoftly@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:17:34 +0000
+Subject: [PATCH] Reserve bounded capacity for streaming GPU buffer growth
+
+
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index c658b1e15e705d44dc8390aeeeb9ffee9c902e46..310d40322f73a0524fcb89a793ee4d8673ae8aa5 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1178,6 +1178,22 @@ Buffer* BufferCache::GetBdaPageTableBuffer() {
+ 	return &m_bda_pagetable_buffer;
+ }
+ 
++void BufferCache::RegisterPages(BufferId id, uint64_t address, uint64_t bytes) {
++	auto& buffer = m_slot_buffers[id];
++	PageTable::PageRange pages {};
++	EXIT_IF(!PageTable::TryGetPageRange(address, bytes, pages));
++	const auto count = pages.last_exclusive - pages.first;
++	const auto first_address = buffer.BufferDeviceAddress() + buffer.Offset(address);
++	std::vector<vk::DeviceAddress> addresses(count);
++	for (size_t i = 0; i < count; ++i) {
++		m_page_table[pages.first + i] = id;
++		addresses[i] = first_address + (i << CACHING_PAGEBITS);
++	}
++	EnsureBdaTableResident(pages.first, count);
++	WriteDataBuffer(m_bda_pagetable_buffer, pages.first * sizeof(vk::DeviceAddress),
++	                addresses.data(), count * sizeof(vk::DeviceAddress));
++}
++
+ template <bool insert>
+ void BufferCache::ChangeRegister(BufferId id) {
+ 	InvalidateBdaSynchronization();
+@@ -1185,30 +1201,19 @@ void BufferCache::ChangeRegister(BufferId id) {
+ 	auto& buffer = m_slot_buffers[id];
+ 	PageTable::PageRange pages {};
+ 	EXIT_IF(!PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
+-	for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+-		if constexpr (insert) {
+-			m_page_table[page] = id;
+-		} else {
+-			m_page_table[page] = {};
+-		}
+-	}
+ 	const auto size_pages = pages.last_exclusive - pages.first;
+ 	if constexpr (insert) {
+ 		const auto [it, inserted] = m_buffers.emplace(buffer.CpuAddress(), id);
+ 		(void)it;
+ 		EXIT_IF(!inserted);
+-		m_total_used_memory += buffer.Size();
++		m_total_used_memory += buffer.Capacity();
+ 		buffer.lru_id   = m_lru_cache.Insert(id, m_gc_tick);
+ 		buffer.lru_tick = m_gc_tick;
+-		std::vector<vk::DeviceAddress> addresses;
+-		addresses.reserve(size_pages);
+-		for (uint64_t i = 0; i < size_pages; ++i) {
+-			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
+-		}
+-		EnsureBdaTableResident(pages.first, size_pages);
+-		WriteDataBuffer(m_bda_pagetable_buffer, pages.first * sizeof(vk::DeviceAddress),
+-		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
++		RegisterPages(id, buffer.CpuAddress(), buffer.Size());
+ 	} else {
++		for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
++			m_page_table[page] = {};
++		}
+ 		const auto found = m_buffers.find(buffer.CpuAddress());
+ 		EXIT_IF(found == m_buffers.end() || found->second != id);
+ 		m_buffers.erase(found);
+@@ -1216,8 +1221,8 @@ void BufferCache::ChangeRegister(BufferId id) {
+ 		// usage, which can be below the buffers' own bytes (allocations outside the device-local
+ 		// heaps when VRAM runs short), so it saturates. Without it the counter is the buffers'
+ 		// own bytes and must not underflow.
+-		EXIT_IF(buffer.Size() > m_total_used_memory && !m_graphics.CanReportMemoryUsage());
+-		m_total_used_memory -= std::min(m_total_used_memory, buffer.Size());
++		EXIT_IF(buffer.Capacity() > m_total_used_memory && !m_graphics.CanReportMemoryUsage());
++		m_total_used_memory -= std::min(m_total_used_memory, buffer.Capacity());
+ 		m_lru_cache.Free(buffer.lru_id);
+ 		m_bda_pagetable_buffer.Fill(pages.first * sizeof(vk::DeviceAddress),
+ 		                            size_pages * sizeof(vk::DeviceAddress), 0);
+@@ -3089,9 +3094,36 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+ 	const auto overlap = ResolveOverlaps(vaddr, size);
+ 	const auto resolved_ns = stamp();
+ 
++	const auto new_size = overlap.end - overlap.begin;
++	uint64_t reserve = 0;
++	static const bool grow_in_place = [] {
++		const auto* value = std::getenv("KYTY_BUFFER_GROWTH_RESERVE");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	if (grow_in_place && overlap.first != overlap.last && std::next(overlap.first) == overlap.last) {
++		const auto old_id = overlap.first->second;
++		auto& old = m_slot_buffers[old_id];
++		const auto old_size = old.Size();
++		if (overlap.begin == old.CpuAddress() && new_size > old_size) {
++			// Only the newly requested pages acquire a guest owner. Spare device bytes have
++			// no page table entries, no contents to preserve and no guest addressability.
++			if (new_size <= old.Capacity()) {
++				InvalidateBdaSynchronization();
++				old.ExtendGuestSize(new_size);
++				TouchBuffer(old);
++				RegisterPages(old_id, overlap.begin + old_size, new_size - old_size);
++				return old_id;
++			}
++			// A small append to an already large range is expensive to relocate repeatedly.
++			// Limit the headroom per buffer and retry the exact size first under pressure.
++			if (old_size >= 32 * MiB && new_size <= 512 * MiB && new_size - old_size <= old_size / 4) {
++				reserve = Common::AlignDown(std::min<uint64_t>(old_size / 8, 16 * MiB), CACHING_PAGESIZE);
++			}
++		}
++	}
+ 	const auto id = m_slot_buffers.insert(
+ 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
+-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin);
++	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, new_size, false, false, false, reserve);
+ 	const auto& buffer = m_slot_buffers[id];
+ 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
+ 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index c00099bebc4c7c2dca09658b094d07aaf009142b..6cc728f251692748b1a2c02f8674dac6feec75d5 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -324,6 +324,7 @@ private:
+ 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
+ 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
+ 	void                   Register(BufferId id);
++	void RegisterPages(BufferId id, uint64_t address, uint64_t bytes);
+ 	void Unregister(BufferId id);
+ 	template <bool insert>
+ 	void ChangeRegister(BufferId id);
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index 5955a30b743c77b342634189e67f894f60dbf500..db912e28589237970aac3ece3f2e92e6ad5b4c27 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -77,14 +77,16 @@ constexpr size_t WATCHES_RESERVE_CHUNK   = 0x1000;
+ 
+ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
+                uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
+-               bool transfer_shared, bool host_cached, bool sparse_residency)
++               bool transfer_shared, bool host_cached, bool sparse_residency, uint64_t growth_reserve)
+     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
+-      m_size(size) {
++      m_size(size), m_capacity(size) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	EXIT_IF(graphics.allocator == nullptr || size == 0);
+ 
+ 	vk::BufferCreateInfo buffer_info {};
+-	buffer_info.size        = size;
++	EXIT_IF(growth_reserve > UINT64_MAX - size ||
++	        (growth_reserve != 0 && (cpu_address == 0 || usage != MemoryUsage::DeviceLocal || sparse_residency)));
++	buffer_info.size        = size + growth_reserve;
+ 	buffer_info.usage       = flags;
+ 	const std::array<uint32_t, 2> families {graphics.queue_family, graphics.transfer_queue_family};
+ 	if (transfer_shared && graphics.transfer_queue != nullptr) {
+@@ -174,6 +176,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 		    &native_buffer, &m_allocation, &allocation_result));
+ 	};
+ 	auto result = create();
++	if (result != vk::Result::eSuccess && growth_reserve != 0) {
++		// Optional headroom must never force eviction, migration or an over-budget allocation.
++		buffer_info.size = size;
++		result = create();
++	}
+ 	if (result != vk::Result::eSuccess) {
+ 		// Out of budget (VRAM full: a big texture pack, a smaller card). Not fatal: release what is
+ 		// only retained for reuse and retry, then retry past the budget. Windows (WDDM) then pages
+@@ -226,6 +233,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 	}
+ 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+ 
++	m_capacity = buffer_info.size;
+ 	m_buffer = native_buffer;
+ 	if (with_bda) {
+ 		vk::BufferDeviceAddressInfo address_info {};
+@@ -258,6 +266,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 	}
+ }
+ 
++void Buffer::ExtendGuestSize(uint64_t size) {
++	EXIT_IF(m_cpu_address == 0 || m_usage != MemoryUsage::DeviceLocal || size <= Size() || size > m_capacity);
++	m_size.store(size, std::memory_order_relaxed);
++}
++
+ Buffer::~Buffer() {
+ 	if (m_vram_bytes != 0) {
+ 		VramStats::Note(static_cast<VramStats::Kind>(m_vram_kind), m_vram_device_local,
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.h b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+index 689fcd79e7c9100db98dec981c67bb38b8561799..6a07da59a49955632cc5fe658dd0dff4fae1c32a 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.h
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+@@ -5,6 +5,7 @@
+ #include "common/common.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <optional>
+ #include <span>
+@@ -46,12 +47,16 @@ public:
+ 	// uses, the others read as zero (KYTY_BDA_PAGETABLE_SPARSE, BufferCache).
+ 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
+ 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
+-	       bool transfer_shared = false, bool host_cached = false, bool sparse_residency = false);
++	       bool transfer_shared = false, bool host_cached = false, bool sparse_residency = false,
++	       uint64_t growth_reserve = 0);
+ 	~Buffer();
+ 	KYTY_CLASS_NO_COPY(Buffer);
+ 
++	// Capacity includes optional device-only storage past a guest cache buffer's registered tail.
++	[[nodiscard]] uint64_t Capacity() const noexcept { return m_capacity; }
++	void ExtendGuestSize(uint64_t size);
+ 	[[nodiscard]] vk::Buffer         Handle() const noexcept { return m_buffer; }
+-	[[nodiscard]] uint64_t           Size() const noexcept { return m_size; }
++	[[nodiscard]] uint64_t           Size() const noexcept { return m_size.load(std::memory_order_relaxed); }
+ 	[[nodiscard]] std::span<uint8_t> Mapped() const noexcept { return m_mapped; }
+ 	[[nodiscard]] bool               IsCoherent() const noexcept { return m_coherent; }
+ 	[[nodiscard]] bool               IsSparse() const noexcept { return m_sparse; }
+@@ -104,7 +109,8 @@ private:
+ 	vk::DeviceAddress             m_device_address = 0;
+ 	vk::Buffer                    m_buffer     = nullptr;
+ 	VmaAllocation                 m_allocation = nullptr;
+-	uint64_t                      m_size;
++	std::atomic<uint64_t>         m_size;
++	uint64_t                      m_capacity;
+ 	bool                          m_coherent = false;
+ 	bool                          m_sparse   = false;
+ 	std::span<uint8_t>            m_mapped;
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 7000005946a4411a70f7e29803dbc6e89733ac76..f288f8ac788c708ba271c4979b3ac9c5cb4ecb5c 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -2935,7 +2935,8 @@ std::vector<u32> MakePassthroughVertexSpirv(bool layered, float clip_w = 1.0f) {
+ 
+ class VulkanHarness {
+ public:
+-  VulkanHarness() { Init(); }
++  enum class Features { Full, BufferTests };
++  explicit VulkanHarness(Features features = Features::Full) { Init(features); }
+   ~VulkanHarness() { Destroy(); }
+ 
+   VulkanHarness(const VulkanHarness &) = delete;
+@@ -11535,7 +11536,7 @@ public:
+     constexpr uintptr_t base = 0x0000000207b00000ull;
+     constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+     constexpr std::array<uint64_t, 3> page_counts{2, 521, 525};
+-    constexpr uint64_t result_entries = page_counts[0] + page_counts[1] + page_counts[2];
++    constexpr uint64_t result_entries = page_counts[0] + page_counts[1] + page_counts[2] + 7;
+     EnsureRuntimeContext();
+     const auto context_owner = MakeRenderContext();
+     auto &context = *context_owner;
+@@ -11573,6 +11574,46 @@ public:
+                   (pages == page_counts.front() || scheduler.CurrentTick() > previous_tick),
+               "BDA registration failed to replace its owner or wait for staging-ring reuse");
+     }
++    // A cached guest buffer can expand to the right while another guest resource owns
++    // addresses inside its unused native capacity. Check the real GPU table and copies.
++    constexpr auto stream = base + 64 * 1024 * 1024;
++    constexpr uint64_t length = 32 * 1024 * 1024;
++    const auto initial = cache.FindBuffer(stream, length);
++    cache.GetBuffer(initial).Fill(0, 8, 0x12345678);
++    const auto extended = cache.FindBuffer(stream + length - page, 2 * page);
++    const auto capacity = cache.GetBuffer(extended).Capacity();
++    const auto neighbour = cache.FindBuffer(stream + length + 3 * page, page);
++    cache.GetBuffer(neighbour).Fill(0, 8, 0xabcdef01);
++    const auto appended = cache.FindBuffer(stream + length, 2 * page);
++    const auto &active = cache.GetBuffer(appended);
++    const auto &other = cache.GetBuffer(neighbour);
++    Require(name, "append and neighbouring ownership",
++            active.Size() == length + 2 * page && !active.IsInBounds(stream + length + 2 * page, 1) &&
++                !BufferCacheTestAccess::PageOwner(cache, stream + length + 2 * page) &&
++                BufferCacheTestAccess::PageOwner(cache, stream + length + 3 * page) == neighbour,
++            "a guest page acquired a speculative or incorrect owner");
++    // The exact-size fallback also works on devices that refuse optional headroom.
++    if (capacity >= length + 2 * page) {
++      Require(name, "stable buffer identity", appended == extended, "append replaced the native buffer");
++    }
++    const auto snapshot = [&](vk::Buffer source, uint64_t offset, uint64_t value) {
++      const vk::BufferCopy copy{offset, expected.size() * sizeof(uint64_t), sizeof(uint64_t)};
++      scheduler.Current().Handle().copyBuffer(source, readback.buffer, 1, &copy);
++      expected.push_back(value);
++    };
++    const auto entry = [&](uint64_t guest, uint64_t value) {
++      snapshot(table.Handle(), (guest / page) * sizeof(uint64_t), value);
++    };
++    entry(stream + length - page, active.BufferDeviceAddress() + length - page);
++    entry(stream + length, active.BufferDeviceAddress() + length);
++    entry(stream + length + page, active.BufferDeviceAddress() + length + page);
++    entry(stream + length + 2 * page, 0);
++    entry(stream + length + 3 * page, other.BufferDeviceAddress());
++    const auto joined = cache.FindBuffer(stream, length + 4 * page);
++    Require(name, "join across neighbouring ownership", joined != appended && joined != neighbour,
++            "multi-owner overlap reused a single owner's allocation");
++    snapshot(cache.GetBuffer(joined).Handle(), 0, 0x1234567812345678ull);
++    snapshot(cache.GetBuffer(joined).Handle(), length + 3 * page, 0xabcdef01abcdef01ull);
+     vk::BufferMemoryBarrier barrier{};
+     barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+     barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+@@ -31932,7 +31973,7 @@ private:
+       m_runtime_context.transfer_queue_family = m_transfer_family;
+       m_runtime_context.transfer_queue = m_transfer_queue;
+     }
+-    m_runtime_context.attachment_feedback_loop_enabled = true;
++    m_runtime_context.attachment_feedback_loop_enabled = m_dynamic_feedback;
+     m_runtime_context.provoking_vertex_last_enabled = true;
+     // The harness device requires and enables both (production rasterization features).
+     m_runtime_context.color_write_enable_enabled = true;
+@@ -31975,7 +32016,7 @@ private:
+     m_renderer = std::make_unique<RenderContext>(m_runtime_context);
+   }
+ 
+-  void Init() {
++  void Init(Features features) {
+     static vk::detail::DynamicLoader loader;
+     const auto get_instance_proc_addr =
+         loader.getProcAddress<PFN_vkGetInstanceProcAddr>(
+@@ -32222,12 +32263,13 @@ private:
+             "image view minimum LOD is not supported");
+     Require("VulkanHarness", "graphics", available_features12.shaderOutputLayer == true,
+             "vertex layer output is not supported");
++    m_dynamic_feedback = available_feedback_dynamic.attachmentFeedbackLoopDynamicState;
+     Require("VulkanHarness", "graphics", available_features.fillModeNonSolid &&
+                 available_features.tessellationShader && available_features.depthBounds &&
+                 available_depth_clip.depthClipEnable && available_clip_control.depthClipControl &&
+                 available_color_write.colorWriteEnable &&
+                 available_feedback_layout.attachmentFeedbackLoopLayout &&
+-                available_feedback_dynamic.attachmentFeedbackLoopDynamicState &&
++                (m_dynamic_feedback || features == Features::BufferTests) &&
+                 available_provoking_vertex.provokingVertexLast,
+             "production rasterization features are not supported");
+ 
+@@ -32310,9 +32352,10 @@ private:
+     feedback_layout.attachmentFeedbackLoopLayout = true;
+     vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dynamic{};
+     feedback_dynamic.pNext = &feedback_layout;
+-    feedback_dynamic.attachmentFeedbackLoopDynamicState = true;
++    feedback_dynamic.attachmentFeedbackLoopDynamicState = m_dynamic_feedback;
+     vk::PhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex{};
+-    provoking_vertex.pNext = &feedback_dynamic;
++    provoking_vertex.pNext = m_dynamic_feedback ? static_cast<void *>(&feedback_dynamic)
++                                               : static_cast<void *>(&feedback_layout);
+     provoking_vertex.provokingVertexLast = available_provoking_vertex.provokingVertexLast;
+     vk::PhysicalDeviceImageViewMinLodFeaturesEXT min_lod{};
+     min_lod.pNext = &provoking_vertex;
+@@ -32380,11 +32423,13 @@ private:
+         VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+         VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
+         VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME,
+-        VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME,
+         VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
+         VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
+         VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
+         VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME};
++    if (m_dynamic_feedback) {
++      device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
++    }
+     if (robustness2_supported) {
+       device_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+     }
+@@ -32801,6 +32846,7 @@ private:
+ 
+   vk::Instance m_instance = nullptr;
+   vk::DebugUtilsMessengerEXT m_messenger = nullptr; // KYTY_TEST_VULKAN_VALIDATION
++  bool m_dynamic_feedback = false;
+   vk::PhysicalDevice m_physical_device = nullptr;
+   vk::Device m_device = nullptr;
+   vk::Queue m_queue = nullptr;
+@@ -58908,7 +58954,7 @@ int main(int argc, char **argv) {
+     return 0;
+   }
+   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
+-    VulkanHarness vulkan;
++    VulkanHarness vulkan(VulkanHarness::Features::BufferTests);
+     vulkan.CheckBdaPageTableUploads();
+     return 0;
+   }

@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GrimacingSoftly <364166057+GrimacingSoftly@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:17:33 +0000
+Subject: [PATCH] Measure slow buffer allocations and per-frame draw commit
+ costs
+
+
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 510a8387fbb567238586a9b9eb3b139f50dbe3dc..c658b1e15e705d44dc8390aeeeb9ffee9c902e46 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -3080,10 +3080,14 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+ 	const CpGaps::Scope create_gap(CpGaps::Cat::BufferCreate);
+ 	EXIT_IF(m_scheduler.Current().IsInvalid());
+ 	const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::CreateBuffer);
++	// Read the clock only in a diagnostic run. A single slow allocation can dominate a flip.
++	const auto stamp = [] { return CpGaps::Enabled() ? HangTrace::NowNs() : uint64_t {0}; };
++	const auto start_ns = stamp();
+ 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
+ 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
+ 	size               = end - vaddr;
+ 	const auto overlap = ResolveOverlaps(vaddr, size);
++	const auto resolved_ns = stamp();
+ 
+ 	const auto id = m_slot_buffers.insert(
+ 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
+@@ -3092,6 +3096,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+ 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
+ 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
+ 	                     overlap.end - overlap.begin);
++	const auto allocated_ns = stamp();
+ 	const bool joined = overlap.first != overlap.last;
+ 	for (auto it = overlap.first; it != overlap.last;) {
+ 		const auto old_id = (it++)->second;
+@@ -3101,7 +3106,19 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+ 		// The joined contents (including GPU-dirty bytes) are copied by this recording.
+ 		NoteBufferContentWrite(overlap.begin, overlap.end - overlap.begin);
+ 	}
++	const auto joined_ns = stamp();
+ 	Register(id);
++	if (start_ns != 0) {
++		const auto finish_ns = stamp();
++		if (finish_ns - start_ns >= 1'000'000) {
++			std::printf("BufferCreateSlow tick=%" PRIu64 " guest=%" PRIx64 " request=%" PRIu64
++			            " allocated=%" PRIu64 " joined=%d resolve_us=%" PRIu64 " alloc_us=%" PRIu64
++			            " join_us=%" PRIu64 " register_us=%" PRIu64 "\n",
++			            uint64_t(m_scheduler.CurrentTick()), vaddr, size, overlap.end - overlap.begin,
++			            int(joined), (resolved_ns - start_ns) / 1000, (allocated_ns - resolved_ns) / 1000,
++			            (joined_ns - allocated_ns) / 1000, (finish_ns - joined_ns) / 1000);
++		}
++	}
+ 	return id;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
+index 31e63d2b77a9c345ae36188c0ec94cde6285b00f..cb0c056d76cfc638abbfa8e13cf8e11e93f5d939 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
+@@ -232,7 +232,7 @@ void NoteFrame() {
+ 	static const uint64_t interval_ns = [] {
+ 		const auto* value = std::getenv("KYTY_CP_GAP_STATS_INTERVAL_MS");
+ 		const auto  ms    = value != nullptr ? std::strtoull(value, nullptr, 10) : 10000ull;
+-		return std::clamp<uint64_t>(ms, 250, 600000) * 1'000'000ull;
++		return std::clamp<uint64_t>(ms, 1, 600000) * 1'000'000ull;
+ 	}();
+ 	if (now_ns - report.start_ns >= interval_ns) {
+ 		Print(*state, report, now_ns, Tsc());
