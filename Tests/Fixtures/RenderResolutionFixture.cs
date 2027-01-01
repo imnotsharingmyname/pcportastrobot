@@ -6,6 +6,41 @@ namespace AstroHybrid.Tests
 {
     internal static class RenderResolutionFixture
     {
+        internal const string TierSelection = "80B8D58A30000074108B80B093300039C80F846FFDFFFFEB0E8B83F023000039C8";
+
+        internal static string LockedTierSelection(int tier) =>
+            "80B8D58A300000EB108B80B093300039C80F846FFDFFFFEB0EB8" + tier.ToString("X2") + "0000009039C8";
+
+        // The size tables of Create() plus the render tier selection `selectorCount` times. The patched
+        // image differs only in the selection: every tier size and table keeps its stock value.
+        internal static (byte[] Original, byte[] Patched) CreateTierLocked(int tier = 0, int selectorCount = 1,
+            string? selection = null)
+        {
+            var (stock, _) = Create();
+            using var original = new MemoryStream();
+            using var patched = new MemoryStream();
+            original.Write(stock, 0, stock.Length);
+            patched.Write(stock, 0, stock.Length);
+            for (int i = 0; i < selectorCount; i++)
+            {
+                byte[] from = Parse(selection ?? TierSelection);
+                byte[] to = selection == null ? Parse(LockedTierSelection(tier)) : from;
+                original.Write(from, 0, from.Length);
+                patched.Write(to, 0, to.Length);
+                original.WriteByte(0xcc);
+                patched.WriteByte(0xcc);
+            }
+            return (original.ToArray(), patched.ToArray());
+        }
+
+        internal static byte[] Parse(string hex)
+        {
+            var bytes = new byte[hex.Length / 2];
+            for (int i = 0; i < bytes.Length; i++)
+                bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            return bytes;
+        }
+
         internal static (byte[] Original, byte[] Patched) Create(int widthTableCount = 3,
             int patchedWidth = 1920, int patchedHeight = 1080)
         {
