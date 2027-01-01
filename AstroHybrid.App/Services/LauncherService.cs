@@ -1003,7 +1003,9 @@ namespace AstroHybrid.App.Services
             // not shoot (#522), a full sponge, the Gatcha lever (#534) and the ship exit after a boss (#463) do nothing. It was a
             // checkbox until 1.2.41; a saved "triggerState": false is ignored. The force on a DualSense is TriggerStrength.
             env["APS5_PAD_TRIGGER_STATE"] = "1";
+            // Run-AstroHybrid.bat turns these into -skipIntro or -title.
             if (settings.SkipIntro) env["ASTROHYBRID_SKIP_INTRO"] = "1";
+            else if (settings.SkipToTitle) env["ASTROHYBRID_SKIP_TO_TITLE"] = "1";
             foreach (var pair in Trophies.TrophyNotificationOptions.Environment(settings.TrophyNotifications, settings.TrophyNotificationPosition,
                          settings.TrophyNotificationDuration, settings.TrophyNotificationSize, settings.TrophyNotificationSound, settings.TrophyNotificationVolume))
                 env[pair.Key] = pair.Value;

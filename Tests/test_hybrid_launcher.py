@@ -39,7 +39,7 @@ subprocess.run([str(compiler), str(source), "-o", str(run / "AstroBot.exe")],
                env=env, check=True)
 for key in ("KYTY_DRAW_PREP_PRIORITY", "KYTY_DRAW_PREP_SPIN_US", "KYTY_DRAW_PREP_COLD_SPIN_US",
             "ASTROHYBRID_DRAW_PREP_TUNING", "ASTROHYBRID_PRIORITY", "ASTROHYBRID_EXE",
-            "ASTROHYBRID_SKIP_INTRO"):
+            "ASTROHYBRID_SKIP_INTRO", "ASTROHYBRID_SKIP_TO_TITLE"):
     env.pop(key, None)
 cases = [
     ("default", {}, ("2", "10", "5", "")),
@@ -50,6 +50,9 @@ cases = [
                    "KYTY_DRAW_PREP_SPIN_US": "25", "KYTY_DRAW_PREP_COLD_SPIN_US": "15"},
      ("2", "25", "15", "")),
     ("skip-intro", {"ASTROHYBRID_SKIP_INTRO": "1"}, ("2", "10", "5", "-skipIntro")),
+    ("skip-to-title", {"ASTROHYBRID_SKIP_TO_TITLE": "1"}, ("2", "10", "5", "-title")),
+    ("both-skips", {"ASTROHYBRID_SKIP_INTRO": "1", "ASTROHYBRID_SKIP_TO_TITLE": "1"},
+     ("2", "10", "5", "-skipIntro")),
 ]
 for name, values, expected in cases:
     result = subprocess.run(["cmd.exe", "/d", "/c", "Run-AstroHybrid.bat"],
@@ -61,4 +64,4 @@ for name, values, expected in cases:
     assert actual["process"] == "32768", (name, actual)
     print(name, "PASS", actual)
 shutil.rmtree(work, ignore_errors=True)
-print("5/5 launcher cases passed")
+print(f"{len(cases)}/{len(cases)} launcher cases passed")

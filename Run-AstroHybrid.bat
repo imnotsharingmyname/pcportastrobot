@@ -95,6 +95,9 @@ if "%ASTROHYBRID_PRINT_ENV%"=="1" (
 )
 if not exist "%ROOT%Logs" mkdir "%ROOT%Logs"
 set "ASTROHYBRID_EXTRA_ARGS="
+rem -title skips the Sony and PlayStation Studios intro and stops at the title screen (Hakirus, #620);
+rem -skipIntro starts on the world map, so it wins when both are set. Tools/linux/astrohybrid.py does the same.
+if "%ASTROHYBRID_SKIP_TO_TITLE%"=="1" set "ASTROHYBRID_EXTRA_ARGS=-title"
 if "%ASTROHYBRID_SKIP_INTRO%"=="1" set "ASTROHYBRID_EXTRA_ARGS=-skipIntro"
 cd /d "%ROOT%Build\RunHybrid"
 echo Logging to Logs\hybrid-run.out.log / Logs\hybrid-run.err.log
