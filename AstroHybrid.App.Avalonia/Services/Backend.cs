@@ -534,6 +534,9 @@ public sealed class Backend
             arguments.Add(pair.Value);
         }
 
+        // #526: back up the saves and keep a slot played with -skipIntro from reading as "NEW GAME" on the title.
+        SaveGuard.Protect(HybridDirectory, Emit);
+
         var start = new ProcessStartInfo(Python)
         {
             WorkingDirectory = Root,
