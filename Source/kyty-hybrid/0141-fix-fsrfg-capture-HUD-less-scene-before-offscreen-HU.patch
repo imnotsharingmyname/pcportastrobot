@@ -1,0 +1,582 @@
+From d3d3f3b047be83b5d5af85af1601ac4ea7b2c29d Mon Sep 17 00:00:00 2001
+From: LLMLevi <368773057+LLMLevi@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:35:42 -0500
+Subject: [PATCH] fix(fsrfg): capture HUD-less scene before offscreen-HUD
+ composite pass
+
+Astro Bot renders its HUD into an offscreen R16G16B16A16_SFLOAT buffer
+and blends it onto the display buffer inside an unblended final tonemap
+and composite pass (ps = 0x2c3545445213721e, 3 sampled textures where
+images[1] is either a 1x1 transparent-black slot or the active HUD
+overlay). Because the draw onto the display buffer is unblended, the
+legacy blended-draw heuristic saw 0 HUD-less copies per flip.
+
+Add pure header fsrHudlessPolicy.h (covered by offline CTest
+fsr_hudless_policy_tests) and wire composite HUD-less capture into
+FSR Frame Generation (ASTROHYBRID_FSRFG_COMPOSITE_HUD, default 1; =0
+keeps the legacy heuristic only):
+- On pass 1, substitute images[1] with an explicitly zero-cleared 1x1
+  R16G16B16A16_SFLOAT null image to produce an exact tonemapped
+  HUD-less frame in the display buffer.
+- After pass 1, call CaptureHudless via the shared display-target path.
+- Replay pass 2 serially (clearing pixel.texture_program and
+  m_binding_plan_active) with the real offscreen HUD overlay so the
+  presented display buffer is bit-identical to the single-pass output.
+---
+ CMakeLists.txt                                |   3 +
+ src/graphics/host_gpu/renderer/dlss.cpp       | 132 +++++++++++++++---
+ src/graphics/host_gpu/renderer/fsr.cpp        |  29 +++-
+ src/graphics/host_gpu/renderer/fsr.h          |  10 +-
+ .../host_gpu/renderer/fsrHudlessPolicy.h      |  47 +++++++
+ src/graphics/host_gpu/renderer/render.h       |  10 ++
+ src/graphics/host_gpu/renderer/renderDraw.cpp |  56 +++++++-
+ tests/FsrHudlessPolicyTests.cpp               |  67 +++++++++
+ 8 files changed, 323 insertions(+), 31 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/fsrHudlessPolicy.h
+ create mode 100644 tests/FsrHudlessPolicyTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431beb..eb515b3e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2847,6 +2847,9 @@ if(BUILD_TESTING)
+     add_executable(dlss_startup_tests tests/DlssStartupTests.cpp)
+     target_include_directories(dlss_startup_tests PRIVATE src)
+     add_test(NAME dlss_startup COMMAND dlss_startup_tests)
++    add_executable(fsr_hudless_policy_tests tests/FsrHudlessPolicyTests.cpp)
++    target_include_directories(fsr_hudless_policy_tests PRIVATE src)
++    add_test(NAME fsr_hudless_policy COMMAND fsr_hudless_policy_tests)
+     add_test(NAME virtual_memory_backing_alias_cache
+         COMMAND virtual_memory_allocation_tests --backing-transfers-only)
+     set_tests_properties(virtual_memory_backing_alias_cache PROPERTIES
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index 7f55b66c..ace503c3 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -3,6 +3,7 @@
+ #include "graphics/host_gpu/renderer/upscalerViewCache.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/fsrHudlessPolicy.h"
+ #include "graphics/host_gpu/renderer/upscalerPaths.h"
+ #include "graphics/host_gpu/renderer/upscalerCamera.h"
+ #include "graphics/host_gpu/renderer/upscalerStats.h"
+@@ -609,6 +610,7 @@ struct HudTarget {
+ };
+ std::array<HudTarget, 4> g_hud_targets {};
+ uint32_t                 g_hud_target_next = 0;
++VkImage                  g_cleared_hud_null_image = VK_NULL_HANDLE;
+ } // namespace
+ 
+ void RenderExecutor::NoteHudlessTarget(const RenderColorInfo& color) {
+@@ -625,22 +627,7 @@ void RenderExecutor::NoteHudlessTarget(const RenderColorInfo& color) {
+ 	g_hud_targets[g_hud_target_next++ % g_hud_targets.size()] = {address, color.image_id};
+ }
+ 
+-void RenderExecutor::NoteHudlessDraw(CommandBuffer& buffer) {
+-	const auto& registers = buffer.GetRegisters();
+-	if ((registers.GetRenderTargetMask() & 0xfu) == 0) {
+-		return;
+-	}
+-	const auto&    target  = registers.GetRenderTarget(0);
+-	const uint64_t address = target.base.addr;
+-	if (address == 0) {
+-		return;
+-	}
+-	// A blend that replaces the target (one, zero) is not one.
+-	const auto& blend   = registers.GetBlendControl(0);
+-	const bool  blended = blend.enable && !(blend.color_srcblend == 1 && blend.color_destblend == 0);
+-	if (!Fsr::HudlessDraw(address, target.attrib2.width + 1u, target.attrib2.height + 1u, blended)) {
+-		return;
+-	}
++void RenderExecutor::CaptureKnownHudlessTarget(CommandBuffer& buffer, uint64_t address) {
+ 	Image* image = nullptr;
+ 	for (const auto& known: g_hud_targets) {
+ 		if (known.address == address && known.image) {
+@@ -653,8 +640,7 @@ void RenderExecutor::NoteHudlessDraw(CommandBuffer& buffer) {
+ 		Fsr::HudlessUnavailable();
+ 		return;
+ 	}
+-	// Nothing of the draw is prepared yet: the copy is recorded between two rendering instances,
+-	// with barriers of its own that leave the image in the state the cache tracks.
++	// Outside rendering: barriers leave the display buffer in the exact state the cache tracks.
+ 	buffer.EndRendering();
+ 	const auto cmd    = buffer.Handle();
+ 	const auto access = static_cast<uint64_t>(static_cast<VkAccessFlags2>(image->backing.state.access_mask));
+@@ -664,15 +650,123 @@ void RenderExecutor::NoteHudlessDraw(CommandBuffer& buffer) {
+ 	                    static_cast<VkAccessFlags>(access & 0xffffffffull) |
+ 	                        ((access >> 32) != 0 ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT : 0u),
+ 	                    address);
+-	// No draw-run record is continued across it.
++	// No draw-run record or dynamic-state shadow is continued across it.
++	m_dynamic_state.valid = false;
++	m_run.valid           = false;
++	m_run_prev_valid      = false;
++	m_run_keepable        = false;
++	m_run_active          = false;
++	m_run_targets_kept    = false;
++	for (auto& record: m_run_kept) {
++		record.valid = false;
++	}
++}
++
++void RenderExecutor::NoteHudlessDraw(CommandBuffer& buffer) {
++	const auto& registers = buffer.GetRegisters();
++	if ((registers.GetRenderTargetMask() & 0xfu) == 0) {
++		return;
++	}
++	const auto&    target  = registers.GetRenderTarget(0);
++	const uint64_t address = target.base.addr;
++	if (address == 0) {
++		return;
++	}
++	// A blend that replaces the target (one, zero) is not one.
++	const auto& blend   = registers.GetBlendControl(0);
++	const bool  blended = blend.enable && !(blend.color_srcblend == 1 && blend.color_destblend == 0);
++	if (!Fsr::HudlessDraw(address, target.attrib2.width + 1u, target.attrib2.height + 1u, blended)) {
++		return;
++	}
++	CaptureKnownHudlessTarget(buffer, address);
++}
++
++void RenderExecutor::TryPrepareCompositeHudless(CommandBuffer& buffer, PreparedBindings& pixel,
++                                                const RenderColorInfo& color) {
++	if (!color.image_id || pixel.runtime == nullptr || !*pixel.runtime ||
++	    pixel.images.size() != FsrHudlessPolicy::kCompositeImageBindingCount) {
++		return;
++	}
++	const uint64_t target_addr = color.desc.info.data.address;
++	const auto&    hud_slot    = pixel.images[1];
++	if (!FsrHudlessPolicy::ShouldReplayCompositeWithoutHud(
++	        Fsr::CompositeHudlessWanted(target_addr), pixel.runtime->program->shader_hash,
++	        pixel.images.size(), hud_slot.desc.info.extent.width, hud_slot.desc.info.extent.height,
++	        static_cast<uint32_t>(hud_slot.desc.info.pixel_format))) {
++		return;
++	}
++	TextureCache::ImageDesc null_desc {};
++	null_desc.info.data            = {};
++	null_desc.info.guest_format    = Prospero::BufferFormat::k16_16_16_16Float;
++	null_desc.info.pixel_format    = vk::Format::eR16G16B16A16Sfloat;
++	null_desc.info.type            = Prospero::ImageType::kColor2D;
++	null_desc.info.extent          = {1, 1, 1};
++	null_desc.info.resources       = {1, 1};
++	null_desc.info.pitch           = 1;
++	null_desc.info.bytes_per_block = 8;
++	null_desc.info.samples         = 1;
++	null_desc.info.tile_mode       = Prospero::TileMode::kLinear;
++	null_desc.info.mip_layout[0]   = {0, 8, 1, 1};
++	null_desc.view_info            = hud_slot.desc.view_info;
++	null_desc.view_info.format     = vk::Format::eR16G16B16A16Sfloat;
++	null_desc.view_info.base_level = 0;
++	null_desc.view_info.level_count = 1;
++	null_desc.view_info.base_layer = 0;
++	null_desc.view_info.layer_count = 1;
++	null_desc.type                 = TextureCache::BindingType::Texture;
++
++	auto&                cache     = m_context.GetTextureCache();
++	const ImageId        null_id   = cache.FindImage(null_desc);
++	const vk::ImageView  null_view = null_id ? cache.FindTexture(null_id, null_desc) : vk::ImageView {};
++	if (!null_id || !null_view) {
++		return;
++	}
++	auto& null_img = cache.GetImage(null_id);
++	if (null_img.backing.image == nullptr) {
++		return;
++	}
++	if (static_cast<VkImage>(null_img.backing.image) != g_cleared_hud_null_image) {
++		buffer.EndRendering();
++		const auto cmd = buffer.Handle();
++		null_img.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
++		                 cmd);
++		const vk::ClearColorValue       zero_color(std::array<float, 4> {0.0f, 0.0f, 0.0f, 0.0f});
++		const vk::ImageSubresourceRange clear_range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++		cmd.clearColorImage(null_img.backing.image, vk::ImageLayout::eTransferDstOptimal, &zero_color,
++		                    1, &clear_range);
++		null_img.NoteContentWrite();
++		buffer.ForgetBoundState();
++		g_cleared_hud_null_image = static_cast<VkImage>(null_img.backing.image);
++	}
++
++	auto& slot      = pixel.images[1];
++	slot.image_id   = null_id;
++	slot.image_view = null_view;
++	slot.desc       = null_desc;
++	slot.layout     = vk::ImageLayout::eUndefined;
++	slot.mip_views.clear();
++	slot.memo_tag   = 0;
++	slot.memo_slot  = 0;
++	// Pass 2 must re-resolve the real offscreen HUD overlay instead of repeating Pass 1's mutated set.
++	pixel.texture_program = nullptr;
++	for (auto& hist: pixel.texture_history) {
++		hist.program = nullptr;
++	}
+ 	m_run.valid        = false;
+ 	m_run_prev_valid   = false;
+ 	m_run_keepable     = false;
+ 	m_run_active       = false;
++	m_run_verify       = false;
+ 	m_run_targets_kept = false;
+ 	for (auto& record: m_run_kept) {
+ 		record.valid = false;
+ 	}
++	Fsr::MarkCompositeHudlessTried();
++	m_hudless_composite_replay_addr = target_addr;
++}
++
++void RenderExecutor::CaptureCompositeHudless(CommandBuffer& buffer, uint64_t address) {
++	CaptureKnownHudlessTarget(buffer, address);
+ }
+ 
+ ImageId RenderExecutor::UpscalerDepthFor(ImageId color) const {
+diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
+index 6fccb241..8206d2d7 100644
+--- a/src/graphics/host_gpu/renderer/fsr.cpp
++++ b/src/graphics/host_gpu/renderer/fsr.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/fsrHudlessPolicy.h"
+ 
+ #include "common/emulatorConfig.h"
+ #include "graphics/presentation/window/windowFit.h"
+@@ -108,6 +109,10 @@ bool HudlessDraw(uint64_t, uint32_t, uint32_t, bool) {
+ bool DisplayAddress(uint64_t) {
+ 	return false;
+ }
++bool CompositeHudlessWanted(uint64_t) {
++	return false;
++}
++void MarkCompositeHudlessTried() {}
+ void CaptureHudless(VkCommandBuffer, VkImage, VkFormat, uint32_t, uint32_t, VkImageLayout, VkAccessFlags, uint64_t) {}
+ void HudlessUnavailable() {}
+ void SetPresentHudless(uint64_t) {}
+@@ -217,7 +222,8 @@ struct State {
+ 	VkDeviceSize   staging_size   = 0;
+ 
+ 	// HUD-less colour. Render thread (under the render mutex) unless noted.
+-	bool                            hud_enabled = true;
++	bool                            hud_enabled           = true;
++	bool                            composite_hud_enabled = true;
+ 	std::atomic<uint32_t>           hud_display_width {0}, hud_display_height {0}, hud_display_format {0};
+ 	std::array<uint64_t, 4>         hud_addresses {}; // the display buffers flipped lately
+ 	uint32_t                        hud_address_next = 0;
+@@ -542,9 +548,11 @@ bool LoadFfx() {
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSS_JITTER_SIGN"); value != nullptr) {
+ 		s.jitter_sign = std::strtof(value, nullptr) < 0 ? -1.0f : 1.0f;
+ 	}
+-	s.async       = !EnvIs("ASTROHYBRID_FSRFG_ASYNC", "0");
+-	s.debug       = EnvIs("ASTROHYBRID_FSRFG_DEBUG", "1");
+-	s.hud_enabled = !EnvIs("ASTROHYBRID_FSRFG_HUD", "0");
++	s.async                 = !EnvIs("ASTROHYBRID_FSRFG_ASYNC", "0");
++	s.debug                 = EnvIs("ASTROHYBRID_FSRFG_DEBUG", "1");
++	s.hud_enabled           = !EnvIs("ASTROHYBRID_FSRFG_HUD", "0");
++	s.composite_hud_enabled = FsrHudlessPolicy::ParseCompositeHudlessEnabled(
++	    std::getenv("ASTROHYBRID_FSRFG_COMPOSITE_HUD"));
+ 	ffxConfigureDescGlobalDebug debug {};
+ 	debug.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG;
+ 	debug.effectId    = FFX_API_EFFECT_ID_FRAMEGENERATION;
+@@ -1544,6 +1552,19 @@ bool DisplayAddress(uint64_t address) {
+ 	return address != 0 && std::find(s.hud_addresses.begin(), s.hud_addresses.end(), address) != s.hud_addresses.end();
+ }
+ 
++bool CompositeHudlessWanted(uint64_t address) {
++	const auto& s = Get();
++	return s.hud_enabled && s.composite_hud_enabled && FrameGenActive() && !s.hud_tried && DisplayAddress(address);
++}
++
++void MarkCompositeHudlessTried() {
++	auto& s     = Get();
++	s.hud_tried = true;
++	if (s.hud_run_total != 0) {
++		s.hud_runs[(s.hud_run_total - 1) % HUD_RUNS].copy = true;
++	}
++}
++
+ bool HudlessDraw(uint64_t address, uint32_t width, uint32_t height, bool blended) {
+ 	auto& s = Get();
+ 	if (!s.hud_enabled || !FrameGenActive()) {
+diff --git a/src/graphics/host_gpu/renderer/fsr.h b/src/graphics/host_gpu/renderer/fsr.h
+index 69cb5632..942d7aad 100644
+--- a/src/graphics/host_gpu/renderer/fsr.h
++++ b/src/graphics/host_gpu/renderer/fsr.h
+@@ -40,8 +40,10 @@
+ //    all work with it.
+ //  Options: ASTROHYBRID_FSRFG_ASYNC=0 runs the interpolation on the game queue instead of the
+ //  async compute queue; ASTROHYBRID_FSRFG_DEBUG=1 draws FSR's debug view and tear lines;
+-//  ASTROHYBRID_FSRFG_HUD=0 turns the HUD-less copy below off; ASTROHYBRID_FSR_DEPTH_INVERTED=1|0
+-//  (default: ASTROHYBRID_DLSS_DEPTH_INVERTED, else 0) and ASTROHYBRID_DLSS_JITTER_SIGN as for DLSS.
++//  ASTROHYBRID_FSRFG_HUD=0 turns the HUD-less copy below off; ASTROHYBRID_FSRFG_COMPOSITE_HUD=0
++//  disables the offscreen-HUD composite replay (keeping only the blended-draw heuristic);
++//  ASTROHYBRID_FSR_DEPTH_INVERTED=1|0 (default: ASTROHYBRID_DLSS_DEPTH_INVERTED, else 0) and
++//  ASTROHYBRID_DLSS_JITTER_SIGN as for DLSS.
+ //  One "FSR FG 10s:" console line every 10 s (ending with the video memory in use).
+ //
+ // Fsr::Requested() (dlss.h) is FSR upscaling; the functions here are frame generation only.
+@@ -94,6 +96,10 @@ bool TagFrame(VkCommandBuffer cmd, const FrameGen::ImageInput& depth, const Fram
+ // Every draw before it is prepared (render thread): its first colour target and whether it blends.
+ // True: the HUD-less copy is to be taken now (CaptureHudless).
+ [[nodiscard]] bool HudlessDraw(uint64_t address, uint32_t width, uint32_t height, bool blended);
++// Offscreen-HUD composite pass targeting `address`: whether a HUD-less first pass should run
++// (render thread; ASTROHYBRID_FSRFG_COMPOSITE_HUD=0 turns it off).
++[[nodiscard]] bool CompositeHudlessWanted(uint64_t address);
++void               MarkCompositeHudlessTried();
+ // The display buffer `source` (outside rendering, in `layout` with `access`, both restored).
+ void CaptureHudless(VkCommandBuffer cmd, VkImage source, VkFormat format, uint32_t width, uint32_t height,
+                     VkImageLayout layout, VkAccessFlags access, uint64_t address);
+diff --git a/src/graphics/host_gpu/renderer/fsrHudlessPolicy.h b/src/graphics/host_gpu/renderer/fsrHudlessPolicy.h
+new file mode 100644
+index 00000000..f3429c5d
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/fsrHudlessPolicy.h
+@@ -0,0 +1,47 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRHUDLESSPOLICY_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRHUDLESSPOLICY_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace Libs::Graphics::FsrHudlessPolicy {
++
++// Astro Bot's final tonemap + offscreen-HUD composite pixel shader writing the display target
++// (VK_FORMAT_A2R10G10B10_UNORM_PACK32). It samples 3 textures:
++//   [0] HDR post-processed 3D scene (R16G16B16A16_SFLOAT)
++//   [1] Offscreen HUD overlay (R16G16B16A16_SFLOAT; 1x1 transparent-black when no HUD is drawn,
++//       full display-size overlay when HUD is present)
++//   [2] 1x1 exposure / LUT
++inline constexpr uint64_t kAstroBotDisplayCompositePs   = 0x2c3545445213721eULL;
++inline constexpr uint32_t kVkFormatR16G16B16A16Sfloat   = 97u;
++inline constexpr size_t   kCompositeImageBindingCount   = 3u;
++
++// ASTROHYBRID_FSRFG_COMPOSITE_HUD: default on (1). Set to 0 to disable the offscreen-HUD
++// composite replay and keep only the legacy blended-draw heuristic.
++[[nodiscard]] inline bool ParseCompositeHudlessEnabled(const char* value) noexcept {
++	return value == nullptr || std::strcmp(value, "0") != 0;
++}
++
++[[nodiscard]] inline bool IsOffscreenHudClearSlot(uint32_t width, uint32_t height,
++                                                  uint32_t vk_format) noexcept {
++	return width == 1u && height == 1u && vk_format == kVkFormatR16G16B16A16Sfloat;
++}
++
++[[nodiscard]] inline bool IsOffscreenHudActiveSlot(uint32_t width, uint32_t height,
++                                                   uint32_t vk_format) noexcept {
++	return (width > 1u || height > 1u) && vk_format == kVkFormatR16G16B16A16Sfloat;
++}
++
++[[nodiscard]] inline bool ShouldReplayCompositeWithoutHud(bool composite_wanted, uint64_t ps_hash,
++                                                          size_t image_count, uint32_t hud_width,
++                                                          uint32_t hud_height,
++                                                          uint32_t hud_vk_format) noexcept {
++	return composite_wanted && ps_hash == kAstroBotDisplayCompositePs &&
++	       image_count == kCompositeImageBindingCount &&
++	       IsOffscreenHudActiveSlot(hud_width, hud_height, hud_vk_format);
++}
++
++} // namespace Libs::Graphics::FsrHudlessPolicy
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FSRHUDLESSPOLICY_H_
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 5138b4eb..6f09748d 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1263,6 +1263,12 @@ private:
+ 	// that starts the HUD is prepared; and the cache image of a display buffer a draw targets.
+ 	void NoteHudlessDraw(CommandBuffer& buffer);
+ 	void NoteHudlessTarget(const RenderColorInfo& color);
++	// Offscreen-HUD composite pass (fsrHudlessPolicy.h): swap out the HUD overlay for pass 1,
++	// capture the HUD-less display buffer, then replay pass 2 with the real HUD overlay.
++	void TryPrepareCompositeHudless(CommandBuffer& buffer, PreparedBindings& pixel,
++	                                const RenderColorInfo& color);
++	void CaptureCompositeHudless(CommandBuffer& buffer, uint64_t address);
++	void CaptureKnownHudlessTarget(CommandBuffer& buffer, uint64_t address);
+ 	void                      ResetBindings();
+ 	// `site` names the caller's stage and table kind; it only selects the entry checked first.
+ 	// *fresh (optional): set when the returned range was allocated by this call (no earlier upload
+@@ -1635,6 +1641,10 @@ private:
+ 	uint32_t      m_mrt_filter         = ~0u;
+ 	bool          m_mrt_split_allowed  = false;
+ 	uint32_t      m_mrt_split_slots    = 0;
++	// ASTROHYBRID_FSRFG_COMPOSITE_HUD: guest address of the display buffer whose HUD-less pass 1
++	// was recorded and needs CaptureCompositeHudless + pass 2 replay with the real HUD overlay.
++	uint64_t      m_hudless_composite_replay_addr = 0;
++	bool          m_hudless_composite_in_replay   = false;
+ 
+ 	friend class CommandProcessor;
+ 	friend class DrawPrep::Engine;
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 94f32749..68a097e3 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -4284,6 +4284,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		// ASTROHYBRID_FSRFG (fsr.h): the display buffers' cache images, for the HUD-less copy.
+ 		if (state.color_count != 0 && Fsr::FrameGenActive()) {
+ 			NoteHudlessTarget(state.color_info[0]);
++			if (!m_hudless_composite_in_replay && state.ps_active && bindings.pixel.has_value()) {
++				TryPrepareCompositeHudless(buffer, *bindings.pixel, state.color_info[0]);
++			}
+ 		}
+ 		if (state.ps_active && bindings.pixel.has_value()) {
+ 			NoteFrameGenCamera(*bindings.pixel);
+@@ -5076,12 +5079,14 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
+ 	state.Reset();
+ 	CommitStats::StepMark(CommitStats::Step::StateReset);
+ 	CommitStats::Mark(CommitStats::Phase::Setup);
+-	m_mrt_split_slots   = 0;
+-	m_mrt_split_allowed = true;
++	m_mrt_split_slots               = 0;
++	m_mrt_split_allowed             = true;
++	m_hudless_composite_replay_addr = 0;
+ 	const bool prepared = PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state);
+ 	m_mrt_split_allowed = false;
+ 	if (!prepared) {
+-		m_mrt_split_slots = 0;
++		m_mrt_split_slots               = 0;
++		m_hudless_composite_replay_addr = 0;
+ 		ResetBindings();
+ 		return;
+ 	}
+@@ -5118,6 +5123,25 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
+ 	                    primitive_restart);
+ 	ResetBindings();
+ 	CommitStats::StepMark(CommitStats::Step::ResetBindings);
++	if (const auto hudless_addr = std::exchange(m_hudless_composite_replay_addr, 0ull);
++	    hudless_addr != 0ull) {
++		// ASTROHYBRID_FSRFG_COMPOSITE_HUD: capture the HUD-less pass 1 result, then replay the
++		// composite draw serially with the real offscreen HUD overlay.
++		CaptureCompositeHudless(buffer, hudless_addr);
++		m_binding_plan_active         = false;
++		m_hudless_composite_in_replay = true;
++		m_run.valid                   = false;
++		BeginDrawRun();
++		state.Reset();
++		if (PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state)) {
++			ExecutePreparedDraw(submit_id, buffer, draw, state, topology, emit, index_source,
++			                    primitive_restart);
++		}
++		m_hudless_composite_in_replay = false;
++		ResetBindings();
++		m_run.valid = false;
++		BeginDrawRun();
++	}
+ 	if (const auto split = std::exchange(m_mrt_split_slots, 0u); split != 0u) {
+ 		// KYTY_MRT_SPLIT: the second pass, with only the slots the first left out.
+ 		NoteMrtSplit(split);
+@@ -5213,12 +5237,14 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
+ 	state.Reset();
+ 	CommitStats::StepMark(CommitStats::Step::StateReset);
+ 	CommitStats::Mark(CommitStats::Phase::Setup);
+-	m_mrt_split_slots   = 0;
+-	m_mrt_split_allowed = true;
++	m_mrt_split_slots               = 0;
++	m_mrt_split_allowed             = true;
++	m_hudless_composite_replay_addr = 0;
+ 	const bool prepared = PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state);
+ 	m_mrt_split_allowed = false;
+ 	if (!prepared) {
+-		m_mrt_split_slots = 0;
++		m_mrt_split_slots               = 0;
++		m_hudless_composite_replay_addr = 0;
+ 		ResetBindings();
+ 		return;
+ 	}
+@@ -5253,6 +5279,24 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
+ 	ExecutePreparedDraw(submit_id, buffer, draw, state, topology, emit, index_source, false);
+ 	ResetBindings();
+ 	CommitStats::StepMark(CommitStats::Step::ResetBindings);
++	if (const auto hudless_addr = std::exchange(m_hudless_composite_replay_addr, 0ull);
++	    hudless_addr != 0ull) {
++		// ASTROHYBRID_FSRFG_COMPOSITE_HUD: capture the HUD-less pass 1 result, then replay the
++		// composite draw serially with the real offscreen HUD overlay.
++		CaptureCompositeHudless(buffer, hudless_addr);
++		m_binding_plan_active         = false;
++		m_hudless_composite_in_replay = true;
++		m_run.valid                   = false;
++		BeginDrawRun();
++		state.Reset();
++		if (PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state)) {
++			ExecutePreparedDraw(submit_id, buffer, draw, state, topology, emit, index_source, false);
++		}
++		m_hudless_composite_in_replay = false;
++		ResetBindings();
++		m_run.valid = false;
++		BeginDrawRun();
++	}
+ 	if (const auto split = std::exchange(m_mrt_split_slots, 0u); split != 0u) {
+ 		// KYTY_MRT_SPLIT: the second pass, with only the slots the first left out.
+ 		NoteMrtSplit(split);
+diff --git a/tests/FsrHudlessPolicyTests.cpp b/tests/FsrHudlessPolicyTests.cpp
+new file mode 100644
+index 00000000..903e4de1
+--- /dev/null
++++ b/tests/FsrHudlessPolicyTests.cpp
+@@ -0,0 +1,67 @@
++#include "graphics/host_gpu/renderer/fsrHudlessPolicy.h"
++
++#include <cstdio>
++
++namespace {
++
++int g_failed = 0;
++
++void Check(bool ok, const char* expr, int line) {
++	if (!ok) {
++		std::fprintf(stderr, "FsrHudlessPolicyTests:%d FAILED: %s\n", line, expr);
++		g_failed++;
++	}
++}
++
++#define CHECK(expr) Check((expr), #expr, __LINE__)
++
++} // namespace
++
++int main() {
++	using namespace Libs::Graphics::FsrHudlessPolicy;
++
++	// Env switch parsing (default on; only explicit "0" disables).
++	CHECK(ParseCompositeHudlessEnabled(nullptr));
++	CHECK(ParseCompositeHudlessEnabled(""));
++	CHECK(ParseCompositeHudlessEnabled("1"));
++	CHECK(ParseCompositeHudlessEnabled("true"));
++	CHECK(!ParseCompositeHudlessEnabled("0"));
++
++	// Offscreen HUD slot classification (1x1 clear vs active HUD overlay).
++	CHECK(IsOffscreenHudClearSlot(1, 1, kVkFormatR16G16B16A16Sfloat));
++	CHECK(!IsOffscreenHudClearSlot(1, 1, 58));
++	CHECK(!IsOffscreenHudClearSlot(3840, 2160, kVkFormatR16G16B16A16Sfloat));
++
++	CHECK(IsOffscreenHudActiveSlot(3840, 2160, kVkFormatR16G16B16A16Sfloat));
++	CHECK(IsOffscreenHudActiveSlot(3840, 1080, kVkFormatR16G16B16A16Sfloat));
++	CHECK(IsOffscreenHudActiveSlot(1920, 1080, kVkFormatR16G16B16A16Sfloat));
++	CHECK(!IsOffscreenHudActiveSlot(1, 1, kVkFormatR16G16B16A16Sfloat));
++	CHECK(!IsOffscreenHudActiveSlot(0, 0, kVkFormatR16G16B16A16Sfloat));
++	CHECK(!IsOffscreenHudActiveSlot(3840, 2160, 58));
++
++	// Replay decision predicate.
++	CHECK(ShouldReplayCompositeWithoutHud(true, kAstroBotDisplayCompositePs, 3, 3840, 2160,
++	                                      kVkFormatR16G16B16A16Sfloat));
++	CHECK(ShouldReplayCompositeWithoutHud(true, kAstroBotDisplayCompositePs, 3, 3840, 1080,
++	                                      kVkFormatR16G16B16A16Sfloat));
++	// Frames with no HUD drawn bind the 1x1 clear slot: no replay needed.
++	CHECK(!ShouldReplayCompositeWithoutHud(true, kAstroBotDisplayCompositePs, 3, 1, 1,
++	                                       kVkFormatR16G16B16A16Sfloat));
++	// Disabled or already captured this flip.
++	CHECK(!ShouldReplayCompositeWithoutHud(false, kAstroBotDisplayCompositePs, 3, 3840, 2160,
++	                                       kVkFormatR16G16B16A16Sfloat));
++	// Other shaders, binding counts, or formats never trigger.
++	CHECK(!ShouldReplayCompositeWithoutHud(true, 0x2936e5eca99d75e7ULL, 3, 3840, 2160,
++	                                       kVkFormatR16G16B16A16Sfloat));
++	CHECK(!ShouldReplayCompositeWithoutHud(true, kAstroBotDisplayCompositePs, 2, 3840, 2160,
++	                                       kVkFormatR16G16B16A16Sfloat));
++	CHECK(!ShouldReplayCompositeWithoutHud(true, kAstroBotDisplayCompositePs, 4, 3840, 2160,
++	                                       kVkFormatR16G16B16A16Sfloat));
++	CHECK(!ShouldReplayCompositeWithoutHud(true, kAstroBotDisplayCompositePs, 3, 3840, 2160, 37));
++
++	if (g_failed != 0) {
++		std::fprintf(stderr, "FsrHudlessPolicyTests: %d check(s) failed\n", g_failed);
++		return 1;
++	}
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
