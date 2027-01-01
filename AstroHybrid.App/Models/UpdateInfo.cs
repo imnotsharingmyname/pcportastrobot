@@ -6,6 +6,9 @@ namespace AstroHybrid.App.Models
 {
     public class UpdateInfo
     {
+        /// <summary>What the list of previous builds shows for the selected one.</summary>
+        public override string ToString() => ReleaseName;
+
         [JsonPropertyName("version")]
         public string Version { get; set; } = "";
 

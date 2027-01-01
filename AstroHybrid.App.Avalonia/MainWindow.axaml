@@ -36,7 +36,18 @@
         </Border>
 
         <!-- Navigation -->
-        <StackPanel Grid.Row="1" Margin="10,20,10,0" Spacing="4">
+        <StackPanel Grid.Row="1" Margin="10,10,10,0" Spacing="4">
+            <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,10">
+              <Button x:Name="SupportButton" Theme="{StaticResource TextButton}" Content="♥  Fund me"
+                      FontSize="14.5" FontWeight="SemiBold" HorizontalAlignment="Left" Click="OpenSupport"
+                      ToolTip.Tip="Buy me a coffee on Ko-fi (opens ko-fi.com/justhappyguy in your browser)" />
+              <Button x:Name="MessageButton" Grid.Column="1" Theme="{StaticResource TextButton}" Click="ShowDeveloperMessage"
+                      ToolTip.Tip="Message from the developer"
+                      automation:AutomationProperties.Name="Message from the developer">
+                <Path Data="M2,4 L22,4 L22,19 L2,19 Z M2,5 L12,13 L22,5" Width="16" Height="12" Stretch="Uniform"
+                      Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.4" StrokeJoin="Round" />
+              </Button>
+            </Grid>
 
           <RadioButton x:Name="NavHome" Theme="{StaticResource NavRadio}" GroupName="Nav"
                        Click="ShowHome" automation:AutomationProperties.Name="Home">

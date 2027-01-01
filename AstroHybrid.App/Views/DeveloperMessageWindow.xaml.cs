@@ -9,7 +9,7 @@ using AstroHybrid.App.Services;
 
 namespace AstroHybrid.App.Views
 {
-    /// <summary>The developer's message, shown once on the first start after an update (see DeveloperMessage).</summary>
+    /// <summary>The developer's message, shown once on the first start after an update (see DeveloperMessage) and from its icon in the title bar.</summary>
     public partial class DeveloperMessageWindow : Window
     {
         private const double CardMargin = 40, CardRadius = 22;
@@ -24,15 +24,21 @@ namespace AstroHybrid.App.Views
             };
         }
 
-        /// <summary>
-        /// Shows the message when it was not read yet and waits for it to be closed. Over the launcher window, which is
-        /// blurred meanwhile, or alone in the middle of the screen (owner null) before the setup wizard.
-        /// </summary>
+        /// <summary>Shows the message when it was not read in this release yet.</summary>
         public static void ShowIfUnread(string rootDirectory, Window? owner)
         {
             var message = new DeveloperMessage(rootDirectory);
             if (!message.ShouldShow) return;
+            ShowMessage(owner);
+            message.MarkSeen();
+        }
 
+        /// <summary>
+        /// Shows the message and waits for it to be closed. Over the launcher window, which is
+        /// blurred meanwhile, or alone in the middle of the screen (owner null) before the setup wizard.
+        /// </summary>
+        public static void ShowMessage(Window? owner)
+        {
             var window = new DeveloperMessageWindow();
             double height = SystemParameters.WorkArea.Height;
             var behind = owner?.Content as UIElement;
@@ -73,7 +79,6 @@ namespace AstroHybrid.App.Views
                     behind.Opacity = 1;
                 }
             }
-            message.MarkSeen();
         }
 
         private void PlayEntrance()

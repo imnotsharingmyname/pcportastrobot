@@ -1,7 +1,8 @@
 # Choosing an earlier AstroHybrid release
 
-On Home, select **Load release history**, scroll the build selector, choose a
-release and select **Install selected build**. Prereleases are explicitly marked;
+On the **Installation** page, under **Previous Builds**, select **Load Release
+History**, scroll the build selector, choose a
+release and select **Install Selected Build**. Prereleases are explicitly marked;
 automatic update checks still use stable releases only. Windows lists Windows
 packages; Linux lists Linux packages. A network/API error is shown rather than
 substituting the newest release for the whole history.

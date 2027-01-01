@@ -110,6 +110,24 @@
                 </StackPanel>
             </Border>
 
+            <!-- Going back to an older build -->
+            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
+                <StackPanel>
+                    <TextBlock Text="Previous Builds" Style="{StaticResource SectionHeaderStyle}"/>
+                    <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,10,0,12" TextWrapping="Wrap"
+                               Text="Install an older release. Back up your saves before downgrading, then restart the launcher to finish."/>
+                    <WrapPanel Orientation="Horizontal">
+                        <Button Content="Load Release History" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,10,8"
+                                Command="{Binding DataContext.LoadReleaseHistoryCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                        <ComboBox MinWidth="200" MaxDropDownHeight="280" DisplayMemberPath="ReleaseName" Margin="0,0,10,8" VerticalAlignment="Center"
+                                  ItemsSource="{Binding DataContext.ReleaseHistory, RelativeSource={RelativeSource AncestorType=Window}}"
+                                  SelectedItem="{Binding DataContext.SelectedRelease, RelativeSource={RelativeSource AncestorType=Window}, Mode=TwoWay}"/>
+                        <Button Content="Install Selected Build" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,8"
+                                Command="{Binding DataContext.InstallSelectedReleaseCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
             <!-- Danger Zone -->
             <Border Style="{StaticResource CardStyle}" BorderBrush="#AAEF4444">
                 <StackPanel>

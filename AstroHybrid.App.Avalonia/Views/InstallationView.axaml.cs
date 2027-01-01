@@ -14,7 +14,9 @@ public partial class InstallationView : UserControl, IPageRefresh
 {
     private readonly Backend _backend;
     private readonly AppSettings _settings;
+    private readonly UpdateService _updates = new();
     private bool _confirmRemove;
+    private bool _releaseOperation;
 
     public InstallationView(Backend backend, AppSettings settings)
     {
@@ -23,6 +25,38 @@ public partial class InstallationView : UserControl, IPageRefresh
         _settings = settings;
 
         Loaded += (_, _) => RefreshPage();
+        ReleaseHistoryBox.SelectionChanged += (_, _) => {
+            SelectedReleaseNotes.Text = (ReleaseHistoryBox.SelectedItem as UpdateInfo)?.Notes ?? "";
+            ConfirmBuildChange.IsChecked = false;
+        };
+    }
+
+    private async void LoadReleaseHistory(object? sender, RoutedEventArgs e)
+    {
+        if (_releaseOperation) return;
+        _releaseOperation = true; ReleaseHistoryButton.IsEnabled = false;
+        try {
+            var releases = await _updates.GetReleaseHistoryAsync();
+            ReleaseHistoryBox.ItemsSource = releases;
+            ReleaseHistoryBox.ItemTemplate = new global::Avalonia.Controls.Templates.FuncDataTemplate<UpdateInfo>((item, _) => new TextBlock { Text = item?.Version });
+            ReleaseHistoryBox.SelectedIndex = releases.Count > 0 ? 0 : -1;
+        } catch (Exception error) { _backend.SetStatus("Release list failed: " + error.Message); }
+        finally { _releaseOperation = false; ReleaseHistoryButton.IsEnabled = true; }
+    }
+
+    private async void InstallSelectedRelease(object? sender, RoutedEventArgs e)
+    {
+        if (_releaseOperation || ReleaseHistoryBox.SelectedItem is not UpdateInfo release) return;
+        if (_backend.GameRunning) { _backend.SetStatus("Close Astro Bot before changing builds"); return; }
+        if (UpdateService.IsManagedByRecompLauncher()) { _backend.SetStatus("Change builds through RecompLauncher for this managed installation"); return; }
+        if (ConfirmBuildChange.IsChecked != true) { _backend.SetStatus("Back up saves and confirm the build change first"); return; }
+        if (!_backend.TryBeginBuildChange()) { _backend.SetStatus("Another build installation or game is active"); return; }
+        _releaseOperation = true; InstallReleaseButton.IsEnabled = false;
+        try {
+            if (await _updates.DownloadAndApplyAsync(release, (progress, status) => Dispatcher.UIThread.Post(() => _backend.SetStatus(status, progress < 1))))
+                _backend.SetStatus("Build installed — restart the launcher");
+        } catch (Exception error) { _backend.SetStatus("Build installation failed: " + error.Message); }
+        finally { _backend.EndBuildChange(); _releaseOperation = false; InstallReleaseButton.IsEnabled = true; }
     }
 
     public void RefreshPage()

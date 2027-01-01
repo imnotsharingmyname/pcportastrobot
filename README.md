@@ -45,6 +45,16 @@ Command line: `AstroHybrid.exe --setup "<dump folder, .zar, .pkg or image>"` run
 - **GPU:** Vulkan 1.3 GPU, RTX 4060 Ti / 5060 or equivalent AMD GPU (with DLSS / FSR Quality or Balanced for 1440p)
 - **RAM:** 32 GB recommended
 
+### Measured on our test PC
+Ryzen 9 5900X, GeForce RTX 5060 8 GB, 32 GB RAM, Windows 11. Version 1.2.43 on game version 01.018, 2560x1440, **Performance (faster lighting)**, 100% render scale, no DLSS / FSR / XeSS, no Frame Generation, no FPS limit. Average of two runs:
+
+| Scene | Average | 1% low | CPU (all cores) | GPU | VRAM |
+|---|---|---|---|---|---|
+| World map | 68 FPS | 55 FPS | 20% | 97% | 5.4 GB |
+| Sky Garden, standing still | 32 FPS | 22 FPS | 48% | 70% | 7.0 GB |
+
+These are two scenes on one PC, not a promise for every level. 1.2.42 gave the same averages.
+
 **Controllers:** DualSense (HD haptics, controller speaker, light bar, adaptive triggers, motion sensors), DualShock 4, Xbox, Switch Pro and compatible pads, and generic pads (whichever pad you press becomes Player 1).
 
 ## Screenshots

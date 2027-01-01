@@ -81,6 +81,20 @@
         </StackPanel>
       </Border>
 
+      <!-- Going back to an older build -->
+      <Border Classes="card">
+        <StackPanel Spacing="10">
+          <TextBlock Text="Previous Builds" Classes="section" />
+          <TextBlock Classes="muted" TextWrapping="Wrap"
+                     Text="Older builds may not support current settings or saves. Close the game before installing." />
+          <Button x:Name="ReleaseHistoryButton" Content="Load Release History" Click="LoadReleaseHistory" />
+          <ComboBox x:Name="ReleaseHistoryBox" MinWidth="200" MaxDropDownHeight="280" />
+          <TextBlock x:Name="SelectedReleaseNotes" TextWrapping="Wrap" MaxHeight="80" />
+          <CheckBox x:Name="ConfirmBuildChange" Content="I backed up saves and want to replace this launcher/runtime." />
+          <Button x:Name="InstallReleaseButton" Content="Install Selected Build" Click="InstallSelectedRelease" />
+        </StackPanel>
+      </Border>
+
       <!-- Danger zone -->
       <Border Classes="dangerCard">
         <StackPanel>

@@ -47,6 +47,8 @@ namespace AstroHybrid.App.Views
                 : WindowState.Maximized;
         }
 
+        private void DeveloperMessage_Click(object sender, RoutedEventArgs e) => DeveloperMessageWindow.ShowMessage(this);
+
         private void CloseButton_Click(object sender, RoutedEventArgs e)
         {
             Close();

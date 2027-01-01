@@ -35,6 +35,17 @@ namespace AstroHybrid.App.Tests
         }
 
         [Fact]
+        public void TheSameMessageComesAgainInANewRelease()
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(File_)!);
+            File.WriteAllText(File_, DeveloperMessage.CurrentId); // what 1.2.42 wrote
+            Assert.True(new DeveloperMessage(_root).ShouldShow);
+            Assert.True(new DeveloperMessage(_root).MarkSeen());
+            Assert.Contains(WhatsNew.Version, File.ReadAllText(File_));
+            Assert.False(new DeveloperMessage(_root).ShouldShow);
+        }
+
+        [Fact]
         public void AFolderThatCannotBeWrittenDoesNotStopTheLauncher()
         {
             Directory.CreateDirectory(_root);

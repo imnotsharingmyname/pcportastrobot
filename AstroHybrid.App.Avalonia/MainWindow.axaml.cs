@@ -229,6 +229,25 @@ public partial class MainWindow : Window
         RefreshChrome();
     }
 
+    private async void ShowDeveloperMessage(object? sender, RoutedEventArgs e) =>
+        await new DeveloperMessageWindow().ShowDialog(this);
+
+    private void OpenSupport(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("xdg-open")
+            {
+                ArgumentList = { "https://ko-fi.com/justhappyguy" },
+                UseShellExecute = false,
+            });
+        }
+        catch
+        {
+            // Opening a browser is best effort.
+        }
+    }
+
     private void OpenReleasePage(object? sender, RoutedEventArgs e)
     {
         try
