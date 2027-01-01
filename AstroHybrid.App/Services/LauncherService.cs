@@ -532,6 +532,7 @@ namespace AstroHybrid.App.Services
                     setup.UpgradeProgressGuards(candidate);
                     // Physics that keeps its 60 FPS behaviour at 30 FPS (Docs/PHYSICS_FIXES.md); off puts the game back.
                     setup.SetPhysicsFixes(candidate, settings.PhysicsFixes, AppendDebugLog);
+                    setup.UpgradeBonePaletteTrim(candidate, AppendDebugLog);
                     // Undo the old controller patch in run-time copies created by earlier releases.
                     setup.SetFixed1080pCap(candidate, false);
                 }
