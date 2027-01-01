@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid fork <local@invalid>
+Date: Wed, 16 Dec 2026 14:00:00 +0000
+Subject: [PATCH] feat(physics): ASTROHYBRID_MIN_GAME_STEP_HZ lowers the 30Hz
+ game-step floor when the physics fixes are in the game
+
+Patch 0064 keeps the game step at 30 Hz or more (max dt 1/30 s) because below
+that bridges and scarecrows disappear (#188, #227): the game runs in slow
+motion whenever the frame rate drops under 30. The launcher now patches the
+delta-time physics fixes into every executable (AstroHybrid.App
+Services/ForkPatches.cs; rope bridges, cloth, jump pads, fluids, punched
+objects, Havok tree queries). Those installs set ASTROHYBRID_MIN_GAME_STEP_HZ
+(7..30, default 30) so the game keeps real-time speed down to 7 FPS.
+Without the variable nothing changes.
+---
+ src/graphics/presentation/videoOut.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -1001,9 +1001,15 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 	if (limit != 0 && std::abs(rate - limit) <= limit * 0.06) {
+ 		rate = limit;
+ 	}
+ 	// Cap max physics/gameplay dt at 1/30 s (min rate 30 Hz) so heavy laptop/FG drops to 20-28 FPS
+ 	// do not break spawners, disappearing bridges/scarecrows (#188, #227), or collision triggers.
+-	rate = std::clamp(rate, 30.0, 120.0) / step.scale;
++	// ASTROHYBRID_MIN_GAME_STEP_HZ (7..30) lowers the floor; the launcher sets it only when the
++	// delta-time physics fixes are patched into the game executable.
++	static const double min_rate = [] {
++		const char* value = std::getenv("ASTROHYBRID_MIN_GAME_STEP_HZ");
++		return value != nullptr ? std::clamp(std::strtod(value, nullptr), 7.0, 30.0) : 30.0;
++	}();
++	rate = std::clamp(rate, min_rate, 120.0) / step.scale;
+ 	if (std::abs(rate - *step.fps) < 0.75) {
+ 		return;
+ 	}
+-- 
+2.55.0.windows.5
+

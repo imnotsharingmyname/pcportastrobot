@@ -20,6 +20,42 @@ namespace AstroHybrid.App.ViewModels
 
         public System.Windows.Input.ICommand RestoreDefaultsCommand { get; }
 
+        // Modded graphics: one dropdown per ModdedGraphics.Settings entry.
+        public sealed class ModdedGraphicsItem : ViewModelBase
+        {
+            private readonly MainWindowViewModel _main;
+            private readonly ModdedGraphics.Setting _setting;
+            internal ModdedGraphicsItem(MainWindowViewModel main, ModdedGraphics.Setting setting) { _main = main; _setting = setting; }
+            public string Label => _setting.Label;
+            public string Tooltip => _setting.Tooltip;
+            public string[] Choices => _setting.Choices.Select(c => c.Label).ToArray();
+            public int SelectedIndex
+            {
+                get => ModdedGraphics.Choice(_main.Settings.ModdedGraphics, _setting);
+                set
+                {
+                    if (value < 0 || value >= _setting.Choices.Length || value == SelectedIndex) return;
+                    if (_main.Settings.ModdedGraphics == null) _main.Settings.ModdedGraphics = new Dictionary<string, int>();
+                    if (value == 0) _main.Settings.ModdedGraphics.Remove(_setting.Key);
+                    else _main.Settings.ModdedGraphics[_setting.Key] = value;
+                    OnPropertyChanged();
+                    _main.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+            public void Refresh() => OnPropertyChanged(nameof(SelectedIndex));
+        }
+
+        private ModdedGraphicsItem[]? _moddedGraphicsItems;
+        public ModdedGraphicsItem[] ModdedGraphicsItems =>
+            _moddedGraphicsItems ??= ModdedGraphics.Settings.Select(s => new ModdedGraphicsItem(_mainViewModel, s)).ToArray();
+
+        public System.Windows.Input.ICommand ModdedGraphicsVanillaCommand => new RelayCommand(() =>
+        {
+            _mainViewModel.Settings.ModdedGraphics = new Dictionary<string, int>();
+            foreach (var item in ModdedGraphicsItems) item.Refresh();
+            _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+        });
+
         private bool _advancedExpanded;
         public bool IsAdvancedExpanded
         {
