@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Disable KYTY_PIPELINE_SKIP when fast-first is active
+
+---
+ .../host_gpu/renderer/pipeline/pipelineCache.cpp         | 5 +++--
+ .../host_gpu/renderer/pipeline/pipelineFastFirst.h       | 7 +++++++
+ tests/PipelineFastFirstTests.cpp                         | 9 +++++++++
+ 3 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index ed4cf59..03b06f4 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -5900,7 +5900,7 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 			m_fast_first = std::make_unique<FastFirstState>(*this);
+ 			PipelineCacheLog("Pipeline fast-first: new pipelines are built unoptimized and "
+ 			                 "optimized in the background (driver-cache probe: {}); pipeline "
+-			                 "prefetch (KYTY_PIPELINE_PREFETCH) is off with it",
++			                 "prefetch (KYTY_PIPELINE_PREFETCH) and draw skip (KYTY_PIPELINE_SKIP) are off with it",
+ 			                 !m_fast_first->probe_supported ? "unsupported"
+ 			                 : m_fast_first->probe_all      ? "every pipeline"
+ 			                 : m_known != nullptr           ? "pipelines known to be cached"
+@@ -5909,7 +5909,8 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 	}
+ 	const bool prefetch = (g_pipeline_prefetch.On() || EnvU64("KYTY_PIPELINE_PREFETCH_POOL", 0) != 0) &&
+ 	                      m_library == nullptr && m_fast_first == nullptr;
+-	const bool skip = EnvU64("KYTY_PIPELINE_SKIP", 0) != 0 && m_library == nullptr;
++	const bool skip = PipelineSkipAllowed(EnvU64("KYTY_PIPELINE_SKIP", 0) != 0, m_library != nullptr,
++	                                      m_fast_first != nullptr);
+ 	if (prefetch || skip) {
+ 		const auto threads = skip ? std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_THREADS", 3), 1, 8)
+ 		                          : std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREFETCH_THREADS", 2), 1, 4);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+index 009a466..afc738a 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+@@ -61,6 +61,13 @@ namespace Libs::Graphics {
+ [[nodiscard]] inline bool PipelineFastFirstRequested(uint32_t vendor_id) {
+ 	return FastFirstForVendor(std::getenv("KYTY_PIPELINE_FAST_FIRST"), vendor_id);
+ }
++
++// KYTY_PIPELINE_SKIP drops draws while compiling full-optimized pipelines in the background.
++// When graphics pipeline libraries or fast-first are active, new pipelines already build quickly
++// without stalling the frame, so skipping draws only causes missing world/object geometry.
++[[nodiscard]] inline bool PipelineSkipAllowed(bool requested, bool has_library, bool has_fast_first) noexcept {
++	return requested && !has_library && !has_fast_first;
++}
+ [[nodiscard]] inline uint64_t FastFirstNowNs() {
+ 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	                                 std::chrono::steady_clock::now().time_since_epoch())
+diff --git a/tests/PipelineFastFirstTests.cpp b/tests/PipelineFastFirstTests.cpp
+index 89bbfe3..3a1c1cd 100644
+--- a/tests/PipelineFastFirstTests.cpp
++++ b/tests/PipelineFastFirstTests.cpp
+@@ -33,6 +33,15 @@ int main() {
+ 		CHECK(!FastFirstForVendor("amd", 0x1002u));
+ 	}
+ 
++	// KYTY_PIPELINE_SKIP is disabled whenever pipeline libraries or fast-first are active.
++	{
++		CHECK(!PipelineSkipAllowed(false, false, false));
++		CHECK(PipelineSkipAllowed(true, false, false));
++		CHECK(!PipelineSkipAllowed(true, true, false));
++		CHECK(!PipelineSkipAllowed(true, false, true));
++		CHECK(!PipelineSkipAllowed(true, true, true));
++	}
++
+ 	// Retire list: nothing expires early, expired entries leave in order, age 0 keeps all.
+ 	{
+ 		FastFirstRetireList<int> list;
+-- 
+2.56.1.windows.2
+
