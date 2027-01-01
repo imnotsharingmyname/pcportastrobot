@@ -73,7 +73,11 @@ public partial class GraphicsView : UserControl, IPageRefresh
         _loading = true;
 
         var ultrawideAvailable = _backend.HasVariant("AstroBot-Ultrawide");
-        var displaySizes = DisplaySizes.ForSavedSize(_settings.Width, _settings.Height, ultrawideAvailable);
+        var sixteenByTen = DisplaySizes.SixteenByTen;
+        var sixteenByTenOffered = DisplaySizes.ConnectedDisplayOffers(sixteenByTen) ||
+            TopLevel.GetTopLevel(this)?.Screens?.All.Any(screen =>
+                screen.Bounds.Width == sixteenByTen.Width && screen.Bounds.Height == sixteenByTen.Height) == true;
+        var displaySizes = DisplaySizes.ForSavedSize(_settings.Width, _settings.Height, ultrawideAvailable, sixteenByTenOffered);
         ResolutionBox.ItemsSource = displaySizes.Choices;
 
         var devices = VulkanDevices.Enumerate();
@@ -225,7 +229,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         WindowSizeBox.ItemsSource = WindowSizeOptions.Labels(_settings.Width, _settings.Height);
         WindowSizeBox.SelectedIndex = WindowSizeOptions.Normalize(_settings.WindowSize);
         WindowSizeBox.IsEnabled = !_settings.Fullscreen;
-        WindowSizeNote.Text = WindowSizeOptions.Description;
+        WindowSizeNote.Text = WindowSizeOptions.Note(_settings.Width, _settings.Height);
         _loading = wasLoading;
     }
 

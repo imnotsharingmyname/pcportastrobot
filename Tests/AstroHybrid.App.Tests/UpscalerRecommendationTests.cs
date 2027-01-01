@@ -11,6 +11,7 @@ namespace AstroHybrid.App.Tests
         [InlineData(1, 1)]  // 1600x900
         [InlineData(3, 1)]  // 2560x1440
         [InlineData(4, 1)]  // 2560x1080 ultrawide
+        [InlineData(11, 0)] // 1920x1200 shows a 1920x1080 picture
         [InlineData(-1, 0)] // Invalid saved size falls back to 1920x1080
         public void Desktop2080SuperUsesGameUpscalingAt1080p(int size, int expected)
         {
