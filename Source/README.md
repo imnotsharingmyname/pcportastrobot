@@ -42,7 +42,8 @@ git rev-parse HEAD^{tree}     # 766ea2d05fe7a907e7e649ee9db83ed83e4d4b6e
 Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clang-cl, Ninja, Vulkan SDK):
 
 1. Configure as `Tools/hybrid/build-kyty-pgo.cmd` does (Release, clang-cl, IPO on, PGO profile
-   `tools/pgo/u59-int21-1.profdata` from the int21 tag, launcher off).
+   `tools/pgo/u59-hybrid139-1.profdata` from patch 0360, launcher off). That profile was recorded in the
+   game with `kyty_gpu.dll` itself; the 1.2.33 download used `u59-int21-1.profdata` from the int21 tag.
 2. For DLSS and frame generation, also pass `-DKYTY_NGX_SDK_DIR=<streamline>/external/ngx-sdk` and
    `-DKYTY_STREAMLINE_DIR=<streamline>`, where `<streamline>` is NVIDIA's Streamline SDK 2.14.16
    (https://github.com/NVIDIA-RTX/Streamline). Without them the DLL builds with DLSS and frame
@@ -62,7 +63,9 @@ Build (Windows, Visual Studio 2022 Build Tools x64 environment, LLVM 22.1.3 clan
 `Tools/hybrid/record_kyty_build.ps1`: `Begin` refuses a Kyty checkout that is not the pinned commit
 plus `Source/kyty-hybrid` and clears the old `kyty_gpu.dll`, PDB and record from `<out>`; `Finish`,
 after a successful link, writes `<out>\.astrobot-kyty.json` (DLL SHA-256, runtime id, pinned commit,
-patch fingerprint and count, source tree). A build that skips the wrapper has no record, and
+patch fingerprint and count, source tree). The top of the script lists the variables that point it at another
+PC's folders (the checkout itself must be reached through `C:\kyty-src19`, or part of the profile is lost);
+`build` also switches a build folder configured with an older PGO profile to the current one. A build that skips the wrapper has no record, and
 `Tools/hybrid/make_run_hybrid.py` and `Tools/release/make_release.ps1` refuse its DLL.
 `make_run_hybrid.py` copies the DLL, PDB and record together from one build folder after checking the
 SHA-256 (`--stage-runtime <build>` does only that).
@@ -70,7 +73,7 @@ SHA-256 (`--stage-runtime <build>` does only that).
 ## AnyPS5 system libraries and relinker
 
 Base: https://github.com/boykopovar/AnyPS5, commit `319621ba2e578bd053b0baba2877fe70520e0737` (on `main`).
-The original download used patches 0001–0027. Build the current runtime with all 29 patches in
+The original download used patches 0001–0027. Build the current runtime with every patch in
 `Source/anyps5`, including:
 
 - `0028-fix-app0-archive-odx-fallback.patch`: root-relative archive lookup and exact-first `.odxb` fallback.
@@ -82,6 +85,10 @@ The original download used patches 0001–0027. Build the current runtime with a
   - **`ps5pkgx.exe`:** the setup tool shipped in `tools\` is built from the same submodule.
   - **Before building:** run `git submodule update --init --recursive` after `git am`, so the submodule is
     fetched.
+- `0180-perf-libkernel-wake-only-the-released-semaphore-and-.patch`: a semaphore or event flag wakes only the
+  threads it released, not every waiter.
+- `0181-perf-libkernel-keep-the-CPU-briefly-before-a-waiting.patch`: on Windows a thread that waits by yielding
+  keeps its CPU for about 50 us before it gives it away, and yields at least every 0.25 ms or so.
 
 ```
 git clone https://github.com/boykopovar/AnyPS5.git anyps5

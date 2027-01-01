@@ -1,0 +1,356 @@
+From 1e420beccedcd429af338a99b9f920128691a7e6 Mon Sep 17 00:00:00 2001
+From: XxJSONDeruloxX <XxJSONDeruloxX@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:30:31 -0500
+Subject: [PATCH 50/51] perf(libkernel): wake only the released semaphore and
+ event flag waiters
+
+---
+ core/libs/prx/libkernel/CMakeLists.txt        |  10 ++
+ .../prx/libkernel/EventFlag/src/EventFlag.cpp |  17 +-
+ .../libkernel/Semaphore/include/Semaphore.hpp |   1 +
+ .../prx/libkernel/Semaphore/src/Semaphore.cpp |  23 ++-
+ core/libs/tests/GuestTargetedWake.cpp         | 152 ++++++++++++++++++
+ 5 files changed, 189 insertions(+), 14 deletions(-)
+ create mode 100644 core/libs/tests/GuestTargetedWake.cpp
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index fc0028ebd4..9d1be37fbd 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -1053,6 +1053,16 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_semaphore_handoff PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
++    add_test_executable(guest_targeted_wake_tests ${LIBS_INCLUDE_DIR}/tests/GuestTargetedWake.cpp)
++    target_include_directories(guest_targeted_wake_tests PRIVATE ${LIBS_INCLUDE_DIR})
++    target_link_libraries(guest_targeted_wake_tests PRIVATE libkernel libc)
++    configure_windows_unwind(guest_targeted_wake_tests)
++    add_test(NAME guest_targeted_wake COMMAND guest_targeted_wake_tests)
++    set_tests_properties(guest_targeted_wake PROPERTIES TIMEOUT 60)
++    if(WIN32)
++        set_tests_properties(guest_targeted_wake PROPERTIES ENVIRONMENT_MODIFICATION
++            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
++    endif()
+     add_test_executable(guest_semaphore_tests ${LIBS_INCLUDE_DIR}/tests/GuestSemaphore.cpp)
+     target_include_directories(guest_semaphore_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(guest_semaphore_tests PRIVATE libkernel libc)
+diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+index 65ae972430..79fb454740 100644
+--- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
++++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+@@ -48,6 +48,7 @@ struct WaiterNode {
+     bool satisfied = false;
+     WaiterNode* prev = nullptr;
+     WaiterNode* next = nullptr;
++    TimedWait::SingleWaiterCondition wake;
+ };
+ 
+ struct KernelEventFlagPrivate {
+@@ -88,6 +89,10 @@ struct KernelEventFlagPrivate {
+         node->prev = nullptr;
+         node->next = nullptr;
+     }
++
++    void wakeWaiters() {
++        for (auto* waiter = _waiterHead; waiter != nullptr; waiter = waiter->next) waiter->wake.NotifyOne();
++    }
+ };
+ 
+ namespace {
+@@ -216,7 +221,7 @@ int APS5_VABI sceKernelDeleteEventFlag(KernelEventFlag ef) {
+     std::unique_lock lock(flag->_mutex);
+     if (flag->_deleted) return SCE_KERNEL_ERROR_ESRCH;
+     flag->_deleted = true;
+-    flag->_changed.NotifyAll();
++    flag->wakeWaiters();
+     flag->_changed.Wait(lock, [&] { return flag->_waiters == 0; });
+     lock.unlock();
+     RetireEventFlag(ef, entry);
+@@ -240,9 +245,9 @@ int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
+             } else if (waiter->waitMode & EVF_WAITMODE_CLEAR_PAT) {
+                 flag->_pattern &= ~waiter->bitPattern;
+             }
++            waiter->wake.NotifyOne();
+         }
+     }
+-    flag->_changed.NotifyAll();
+     return SCE_OK;
+ }
+ 
+@@ -269,7 +274,7 @@ int APS5_VABI sceKernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern,
+     if (num_wait_threads) *num_wait_threads = flag->_waiters;
+     flag->_pattern = set_pattern;
+     ++flag->_cancelGeneration;
+-    flag->_changed.NotifyAll();
++    flag->wakeWaiters();
+     return SCE_OK;
+ }
+ 
+@@ -328,7 +333,7 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         ~WaiterGuard() {
+             flag->removeWaiter(node);
+             --flag->_waiters;
+-            flag->_changed.NotifyAll();
++            if (flag->_deleted) flag->_changed.NotifyAll();
+         }
+     } waiterGuard{flag, &waiter};
+     const auto released = [&] { return flag->_deleted || flag->_cancelGeneration != generation || waiter.satisfied; };
+@@ -336,10 +341,10 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+     const auto waitStart = std::chrono::steady_clock::now();
+     if (timeout) {
+         const std::uint64_t deadline = TimedWait::DeadlineNanos(*timeout);
+-        timedOut = !flag->_changed.WaitUntil(lock, deadline, released);
++        timedOut = !waiter.wake.WaitUntil(lock, deadline, released);
+         *timeout = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
+     } else {
+-        flag->_changed.Wait(lock, released);
++        waiter.wake.Wait(lock, released);
+     }
+     KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
+     if (flag->_deleted) {
+diff --git a/core/libs/prx/libkernel/Semaphore/include/Semaphore.hpp b/core/libs/prx/libkernel/Semaphore/include/Semaphore.hpp
+index 7cba2c8da9..5b0378d6be 100644
+--- a/core/libs/prx/libkernel/Semaphore/include/Semaphore.hpp
++++ b/core/libs/prx/libkernel/Semaphore/include/Semaphore.hpp
+@@ -18,6 +18,7 @@ struct KernelSemaWaiter {
+     std::int32_t need;
+     bool released = false;
+     int priority = 0;
++    TimedWait::SingleWaiterCondition wake;
+ };
+ 
+ struct KernelSemaPrivate {
+diff --git a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+index ea62f18647..80dd066a0b 100644
+--- a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
++++ b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+@@ -80,8 +80,8 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
+   sem->tokenCount -= waiter->need;
+   waiter->released = true;
+   it = sem->queue.erase(it);
++  waiter->wake.NotifyOne();
+  }
+- sem->condition.NotifyAll();
+  return KERNEL_SEMA_OK;
+ }
+ 
+@@ -109,7 +109,8 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
+   return KERNEL_SEMA_OK;
+  }
+  const std::uint64_t generation = sem->cancelGeneration;
+- KernelSemaWaiter waiter{need};
++ KernelSemaWaiter waiter;
++ waiter.need = need;
+  if (sem->priorityQueue && scePthreadGetprio(scePthreadSelf(), &waiter.priority) == 0) {
+   const auto lower = std::find_if(sem->queue.begin(), sem->queue.end(), [&](const KernelSemaWaiter* queued) { return queued->priority > waiter.priority; });
+   sem->queue.insert(lower, &waiter);
+@@ -125,7 +126,9 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
+    if (!waiter->released) {
+     sem->queue.remove(waiter);
+    }
+-   sem->condition.NotifyAll();
++   if (sem->deleted) {
++    sem->condition.NotifyAll();
++   }
+   }
+  } waiterGuard{sem, &waiter};
+ 
+@@ -136,10 +139,10 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
+  const auto released = [&] { return waiter.released || sem->deleted || sem->cancelGeneration != generation; };
+  bool acquired = true;
+  if (time == nullptr) {
+-  sem->condition.Wait(lock, released);
++  waiter.wake.Wait(lock, released);
+  } else {
+   const std::uint64_t deadline = TimedWait::DeadlineNanos(*time);
+-  acquired = sem->condition.WaitUntil(lock, deadline, released);
++  acquired = waiter.wake.WaitUntil(lock, deadline, released);
+   *time = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
+  }
+  traceWait(!acquired);
+@@ -172,9 +175,11 @@ int APS5_VABI sceKernelCancelSema(KernelSema sem, int count, int* threads) {
+   *threads = static_cast<int>(sem->queue.size());
+  }
+  sem->tokenCount = count < 0 ? sem->initCount : count;
+- sem->queue.clear();
+  ++sem->cancelGeneration;
+- sem->condition.NotifyAll();
++ for (auto* waiter : sem->queue) {
++  waiter->wake.NotifyOne();
++ }
++ sem->queue.clear();
+  return KERNEL_SEMA_OK;
+ }
+ 
+@@ -185,7 +190,9 @@ int APS5_VABI sceKernelDeleteSema(KernelSema sem) {
+ 
+  std::unique_lock<std::mutex> lock(sem->mutex);
+  sem->deleted = true;
+- sem->condition.NotifyAll();
++ for (auto* waiter : sem->queue) {
++  waiter->wake.NotifyOne();
++ }
+  sem->condition.Wait(lock, [&] { return sem->waiterCount == 0; });
+  lock.unlock();
+  delete sem;
+diff --git a/core/libs/tests/GuestTargetedWake.cpp b/core/libs/tests/GuestTargetedWake.cpp
+new file mode 100644
+index 0000000000..89f80a9c6d
+--- /dev/null
++++ b/core/libs/tests/GuestTargetedWake.cpp
+@@ -0,0 +1,152 @@
++#include "prx/libkernel/Semaphore/include/Semaphore.hpp"
++#include "prx/libkernel/include/Api.hpp"
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <thread>
++
++extern "C" int APS5_Test_GetEventFlagWaiterCount(KernelEventFlag handle);
++
++static constexpr int SCE_OK = 0;
++static constexpr int Threads = 12;
++static constexpr std::uint32_t SemaFifo = 1;
++static constexpr std::uint32_t FlagMulti = 0x20;
++static constexpr std::uint32_t WaitOrClear = 0x02 | 0x20;
++
++static void Require(bool value) { if (!value) std::abort(); }
++
++template <class TCondition>
++static void WaitFor(TCondition condition) {
++    for (int i = 0; i < 5000 && !condition(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    Require(condition());
++}
++
++struct Shared {
++    KernelSema sem = nullptr;
++    KernelEventFlag flag = nullptr;
++    std::atomic<int> next{0};
++    std::atomic<int> taken{0};
++    std::atomic<bool> stop{false};
++    std::atomic<int> results[Threads]{};
++};
++
++static void StartAll(Pthread (&threads)[Threads], void* (APS5_VABI *entry)(void*), Shared& shared) {
++    for (auto& thread : threads) Require(scePthreadCreate(&thread, nullptr, entry, &shared, nullptr) == SCE_OK);
++}
++
++static void JoinAll(Pthread (&threads)[Threads]) {
++    for (auto& thread : threads) Require(scePthreadJoin(thread, nullptr) == SCE_OK);
++}
++
++static int Waiters(KernelSema sem) {
++    std::lock_guard<std::mutex> lock(sem->mutex);
++    return sem->waiterCount;
++}
++
++static void* APS5_VABI TakeTokens(void* arg) {
++    auto& shared = *static_cast<Shared*>(arg);
++    const int id = shared.next.fetch_add(1);
++    for (unsigned i = 0; !shared.stop; ++i) {
++        KernelUseconds timeout = (i * 37 + static_cast<unsigned>(id) * 11) % 200;
++        const int result = id % 2 == 0 ? sceKernelWaitSema(shared.sem, 1, nullptr) : sceKernelWaitSema(shared.sem, 1, &timeout);
++        if (result == SCE_OK) ++shared.taken;
++        else Require(result == SCE_KERNEL_ERROR_ETIMEDOUT);
++    }
++    return nullptr;
++}
++
++static void CheckNoTokenIsLost() {
++    constexpr int Tokens = 40000;
++    Shared shared;
++    Require(sceKernelCreateSema(&shared.sem, "wake-tokens", SemaFifo, 0, Tokens + Threads, nullptr) == SCE_OK);
++    Pthread threads[Threads]{};
++    StartAll(threads, TakeTokens, shared);
++    for (int i = 0; i < Tokens;) {
++        const int count = 1 + i % 3 > Tokens - i ? Tokens - i : 1 + i % 3;
++        Require(sceKernelSignalSema(shared.sem, count) == SCE_OK);
++        i += count;
++        if (i % 64 == 0) std::this_thread::yield();
++    }
++    WaitFor([&] { return shared.taken == Tokens; });
++    Require(sceKernelPollSema(shared.sem, 1) == SCE_KERNEL_ERROR_EBUSY);
++    shared.stop = true;
++    Require(sceKernelSignalSema(shared.sem, Threads) == SCE_OK);
++    JoinAll(threads);
++    Require(sceKernelDeleteSema(shared.sem) == SCE_OK);
++}
++
++static void* APS5_VABI WaitSemaOnce(void* arg) {
++    auto& shared = *static_cast<Shared*>(arg);
++    const int id = shared.next.fetch_add(1);
++    KernelUseconds timeout = 10000000;
++    shared.results[id] = sceKernelWaitSema(shared.sem, 1, id % 2 == 0 ? nullptr : &timeout);
++    return nullptr;
++}
++
++static void CheckSemaCancelAndDeleteWakeEveryone(bool cancel) {
++    Shared shared;
++    Require(sceKernelCreateSema(&shared.sem, "wake-all", SemaFifo, 0, 4, nullptr) == SCE_OK);
++    Pthread threads[Threads]{};
++    StartAll(threads, WaitSemaOnce, shared);
++    WaitFor([&] { return Waiters(shared.sem) == Threads; });
++    if (cancel) {
++        int woken = 0;
++        Require(sceKernelCancelSema(shared.sem, 0, &woken) == SCE_OK && woken == Threads);
++        JoinAll(threads);
++    }
++    Require(sceKernelDeleteSema(shared.sem) == SCE_OK);
++    if (!cancel) JoinAll(threads);
++    for (const auto& result : shared.results) Require(result == (cancel ? SCE_KERNEL_ERROR_ECANCELED : SCE_KERNEL_ERROR_EACCES));
++}
++
++static void* APS5_VABI WaitFlagOnce(void* arg) {
++    auto& shared = *static_cast<Shared*>(arg);
++    const int id = shared.next.fetch_add(1);
++    KernelUseconds timeout = 10000000;
++    shared.results[id] = sceKernelWaitEventFlag(shared.flag, 1ull << id, WaitOrClear, nullptr, id % 2 == 0 ? nullptr : &timeout);
++    ++shared.taken;
++    return nullptr;
++}
++
++enum class End { Set, Cancel, Delete };
++
++static void CheckFlag(End end) {
++    Shared shared;
++    Require(sceKernelCreateEventFlag(&shared.flag, "wake-flag", FlagMulti, 0, nullptr) == SCE_OK);
++    Pthread threads[Threads]{};
++    StartAll(threads, WaitFlagOnce, shared);
++    WaitFor([&] { return APS5_Test_GetEventFlagWaiterCount(shared.flag) == Threads; });
++    int expected = SCE_OK;
++    if (end == End::Set) {
++        for (int i = 0; i < Threads; ++i) {
++            Require(sceKernelSetEventFlag(shared.flag, 1ull << i) == SCE_OK);
++            WaitFor([&] { return shared.taken == i + 1; });
++            Require(APS5_Test_GetEventFlagWaiterCount(shared.flag) == Threads - i - 1);
++        }
++        JoinAll(threads);
++    } else if (end == End::Cancel) {
++        expected = SCE_KERNEL_ERROR_ECANCELED;
++        int woken = 0;
++        Require(sceKernelCancelEventFlag(shared.flag, 0, &woken) == SCE_OK && woken == Threads);
++        JoinAll(threads);
++    }
++    Require(sceKernelDeleteEventFlag(shared.flag) == SCE_OK);
++    if (end == End::Delete) {
++        expected = SCE_KERNEL_ERROR_EACCES;
++        JoinAll(threads);
++    }
++    for (const auto& result : shared.results) Require(result == expected);
++}
++
++int main() {
++    CheckNoTokenIsLost();
++    for (int i = 0; i < 20; ++i) {
++        CheckSemaCancelAndDeleteWakeEveryone(true);
++        CheckSemaCancelAndDeleteWakeEveryone(false);
++        CheckFlag(End::Set);
++        CheckFlag(End::Cancel);
++        CheckFlag(End::Delete);
++    }
++    return 0;
++}
+-- 
+2.50.0.windows.1
+
