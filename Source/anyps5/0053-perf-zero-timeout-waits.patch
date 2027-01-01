@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Keep zero-timeout event and semaphore waits opt-in
+
+---
+ core/libs/prx/libkernel/CMakeLists.txt           | 12 ++++++++----
+ .../prx/libkernel/EventFlag/src/EventFlag.cpp    |  5 +++++
+ .../prx/libkernel/Semaphore/src/Semaphore.cpp    |  5 +++++
+ .../prx/libkernel/Time/include/WaitOptions.hpp   | 16 ++++++++++++++++
+ core/libs/tests/GuestKernelErrors.cpp            |  7 +++++++
+ core/libs/tests/GuestSemaphore.cpp               |  6 ++++++
+ 6 files changed, 47 insertions(+), 4 deletions(-)
+ create mode 100644 core/libs/prx/libkernel/Time/include/WaitOptions.hpp
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index 108cabc04d..bb1f787222 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -1069,7 +1069,9 @@ if(BUILD_TESTING)
+     target_link_libraries(guest_semaphore_tests PRIVATE libkernel libc)
+     configure_windows_unwind(guest_semaphore_tests)
+     add_test(NAME guest_semaphore COMMAND guest_semaphore_tests)
+-    set_tests_properties(guest_semaphore PROPERTIES TIMEOUT 20)
++    add_test(NAME guest_semaphore_zero_fast COMMAND guest_semaphore_tests)
++    set_tests_properties(guest_semaphore guest_semaphore_zero_fast PROPERTIES TIMEOUT 20)
++    set_tests_properties(guest_semaphore_zero_fast PROPERTIES ENVIRONMENT "APS5_WAIT_ZERO_FAST=1")
+     if(Python3_Interpreter_FOUND)
+         add_test_executable(semaphore_trace_tests
+             ${LIBS_INCLUDE_DIR}/tests/SemaphoreTrace.cpp
+@@ -1083,7 +1085,7 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_semaphore_trace PROPERTIES TIMEOUT 20)
+     endif()
+     if(WIN32)
+-        set_tests_properties(guest_semaphore guest_semaphore_trace PROPERTIES ENVIRONMENT_MODIFICATION
++        set_tests_properties(guest_semaphore guest_semaphore_zero_fast guest_semaphore_trace PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
+     add_test_executable(guest_pthread_timed_locks_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadTimedLocks.cpp)
+@@ -1503,10 +1505,12 @@ if(BUILD_TESTING)
+     configure_windows_unwind(guest_kernel_error_tests)
+     add_test(NAME guest_kernel_errors COMMAND guest_kernel_error_tests)
+     add_test(NAME guest_kernel_errors_sharded COMMAND guest_kernel_error_tests)
+-    set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded PROPERTIES TIMEOUT 20)
++    add_test(NAME guest_kernel_errors_zero_fast COMMAND guest_kernel_error_tests)
++    set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded guest_kernel_errors_zero_fast PROPERTIES TIMEOUT 20)
+     set_tests_properties(guest_kernel_errors_sharded PROPERTIES ENVIRONMENT "APS5_EVENT_FLAG_SHARDING=1")
++    set_tests_properties(guest_kernel_errors_zero_fast PROPERTIES ENVIRONMENT "APS5_WAIT_ZERO_FAST=1")
+     if(WIN32)
+-        set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded PROPERTIES ENVIRONMENT_MODIFICATION
++        set_tests_properties(guest_kernel_errors guest_kernel_errors_sharded guest_kernel_errors_zero_fast PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
+     add_test_executable(guest_getrlimit_tests ${LIBS_INCLUDE_DIR}/tests/GuestGetrlimit.cpp)
+diff --git a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+index 8bc83e1dbf..29c06ed9b7 100644
+--- a/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
++++ b/core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp
+@@ -6,6 +6,7 @@
+ #include "prx/libc/include/General.hpp"
+ #include "prx/libkernel/Time/include/Time.hpp"
+ #include "prx/libkernel/Time/include/TimedWait.hpp"
++#include "prx/libkernel/Time/include/WaitOptions.hpp"
+ #include <array>
+ #include <chrono>
+ #include <memory>
+@@ -365,6 +366,10 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
+         Consume(flag, bit_pattern, wait_mode, result_pat);
+         return SCE_OK;
+     }
++    if (timeout && *timeout == 0 && TimedWait::ZeroTimeoutFastEnabled()) {
++        if (result_pat) *result_pat = flag->_pattern;
++        return SCE_KERNEL_ERROR_ETIMEDOUT;
++    }
+     const uint64_t generation = flag->_cancelGeneration;
+     if (TraceSync()) std::fprintf(stderr, "[evf] wait %p '%s' want=0x%llx mode=0x%x have=0x%llx timeout=%d caller=%p outer=%p\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode, static_cast<unsigned long long>(flag->_pattern), timeout ? static_cast<int>(*timeout) : -1, __builtin_return_address(0), static_cast<void**>(static_cast<void**>(__builtin_frame_address(0))[0])[1]);
+     ++flag->_waiters;
+diff --git a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+index ea62f18647..b75912ca13 100644
+--- a/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
++++ b/core/libs/prx/libkernel/Semaphore/src/Semaphore.cpp
+@@ -1,6 +1,7 @@
+ #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
+ #include "prx/libkernel/include/Api.hpp"
+ #include "prx/libkernel/Time/include/Time.hpp"
++#include "prx/libkernel/Time/include/WaitOptions.hpp"
+ #include "prx/libc/include/General.hpp"
+ #include <algorithm>
+ #include <chrono>
+@@ -108,6 +109,10 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
+   traceSyncWaitEnd(KERNEL_SEMA_OK);
+   return KERNEL_SEMA_OK;
+  }
++ if (time && *time == 0 && TimedWait::ZeroTimeoutFastEnabled()) {
++  traceSyncWaitEnd(SCE_KERNEL_ERROR_ETIMEDOUT);
++  return SCE_KERNEL_ERROR_ETIMEDOUT;
++ }
+  const std::uint64_t generation = sem->cancelGeneration;
+  KernelSemaWaiter waiter{need};
+  if (sem->priorityQueue && scePthreadGetprio(scePthreadSelf(), &waiter.priority) == 0) {
+diff --git a/core/libs/prx/libkernel/Time/include/WaitOptions.hpp b/core/libs/prx/libkernel/Time/include/WaitOptions.hpp
+new file mode 100644
+index 0000000000..7de41e70d7
+--- /dev/null
++++ b/core/libs/prx/libkernel/Time/include/WaitOptions.hpp
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <cstdlib>
++#include <cstring>
++
++namespace TimedWait {
++
++inline bool ZeroTimeoutFastEnabled() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("APS5_WAIT_ZERO_FAST");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
++} // namespace TimedWait
+diff --git a/core/libs/tests/GuestKernelErrors.cpp b/core/libs/tests/GuestKernelErrors.cpp
+index 98f0ae7ffd..ab1ad3e7ae 100644
+--- a/core/libs/tests/GuestKernelErrors.cpp
++++ b/core/libs/tests/GuestKernelErrors.cpp
+@@ -359,6 +359,13 @@ int main() {
+     Require(sceKernelPollEventFlag(ef, 0x10, EVF_WAITMODE_OR, &pattern) == SCE_KERNEL_ERROR_EBUSY);
+     Require(pattern == 0);
+ 
++    KernelUseconds zeroTimeout = 0;
++    Require(sceKernelWaitEventFlag(ef, 1, EVF_WAITMODE_OR, &pattern, &zeroTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT);
++    Require(pattern == 0 && zeroTimeout == 0);
++    Require(sceKernelSetEventFlag(ef, 1) == SCE_OK);
++    Require(sceKernelWaitEventFlag(ef, 1, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_PAT, &pattern, &zeroTimeout) == SCE_OK);
++    Require(pattern == 1 && zeroTimeout == 0);
++
+     KernelUseconds efTimeout = 1000;
+     Require(sceKernelWaitEventFlag(ef, 0x01, EVF_WAITMODE_OR, &pattern, &efTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT);
+     Require(pattern == 0);
+diff --git a/core/libs/tests/GuestSemaphore.cpp b/core/libs/tests/GuestSemaphore.cpp
+index 89fc2cc852..068ae9e95e 100644
+--- a/core/libs/tests/GuestSemaphore.cpp
++++ b/core/libs/tests/GuestSemaphore.cpp
+@@ -102,6 +102,12 @@ int main() {
+     Require(sceKernelCancelSema(sem, 0, &waiters) == SCE_OK && waiters == 0);
+     Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
+ 
++    KernelUseconds zeroTimeout = 0;
++    Require(sceKernelWaitSema(sem, 1, &zeroTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT && zeroTimeout == 0);
++    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
++    Require(sceKernelWaitSema(sem, 1, &zeroTimeout) == SCE_OK && zeroTimeout == 0);
++    Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
++
+     KernelUseconds remaining = 1000;
+     Require(sceKernelWaitSema(sem, 1, &remaining) == SCE_KERNEL_ERROR_ETIMEDOUT && remaining == 0);
+     Require(sceKernelSignalSema(sem, 1) == SCE_OK);
