@@ -143,18 +143,19 @@ jobs:
           Tools/linux/prepare-kyty.sh patched
           Tools/linux/build-kyty.sh
 
-      - name: Verify kyty_gpu.so exports
+      - name: Verify kyty_gpu.so exports and Linux FSR upscaler support
         run: |
           ls -lh Build/kyty-gpu/kyty_gpu.so
           file Build/kyty-gpu/kyty_gpu.so
           nm -D Build/kyty-gpu/kyty_gpu.so | grep -E "KytyGpuGetApi|KytyGpuGetNid|KytyGpuAstroHdr"
+          grep -aF "ASTROHYBRID_LINUX_FSR_UPSCALER_V1" Build/kyty-gpu/kyty_gpu.so
 
       - name: Test native input, presentation and upscaler policies
         run: |
           set -euo pipefail
           cmake -S Tools/KytyPS5-jetsku -B Build/kyty-clang -DBUILD_TESTING=ON
-          cmake --build Build/kyty-clang --parallel 2 --target controller_settings_tests swapchain_acquire_tests frame_gen_policy_tests upscaler_camera_tests low_latency_policy_tests upscaler_stats_tests vram_budget_tests host_input_tests latency_interval_tests upscaler_paths_tests control_centre_tests control_centre_runtime_tests control_centre_audio_tests pop_ready_fast_tests cp_draw_hotpath_tests dma_barrier_batch_tests
-          ctest --test-dir Build/kyty-clang --output-on-failure --timeout 30 -R '^(controller_settings|controller_auto_switch|controller_prefer_family|host_input|vram_budget|swapchain_acquire|frame_gen_policy|upscaler_camera|low_latency_policy|upscaler_stats|latency_interval|upscaler_paths|control_centre|control_centre_runtime|control_centre_touchpad|control_centre_audio|pop_ready_fast|cp_draw_hotpath|dma_barrier_batch)$'
+          cmake --build Build/kyty-clang --parallel 2 --target controller_settings_tests swapchain_acquire_tests frame_gen_policy_tests upscaler_camera_tests low_latency_policy_tests upscaler_stats_tests vram_budget_tests host_input_tests latency_interval_tests upscaler_paths_tests linux_fsr_policy_tests control_centre_tests control_centre_runtime_tests control_centre_audio_tests pop_ready_fast_tests cp_draw_hotpath_tests dma_barrier_batch_tests
+          ctest --test-dir Build/kyty-clang --output-on-failure --timeout 30 -R '^(controller_settings|controller_auto_switch|controller_prefer_family|host_input|vram_budget|swapchain_acquire|frame_gen_policy|upscaler_camera|low_latency_policy|upscaler_stats|latency_interval|upscaler_paths|linux_fsr_policy|control_centre|control_centre_runtime|control_centre_touchpad|control_centre_audio|pop_ready_fast|cp_draw_hotpath|dma_barrier_batch)$'
 
       - name: Upload kyty_gpu.so
         uses: actions/upload-artifact@v4
@@ -191,14 +192,67 @@ jobs:
           retention-days: 1
           path: dist/astrohybrid-gui/
 
-  package-linux-x64:
-    needs: [regression-tests, build-anyps5, build-kyty-gpu, build-gui]
+  build-fsr3:
+    if: ${{ !inputs.tests_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
+
+      - name: Install FSR 3.1 build and Vulkan smoke dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ python3 curl ca-certificates \
+            libvulkan-dev zlib1g-dev mesa-vulkan-drivers vulkan-tools
+
+      - name: Download official MIT FidelityFX SDK v2.4.0 and Linux DXC
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/fsr3-deps/sdk /tmp/fsr3-deps/dxc
+          curl -fSL "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/archive/refs/tags/v2.4.0.tar.gz" \
+            | tar -xz -C /tmp/fsr3-deps/sdk --strip-components=1
+          curl -fSL "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz" \
+            | tar -xz -C /tmp/fsr3-deps/dxc
+          test -x /tmp/fsr3-deps/dxc/bin/dxc
+
+      - name: Build MIT FSR 3.1 Linux Vulkan provider
+        run: |
+          set -euo pipefail
+          chmod +x Tools/fsr3/build.sh
+          FSR3_SDK_DIR=/tmp/fsr3-deps/sdk DXC=/tmp/fsr3-deps/dxc/bin/dxc Tools/fsr3/build.sh
+          ls -lh Build/fsr3/libamd_fidelityfx_fsr3_vk.so Build/fsr3/build/fsr3_context_smoke
+          nm -D Build/fsr3/libamd_fidelityfx_fsr3_vk.so | grep -E "ffxCreateContext|ffxDestroyContext|ffxDispatch|ffxQuery|ffxConfigure"
+
+      - name: Run headless Vulkan FSR 3.1 context smoke test (Mesa llvmpipe)
+        run: |
+          set -euo pipefail
+          vulkaninfo --summary || true
+          FSR3_PROVIDER="$PWD/Build/fsr3/libamd_fidelityfx_fsr3_vk.so" Build/fsr3/build/fsr3_context_smoke
+
+      - name: Upload Linux FSR 3.1 provider and smoke binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-fsr3
+          retention-days: 1
+          path: |
+            Build/fsr3/libamd_fidelityfx_fsr3_vk.so
+            Build/fsr3/build/fsr3_context_smoke
+
+  package-linux-x64:
+    needs: [regression-tests, build-anyps5, build-kyty-gpu, build-gui, build-fsr3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
 
       - uses: actions/download-artifact@v4
         with:
@@ -219,6 +273,18 @@ jobs:
         with:
           name: linux-gui
           path: dist/stage
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-fsr3
+          path: dist/fsr3-artifact
+
+      - name: Stage bundled MIT FSR 3.1 provider
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage/Build/fsr3
+          cp -a dist/fsr3-artifact/libamd_fidelityfx_fsr3_vk.so dist/stage/Build/fsr3/
+          ls -lh dist/stage/Build/fsr3/libamd_fidelityfx_fsr3_vk.so
 
       - name: Assemble, verify, and archive Linux x64 release
         env:
@@ -262,6 +328,72 @@ jobs:
           ls -lh "$OUT"
           sha256sum "$OUT" | tee "${OUT}.sha256"
           echo "ARCHIVE_NAME=$OUT" >> "$GITHUB_ENV"
+
+      - name: Clean-install archive smoke test (candidate vs public 1.2.41)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools curl ca-certificates
+          chmod +x dist/fsr3-artifact/build/fsr3_context_smoke
+          vulkaninfo --summary || true
+
+          echo "=== 1) Clean extraction of packaged candidate tarball ==="
+          CLEAN_CAND="/tmp/clean-candidate"
+          rm -rf "$CLEAN_CAND" && mkdir -p "$CLEAN_CAND"
+          tar -xzf "$ARCHIVE_NAME" -C "$CLEAN_CAND"
+          test -f "$CLEAN_CAND/Build/fsr3/libamd_fidelityfx_fsr3_vk.so"
+          test -f "$CLEAN_CAND/licenses/FidelityFX-SDK.license.txt"
+          grep -aF "ASTROHYBRID_LINUX_FSR_UPSCALER_V1" "$CLEAN_CAND/Build/kyty-gpu/kyty_gpu.so"
+
+          echo "=== 2) Real Vulkan + dlopen context smoke directly from extracted archive ==="
+          FSR3_PROVIDER="$CLEAN_CAND/Build/fsr3/libamd_fidelityfx_fsr3_vk.so" dist/fsr3-artifact/build/fsr3_context_smoke
+
+          echo "=== 3) Avalonia FsrSupport live audit on clean extracted candidate ==="
+          dotnet build Tests/AstroHybrid.LinuxBackend.Tests -c Release
+          AUDIT_BIN="Tests/AstroHybrid.LinuxBackend.Tests/bin/Release/net8.0/AstroHybrid.LinuxBackend.Tests"
+          "$AUDIT_BIN" --audit-install "$CLEAN_CAND" | tee /tmp/audit-candidate.txt
+          grep -q "RuntimeSupported: True" /tmp/audit-candidate.txt
+          grep -q "FSR3:             state=Ready ready=True" /tmp/audit-candidate.txt
+          grep -q "DropdownEnabled:  True" /tmp/audit-candidate.txt
+
+          echo "=== 4) Absent provider fallback check ==="
+          mv "$CLEAN_CAND/Build/fsr3/libamd_fidelityfx_fsr3_vk.so" /tmp/fsr3_saved.so
+          "$AUDIT_BIN" --audit-install "$CLEAN_CAND" | tee /tmp/audit-absent.txt
+          grep -q "FSR3:             state=Missing ready=False" /tmp/audit-absent.txt
+          grep -q "DropdownEnabled:  False" /tmp/audit-absent.txt
+
+          echo "=== 5) Corrupt / non-ELF provider fallback check ==="
+          printf "NOT_AN_ELF_FILE_CORRUPT_PROVIDER" > "$CLEAN_CAND/Build/fsr3/libamd_fidelityfx_fsr3_vk.so"
+          "$AUDIT_BIN" --audit-install "$CLEAN_CAND" | tee /tmp/audit-corrupt.txt
+          grep -q "FSR3:             state=InvalidLibrary ready=False" /tmp/audit-corrupt.txt
+          mv /tmp/fsr3_saved.so "$CLEAN_CAND/Build/fsr3/libamd_fidelityfx_fsr3_vk.so"
+
+          echo "=== 6) Partial/misnamed FSR 4 (#393) diagnostic check ==="
+          mkdir -p "$CLEAN_CAND/Build/RunHybrid/fsr4"
+          cp "$CLEAN_CAND/Build/fsr3/libamd_fidelityfx_fsr3_vk.so" "$CLEAN_CAND/Build/RunHybrid/fsr4/amd_fidelityfx_upscaler_vk.so"
+          "$AUDIT_BIN" --audit-install "$CLEAN_CAND" | tee /tmp/audit-partial-fsr4.txt
+          grep -q "FSR4:             state=Incomplete ready=False" /tmp/audit-partial-fsr4.txt
+          grep -q "amd_fidelityfx_upscaler_vk.so" /tmp/audit-partial-fsr4.txt
+
+          echo "=== 7) Incompatible GPU for FSR 4 (complete valid libs + assets on llvmpipe) ==="
+          rm -f "$CLEAN_CAND/Build/RunHybrid/fsr4/amd_fidelityfx_upscaler_vk.so"
+          cp "$CLEAN_CAND/Build/fsr3/libamd_fidelityfx_fsr3_vk.so" "$CLEAN_CAND/Build/RunHybrid/fsr4/libamd_fidelityfx_loader_vk.so"
+          cp "$CLEAN_CAND/Build/fsr3/libamd_fidelityfx_fsr3_vk.so" "$CLEAN_CAND/Build/RunHybrid/fsr4/libamd_fidelityfx_upscaler_vk.so"
+          mkdir -p "$CLEAN_CAND/Build/RunHybrid/fsr4/assets"
+          echo "stub" > "$CLEAN_CAND/Build/RunHybrid/fsr4/assets/model.bin"
+          "$AUDIT_BIN" --audit-install "$CLEAN_CAND" | tee /tmp/audit-incompat-fsr4.txt
+          grep -q "FSR3:             state=Ready ready=True" /tmp/audit-incompat-fsr4.txt
+          grep -q "FSR4:             state=DeviceIncompatible ready=False" /tmp/audit-incompat-fsr4.txt
+
+          echo "=== 8) Public v1.2.41 tarball side-by-side comparison ==="
+          CLEAN_PUB="/tmp/clean-public-1241"
+          rm -rf "$CLEAN_PUB" && mkdir -p "$CLEAN_PUB"
+          curl -fSL "https://github.com/imnotsharingmyname/pcportastrobot/releases/download/v1.2.41/AstroBotPC-AstroHybrid-1.2.41-Linux-x64.tar.gz" \
+            -o /tmp/public-1241.tar.gz
+          tar -xzf /tmp/public-1241.tar.gz -C "$CLEAN_PUB"
+          "$AUDIT_BIN" --audit-install "$CLEAN_PUB" | tee /tmp/audit-public-1241.txt
+          grep -q "RuntimeSupported: False" /tmp/audit-public-1241.txt
+          grep -q "DropdownEnabled:  False" /tmp/audit-public-1241.txt
 
       - name: Upload final Linux x64 archive
         uses: actions/upload-artifact@v4

@@ -78,13 +78,13 @@
         </StackPanel>
       </Border>
 
-      <!-- NVIDIA RTX Features: kept for parity. Ray Tracing is real; the DLSS rows
-           stay disabled and explained. -->
+      <!-- Lighting, Upscaling & Frame Generation: Ray Tracing and AMD FSR upscaling
+           are native Linux options; DLSS and Frame Generation stay separate and off. -->
       <Border Classes="card">
         <StackPanel>
-          <TextBlock Text="NVIDIA RTX Features" Classes="section" Margin="0,0,0,10" />
+          <TextBlock Text="Lighting, Upscaling &amp; Frame Generation" Classes="section" Margin="0,0,0,10" />
           <TextBlock Classes="muted" Margin="0,0,0,15" TextWrapping="Wrap"
-                     Text="Ray Tracing picks the game's lighting build. DLSS and Frame Generation are Windows-only and are shown here for parity." />
+                     Text="Ray Tracing picks the game's lighting build. AMD FSR upscaling runs natively through Vulkan when a compatible provider and GPU are detected. DLSS and Frame Generation stay off on Linux." />
 
           <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto"
                 RowSpacing="10">
@@ -108,8 +108,8 @@
                        VerticalAlignment="Center" />
             <ComboBox Grid.Row="4" Grid.Column="1" x:Name="FrameGenBox" Width="400"
                       HorizontalAlignment="Left" IsEnabled="False" />
-            <TextBlock Grid.Row="5" Grid.Column="1" TextWrapping="Wrap"
-                       Text="Frame generation needs a working provider. DLSS-G is a Windows-only Streamline feature. The FSR 3.1 provider builds and presents through a wrapped swapchain, but its generation callback is untested and can hang the GPU, so it stays off." />
+            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="FrameGenNote" Classes="muted" TextWrapping="Wrap"
+                       Text="Frame Generation is separate from Upscaling and stays off on Linux: DLSS-G is Windows-only, and Linux FSR 3.1 FG is untested and can hang the GPU." />
 
             <TextBlock Grid.Row="6" Grid.Column="0" Text="Target FPS" Classes="body"
                        VerticalAlignment="Center" IsVisible="False" />
