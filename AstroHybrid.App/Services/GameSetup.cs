@@ -215,6 +215,7 @@ namespace AstroHybrid.App.Services
             Report(80, "Applying the faster-lighting patch...");
             var basePath = Path.Combine(_runHybrid, "AstroBot.exe");
             var baseBytes = File.ReadAllBytes(basePath);
+            if (ApplyShipBulletPatch(baseBytes, Log)) File.WriteAllBytes(basePath, baseBytes);
             bool clothPatched = ApplyClothPhysicsPatches(baseBytes, Log);
             bool havokPatched = ApplyHavokContactShapeNullGuard(baseBytes, Log);
             bool cmdbufPatched = ApplyCommandBufferPatches(baseBytes, Log);
@@ -907,6 +908,64 @@ namespace AstroHybrid.App.Services
             if (!File.Exists(path)) return false;
             var bytes = File.ReadAllBytes(path);
             bool patched = ApplyHavokContactShapeNullGuard(bytes, log);
+            if (patched) File.WriteAllBytes(path, bytes);
+            File.AppendAllLines(marker, new[] { exeName });
+            return patched;
+        }
+
+        // The bullets of Astro's ship in Play Squadron Go! (#522, #527). The levels carry an invisible sphere of 1 m around the
+        // player that only pushes loose objects away ("followed_collision_for_objects": invisible_collision with HitObject and
+        // no HitAll). The gun is in its centre and a bullet starts inside it, which the collision test does not report; but a
+        // step that leaves the bullet across the sphere's edge, 0.94 to 1.34 m from the gun, is a hit, and the shot explodes at
+        // the muzzle. At 50 m/s the steps of 60 and 30 FPS jump over that band; those of 37-53, 75-106 and 112-160 FPS do not.
+        // A bullet already ignores itself, the ship and the pilot: the first question it asks about an object it touched is
+        // "call [vtable+0x160]", true to ignore it. The call goes through two int3 gaps that also answer true for that sphere:
+        //   gap A: cmp eax, <vtable of invisible_collision>; je B; own: jmp [rax+0x160]
+        //   gap B: cmp byte [rdi+0x8CF], 0 (HitAll); jne own; mov al, 1; ret
+        // The last entry is only looked at: the constructor that proves where that vtable is.
+        private static readonly (string Name, string Original, string Patched)[] ShipBullet =
+        {
+            ("gaps", "E9AFE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC5FA100560809E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+                     "E9AFE993FE3D182607097429FFA060010000CCCCC5FA100560809E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FE80BFCF0800000075CEB001C3CCCCCC"),
+            ("call", "488B8530FEFFFF488B7808488B07FF906001000084C00F8529FFFFFF", "488B8530FEFFFF488B7808488B07E82FF9FFFF9084C00F8529FFFFFF"),
+            ("vtable", "554889E55350488D05DB0394024889FB4889074881C700070000E811C6C0FA48",
+                       "554889E55350488D05DB0394024889FB4889074881C700070000E811C6C0FA48"),
+        };
+        private const string ShipBulletMarker = "astrohybrid-upgrades-ship-bullet.txt";
+
+        // All of it or nothing: the call must never lead to an empty gap.
+        private static bool ApplyShipBulletPatch(byte[] data, Action<string> log)
+        {
+            var offsets = new int[ShipBullet.Length];
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                offsets[i] = FindUnique(data, Hex(ShipBullet[i].Original), out int count);
+                if (offsets[i] >= 0) continue;
+                log($"ship bullet patch skipped ({ShipBullet[i].Name}: matches={count})");
+                return false;
+            }
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                byte[] patched = Hex(ShipBullet[i].Patched);
+                Array.Copy(patched, 0, data, offsets[i], patched.Length);
+            }
+            log($"ship bullet patch applied (gaps=0x{offsets[0]:x}, call=0x{offsets[1]:x})");
+            return true;
+        }
+
+        // The same for an install set up by an older version, once per executable, as UpgradeCommandBufferTable.
+        public bool UpgradeShipBullets(string exeName, Action<string>? log = null)
+        {
+            log ??= _ => { };
+            var marker = Path.Combine(_runHybrid, ShipBulletMarker);
+            var done = File.Exists(marker)
+                ? new HashSet<string>(File.ReadAllLines(marker), StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (done.Contains(exeName)) return false;
+            var path = Path.Combine(_runHybrid, exeName);
+            if (!File.Exists(path)) return false;
+            var bytes = File.ReadAllBytes(path);
+            bool patched = ApplyShipBulletPatch(bytes, log);
             if (patched) File.WriteAllBytes(path, bytes);
             File.AppendAllLines(marker, new[] { exeName });
             return patched;

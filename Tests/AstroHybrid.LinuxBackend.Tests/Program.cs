@@ -43,7 +43,9 @@ try
     Directory.CreateDirectory(Path.Combine(backend.HybridDirectory, "libs"));
     foreach (var name in new[] { "AstroBot", "libs/kyty_gpu.so", "libs/libAstroHybridHost.prx" })
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");
-    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true, WindowSize = 3, ControlCentreButton = "touchpad", PresentFilter = "area" };
+    // "TriggerState" was a checkbox until 1.2.41: a saved "off" must not take L2/R2 away from the game (#534).
+    var settings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>("{\"TriggerState\":false}")!;
+    settings.GamePath = root; settings.DirectAudio = false; settings.DsSpeakerVolume = 35; settings.Fixed1080p = true; settings.WindowSize = 3; settings.ControlCentreButton = "touchpad"; settings.PresentFilter = "area";
     backend.StartGame(settings);
     if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
         throw new Exception("An unsupported game executable should report the fixed resolution mismatch");

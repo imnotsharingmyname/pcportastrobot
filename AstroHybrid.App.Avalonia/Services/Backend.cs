@@ -55,7 +55,6 @@ public sealed class AppSettings
     public bool DsWirelessSpeaker { get; set; }
     public int DsSpeakerVolume { get; set; } = 100;
     public bool DsWirelessHaptics { get; set; }
-    public bool TriggerState { get; set; } = true;
 
     // Advanced
     public int Lighting { get; set; }
@@ -501,7 +500,7 @@ public sealed class Backend
         arguments.Add(settings.DsWirelessHaptics ? "1" : "0");
         arguments.Add("--env");
         arguments.Add("APS5_PAD_TRIGGER_STATE");
-        arguments.Add(settings.TriggerState ? "1" : "0");
+        arguments.Add("1");   // The game needs it for L2/R2 on every pad (#463, #522, #534); a saved "off" is ignored.
         if (settings.Language >= 0)
         {
             arguments.Add("--env");

@@ -278,6 +278,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     for name, value in args.env:
         env[name] = value
     if args.hybrid:
+        # An install set up before the ship bullet patch (#522, #527) gets it once, without a new setup.
+        try:
+            from patch_game import upgrade_ship_bullets
+            upgrade_ship_bullets(binary)
+        except (ImportError, OSError, ValueError) as error:
+            log(f"== ship bullet upgrade skipped: {error}")
         configure_hybrid_cache(env)
     log(f"== launching {binary}" + (" (hybrid)" if args.hybrid else ""))
     # Negative niceness (higher priority) needs privileges; without them the game

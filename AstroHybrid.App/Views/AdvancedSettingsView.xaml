@@ -99,11 +99,6 @@
                                   Style="{StaticResource ModernCheckBoxStyle}"/>
                         <TextBlock Text="{Binding MotionNote}" Style="{StaticResource MutedTextStyle}" Margin="28,4,0,10" TextWrapping="Wrap"/>
 
-                        <CheckBox Content="Trigger State (DualSense adaptive triggers)"
-                                  IsChecked="{Binding TriggerState}"
-                                  Style="{StaticResource ModernCheckBoxStyle}"/>
-                        <TextBlock Text="{Binding TriggerNote2}" Style="{StaticResource MutedTextStyle}" Margin="28,4,0,10" TextWrapping="Wrap"/>
-
                         <CheckBox Content="Skip Intro Videos (-skipIntro)"
                                   IsChecked="{Binding SkipIntro}"
                                   Style="{StaticResource ModernCheckBoxStyle}"/>

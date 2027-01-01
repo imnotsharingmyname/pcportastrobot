@@ -269,9 +269,6 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("padMotion")]
         public bool MotionControls { get; set; } = true;
 
-        [JsonPropertyName("triggerState")]
-        public bool TriggerState { get; set; } = true;
-
         [JsonPropertyName("skipIntro")]
         public bool SkipIntro { get; set; } = false;
 
