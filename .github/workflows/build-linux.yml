@@ -239,6 +239,8 @@ jobs:
             mkdir -p "$STAGE/Build/RunHybrid/PipelineLists"
             cp -a Source/pipeline-lists/*.kyplst "$STAGE/Build/RunHybrid/PipelineLists/"
           fi
+          mkdir -p "$STAGE/Build/RunHybrid"
+          cp -a Source/presets/u59-preset.json Source/presets/u59-preset.PPSA21567.json "$STAGE/Build/RunHybrid/"
 
           chmod +x "$STAGE/AstroHybrid" \
                    "$STAGE/Build/anyps5-hybrid/core/relinker/relinker" \
