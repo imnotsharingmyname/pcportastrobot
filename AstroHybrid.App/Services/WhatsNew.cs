@@ -11,18 +11,24 @@ namespace AstroHybrid.App.Services
     public sealed class WhatsNew
     {
         /// <summary>The release the list below belongs to. Change both together for every release.</summary>
-        public const string Version = "1.2.42";
+        public const string Version = "1.2.43";
 
         public static readonly IReadOnlyList<KeyValuePair<string, string>> Items = new[]
         {
-            Item("Saves no longer look like a new game",
-                 "A slot you played with Skip Intro showed NEW GAME on the title screen, and picking it started over. It now shows its save data. Your saves are also backed up before each start. (#526)"),
-            Item("Ship shots reach their target",
-                 "In Play Squadron Go!, shots could explode at the muzzle at some frame rates. Your installed game is fixed the next time you press Play. (#522, #527, #695)"),
-            Item("L2 and R2 always reach the game",
-                 "The setting that could switch the triggers off is gone. With it off, the ship could not shoot. (#522)"),
-            Item("RecompLauncher knows both game IDs",
-                 "PPSA21567 and PPSA21564 are both recognised when you choose your game folder. (#649)"),
+            Item("The final level can be finished",
+                 "Dying while the last boss loads no longer leaves the reload screen spinning, and the boss no longer fails to appear if the ship gets there first. (#561, #644)"),
+            Item("Physics that hold up at 30 FPS and above 85",
+                 "Volcanoes, ball launchers, jumps and the prize box at the end of a level now behave as they do at 60 FPS, and Going Loco no longer closes on its last jump. Your installed game is updated the next time you press Play. (#553, #344, #646)"),
+            Item("Fewer crashes",
+                 "A busy scene could fill the game's draw buffers and close it. Fixed 1080p no longer loses the graphics device in Mana Tree. The GPU diagnostics no longer cause a crash of their own. (#622, #620, #273)"),
+            Item("Controllers without a gyro",
+                 "Tilt with the right stick works again with Xbox controllers, and cleaning a console part no longer gets stuck when the game runs below 60 FPS. (#584, #590, #631)"),
+            Item("A stuck game no longer blocks Play",
+                 "If Astro Bot is still closing or was left running, the launcher now tells you and can end it, instead of saying it exited normally. (#567, #629)"),
+            Item("Text that shows up, and Arabic that reads correctly",
+                 "Missing system fonts no longer leave empty text, and Arabic letters now join and run from right to left. (#507, #509, #18)"),
+            Item("Skip to the title screen",
+                 "A new option under Intro goes straight to the title screen. (#632)"),
         };
 
         private static KeyValuePair<string, string> Item(string title, string text) => new KeyValuePair<string, string>(title, text);
