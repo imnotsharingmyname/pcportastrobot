@@ -235,6 +235,12 @@ jobs:
           [ -f NOTICE ] && cp -a NOTICE "$STAGE/" || true
           [ -d licenses ] && cp -a licenses "$STAGE/" || true
           [ -d fonts ] && cp -a fonts "$STAGE/" || true
+          # System fonts: Astro Bot lays out prompts, notifications and option labels in console
+          # system fonts (issue #507). Bundle the same 20 Noto substitutes as Tools/release/make_release.ps1.
+          chmod +x Tools/linux/get-fonts.sh
+          Tools/linux/get-fonts.sh "$STAGE/Build/RunHybrid/anyps5-fonts" "$STAGE/licenses"
+          FONT_COUNT=$(find "$STAGE/Build/RunHybrid/anyps5-fonts" -maxdepth 1 -type f \( -name '*.ttf' -o -name '*.ttc' \) | wc -l)
+          test "$FONT_COUNT" -ge 20
           if compgen -G "Source/pipeline-lists/*.kyplst" > /dev/null; then
             mkdir -p "$STAGE/Build/RunHybrid/PipelineLists"
             cp -a Source/pipeline-lists/*.kyplst "$STAGE/Build/RunHybrid/PipelineLists/"
