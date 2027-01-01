@@ -2,7 +2,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
-    <Version>1.2.41</Version>
+    <Version>1.2.42</Version>
     <RollForward>LatestMajor</RollForward>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
@@ -28,6 +28,8 @@
     <Compile Include="..\AstroHybrid.App\Services\RenderResolutionPatcher.cs" Link="Services\RenderResolutionPatcher.cs" />
     <Compile Include="..\AstroHybrid.App\Services\SaveGuard.cs" Link="Services\SaveGuard.cs" />
     <Compile Include="..\AstroHybrid.App\Services\GitHubReleaseFeed.cs" Link="Services\GitHubReleaseFeed.cs" />
+    <Compile Include="..\AstroHybrid.App\Services\DeveloperMessage.cs" Link="Services\DeveloperMessage.cs" />
+    <Compile Include="..\AstroHybrid.App\Services\WhatsNew.cs" Link="Services\WhatsNew.cs" />
   </ItemGroup>
 
   <!-- Shared controller-prompt patcher and its generated BC7 block data. -->

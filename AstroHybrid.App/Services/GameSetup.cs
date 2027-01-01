@@ -933,20 +933,32 @@ namespace AstroHybrid.App.Services
         };
         private const string ShipBulletMarker = "astrohybrid-upgrades-ship-bullet.txt";
 
+        // 01.018.000: the same class at the same address; the code is 0x680 lower, so two distances differ.
+        private static readonly (string Name, string Original, string Patched)[] ShipBullet018 =
+        {
+            ("gaps", "E9AFE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC5FA100590869E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+                     "E9AFE993FE3D182607097429FFA060010000CCCCC5FA100590869E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FE80BFCF0800000075CEB001C3CCCCCC"),
+            ShipBullet[1],
+            ("vtable", "554889E55350488D055B0A94024889FB4889074881C700070000E891CCC0FA48",
+                       "554889E55350488D055B0A94024889FB4889074881C700070000E891CCC0FA48"),
+        };
+
         // All of it or nothing: the call must never lead to an empty gap.
         private static bool ApplyShipBulletPatch(byte[] data, Action<string> log)
         {
-            var offsets = new int[ShipBullet.Length];
+            FindUnique(data, Hex(ShipBullet018[2].Original), out int is018);
+            var patches = is018 == 1 ? ShipBullet018 : ShipBullet;
+            var offsets = new int[patches.Length];
             for (int i = 0; i < offsets.Length; i++)
             {
-                offsets[i] = FindUnique(data, Hex(ShipBullet[i].Original), out int count);
+                offsets[i] = FindUnique(data, Hex(patches[i].Original), out int count);
                 if (offsets[i] >= 0) continue;
-                log($"ship bullet patch skipped ({ShipBullet[i].Name}: matches={count})");
+                log($"ship bullet patch skipped ({patches[i].Name}: matches={count})");
                 return false;
             }
             for (int i = 0; i < offsets.Length; i++)
             {
-                byte[] patched = Hex(ShipBullet[i].Patched);
+                byte[] patched = Hex(patches[i].Patched);
                 Array.Copy(patched, 0, data, offsets[i], patched.Length);
             }
             log($"ship bullet patch applied (gaps=0x{offsets[0]:x}, call=0x{offsets[1]:x})");

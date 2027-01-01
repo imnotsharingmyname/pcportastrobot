@@ -5,8 +5,8 @@
   "repo": "imnotsharingmyname/pcportastrobot",
   "game": {
     "kind": "folder",
-    "label": "Your decrypted PS5 dump folder of Astro Bot, with eboot.bin, sce_sys and data (or app0.zar) inside (PPSA21567, v01.019.000 or v01.007.000).",
-    "check": { "file": "eboot.bin" }
+    "label": "Your decrypted PS5 dump folder of Astro Bot, with eboot.bin, sce_sys and data (or app0.zar) inside (PPSA21567 v01.019.000, or PPSA21564 v01.007.000).",
+    "check": { "file": "eboot.bin", "ids": ["PPSA21567", "PPSA21564"] }
   },
   "prepare": {
     "program": ["AstroHybrid.exe"],

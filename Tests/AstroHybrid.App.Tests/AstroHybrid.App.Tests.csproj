@@ -45,6 +45,8 @@
     <Compile Include="GameValidatorFolderTests.cs" />
     <Compile Include="SetupWizardViewModelTests.cs" />
     <Compile Include="GameSourceTests.cs" />
+    <Compile Include="DeveloperMessageTests.cs" />
+    <Compile Include="WhatsNewTests.cs" />
     <Compile Include="PackageSourceTests.cs" />
     <Compile Include="ArchiveSetupTests.cs" />
     <Compile Include="..\Fixtures\RenderResolutionFixture.cs" Link="RenderResolutionFixture.cs" />

@@ -46,7 +46,28 @@ namespace AstroHybrid.App.Tests
                 Assert.False(setup.UpgradeShipBullets("AstroBot-NonRT-SoftAssert.exe"));
         }
 
+        // 01.018.000 has the same code 0x680 lower; its own variant is used, with the same jumps and class address.
+        private const string BulletGaps018 = "E9AFE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC5FA100590869E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FECCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+        private const string BulletGaps018Patched = "E9AFE993FE3D182607097429FFA060010000CCCCC5FA100590869E058BB7AC0600004881C7B0060000B90100000031D2E97FE993FE80BFCF0800000075CEB001C3CCCCCC";
+        private const string BulletClass018 = "554889E55350488D055B0A94024889FB4889074881C700070000E891CCC0FA48";
+
+        [Fact]
+        public void ShipBulletUpgradeKnows01018()
+        {
+            string exe = Path.Combine(_runHybrid, "AstroBot.exe");
+            File.WriteAllBytes(exe, ShipBulletImage(BulletGaps018, BulletCall, BulletClass018));
+            Assert.True(new GameSetup(_root).UpgradeShipBullets("AstroBot.exe"));
+            Assert.Equal(ShipBulletImage(BulletGaps018Patched, BulletCallPatched, BulletClass018), File.ReadAllBytes(exe));
+            byte[] Bytes(string t) { var r = new byte[t.Length / 2]; for (int i = 0; i < r.Length; i++) r[i] = Convert.ToByte(t.Substring(2 * i, 2), 16); return r; }
+            // call - gaps is the same in both versions, and so is the address of the class (0x9072618).
+            Assert.Equal(0x2d6344f - 0x2d62d8c, 0x2d62dcf - 0x2d6270c);
+            Assert.Equal(0x6731bb0 + 13 + BitConverter.ToInt32(Bytes(BulletClass018), 9),
+                         BitConverter.ToInt32(Bytes(BulletGaps018Patched), 6));
+        }
+
         [Theory]
+        [InlineData(BulletGaps, BulletCall, BulletClass018)]           // two versions mixed: none of it
+        [InlineData(BulletGaps018, BulletCall, BulletClass)]
         [InlineData("", BulletCall, BulletClass)]                      // the call must never lead to an empty gap
         [InlineData(BulletGaps, "", BulletClass)]
         [InlineData(BulletGaps, BulletCall, "")]                       // the class is somewhere else: another game version

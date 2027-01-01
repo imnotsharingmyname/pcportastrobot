@@ -9,6 +9,7 @@ using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AstroHybrid.App.Avalonia.Services;
 using AstroHybrid.App.Avalonia.Views;
+using AstroHybrid.App.Services;
 
 namespace AstroHybrid.App.Avalonia;
 
@@ -288,6 +289,38 @@ public partial class MainWindow : Window
         {
             _ = RunFirstRunSetupAsync();
         }
+        else
+        {
+            _ = ShowMessagesAsync();
+        }
+    }
+
+    /// <summary>
+    /// The developer's letter, then what the update fixed; each once, as in the
+    /// Windows launcher. One that cannot be shown never stops the launcher.
+    /// </summary>
+    private async Task ShowMessagesAsync()
+    {
+        try
+        {
+            var letter = new DeveloperMessage(_backend.Root);
+            if (letter.ShouldShow)
+            {
+                await new DeveloperMessageWindow().ShowDialog(this);
+                letter.MarkSeen();
+            }
+
+            var news = new WhatsNew(_backend.Root);
+            if (news.ShouldShow)
+            {
+                await new WhatsNewWindow().ShowDialog(this);
+                news.MarkSeen();
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine(ex);
+        }
     }
 
     /// <summary>
@@ -297,6 +330,7 @@ public partial class MainWindow : Window
     /// </summary>
     private async Task RunFirstRunSetupAsync()
     {
+        new WhatsNew(_backend.Root).SkipOnFirstInstall();
         Hide();
         var setup = new SetupWindow(_backend, _settings);
         var closed = new TaskCompletionSource();
@@ -309,6 +343,7 @@ public partial class MainWindow : Window
             Show();
             Select("Home");
             SetInitialStatus();
+            await ShowMessagesAsync();
         }
         else
         {
