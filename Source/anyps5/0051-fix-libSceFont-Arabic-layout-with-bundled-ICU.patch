@@ -1,0 +1,879 @@
+From 4ee8691241fa17e6ce4953356745cef9255862fb Mon Sep 17 00:00:00 2001
+From: Majed-allababedi <60163390+Majed-allababedi@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 07:40:41 +0300
+Subject: [PATCH] fix(libSceFont): shape Arabic with bundled ICU and
+ synchronize visual selections
+
+Backport the ICU common build and Arabic layout from boykopovar/AnyPS5#30565 to the pinned source. Include extended Arabic letters and serialize selection queries on each live string.
+---
+ .gitmodules                                  |   3 +
+ 3rdparty/icu                                 |   1 +
+ CMakeLists.txt                               |   1 +
+ cmake/Icu.cmake                              | 210 +++++++++++++++++++
+ cmake/IcuNormalizationData.cpp.in            |  40 ++++
+ core/libs/prx/libSceFont/FontLibrary.cmake   |   2 +-
+ core/libs/prx/libSceFont/src/Text.cpp        | 165 ++++++++++++++-
+ core/libs/prx/libSceFont/src/WritingLine.cpp |  32 ++-
+ core/libs/tests/GuestFont.cpp                | 150 +++++++++++++
+ core/libs/tests/GuestFontWritingLine.cpp     |  18 ++
+ 10 files changed, 606 insertions(+), 16 deletions(-)
+ create mode 160000 3rdparty/icu
+ create mode 100644 cmake/Icu.cmake
+ create mode 100644 cmake/IcuNormalizationData.cpp.in
+
+diff --git a/.gitmodules b/.gitmodules
+index 58a6741349..3ff1903b6c 100644
+--- a/.gitmodules
++++ b/.gitmodules
+@@ -72,0 +73,3 @@
++[submodule "3rdparty/icu"]
++	path = 3rdparty/icu
++	url = https://github.com/unicode-org/icu.git
+diff --git a/3rdparty/icu b/3rdparty/icu
+new file mode 160000
+index 0000000000..049e0d6a42
+--- /dev/null
++++ b/3rdparty/icu
+@@ -0,0 +1 @@
++Subproject commit 049e0d6a420629ac7db77256987d083a563287b5
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9860b0be02..aad348d963 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -496,5 +496,6 @@ endif()
+ add_subdirectory(core/shader/recompiler)
+ add_subdirectory(core/Decoder/Jpeg)
+ add_subdirectory(core/Decoder/Png)
++include(cmake/Icu.cmake)
+ add_subdirectory(core/libs)
+ add_subdirectory(core/relinker)
+diff --git a/cmake/Icu.cmake b/cmake/Icu.cmake
+new file mode 100644
+index 0000000000..96b781af59
+--- /dev/null
++++ b/cmake/Icu.cmake
+@@ -0,0 +1,210 @@
++set(ICU_SOURCE_DIR ${CMAKE_SOURCE_DIR}/3rdparty/icu/icu4c/source)
++
++set(ICU_NORMALIZATION_DIR ${CMAKE_CURRENT_BINARY_DIR}/icu-normalization)
++set(ICU_NORMALIZATION_SOURCE ${ICU_NORMALIZATION_DIR}/CommonData.cpp)
++file(MAKE_DIRECTORY ${ICU_NORMALIZATION_DIR})
++set(ICU_NORMALIZATION_DECLARATIONS "")
++set(ICU_NORMALIZATION_ENTRIES "")
++set(ICU_NORMALIZATION_FILES nfkc.nrm nfkc_cf.nrm uemoji.icu ulayout.icu)
++list(LENGTH ICU_NORMALIZATION_FILES ICU_NORMALIZATION_COUNT)
++foreach(ICU_NORMALIZATION_FILE IN LISTS ICU_NORMALIZATION_FILES)
++    string(MAKE_C_IDENTIFIER ${ICU_NORMALIZATION_FILE} ICU_NORMALIZATION_NAME)
++    set(ICU_NORMALIZATION_INPUT ${ICU_SOURCE_DIR}/data/in/${ICU_NORMALIZATION_FILE})
++    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ICU_NORMALIZATION_INPUT})
++    file(READ ${ICU_NORMALIZATION_INPUT} ICU_NORMALIZATION_HEX HEX)
++    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," ICU_NORMALIZATION_BYTES "${ICU_NORMALIZATION_HEX}")
++    string(APPEND ICU_NORMALIZATION_DECLARATIONS
++        "alignas(16) constexpr unsigned char ${ICU_NORMALIZATION_NAME}[]{${ICU_NORMALIZATION_BYTES}};\n")
++    string(APPEND ICU_NORMALIZATION_ENTRIES
++        "    {U_ICUDATA_NAME \"/${ICU_NORMALIZATION_FILE}\", ${ICU_NORMALIZATION_NAME}},\n")
++endforeach()
++configure_file(${CMAKE_CURRENT_LIST_DIR}/IcuNormalizationData.cpp.in ${ICU_NORMALIZATION_SOURCE} @ONLY)
++
++add_library(icu_common STATIC EXCLUDE_FROM_ALL
++    ${ICU_SOURCE_DIR}/common/appendable.cpp
++    ${ICU_SOURCE_DIR}/common/bmpset.cpp
++    ${ICU_SOURCE_DIR}/common/bytesinkutil.cpp
++    ${ICU_SOURCE_DIR}/common/bytestream.cpp
++    ${ICU_SOURCE_DIR}/common/bytestrie.cpp
++    ${ICU_SOURCE_DIR}/common/characterproperties.cpp
++    ${ICU_SOURCE_DIR}/common/charstr.cpp
++    ${ICU_SOURCE_DIR}/common/cmemory.cpp
++    ${ICU_SOURCE_DIR}/common/cstring.cpp
++    ${ICU_SOURCE_DIR}/common/dictionarydata.cpp
++    ${ICU_SOURCE_DIR}/common/edits.cpp
++    ${ICU_SOURCE_DIR}/common/emojiprops.cpp
++    ${ICU_SOURCE_DIR}/common/filterednormalizer2.cpp
++    ${ICU_SOURCE_DIR}/common/loadednormalizer2impl.cpp
++    ${ICU_SOURCE_DIR}/common/errorcode.cpp
++        ${ICU_SOURCE_DIR}/common/locavailable.cpp
++    ${ICU_SOURCE_DIR}/common/locresdata.cpp
++        ${ICU_SOURCE_DIR}/common/locmap.cpp
++    ${ICU_SOURCE_DIR}/common/normalizer2.cpp
++    ${ICU_SOURCE_DIR}/common/normalizer2impl.cpp
++    ${ICU_SOURCE_DIR}/common/parsepos.cpp
++    ${ICU_SOURCE_DIR}/common/patternprops.cpp
++    ${ICU_SOURCE_DIR}/common/propname.cpp
++    ${ICU_SOURCE_DIR}/common/putil.cpp
++    ${ICU_SOURCE_DIR}/common/rbbidata.cpp
++    ${ICU_SOURCE_DIR}/common/ruleiter.cpp
++    ${ICU_SOURCE_DIR}/common/stringpiece.cpp
++    ${ICU_SOURCE_DIR}/common/uarrsort.cpp
++    ${ICU_SOURCE_DIR}/common/ubidi.cpp
++    ${ICU_SOURCE_DIR}/common/ubidi_props.cpp
++    ${ICU_SOURCE_DIR}/common/ubidiln.cpp
++    ${ICU_SOURCE_DIR}/common/ubidiwrt.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv2022.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_bld.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_cb.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_cnv.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_ct.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_err.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_ext.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_io.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_lmb.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_set.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_u16.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_u32.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_u7.cpp
++    ${ICU_SOURCE_DIR}/common/ucnv_u8.cpp
++    ${ICU_SOURCE_DIR}/common/ucnvbocu.cpp
++    ${ICU_SOURCE_DIR}/common/ucnvhz.cpp
++    ${ICU_SOURCE_DIR}/common/ucnvisci.cpp
++    ${ICU_SOURCE_DIR}/common/ucnvlat1.cpp
++    ${ICU_SOURCE_DIR}/common/ucnvmbcs.cpp
++    ${ICU_SOURCE_DIR}/common/ucnvscsu.cpp
++    ${ICU_SOURCE_DIR}/common/uenum.cpp
++    ${ICU_SOURCE_DIR}/common/ushape.cpp
++    ${ICU_SOURCE_DIR}/common/ustr_cnv.cpp
++    ${ICU_SOURCE_DIR}/common/ustrfmt.cpp
++    ${ICU_SOURCE_DIR}/common/ucase.cpp
++    ${ICU_SOURCE_DIR}/common/uchar.cpp
++    ${ICU_SOURCE_DIR}/common/ucharstrie.cpp
++    ${ICU_SOURCE_DIR}/common/ucharstrieiterator.cpp
++    ${ICU_SOURCE_DIR}/common/ucln_cmn.cpp
++    ${ICU_SOURCE_DIR}/common/ucmndata.cpp
++    ${ICU_SOURCE_DIR}/common/ucptrie.cpp
++    ${ICU_SOURCE_DIR}/common/udata.cpp
++    ${ICU_SOURCE_DIR}/common/udatamem.cpp
++    ${ICU_SOURCE_DIR}/common/udataswp.cpp
++    ${ICU_SOURCE_DIR}/common/uhash.cpp
++    ${ICU_SOURCE_DIR}/common/uinvchar.cpp
++    ${ICU_SOURCE_DIR}/common/umapfile.cpp
++    ${ICU_SOURCE_DIR}/common/umath.cpp
++    ${ICU_SOURCE_DIR}/common/umutablecptrie.cpp
++    ${ICU_SOURCE_DIR}/common/umutex.cpp
++    ${ICU_SOURCE_DIR}/common/unames.cpp
++    ${ICU_SOURCE_DIR}/common/unifilt.cpp
++    ${ICU_SOURCE_DIR}/common/unifunct.cpp
++    ${ICU_SOURCE_DIR}/common/uniset.cpp
++    ${ICU_SOURCE_DIR}/common/uniset_props.cpp
++    ${ICU_SOURCE_DIR}/common/unisetspan.cpp
++    ${ICU_SOURCE_DIR}/common/unistr.cpp
++    ${ICU_SOURCE_DIR}/common/unistr_cnv.cpp
++    ${ICU_SOURCE_DIR}/common/unistr_case.cpp
++    ${ICU_SOURCE_DIR}/common/unormcmp.cpp
++    ${ICU_SOURCE_DIR}/common/uobject.cpp
++    ${ICU_SOURCE_DIR}/common/uprops.cpp
++    ${ICU_SOURCE_DIR}/common/uscript.cpp
++    ${ICU_SOURCE_DIR}/common/uscript_props.cpp
++    ${ICU_SOURCE_DIR}/common/ustrcase.cpp
++    ${ICU_SOURCE_DIR}/common/ustring.cpp
++    ${ICU_SOURCE_DIR}/common/ustrtrns.cpp
++    ${ICU_SOURCE_DIR}/common/utext.cpp
++    ${ICU_SOURCE_DIR}/common/utf_impl.cpp
++    ${ICU_SOURCE_DIR}/common/util.cpp
++    ${ICU_SOURCE_DIR}/common/utrace.cpp
++    ${ICU_SOURCE_DIR}/common/utrie2.cpp
++    ${ICU_SOURCE_DIR}/common/utrie_swap.cpp
++    ${ICU_SOURCE_DIR}/common/uvector.cpp
++    ${ICU_SOURCE_DIR}/common/uvectr32.cpp
++    ${ICU_NORMALIZATION_SOURCE})
++target_sources(icu_common PRIVATE
++    ${ICU_SOURCE_DIR}/common/fixedstring.cpp
++    ${ICU_SOURCE_DIR}/common/localebuilder.cpp
++    ${ICU_SOURCE_DIR}/common/locid.cpp
++    ${ICU_SOURCE_DIR}/common/locdispnames.cpp
++    ${ICU_SOURCE_DIR}/common/loclikely.cpp
++    ${ICU_SOURCE_DIR}/common/loclikelysubtags.cpp
++    ${ICU_SOURCE_DIR}/common/locresdata.cpp
++    ${ICU_SOURCE_DIR}/common/lsr.cpp
++    ${ICU_SOURCE_DIR}/common/bytestriebuilder.cpp
++    ${ICU_SOURCE_DIR}/common/locbased.cpp
++    ${ICU_SOURCE_DIR}/common/resource.cpp
++    ${ICU_SOURCE_DIR}/common/sharedobject.cpp
++    ${ICU_SOURCE_DIR}/common/simpleformatter.cpp
++    ${ICU_SOURCE_DIR}/common/static_unicode_sets.cpp
++    ${ICU_SOURCE_DIR}/common/stringtriebuilder.cpp
++    ${ICU_SOURCE_DIR}/common/ucharstriebuilder.cpp
++    ${ICU_SOURCE_DIR}/common/ucol_swp.cpp
++    ${ICU_SOURCE_DIR}/common/ucurr.cpp
++    ${ICU_SOURCE_DIR}/common/uloc.cpp
++    ${ICU_SOURCE_DIR}/common/uloc_keytype.cpp
++    ${ICU_SOURCE_DIR}/common/uloc_tag.cpp
++    ${ICU_SOURCE_DIR}/common/ulist.cpp
++    ${ICU_SOURCE_DIR}/common/unifiedcache.cpp
++    ${ICU_SOURCE_DIR}/common/unistr_case_locale.cpp
++    ${ICU_SOURCE_DIR}/common/uresbund.cpp
++    ${ICU_SOURCE_DIR}/common/uresdata.cpp
++    ${ICU_SOURCE_DIR}/common/usetiter.cpp
++    ${ICU_SOURCE_DIR}/common/ustrcase_locale.cpp
++    ${ICU_SOURCE_DIR}/common/ustrenum.cpp
++    ${ICU_SOURCE_DIR}/common/util_props.cpp
++    ${ICU_SOURCE_DIR}/common/utypes.cpp)
++if(WIN32)
++    target_sources(icu_common PRIVATE ${ICU_SOURCE_DIR}/common/wintz.cpp)
++endif()
++target_include_directories(icu_common SYSTEM PUBLIC ${ICU_SOURCE_DIR}/common)
++target_compile_definitions(icu_common PUBLIC U_STATIC_IMPLEMENTATION PRIVATE U_COMMON_IMPLEMENTATION UCONFIG_NO_FILE_IO=1 UCONFIG_USE_WINDOWS_LCID_MAPPING_API=0)
++target_compile_features(icu_common PUBLIC cxx_std_17)
++target_sources(icu_common PRIVATE
++    ${ICU_SOURCE_DIR}/common/brkeng.cpp
++    ${ICU_SOURCE_DIR}/common/brkiter.cpp
++    ${ICU_SOURCE_DIR}/common/bytestriebuilder.cpp
++    ${ICU_SOURCE_DIR}/common/chariter.cpp
++    ${ICU_SOURCE_DIR}/common/dictbe.cpp
++    ${ICU_SOURCE_DIR}/common/filteredbrk.cpp
++    ${ICU_SOURCE_DIR}/common/locbased.cpp
++    ${ICU_SOURCE_DIR}/common/locdspnm.cpp
++    ${ICU_SOURCE_DIR}/common/locutil.cpp
++    ${ICU_SOURCE_DIR}/common/lstmbe.cpp
++    ${ICU_SOURCE_DIR}/common/messagepattern.cpp
++    ${ICU_SOURCE_DIR}/common/mlbe.cpp
++    ${ICU_SOURCE_DIR}/common/rbbi.cpp
++    ${ICU_SOURCE_DIR}/common/rbbi_cache.cpp
++    ${ICU_SOURCE_DIR}/common/rbbinode.cpp
++    ${ICU_SOURCE_DIR}/common/rbbirb.cpp
++    ${ICU_SOURCE_DIR}/common/rbbiscan.cpp
++    ${ICU_SOURCE_DIR}/common/rbbisetb.cpp
++    ${ICU_SOURCE_DIR}/common/rbbistbl.cpp
++    ${ICU_SOURCE_DIR}/common/rbbitblb.cpp
++    ${ICU_SOURCE_DIR}/common/resbund.cpp
++    ${ICU_SOURCE_DIR}/common/serv.cpp
++    ${ICU_SOURCE_DIR}/common/servlk.cpp
++    ${ICU_SOURCE_DIR}/common/servlkf.cpp
++    ${ICU_SOURCE_DIR}/common/servls.cpp
++    ${ICU_SOURCE_DIR}/common/servnotf.cpp
++    ${ICU_SOURCE_DIR}/common/servrbf.cpp
++    ${ICU_SOURCE_DIR}/common/servslkf.cpp
++    ${ICU_SOURCE_DIR}/common/sharedobject.cpp
++    ${ICU_SOURCE_DIR}/common/stringtriebuilder.cpp
++    ${ICU_SOURCE_DIR}/common/ucharstriebuilder.cpp
++    ${ICU_SOURCE_DIR}/common/uchriter.cpp
++    ${ICU_SOURCE_DIR}/common/ucurr.cpp
++    ${ICU_SOURCE_DIR}/common/uhash_us.cpp
++    ${ICU_SOURCE_DIR}/common/ulist.cpp
++    ${ICU_SOURCE_DIR}/common/unifiedcache.cpp
++    ${ICU_SOURCE_DIR}/common/unistr_case_locale.cpp
++    ${ICU_SOURCE_DIR}/common/unistr_cnv.cpp
++    ${ICU_SOURCE_DIR}/common/unistr_titlecase_brkiter.cpp
++    ${ICU_SOURCE_DIR}/common/uset.cpp
++    ${ICU_SOURCE_DIR}/common/usetiter.cpp
++    ${ICU_SOURCE_DIR}/common/ustack.cpp
++    ${ICU_SOURCE_DIR}/common/ustr_titlecase_brkiter.cpp
++    ${ICU_SOURCE_DIR}/common/ustrcase_locale.cpp
++    ${ICU_SOURCE_DIR}/common/uvectr64.cpp)
++set_target_properties(icu_common PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
++if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    target_link_options(icu_common INTERFACE LINKER:--exclude-libs,libicu_common.a)
++endif()
+diff --git a/cmake/IcuNormalizationData.cpp.in b/cmake/IcuNormalizationData.cpp.in
+new file mode 100644
+index 0000000000..7594e23cbc
+--- /dev/null
++++ b/cmake/IcuNormalizationData.cpp.in
+@@ -0,0 +1,40 @@
++#include "unicode/udata.h"
++#include "unicode/utypes.h"
++#include <cstddef>
++#include <cstdint>
++
++namespace {
++
++@ICU_NORMALIZATION_DECLARATIONS@
++
++struct Entry {
++    const char* name;
++    const void* data;
++};
++
++struct CommonData {
++    std::uint16_t headerSize;
++    std::uint8_t magic1;
++    std::uint8_t magic2;
++    UDataInfo info;
++    char padding[8];
++    std::uint32_t count;
++    std::uint32_t reserved;
++    Entry entries[@ICU_NORMALIZATION_COUNT@];
++};
++
++static_assert(offsetof(CommonData, count) == 32);
++static_assert(offsetof(CommonData, entries) == 40);
++static_assert(!U_IS_BIG_ENDIAN);
++
++}
++
++extern "C" U_EXPORT alignas(16) const CommonData U_ICUDATA_ENTRY_POINT = {
++    32, 0xda, 0x27,
++    {sizeof(UDataInfo), 0, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, sizeof(char16_t), 0,
++     {0x54, 0x6f, 0x43, 0x50}, {1, 0, 0, 0}, {}},
++    {}, @ICU_NORMALIZATION_COUNT@, 0,
++    {
++@ICU_NORMALIZATION_ENTRIES@
++    }
++};
+diff --git a/core/libs/prx/libSceFont/FontLibrary.cmake b/core/libs/prx/libSceFont/FontLibrary.cmake
+index 0ae75346fe..db8a32def5 100644
+--- a/core/libs/prx/libSceFont/FontLibrary.cmake
++++ b/core/libs/prx/libSceFont/FontLibrary.cmake
+@@ -15,7 +15,7 @@ function(add_sce_font_library target)
+             ${fontDir}/src/WritingLine.cpp
+     )
+     target_include_directories(${target} PRIVATE ${LIBS_INCLUDE_DIR})
+-    target_link_libraries(${target} PRIVATE freetype libc)
++    target_link_libraries(${target} PRIVATE freetype icu_common libc)
+     set_target_properties(${target} PROPERTIES
+             CXX_EXTENSIONS OFF
+             CXX_VISIBILITY_PRESET hidden
+diff --git a/core/libs/prx/libSceFont/src/Text.cpp b/core/libs/prx/libSceFont/src/Text.cpp
+index cb3244f518..190ec99d48 100644
+--- a/core/libs/prx/libSceFont/src/Text.cpp
++++ b/core/libs/prx/libSceFont/src/Text.cpp
+@@ -5,10 +5,17 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstring>
++#include <memory>
++#include <mutex>
++#include <unicode/uscript.h>
+ #include <new>
+ #include <stdexcept>
+ #include <vector>
+
++#include <unicode/ubidi.h>
++#include <unicode/uchar.h>
++#include <unicode/ushape.h>
++
+ #include "prx/libSceFont/include/FontInternal.hpp"
+
+ namespace {
+@@ -30,6 +37,15 @@ constexpr std::int32_t WRITING_MASK_NONE = 0;
+ constexpr std::int32_t WRITING_MASK_FORMAT_CHARACTERS = 1;
+ constexpr std::uint64_t CHARACTER_FLAG_FORMAT = 1ull << 42;
+
++struct alignas(FontTextCharacter) RenderRange {
++    FontTextCharacter* first;
++    const FontTextCharacter* last;
++    RenderRange* next;
++
++    std::size_t Count() const { return last - first + 1; }
++    FontTextCharacter* Glyphs() { return reinterpret_cast<FontTextCharacter*>(this + 1); }
++};
++
+ struct FontStringData {
+     std::uint16_t magic = FONT_STRING_MAGIC;
+     std::uint8_t flags = 0;
+@@ -43,16 +59,20 @@ struct FontStringData {
+     std::uint32_t textCount = 0;
+     std::uint32_t renderCount = 0;
+     FontTextCharacter* characters = nullptr;
++    FontTextCharacter* visual = nullptr;
++    RenderRange* ranges = nullptr;
++    std::mutex rangesMutex;
+ };
+
+ struct FontWritingData {
+     std::uint16_t magic = FONT_WRITING_MAGIC;
+-    std::uint16_t reserved0 = 0;
++    std::uint16_t glyphCount = 0;
+     std::uint32_t writingForm = WRITING_FORM_HORIZONTAL;
+     FontString string = nullptr;
+     FontHandle defaultFont = nullptr;
+-    std::size_t nextIndex = 0;
+-    std::size_t currentIndex = 0;
++    std::uint32_t nextIndex = 0;
++    std::uint32_t currentIndex = 0;
++    const FontTextCharacter* glyphs = nullptr;
+     float penX = 0.0f;
+     float penY = 0.0f;
+     bool hasAggregateMetrics = false;
+@@ -126,6 +146,69 @@ FontTextCharacter* TextCharacters(FontStringData* data) {
+     return data && data->textCount != 0 ? data->characters : nullptr;
+ }
+
++FontTextCharacter* AllocateView(FontStringData& data, FontTextCharacter* first, const FontTextCharacter* last) {
++    const auto size = sizeof(RenderRange) + (last - first + 1) * sizeof(FontTextCharacter);
++    const auto& memory = *data.memory;
++    auto* storage = memory.iface->alloc(memory.mspace_handle, static_cast<std::uint32_t>(size));
++    if (!storage) return nullptr;
++    data.ranges = new (storage) RenderRange{first, last, data.ranges};
++    return data.ranges->Glyphs();
++}
++
++void ReleaseViews(FontStringData& data) {
++    const auto& memory = *data.memory;
++    while (data.ranges) {
++        auto* range = data.ranges;
++        data.ranges = range->next;
++        memory.iface->dealloc(memory.mspace_handle, range);
++    }
++}
++
++bool LayoutArabic(FontStringData& data) {
++    const int n = static_cast<int>(data.textCount);
++    std::vector<UChar> text(n + 1), shaped(n + 1);
++    std::vector<std::int32_t> order(n);
++    for (int i = 0; i < n; ++i) {
++        const auto code = data.characters[i].characterCode;
++        if (code > 0xFFFF || (code >= 0xD800 && code <= 0xDFFF)) text[i] = 0xFFFC;
++        else if ((code >= 0xFB50 && code <= 0xFDFF) || (code >= 0xFE70 && code <= 0xFEFC)) text[i] = 0x200F;
++        else text[i] = static_cast<char16_t>(code);
++    }
++    UErrorCode status = U_ZERO_ERROR;
++    text[n] = 0x200C;
++    constexpr auto options = U_SHAPE_LETTERS_SHAPE | U_SHAPE_LENGTH_FIXED_SPACES_NEAR;
++    if (u_shapeArabic(text.data(), n + 1, shaped.data(), n + 1, options, &status) != n + 1 || U_FAILURE(status)) return false;
++    status = U_ZERO_ERROR;
++    std::unique_ptr<UBiDi, decltype(&ubidi_close)> bidi(ubidi_open(), ubidi_close);
++    if (!bidi) return false;
++    ubidi_setPara(bidi.get(), text.data(), n, data.writingForm == WRITING_FORM_HORIZONTAL_RTL, nullptr, &status);
++    const auto* levels = ubidi_getLevels(bidi.get(), &status);
++    ubidi_getVisualMap(bidi.get(), order.data(), &status);
++    if (U_FAILURE(status) || !levels) return false;
++    data.visual = AllocateView(data, data.characters, data.characters + n - 1);
++    if (!data.visual) return false;
++    for (int i = 0; i < n; ++i) {
++        const int j = order[i];
++        auto& source = data.characters[j];
++        source.flags |= static_cast<std::uint64_t>(levels[j]) << 24;
++        auto& glyph = data.visual[i];
++        glyph = source;
++        glyph.shapeEntry = &source;
++        source.shapeEntry = &glyph;
++        const bool isolated = shaped[j] >= 0xFE80 && shaped[j] < 0xFEF5 &&
++                              u_getIntPropertyValue(shaped[j], UCHAR_DECOMPOSITION_TYPE) == U_DT_ISOLATED;
++        if (!isolated && text[j] == source.characterCode) glyph.characterCode = shaped[j];
++        if ((levels[j] & 1) && glyph.characterCode == text[j])
++            glyph.characterCode = u_charMirror(text[j]);
++        if (shaped[j] == u' ' && text[j] != u' ') {
++            glyph.characterCode = 0;
++            glyph.flags |= CHARACTER_FLAG_FORMAT;
++        }
++    }
++    LinkCharacters(data.visual, n);
++    return true;
++}
++
+ bool IsRightToLeftLetter(std::uint32_t code) {
+     if ((code >= 0x0660u && code <= 0x0669u) || (code >= 0x06F0u && code <= 0x06F9u)) return false;
+     return (code >= 0x0590u && code <= 0x08FFu) || (code >= 0xFB1Du && code <= 0xFDFFu) || (code >= 0xFE70u && code <= 0xFEFFu) ||
+@@ -173,8 +256,10 @@ void FillWritingMetricsFromGlyph(FontWritingData& writing, const FontGlyphMetric
+
+ bool PopulateWritingStep(FontWritingData& writing, std::size_t index) {
+     const FontStringData* data = GetStringData(writing.string);
+-    if (!data || index >= data->textCount) return false;
+-    const FontTextCharacter& character = data->characters[index];
++    if (!data || index >= writing.glyphCount) return false;
++    const auto& entry = writing.glyphs[index];
++    const FontTextCharacter& character = data->visual && writing.glyphs == data->characters
++        ? *static_cast<const FontTextCharacter*>(entry.shapeEntry) : entry;
+     const FontHandle font = character.font ? character.font : writing.defaultFont;
+     writing.step.x = writing.penX;
+     writing.step.y = writing.penY;
+@@ -336,12 +421,17 @@ int APS5_VABI sceFontCreateString(const FontMemory* fontMemory, FontTextSource*
+         break;
+     }
+     if (state == PARSER_RESULT_FONT_CODE) state = SCE_FONT_ERROR_INVALID_TEXT_SOURCE;
++    const bool arabic = std::any_of(characters.begin(), characters.end(), [](const auto& c) {
++        const auto code = c.characterCode;
++        return code <= 0xFFFF && u_isalpha(code) && u_getIntPropertyValue(code, UCHAR_SCRIPT) == USCRIPT_ARABIC;
++    });
+     if (state == SCE_FONT_OK && !characters.empty()) {
+         data->characters = static_cast<FontTextCharacter*>(fontMemory->iface->alloc(fontMemory->mspace_handle, static_cast<std::uint32_t>(characters.size() * sizeof(FontTextCharacter))));
+         if (!data->characters) state = SCE_FONT_ERROR_ALLOCATION_FAILED;
+     }
+     if (state != SCE_FONT_OK) {
+         data->magic = 0;
++        std::destroy_at(&data->rangesMutex);
+         fontMemory->iface->dealloc(fontMemory->mspace_handle, raw);
+         return state;
+     }
+@@ -350,6 +440,13 @@ int APS5_VABI sceFontCreateString(const FontMemory* fontMemory, FontTextSource*
+     LinkCharacters(data->characters, characters.size());
+     data->textCount = static_cast<std::uint32_t>(characters.size());
+     data->renderCount = data->textCount;
++    if (arabic && !LayoutArabic(*data)) {
++        data->magic = 0;
++        fontMemory->iface->dealloc(fontMemory->mspace_handle, data->characters);
++        std::destroy_at(&data->rangesMutex);
++        fontMemory->iface->dealloc(fontMemory->mspace_handle, raw);
++        return SCE_FONT_ERROR_ALLOCATION_FAILED;
++    }
+     *pFontString = reinterpret_cast<FontString>(data);
+     return SCE_FONT_OK;
+ }
+@@ -364,6 +461,8 @@ int APS5_VABI sceFontDestroyString(FontString* pFontString) {
+     const FontMemory* memory = data->memory;
+     data->magic = 0;
+     if (data->characters) memory->iface->dealloc(memory->mspace_handle, data->characters);
++    ReleaseViews(*data);
++    std::destroy_at(&data->rangesMutex);
+     memory->iface->dealloc(memory->mspace_handle, data);
+     *pFontString = nullptr;
+     return SCE_FONT_OK;
+@@ -412,6 +511,34 @@ const FontTextCharacter* APS5_VABI sceFontStringRefersRenderCharacters(FontStrin
+         *characterCount = 0;
+         return nullptr;
+     }
++    if (data->visual) {
++        const auto* last = lastCharacter ? lastCharacter : end - 1;
++        *characterCount = 0;
++        if (last < startCharacter) return nullptr;
++        const auto selected = [&](const FontTextCharacter& glyph) {
++            const auto* source = static_cast<const FontTextCharacter*>(glyph.shapeEntry);
++            return source >= startCharacter && source <= last;
++        };
++        const auto* limit = data->visual + data->renderCount;
++        const auto* first = std::find_if(static_cast<const FontTextCharacter*>(data->visual), limit, selected);
++        if (first == limit) return nullptr;
++        const auto count = static_cast<std::uint32_t>(last - startCharacter + 1);
++        *characterCount = count;
++        // A pointer into the full view is bounded only for a visual suffix.
++        if (limit - first == count) return first;
++
++        std::lock_guard lock(data->rangesMutex);
++        for (auto* range = data->ranges; range; range = range->next)
++            if (range->first == startCharacter && range->last == last) return range->Glyphs();
++        auto* glyphs = AllocateView(*data, startCharacter, last);
++        if (!glyphs) {
++            *characterCount = 0;
++            return nullptr;
++        }
++        std::copy_if(first, limit, glyphs, selected);
++        LinkCharacters(glyphs, count);
++        return glyphs;
++    }
+     FontTextCharacter* probe = startCharacter;
+     if (startCharacter->clusterKind > 1) {
+         do {
+@@ -628,12 +755,28 @@ int APS5_VABI sceFontWritingInit(FontWriting* fontWriting, FontString fontString
+     writing->string = fontString;
+     writing->defaultFont = data->defaultFont;
+     writing->writingForm = data->writingForm;
+-    const FontTextCharacter* characters = TextCharacters(data);
+-    if (!characters || fontCharacter < characters || fontCharacter >= characters + data->textCount) {
++    writing->glyphs = data->visual ? data->visual : data->characters;
++    writing->glyphCount = static_cast<std::uint16_t>(data->textCount);
++    if (data->visual) {
++        std::lock_guard lock(data->rangesMutex);
++        for (auto* range = data->ranges; range; range = range->next) {
++            if (fontCharacter >= range->Glyphs() && fontCharacter < range->Glyphs() + range->Count()) {
++                writing->glyphs = range->Glyphs();
++                writing->glyphCount = static_cast<std::uint16_t>(range->Count());
++                break;
++            }
++        }
++        if (fontCharacter >= data->characters && fontCharacter < data->characters + data->textCount) {
++            // A logical cursor advances through source characters, not the
++            // tail of the reordered visual buffer.
++            writing->glyphs = data->characters;
++        }
++    }
++    if (!writing->glyphs || fontCharacter < writing->glyphs || fontCharacter >= writing->glyphs + writing->glyphCount) {
+         writing->string = nullptr;
+         return SCE_FONT_ERROR_INVALID_PARAMETER;
+     }
+-    writing->nextIndex = static_cast<std::size_t>(fontCharacter - characters);
++    writing->nextIndex = static_cast<std::uint32_t>(fontCharacter - writing->glyphs);
+     writing->currentIndex = writing->nextIndex;
+     writing->hasCurrentStep = false;
+     if (!PopulateWritingStep(*writing, writing->nextIndex)) {
+@@ -686,12 +829,14 @@ FontTextCharacter* APS5_VABI sceFontWritingRefersRenderStepCharacter(FontWriting
+     letterStep.advanceX = writing->step.advanceX;
+     letterStep.advanceY = writing->step.advanceY;
+     letterStep.Components.textsCount = 1;
+-    letterStep.Components.textsIndex = static_cast<std::uint32_t>(writing->currentIndex);
++    auto* source = data->visual && writing->glyphs != data->characters ? static_cast<FontTextCharacter*>(writing->glyphs[writing->currentIndex].shapeEntry)
++                                : data->characters + writing->currentIndex;
++    letterStep.Components.textsIndex = static_cast<std::uint32_t>(source - data->characters);
+     letterStep.Components.glyphsCount = 1;
+     letterStep.Components.glyphsIndex = static_cast<std::uint32_t>(writing->currentIndex);
+     letterStep.Components.characterTextCount = static_cast<std::uint8_t>(std::max<std::uint32_t>(writing->step.Profile.characterCount, 1));
+     if (pLetterStep) *pLetterStep = &letterStep;
+-    return &data->characters[writing->currentIndex];
++    return source;
+ }
+
+ int APS5_VABI sceFontWritingSetMaskInvisible(FontWriting* fontWriting, std::int32_t mask) {
+diff --git a/core/libs/prx/libSceFont/src/WritingLine.cpp b/core/libs/prx/libSceFont/src/WritingLine.cpp
+index 95771489a0..060eb639d8 100644
+--- a/core/libs/prx/libSceFont/src/WritingLine.cpp
++++ b/core/libs/prx/libSceFont/src/WritingLine.cpp
+@@ -15,6 +15,7 @@ namespace {
+ constexpr std::int32_t WRITING_FORM_HORIZONTAL_RTL = 0x11;
+ constexpr std::int32_t WRITING_FORM_HORIZONTAL_LTR = 0x12;
+ constexpr std::uint64_t WRITING_ATTRIBUTE_ID_MASK = 0xFF;
++constexpr std::uint64_t WRITING_LEVEL_MASK = 0xFF00;
+ constexpr std::uint64_t WRITING_ATTRIBUTE_ID = 0xFA;
+ constexpr std::uint64_t WRITING_ATTRIBUTE_SPACE_BEFORE = std::uint64_t{1} << 30;
+ constexpr std::uint64_t WRITING_ATTRIBUTE_SPACE_AFTER = std::uint64_t{1} << 31;
+@@ -82,6 +83,11 @@ bool IsRightToLeft(const WritingLine& line) {
+     return line.form == WRITING_FORM_HORIZONTAL_RTL;
+ }
+
++// Resolved runs are already in visual order, advancing toward positive X.
++bool TraverseBackwards(const WritingLine& line) {
++    return IsRightToLeft(line) && (!line.first || !(line.first->attribute & WRITING_LEVEL_MASK));
++}
++
+ bool SpaceAfter(const WritingOrder& order) {
+     return (order.attribute & WRITING_ATTRIBUTE_SPACE_AFTER) != 0;
+ }
+@@ -95,11 +101,11 @@ bool IsSpaced(const WritingOrder& before, const WritingOrder& after) {
+ }
+
+ float HeadSpace(const WritingLine& line, const WritingOrder& order) {
+-    return IsRightToLeft(line) ? order.metrics.advanceX - order.metrics.Extent.left : order.metrics.Extent.left;
++    return TraverseBackwards(line) ? order.metrics.advanceX - order.metrics.Extent.left : order.metrics.Extent.left;
+ }
+
+ float TailSpace(const WritingLine& line, const WritingOrder& order) {
+-    return IsRightToLeft(line) ? order.metrics.Extent.right : order.metrics.advanceX - order.metrics.Extent.right;
++    return TraverseBackwards(line) ? order.metrics.Extent.right : order.metrics.advanceX - order.metrics.Extent.right;
+ }
+
+ void ResetOrders(WritingLine& line) {
+@@ -328,7 +334,7 @@ const FontWritingLineStep* APS5_VABI sceFontWritingLineRefersRenderStep(void* wr
+         line->step.Metrics = {};
+         line->renderMetrics = {};
+     }
+-    const bool rightToLeft = IsRightToLeft(*line);
++    const bool rightToLeft = TraverseBackwards(*line);
+     WritingOrder* next = nullptr;
+     if (rightToLeft) {
+         next = line->cursor ? line->cursor->prev : line->tail;
+@@ -347,7 +353,7 @@ const FontWritingLineStep* APS5_VABI sceFontWritingLineRefersRenderStep(void* wr
+     } else {
+         const WritingOrder* stepped = next->prev;
+         if (stepped && IsSpaced(*stepped, *next))
+-            line->steppedSpace += stepped->metrics.advanceX - stepped->metrics.Extent.right + next->metrics.Extent.left;
++            line->steppedSpace += TailSpace(*line, *stepped) + HeadSpace(*line, *next);
+     }
+     line->cursor = next;
+     line->step.Metrics = next->metrics;
+@@ -390,7 +396,23 @@ int APS5_VABI sceFontWritingLineGetOrderingSpace(void* writingLine, float* advan
+     if (headSpace) {
+         const WritingOrder* leading = IsRightToLeft(*line) ? line->tail : line->head;
+         const WritingOrder* trailing = IsRightToLeft(*line) ? line->head : line->tail;
+-        if (IsRightToLeft(*line)) {
++        if (IsRightToLeft(*line) && !TraverseBackwards(*line)) {
++            // Use the same positive-X ink bounds as ExtendRenderMetrics.
++            // Edge runs may consist entirely of whitespace.
++            float x = 0, left = 0, right = 0;
++            bool ink = false;
++            for (auto* run = line->head; run; run = run->next) {
++                const auto& box = run->metrics.Extent;
++                if (box.left != box.right) {
++                    if (!ink || x + box.left < left) left = x + box.left;
++                    if (!ink || x + box.right > right) right = x + box.right;
++                    ink = true;
++                }
++                x += run->metrics.advanceX;
++            }
++            *headSpace = right;
++            *tailSpace = x - left;
++        } else if (IsRightToLeft(*line)) {
+             *headSpace = leading ? leading->metrics.Extent.right : 0.0f;
+             *tailSpace = trailing ? trailing->metrics.advanceX - trailing->metrics.Extent.left : 0.0f;
+         } else {
+diff --git a/core/libs/tests/GuestFont.cpp b/core/libs/tests/GuestFont.cpp
+index 902c864087..42d41522f3 100644
+--- a/core/libs/tests/GuestFont.cpp
++++ b/core/libs/tests/GuestFont.cpp
+@@ -4,6 +4,8 @@
+ #include "prx/libc/include/General.hpp"
+ #include "tests/FontFixture.hpp"
+ #include <array>
++#include <barrier>
++#include <thread>
+ #include <cstddef>
+ #include <cmath>
+ #include <cstdint>
+@@ -269,6 +271,26 @@ static void CheckWritingAfterStringDestroyed(FontHandle font) {
+     Require(steps(&writing) == text.size() - 1 && sceFontWritingRefersRenderStepCharacter(&writing, &letter) == fresh + text.size() - 1);
+     Require(steps(&copy) == text.size());
+     Require(sceFontDestroyString(&string) == SCE_FONT_OK);
++    const std::uint32_t rtlCodes[]{0x62F, 0x62E, 0x648, 0x644};
++    ParsedCodes rtl{rtlCodes, 4, 0, font};
++    FontTextSource rtlSource{};
++    Require(sceFontTextSourceInit(&rtlSource, rtlCodes, 4, ParseCodes, &rtl) == SCE_FONT_OK);
++    heldBlockLimit = heldBlocks.size() + 2;
++    Require(sceFontCreateString(&memory, &rtlSource, nullptr, &string) == SCE_FONT_ERROR_ALLOCATION_FAILED && !string);
++    heldBlockLimit = SIZE_MAX;
++    rtl.at = 0;
++    Require(sceFontCreateString(&memory, &rtlSource, nullptr, &string) == SCE_FONT_OK);
++    std::uint32_t visualCount = 0;
++    auto* logical = sceFontStringRefersTextCharacters(string, &visualCount);
++    auto* full = sceFontStringRefersRenderCharacters(string, nullptr, nullptr, &visualCount);
++    Require(full && visualCount == 4 && HeldBlockOf(full) && HeldBlockOf(full + 3) == HeldBlockOf(full));
++    heldBlockLimit = heldBlocks.size();
++    Require(!sceFontStringRefersRenderCharacters(string, logical + 1, logical + 2, &visualCount) && !visualCount);
++    heldBlockLimit = SIZE_MAX;
++    auto* part = sceFontStringRefersRenderCharacters(string, logical + 1, logical + 2, &visualCount);
++    Require(part && visualCount == 2 && HeldBlockOf(part) && HeldBlockOf(part + 1) == HeldBlockOf(part));
++    Require(sceFontStringRefersRenderCharacters(string, nullptr, nullptr, &visualCount) == full);
++    Require(sceFontDestroyString(&string) == SCE_FONT_OK);
+     for (const HeldBlock& block : heldBlocks) {
+         Require(block.released);
+         std::free(block.pointer);
+@@ -364,6 +386,134 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
+         Require(sceFontDestroyString(&codeString) == SCE_FONT_OK);
+     }
+
++    // Horizontal advances are positive: expect presentation forms in visual order.
++    const auto checkArabic = [&](const std::uint32_t* input, const std::uint32_t* expected,
++                                 const unsigned* logical, std::uint32_t length, int form) {
++        ParsedCodes codesIn{input, length, 0, font};
++        FontTextSource src{};
++        FontString str = nullptr;
++        Require(sceFontTextSourceInit(&src, parsed.text, 3, ParseCodes, &codesIn) == SCE_FONT_OK);
++        Require(sceFontTextSourceSetWritingForm(&src, form) == SCE_FONT_OK);
++        Require(sceFontCreateString(memory, &src, nullptr, &str) == SCE_FONT_OK);
++        std::uint32_t n = 0;
++        auto* text = sceFontStringRefersTextCharacters(str, &n);
++        Require(text && n == length);
++        auto* render = sceFontStringRefersRenderCharacters(str, text, text + n - 1, &n);
++        FontWriting writing{};
++        Require(n == length && sceFontWritingInit(&writing, str, render) == SCE_FONT_OK);
++        for (unsigned i = 0; i < length; ++i) {
++            const auto* step = sceFontWritingRefersRenderStep(&writing);
++            Require(step && step->glyphCode == expected[i] && step->advanceY == 0);
++            const FontWritingLetterStep* letter = nullptr;
++            Require(sceFontWritingRefersRenderStepCharacter(&writing, &letter) == text + logical[i]);
++            Require(letter && letter->Components.textsIndex == logical[i] && letter->Components.glyphsIndex == i);
++            Require(text[i].characterCode == input[i] && text[i].textOrder == input + i);
++        }
++        int level = 0;
++        Require(sceFontCharacterGetBidiLevel(text, &level) == SCE_FONT_OK && (level & 1));
++        Require(!sceFontWritingRefersRenderStep(&writing));
++        Require(sceFontWritingInit(&writing, str, text) == SCE_FONT_OK);
++        Require(sceFontWritingRefersRenderStep(&writing));
++        Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text);
++        for (unsigned i = 1; i < length; ++i) {
++            Require(sceFontWritingRefersRenderStep(&writing));
++            Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + i);
++        }
++        Require(!sceFontWritingRefersRenderStep(&writing));
++        if (length == 6) {
++            auto* digits = sceFontStringRefersRenderCharacters(str, text + 4, text + 5, &n);
++            Require(n == 2 && sceFontWritingInit(&writing, str, digits) == SCE_FONT_OK);
++            for (int j : {4, 5}) {
++                Require(sceFontWritingRefersRenderStep(&writing));
++                Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + j);
++            }
++            Require(!sceFontWritingRefersRenderStep(&writing));
++            auto* part = sceFontStringRefersRenderCharacters(str, text + 1, text + 4, &n);
++            Require(n == 4 && sceFontWritingInit(&writing, str, part) == SCE_FONT_OK);
++            for (int j : {4, 3, 2, 1}) {
++                Require(sceFontWritingRefersRenderStep(&writing));
++                Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + j);
++            }
++        }
++        Require(sceFontDestroyString(&str) == SCE_FONT_OK);
++    };
++    const std::uint32_t boost[]{0x62A, 0x639, 0x632, 0x64A, 0x632};
++    const std::uint32_t boostVisual[]{0xFEB0, 0xFEF3, 0xFEB0, 0xFECC, 0xFE97};
++    const unsigned reverseFive[]{4, 3, 2, 1, 0};
++    checkArabic(boost, boostVisual, reverseFive, 5, 0x12);
++    const std::uint32_t scan[]{0x641, 0x62D, 0x635, ' ', '1', '2'};
++    const std::uint32_t scanVisual[]{'1', '2', ' ', 0xFEBA, 0xFEA4, 0xFED3};
++    const unsigned scanOrder[]{4, 5, 3, 2, 1, 0};
++    checkArabic(scan, scanVisual, scanOrder, 6, 0x11);
++    const std::uint32_t icon[]{0x641, 0x62D, 0x635, 0x1F680};
++    const std::uint32_t iconVisual[]{0x1F680, 0xFEBA, 0xFEA4, 0xFED3};
++    const unsigned iconOrder[]{3, 2, 1, 0};
++    checkArabic(icon, iconVisual, iconOrder, 4, 0x11);
++    const std::uint32_t enter[]{0x62F, 0x62E, 0x648, 0x644};
++    const std::uint32_t enterVisual[]{0x644, 0xFEEE, 0xFEA7, 0x62F};
++    checkArabic(enter, enterVisual, iconOrder, 4, 0x11);
++    const std::uint32_t finalLigature[]{0x62F, ' ', 0x644, 0x627};
++    const std::uint32_t finalVisual[]{0, 0xFEFB, ' ', 0x62F};
++    checkArabic(finalLigature, finalVisual, iconOrder, 4, 0x11);
++    const std::uint32_t brackets[]{0x62F, '(', 0x62F, ')'};
++    const std::uint32_t bracketVisual[]{'(', 0x62F, ')', 0x62F};
++    checkArabic(brackets, bracketVisual, iconOrder, 4, 0x11);
++    const std::uint32_t extended[]{0x67E, 0x686, 0x6A9, 0x6AF, 0x6CC};
++    const std::uint32_t extendedVisual[]{0xFBFD, 0xFB95, 0xFB91, 0xFB7D, 0xFB58};
++    checkArabic(extended, extendedVisual, reverseFive, 5, 0x11);
++
++    const std::vector<std::uint32_t> longRtl(3000, 0x62F);
++    for (bool warm : {false, true}) {
++        ParsedCodes input{longRtl.data(), longRtl.size(), 0, font};
++        FontTextSource src{};
++        FontString str = nullptr;
++        Require(sceFontTextSourceInit(&src, parsed.text, 3, ParseCodes, &input) == SCE_FONT_OK);
++        Require(sceFontCreateString(memory, &src, nullptr, &str) == SCE_FONT_OK);
++        std::uint32_t n = 0;
++        auto* text = sceFontStringRefersTextCharacters(str, &n);
++        Require(text && n == longRtl.size());
++        const auto select = [&](unsigned offset) {
++            const auto* view = sceFontStringRefersRenderCharacters(str, text + offset, text + longRtl.size() - 1, &n);
++            Require(view && n == longRtl.size() - offset);
++            return view;
++        };
++        const auto* full = select(0);
++        const auto* prior = warm ? select(1) : nullptr;
++        const auto* target = select(2);
++        Require(target[0].textOrder == longRtl.data() + 2999 && target[2997].textOrder == longRtl.data() + 2);
++        const auto* again = select(1);
++        if (warm) Require(again == prior);
++        Require(select(2) == target && select(0) == full);
++        if (warm) {
++            FontWriting cursor{};
++            Require(sceFontWritingInit(&cursor, str, prior) == SCE_FONT_OK);
++            for (unsigned i = 2999; i > 0; --i) {
++                Require(sceFontWritingRefersRenderStep(&cursor));
++                Require(sceFontWritingRefersRenderStepCharacter(&cursor, nullptr) == text + i);
++            }
++            Require(!sceFontWritingRefersRenderStep(&cursor));
++        }
++        if (warm) {
++            std::barrier start(4);
++            const auto query = [&](unsigned worker) {
++                start.arrive_and_wait();
++                for (unsigned i = 0; i < 64; ++i) {
++                    const unsigned offset = 3 + (worker + i) % 32;
++                    std::uint32_t size = 0;
++                    auto* view = sceFontStringRefersRenderCharacters(str, text + offset, text + offset + 7, &size);
++                    FontWriting cursor{};
++                    Require(view && size == 8 && sceFontWritingInit(&cursor, str, view) == SCE_FONT_OK);
++                    Require(sceFontWritingRefersRenderStep(&cursor));
++                    Require(sceFontWritingRefersRenderStepCharacter(&cursor, nullptr) == text + offset + 7);
++                }
++            };
++            std::thread workers[]{std::thread(query, 0), std::thread(query, 1), std::thread(query, 2), std::thread(query, 3)};
++            for (auto& worker : workers) worker.join();
++            Require(select(2) == target);
++        }
++        Require(sceFontDestroyString(&str) == SCE_FONT_OK);
++    }
++
+     FontTextCodes codes;
+     std::memset(&codes, 0xa5, sizeof(codes));
+     Require(sceFontCharactersRefersTextCodes(characters, nullptr, &codes) == &codes);
+diff --git a/core/libs/tests/GuestFontWritingLine.cpp b/core/libs/tests/GuestFontWritingLine.cpp
+index 0f41bb2066..fa307a6ea1 100644
+--- a/core/libs/tests/GuestFontWritingLine.cpp
++++ b/core/libs/tests/GuestFontWritingLine.cpp
+@@ -251,6 +251,24 @@ int main() {
+     Require(sceFontWritingLineGetRenderMetrics(rtl, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
+     Require(sceFontWritingLineClear(nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
+
++    // Resolving an odd embedding level must not change the RTL bounds of one word.
++    Require(sceFontWritingLineClear(rtl) == SCE_FONT_OK);
++    Require(sceFontWritingLineWritesOrder(rtl, Attribute(1), &runA, &a) == SCE_FONT_OK);
++    Require(SpaceIs(rtl, runA.advanceX, runA.Extent.right, 0.0f, runA.advanceX - runA.Extent.left));
++    // The right edge of A in C|A is measured from the line origin.
++    Require(sceFontWritingLineClear(rtl) == SCE_FONT_OK);
++    Require(sceFontWritingLineWritesOrder(rtl, Attribute(1, SPACE_BEFORE), &runA, &a) == SCE_FONT_OK);
++    Require(sceFontWritingLineWritesOrder(rtl, Attribute(1), &runC, &c) == SCE_FONT_OK);
++    Require(SpaceIs(rtl, 18.0f, 17.0f, 4.0f, 16.0f));
++    Require(StepIs(sceFontWritingLineRefersRenderStep(rtl), 0.0f, 0.0f, runC, &c));
++    Require(StepIs(sceFontWritingLineRefersRenderStep(rtl), 8.0f, 1.0f, runA, &a));
++    Require(!sceFontWritingLineRefersRenderStep(rtl));
++    const std::uint64_t arabic[] = {1, 1, 1};
++    const std::size_t visual[] = {2, 1, 0};
++    Require(OrderIs(rtl, arabic, visual, 3));
++    const std::uint64_t withDigits[] = {1, 1, 2};
++    Require(OrderIs(rtl, withDigits, visual, 3));
++
+     int notALine = 0;
+     Require(sceFontWritingLineRefersRenderStep(nullptr) == nullptr);
+     Require(sceFontWritingLineClear(&notALine) == SCE_FONT_ERROR_INVALID_WRITING);
