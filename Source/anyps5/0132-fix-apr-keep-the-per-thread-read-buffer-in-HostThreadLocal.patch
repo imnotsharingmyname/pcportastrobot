@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(apr): keep the per-thread read buffer in HostThreadLocal
+
+0130 kept WinReadTls in a thread_local. MinGW frees emulated TLS before it
+runs thread_local destructors registered by a module, so the vector was
+destroyed after its storage was gone when a reading thread ended.
+HostThreadLocal (an FLS slot) owns the object and deletes it at thread exit.
+CTest prx_thread_local_destructors reports this case and passes again.
+---
+ core/libs/prx/libkernel/Apr/src/Apr.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/core/libs/prx/libkernel/Apr/src/Apr.cpp b/core/libs/prx/libkernel/Apr/src/Apr.cpp
+index 27fb388c2266c7c1466c85c283091e2eb638092b..08c2f31bf892c3747dfe2f50f1f9699f162529fa 100644
+--- a/core/libs/prx/libkernel/Apr/src/Apr.cpp
++++ b/core/libs/prx/libkernel/Apr/src/Apr.cpp
+@@ -12,6 +12,7 @@
+ #include "prx/libc/include/FilesystemError.hpp"
+ #include "prx/libc/include/PreciseWait.hpp"
+ #include "prx/libc/include/GuestArena.hpp"
++#include "prx/libc/include/HostThreadLocal.hpp"
+ #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
+ #include "prx/libkernel/Apr/include/AmmPool.hpp"
+ #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+@@ -277,9 +278,11 @@ struct WinReadTls {
+     }
+ };
+ 
++struct WinReadTlsTag {};
++
++// A thread_local with a destructor would run after emulated TLS freed it (prx_thread_local_destructors).
+ WinReadTls& _winReadTls() {
+-    thread_local WinReadTls tls;
+-    return tls;
++    return HostThreadLocal<WinReadTls, WinReadTlsTag>();
+ }
+ #endif
+ 
+-- 
+2.56.1.windows.2
+
