@@ -38,7 +38,8 @@ namespace AstroHybrid.App.Services
             // Light culling strides its per-tile light lists by ceil(renderWidth / 16), while deferred and
             // forward lighting shaders index them with the active tier's column count from this table.
             // Leaving stock 16:9 counts drops lights below render row ceil16(W * H / 3840) whenever a
-            // higher tier runs at a narrower internal resolution (Scaled 4K < 99% and Fixed 1080p).
+            // higher tier runs at a narrower internal resolution (Scaled 4K < 99%). Fixed 1080p
+            // locks tier 0 instead, whose stock counts are right.
             new Site("light tile count tables",
                 "4400000056000000560000007500000087000000780000009800000098000000D0000000F0000000",
                 1, (width + 15) / 16, (height + 15) / 16,

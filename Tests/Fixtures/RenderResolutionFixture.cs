@@ -14,9 +14,9 @@ namespace AstroHybrid.Tests
         // The size tables of Create() plus the render tier selection `selectorCount` times. The patched
         // image differs only in the selection: every tier size and table keeps its stock value.
         internal static (byte[] Original, byte[] Patched) CreateTierLocked(int tier = 0, int selectorCount = 1,
-            string? selection = null)
+            string? selection = null, int lightTileTableCount = 1)
         {
-            var (stock, _) = Create();
+            var (stock, _) = Create(lightTileTableCount: lightTileTableCount);
             using var original = new MemoryStream();
             using var patched = new MemoryStream();
             original.Write(stock, 0, stock.Length);

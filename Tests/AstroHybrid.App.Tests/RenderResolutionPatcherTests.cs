@@ -217,19 +217,22 @@ namespace AstroHybrid.App.Tests
         [Fact]
         public void MissingLightTileTableIsAllowedAndDuplicateLightTileTablesFailSafely()
         {
-            var (missingOriginal, missingPatched) = RenderResolutionFixture.Create(lightTileTableCount: 0);
+            // 50% of 4K is 1920 x 1080 on tier 4. Fixed 1080p locks tier 0 and leaves the table alone.
+            var (missingOriginal, missingPatched) = RenderResolutionFixture.CreateTierLocked(4, lightTileTableCount: 0);
+            var (_, missingSizes) = RenderResolutionFixture.Create(lightTileTableCount: 0);
+            Buffer.BlockCopy(missingSizes, 0, missingPatched, 0, missingSizes.Length);
             string source = Path.Combine(_runtime, "AstroBot.exe");
             File.WriteAllBytes(source, missingOriginal);
 
-            string name = RenderResolutionPatcher.CreateFixed1080pVariant(source);
+            string name = RenderResolutionPatcher.CreateScaled4KVariant(source, 50);
             Assert.Equal(missingPatched, File.ReadAllBytes(Path.Combine(_runtime, name)));
 
-            var (duplicateOriginal, _) = RenderResolutionFixture.Create(lightTileTableCount: 2);
+            var (duplicateOriginal, _) = RenderResolutionFixture.CreateTierLocked(4, lightTileTableCount: 2);
             File.WriteAllBytes(source, duplicateOriginal);
-            string destination = Path.Combine(_runtime, "AstroBot-Fixed1080p.exe");
+            string destination = Path.Combine(_runtime, "AstroBot-Fixed4K.exe");
             File.WriteAllText(destination, "previous variant");
 
-            var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateFixed1080pVariant(source));
+            var error = Assert.Throws<InvalidDataException>(() => RenderResolutionPatcher.CreateScaled4KVariant(source, 50));
             Assert.Contains("light tile count tables", error.Message);
             Assert.Equal(duplicateOriginal, File.ReadAllBytes(source));
             Assert.Equal("previous variant", File.ReadAllText(destination));
