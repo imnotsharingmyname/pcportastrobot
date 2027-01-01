@@ -1,0 +1,497 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Sun, 27 Dec 2026 06:17:13 -0300
+Subject: [PATCH] fix(upscalers): copy the upscaled picture to the second
+ history target
+
+Astro Bot's temporal pass (2936e5eca99d75e7) writes two pictures. The second
+one is read on the next frame by the half-size reflection and indirect light
+pass (5f199a665bd14f0f). When DLSS, FSR or XeSS replaces that pass only the
+first picture is written, so the second keeps an old frame (#281), or stays
+black when the game's own pass never ran: Astro's reflection on shiny floors
+is then a black shape.
+
+Copy the first into the second after the upscaler ran, as the game's shader
+writes the same colour to both. ASTROHYBRID_UPSCALER_SYNC_HISTORY=0 (live)
+turns it off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   6 +
+ src/graphics/host_gpu/renderer/render.h       |   4 +
+ src/graphics/host_gpu/renderer/renderDraw.cpp |   3 +
+ .../host_gpu/renderer/upscalerHistorySync.cpp | 162 ++++++++++++++++++
+ .../host_gpu/renderer/upscalerHistorySync.h   |  96 +++++++++++
+ tests/UpscalerHistorySyncTests.cpp            | 131 ++++++++++++++
+ 6 files changed, 402 insertions(+)
+ create mode 100644 src/graphics/host_gpu/renderer/upscalerHistorySync.cpp
+ create mode 100644 src/graphics/host_gpu/renderer/upscalerHistorySync.h
+ create mode 100644 tests/UpscalerHistorySyncTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b431be..d7276f6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -867,6 +867,10 @@ target_include_directories(shader_code_snapshot_tests PRIVATE ${inc_headers})
+ add_executable(vram_budget_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VramBudgetTests.cpp")
+ target_include_directories(vram_budget_tests PRIVATE "${KYTY_SOURCE_DIR}")
+ 
++# ASTROHYBRID_UPSCALER_SYNC_HISTORY: secondary TAA history target sync planning (renderer/upscalerHistorySync.h).
++add_executable(upscaler_history_sync_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UpscalerHistorySyncTests.cpp")
++target_include_directories(upscaler_history_sync_tests PRIVATE "${KYTY_SOURCE_DIR}")
++
+ # Device-capability choices for AMD, Intel and older NVIDIA GPUs (graphics/host_gpu/deviceCompat.h).
+ add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCompatTests.cpp")
+ target_link_libraries(device_compat_tests Vulkan::Headers)
+@@ -1416,6 +1420,7 @@ if(BUILD_TESTING)
+ 		ENVIRONMENT "KYTY_PIPELINE_PREFETCH=1;KYTY_DRAW_RUN=exit;KYTY_PIPELINE_COLD_SALT=128"
+ 		TIMEOUT 180)
+ 	add_test(NAME vram_budget COMMAND $<TARGET_FILE:vram_budget_tests>)
++	add_test(NAME upscaler_history_sync COMMAND $<TARGET_FILE:upscaler_history_sync_tests>)
+ 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
+ 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
+ 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
+@@ -2558,6 +2563,7 @@ if(BUILD_TESTING)
+ 		pipeline_snapshot_tests
+ 		pipeline_list_tests
+ 		vram_budget_tests
++		upscaler_history_sync_tests
+ 		device_compat_tests
+ 		swapchain_acquire_tests
+ 		shader_precompile_tests
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 5138b4e..779ec3c 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1255,6 +1255,10 @@ private:
+ 	// ASTROHYBRID_XESS (xess.h): the same pass replaced by XeSS Super Resolution.
+ 	[[nodiscard]] bool TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pixel,
+ 	                                  ImageId output);
++	// ASTROHYBRID_UPSCALER_SYNC_HISTORY (upscalerHistorySync.h): sync primary upscaled output into
++	// the game's secondary TAA history target (color_info[1]) for downstream SSR / fallback readers.
++	void SyncUpscalerHistoryTarget(CommandBuffer& buffer, const RenderColorInfo& source_info,
++	                               const RenderColorInfo& destination_info);
+ 	// ASTROHYBRID_DLSSG (frameGen.h): the camera from a draw's bound constants, and the frame's
+ 	// depth, motion vectors and constants at the temporal upscale pass.
+ 	void NoteFrameGenCamera(const PreparedBindings& stage);
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 94f3274..9ae409e 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -4299,6 +4299,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		      TryXessUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)))) {
+ 			ResolutionStats::RecordPass(*bindings.pixel, state.color_info[0],
+ 			                            ResolutionStats::RequestedPath());
++			if (state.color_count >= 2 && state.color_info[1].image_id) {
++				SyncUpscalerHistoryTarget(buffer, state.color_info[0], state.color_info[1]);
++			}
+ 			m_run.valid        = false;
+ 			m_run_active       = false;
+ 			m_run_targets_kept = false;
+diff --git a/src/graphics/host_gpu/renderer/upscalerHistorySync.cpp b/src/graphics/host_gpu/renderer/upscalerHistorySync.cpp
+new file mode 100644
+index 0000000..10d6ecc
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/upscalerHistorySync.cpp
+@@ -0,0 +1,162 @@
++#include "graphics/host_gpu/renderer/upscalerHistorySync.h"
++
++#include "common/liveSwitch.h"
++#include "graphics/host_gpu/renderer/cache/textureCache.h"
++#include "graphics/host_gpu/renderer/colorRenderTarget.h"
++#include "graphics/host_gpu/renderer/image/image.h"
++#include "graphics/host_gpu/renderer/render.h"
++#include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/vulkanCommon.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++
++namespace Libs::Graphics {
++
++namespace {
++
++// Live switch (default on; 0 turns it off) so gameplay A/B can toggle secondary history target sync
++// in-process via KYTY_LIVE_FILE without restarting.
++static Live::Switch g_upscaler_sync_history("ASTROHYBRID_UPSCALER_SYNC_HISTORY",
++                                            Live::ParseDefaultOn);
++
++struct Telemetry {
++	std::atomic<uint64_t> copies {0};
++	std::atomic<uint64_t> blits {0};
++	std::atomic<uint64_t> skipped {0};
++	std::chrono::steady_clock::time_point last_log {};
++	bool                                  logged_first = false;
++};
++
++Telemetry& GetTelemetry() {
++	static Telemetry telemetry;
++	return telemetry;
++}
++
++void LogSummary(Telemetry& t, uint32_t width, uint32_t height,
++                UpscalerHistorySync::Action action) {
++	const auto now = std::chrono::steady_clock::now();
++	if (!t.logged_first) {
++		t.logged_first = true;
++		t.last_log     = now;
++		std::printf("UpscalerHistory: active (%s %ux%u into secondary TAA history target)\n",
++		            action == UpscalerHistorySync::Action::Copy ? "copy" : "blit", width, height);
++		std::fflush(stdout);
++		return;
++	}
++	if (now - t.last_log < std::chrono::seconds(10)) {
++		return;
++	}
++	t.last_log = now;
++	const auto copies  = t.copies.exchange(0, std::memory_order_relaxed);
++	const auto blits   = t.blits.exchange(0, std::memory_order_relaxed);
++	const auto skipped = t.skipped.exchange(0, std::memory_order_relaxed);
++	std::printf("UpscalerHistory 10s: copies=%llu blits=%llu skipped=%llu (%ux%u)\n",
++	            static_cast<unsigned long long>(copies), static_cast<unsigned long long>(blits),
++	            static_cast<unsigned long long>(skipped), width, height);
++	std::fflush(stdout);
++}
++
++UpscalerHistorySync::TargetDesc DescribeTarget(const Image& image, const RenderColorInfo& info) {
++	const uint32_t mip   = info.desc.view_info.base_level;
++	const uint32_t layer = info.desc.view_info.base_layer;
++	UpscalerHistorySync::TargetDesc desc {};
++	desc.image_handle     = reinterpret_cast<uint64_t>(static_cast<VkImage>(image.backing.image));
++	desc.format           = static_cast<uint32_t>(image.backing.format);
++	desc.width            = std::max(image.backing.extent.width >> mip, 1u);
++	desc.height           = std::max(image.backing.extent.height >> mip, 1u);
++	desc.mip_level        = mip;
++	desc.mip_levels       = image.backing.mip_levels;
++	desc.array_layer      = layer;
++	desc.array_layers     = image.backing.layers;
++	desc.samples          = image.info.samples;
++	desc.is_depth         = image.info.IsDepth();
++	desc.can_transfer_src = static_cast<bool>(image.backing.usage & vk::ImageUsageFlagBits::eTransferSrc);
++	desc.can_transfer_dst = static_cast<bool>(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst);
++	return desc;
++}
++
++} // namespace
++
++void RenderExecutor::SyncUpscalerHistoryTarget(CommandBuffer& buffer,
++                                               const RenderColorInfo& source_info,
++                                               const RenderColorInfo& destination_info) {
++	if (!g_upscaler_sync_history.On() || !source_info.image_id || !destination_info.image_id) {
++		return;
++	}
++	auto& cache = m_context.GetTextureCache();
++	if (cache.m_slot_images.try_get(source_info.image_id) == nullptr ||
++	    cache.m_slot_images.try_get(destination_info.image_id) == nullptr) {
++		GetTelemetry().skipped.fetch_add(1, std::memory_order_relaxed);
++		return;
++	}
++	auto& source      = cache.GetImage(source_info.image_id);
++	auto& destination = cache.GetImage(destination_info.image_id);
++	const auto src_desc = DescribeTarget(source, source_info);
++	const auto dst_desc = DescribeTarget(destination, destination_info);
++	const auto decision = UpscalerHistorySync::Plan(src_desc, dst_desc, true);
++	auto&      telemetry = GetTelemetry();
++	if (decision.action == UpscalerHistorySync::Action::None) {
++		telemetry.skipped.fetch_add(1, std::memory_order_relaxed);
++		return;
++	}
++
++	buffer.EndRendering();
++	const auto cmd = buffer.Handle();
++	const ImageSubresourceRange src_range {
++	    .base_level  = src_desc.mip_level,
++	    .level_count = 1,
++	    .base_layer  = src_desc.array_layer,
++	    .layer_count = 1,
++	};
++	const ImageSubresourceRange dst_range {
++	    .base_level  = dst_desc.mip_level,
++	    .level_count = 1,
++	    .base_layer  = dst_desc.array_layer,
++	    .layer_count = 1,
++	};
++	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
++	               src_range, cmd);
++	destination.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
++	                    dst_range, cmd);
++
++	const vk::ImageSubresourceLayers src_layers {
++	    vk::ImageAspectFlagBits::eColor, src_desc.mip_level, src_desc.array_layer, 1};
++	const vk::ImageSubresourceLayers dst_layers {
++	    vk::ImageAspectFlagBits::eColor, dst_desc.mip_level, dst_desc.array_layer, 1};
++
++	if (decision.action == UpscalerHistorySync::Action::Copy) {
++		const vk::ImageCopy region {
++		    src_layers,
++		    vk::Offset3D {0, 0, 0},
++		    dst_layers,
++		    vk::Offset3D {0, 0, 0},
++		    vk::Extent3D {src_desc.width, src_desc.height, 1},
++		};
++		cmd.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
++		              destination.backing.image, vk::ImageLayout::eTransferDstOptimal, 1, &region);
++		telemetry.copies.fetch_add(1, std::memory_order_relaxed);
++	} else {
++		vk::ImageBlit blit {};
++		blit.srcSubresource = src_layers;
++		blit.srcOffsets[0]  = vk::Offset3D {0, 0, 0};
++		blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(src_desc.width),
++		                                    static_cast<int32_t>(src_desc.height), 1};
++		blit.dstSubresource = dst_layers;
++		blit.dstOffsets[0]  = vk::Offset3D {0, 0, 0};
++		blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(dst_desc.width),
++		                                    static_cast<int32_t>(dst_desc.height), 1};
++		cmd.blitImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
++		              destination.backing.image, vk::ImageLayout::eTransferDstOptimal, 1, &blit,
++		              vk::Filter::eLinear);
++		telemetry.blits.fetch_add(1, std::memory_order_relaxed);
++	}
++
++	destination.NoteContentWrite();
++	cache.CommitGpuWrite(destination);
++	LogSummary(telemetry, dst_desc.width, dst_desc.height, decision.action);
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/upscalerHistorySync.h b/src/graphics/host_gpu/renderer/upscalerHistorySync.h
+new file mode 100644
+index 0000000..78911aa
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/upscalerHistorySync.h
+@@ -0,0 +1,96 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERHISTORYSYNC_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERHISTORYSYNC_H_
++
++#include <cstdint>
++
++// ASTROHYBRID_UPSCALER_SYNC_HISTORY (live switch, default on; 0 turns it off):
++// Astro Bot's temporal upscale pass (2936e5eca99d75e7) writes two R16G16B16A16Sfloat colour
++// attachments: color_info[0] (primary upscaled output) and color_info[1] (ping-pong history buffer
++// sampled on the next frame by downstream screen-space reflection / radiance compute 5f199a665bd14f0f
++// and by the native TAA shader on any fallback frame).
++//
++// When DLSS, FSR or XeSS replaces the draw, only color_info[0] receives the upscaled image and the
++// draw returns early, leaving color_info[1] stale (#281) or black if the game's pass never ran. Here
++// this helper synchronises color_info[0] into color_info[1] via an image copy (matching format and
++// extent) or linear blit, and commits the GPU write so subsequent readers observe the current frame.
++namespace Libs::Graphics::UpscalerHistorySync {
++
++enum class Action : uint8_t {
++	None = 0,
++	Copy = 1,
++	Blit = 2,
++};
++
++enum class SkipReason : uint8_t {
++	None = 0,
++	Disabled,
++	InvalidTarget,
++	SameImage,
++	DepthTarget,
++	Multisampled,
++	EmptyExtent,
++	MissingTransferUsage,
++	OutOfBoundsSubresource,
++};
++
++struct TargetDesc {
++	uint64_t image_handle    = 0;
++	uint32_t format          = 0;
++	uint32_t width           = 0;
++	uint32_t height          = 0;
++	uint32_t mip_level       = 0;
++	uint32_t mip_levels      = 1;
++	uint32_t array_layer     = 0;
++	uint32_t array_layers    = 1;
++	uint32_t samples         = 1;
++	bool     is_depth        = false;
++	bool     can_transfer_src = false;
++	bool     can_transfer_dst = false;
++};
++
++struct Decision {
++	Action     action = Action::None;
++	SkipReason skip   = SkipReason::None;
++};
++
++[[nodiscard]] constexpr Decision Plan(const TargetDesc& source, const TargetDesc& destination,
++                                      bool enabled) noexcept {
++	if (!enabled) {
++		return {Action::None, SkipReason::Disabled};
++	}
++	if (source.image_handle == 0 || destination.image_handle == 0) {
++		return {Action::None, SkipReason::InvalidTarget};
++	}
++	if (source.image_handle == destination.image_handle &&
++	    source.mip_level == destination.mip_level &&
++	    source.array_layer == destination.array_layer) {
++		return {Action::None, SkipReason::SameImage};
++	}
++	if (source.is_depth || destination.is_depth) {
++		return {Action::None, SkipReason::DepthTarget};
++	}
++	if (source.samples != 1 || destination.samples != 1) {
++		return {Action::None, SkipReason::Multisampled};
++	}
++	if (source.width == 0 || source.height == 0 || destination.width == 0 ||
++	    destination.height == 0) {
++		return {Action::None, SkipReason::EmptyExtent};
++	}
++	if (source.mip_level >= source.mip_levels || source.array_layer >= source.array_layers ||
++	    destination.mip_level >= destination.mip_levels ||
++	    destination.array_layer >= destination.array_layers) {
++		return {Action::None, SkipReason::OutOfBoundsSubresource};
++	}
++	if (!source.can_transfer_src || !destination.can_transfer_dst) {
++		return {Action::None, SkipReason::MissingTransferUsage};
++	}
++	if (source.format == destination.format && source.width == destination.width &&
++	    source.height == destination.height) {
++		return {Action::Copy, SkipReason::None};
++	}
++	return {Action::Blit, SkipReason::None};
++}
++
++} // namespace Libs::Graphics::UpscalerHistorySync
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERHISTORYSYNC_H_
+diff --git a/tests/UpscalerHistorySyncTests.cpp b/tests/UpscalerHistorySyncTests.cpp
+new file mode 100644
+index 0000000..95a3787
+--- /dev/null
++++ b/tests/UpscalerHistorySyncTests.cpp
+@@ -0,0 +1,131 @@
++#include "graphics/host_gpu/renderer/upscalerHistorySync.h"
++
++#include <cstdio>
++
++namespace {
++
++using namespace Libs::Graphics::UpscalerHistorySync;
++
++int g_failures = 0;
++
++void Expect(bool condition, const char* message) {
++	if (!condition) {
++		std::fprintf(stderr, "FAILED: %s\n", message);
++		++g_failures;
++	}
++}
++
++TargetDesc MakeColorTarget(uint64_t handle, uint32_t width, uint32_t height, uint32_t format = 97) {
++	TargetDesc d {};
++	d.image_handle     = handle;
++	d.format           = format; // VK_FORMAT_R16G16B16A16_SFLOAT
++	d.width            = width;
++	d.height           = height;
++	d.mip_level        = 0;
++	d.mip_levels       = 1;
++	d.array_layer      = 0;
++	d.array_layers     = 1;
++	d.samples          = 1;
++	d.is_depth         = false;
++	d.can_transfer_src = true;
++	d.can_transfer_dst = true;
++	return d;
++}
++
++} // namespace
++
++int main() {
++	// 1. Disabled switch must always no-op.
++	{
++		const auto src = MakeColorTarget(0x5423d0000ULL, 3840, 2160);
++		const auto dst = MakeColorTarget(0x571bc0000ULL, 3840, 2160);
++		const auto res = Plan(src, dst, /*enabled=*/false);
++		Expect(res.action == Action::None && res.skip == SkipReason::Disabled,
++		       "disabled switch should return Action::None / SkipReason::Disabled");
++	}
++
++	// 2. Matching format and extent (Astro Bot TAA color_info[0] -> color_info[1]) chooses Copy.
++	{
++		const auto src = MakeColorTarget(0x5423d0000ULL, 3840, 2160, 97);
++		const auto dst = MakeColorTarget(0x571bc0000ULL, 3840, 2160, 97);
++		const auto res = Plan(src, dst, /*enabled=*/true);
++		Expect(res.action == Action::Copy && res.skip == SkipReason::None,
++		       "matching R16G16B16A16Sfloat targets should use Action::Copy");
++	}
++
++	// 3. Different extent or format chooses Blit.
++	{
++		const auto src = MakeColorTarget(0x5423d0000ULL, 2432, 1368, 97);
++		const auto dst = MakeColorTarget(0x571bc0000ULL, 3840, 2160, 97);
++		const auto res = Plan(src, dst, /*enabled=*/true);
++		Expect(res.action == Action::Blit && res.skip == SkipReason::None,
++		       "mismatched extents should fall back to Action::Blit");
++	}
++	{
++		const auto src = MakeColorTarget(0x5423d0000ULL, 3840, 2160, 97);
++		const auto dst = MakeColorTarget(0x571bc0000ULL, 3840, 2160, 122);
++		const auto res = Plan(src, dst, /*enabled=*/true);
++		Expect(res.action == Action::Blit && res.skip == SkipReason::None,
++		       "mismatched formats should fall back to Action::Blit");
++	}
++
++	// 4. Same image + same subresource must skip to avoid self-copy hazard.
++	{
++		const auto same = MakeColorTarget(0x5423d0000ULL, 3840, 2160);
++		const auto res  = Plan(same, same, /*enabled=*/true);
++		Expect(res.action == Action::None && res.skip == SkipReason::SameImage,
++		       "identical image and subresource must be skipped");
++	}
++
++	// 5. Same image with different layer/mip is allowed (distinct subresources).
++	{
++		auto src = MakeColorTarget(0x5423d0000ULL, 3840, 2160);
++		src.array_layers = 2;
++		auto dst = src;
++		dst.array_layer = 1;
++		const auto res = Plan(src, dst, /*enabled=*/true);
++		Expect(res.action == Action::Copy && res.skip == SkipReason::None,
++		       "distinct layers of the same image should copy cleanly");
++	}
++
++	// 6. Invalid handle, depth, multisampled, empty extent, missing usage, out-of-bounds subresource.
++	{
++		const auto valid = MakeColorTarget(0x5423d0000ULL, 3840, 2160);
++		auto invalid = valid;
++		invalid.image_handle = 0;
++		Expect(Plan(valid, invalid, true).skip == SkipReason::InvalidTarget,
++		       "null destination image handle must skip");
++
++		auto depth = MakeColorTarget(0x571bc0000ULL, 3840, 2160);
++		depth.is_depth = true;
++		Expect(Plan(valid, depth, true).skip == SkipReason::DepthTarget,
++		       "depth attachment must skip");
++
++		auto msaa = MakeColorTarget(0x571bc0000ULL, 3840, 2160);
++		msaa.samples = 4;
++		Expect(Plan(valid, msaa, true).skip == SkipReason::Multisampled,
++		       "multisampled target must skip");
++
++		auto empty = MakeColorTarget(0x571bc0000ULL, 0, 2160);
++		Expect(Plan(valid, empty, true).skip == SkipReason::EmptyExtent,
++		       "zero-width target must skip");
++
++		auto no_dst_usage = MakeColorTarget(0x571bc0000ULL, 3840, 2160);
++		no_dst_usage.can_transfer_dst = false;
++		Expect(Plan(valid, no_dst_usage, true).skip == SkipReason::MissingTransferUsage,
++		       "missing eTransferDst usage must skip");
++
++		auto oob = MakeColorTarget(0x571bc0000ULL, 3840, 2160);
++		oob.mip_level = 1;
++		oob.mip_levels = 1;
++		Expect(Plan(valid, oob, true).skip == SkipReason::OutOfBoundsSubresource,
++		       "out-of-bounds mip level must skip");
++	}
++
++	if (g_failures != 0) {
++		std::fprintf(stderr, "UpscalerHistorySyncTests: %d failure(s)\n", g_failures);
++		return 1;
++	}
++	std::puts("UpscalerHistorySyncTests: all checks passed");
++	return 0;
++}
