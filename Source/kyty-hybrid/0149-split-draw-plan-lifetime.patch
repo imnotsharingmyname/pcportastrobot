@@ -1,0 +1,108 @@
+From 1ddc848d2437ee38199dd5d4602fc1235ad79c28 Mon Sep 17 00:00:00 2001
+From: AstroHybrid-contributors <noreply@localhost>
+Date: Tue, 15 Dec 2026 14:24:17 +0100
+Subject: [PATCH] fix(draw): restrict prepared binding plans to the validated
+ pass
+
+Keep commit accounting intact but do not consult the previous pass
+when prefetching or binding a split MRT draw. Check the two channel
+masks and count plan uses. Exercise the owned-input fallback when
+render-state verification disables borrowing.
+---
+ CMakeLists.txt                                |  3 ++-
+ src/graphics/host_gpu/renderer/renderDraw.cpp |  6 +++--
+ tests/ShaderRecompilerComputeTests.cpp        | 27 +++++++++++++++++--
+ 3 files changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3e6c2978..4fe1596d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1985,7 +1985,7 @@ if(BUILD_TESTING)
+ 		ENVIRONMENT "KYTY_DRAW_PREP=parallel;KYTY_DRAW_PREP_VERIFY=exit;KYTY_DRAW_PREP_BINDINGS=1")
+ 	# All five color outputs vs serial draws, including a texture invalidation and
+ 	# changing storage-buffer descriptors on consecutive draws.
+-	foreach(mode IN ITEMS reference fast verify)
++	foreach(mode IN ITEMS reference fast verify fallback)
+ 		add_test(NAME draw_commit_mrt_${mode}
+ 			COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-commit-mrt-only)
+ 		set(mrt_run 1)
+@@ -1998,6 +1998,7 @@ if(BUILD_TESTING)
+ 		set_tests_properties(draw_commit_mrt_${mode} PROPERTIES
+ 			ENVIRONMENT "KYTY_DRAW_PREP=parallel;KYTY_DRAW_PREP_VERIFY=exit;KYTY_DRAW_PREP_BINDINGS=1;KYTY_DRAW_RUN=${mrt_run};KYTY_DRAW_RUN_PUSH=1;KYTY_DRAW_RUN_IMAGE_EPOCH=1;KYTY_DRAW_RUN_PIPESWAP=1;KYTY_DRAW_INPUT_VIEW=${mrt_fast};KYTY_PARTIAL_PUSH_RECIPE=${mrt_fast};KYTY_DRAW_RUN_REUSE_CHECKS=${mrt_fast}")
+ 	endforeach()
++	set_property(TEST draw_commit_mrt_fallback APPEND PROPERTY ENVIRONMENT "KYTY_RENDER_STATE_VERIFY=exit")
+ 	# KYTY_DRAW_RUN_PUSH: continuations push only their per-draw descriptors.
+ 	add_test(NAME draw_run_inline_push
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-run-only)
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 9d6b808c..6464add1 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -4044,8 +4044,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	}
+ 	// CommitStats: image transitions recorded while this draw is committed.
+ 	const auto stats_transitions = CommitStats::Enabled() ? Image::RecordedTransitions() : uint64_t {0};
++	// A split MRT's serial second pass has fresh inputs. The commit still owns the
++	// first pass's plan, but BeginDrawRun cleared its validation for this pass.
++	auto* const plan = m_prepared_validated && m_binding_plan_active ? m_binding_plan : nullptr;
+ 	if (m_context.GetPipelineCache().PipelinePrefetchEnabled() &&
+-	    (m_binding_plan == nullptr || m_binding_plan->pipeline == nullptr)) {
++	    (plan == nullptr || plan->pipeline == nullptr)) {
+ 		const CommitStats::SubScope prefetch_scope(CommitStats::Sub::Prefetch);
+ 		m_context.GetPipelineCache().PrefetchGraphicsPipeline(
+ 		    {state.color_info, state.color_count}, state.depth_info, vertex_stages, buffer,
+@@ -4155,7 +4158,6 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	// KYTY_DRAW_PREP_BINDINGS: the committed draw's binding plan (RefreshShaders activated it once
+ 	// DrawPrep::Validate accepted the preparation it was computed from). Its stage plans cover a
+ 	// single vertex stage and the pixel stage.
+-	auto* const plan        = m_binding_plan_active ? m_binding_plan : nullptr;
+ 	const bool  plan_verify = plan != nullptr && DrawPrep::BindingsVerifyMode() != 0;
+ 	const bool  plan_stages = plan != nullptr && vertex_stages.size() == 1;
+ 	CommitStats::StepMark(CommitStats::Step::ExecHead);
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 33166467..8f378734 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -19100,9 +19100,12 @@ public:
+       rewrite(1);
+       stream(draws_per_stream, draws_per_stream);
+       if (mrt && DrawPrep::VerifyMode() != 0) {
+-        const char *mode = std::getenv("KYTY_DRAW_INPUT_VIEW");
++        const bool expect_view = Live::ParseDefaultOn(std::getenv("KYTY_DRAW_INPUT_VIEW")) &&
++                                 RenderStateVerifyMode() == 0 &&
++                                 RenderStateFastEnabled(RenderStatePart::VertexCopy) &&
++                                 RenderStateFastEnabled(RenderStatePart::PrepSwap);
+         const bool borrowed = DrawPrep::GetTotals().verified_views.load() != views_before;
+-        Require(name, "verified input source", borrowed == (!mode || std::strcmp(mode, "0") != 0),
++        Require(name, "verified input source", borrowed == expect_view,
+                 "unexpected prepared input path");
+       }
+       if (swap) {
+@@ -19171,6 +19174,26 @@ public:
+                 continued == 0 && late == 0 && reused == 0 && partial == 0,
+                 "the run bookkeeping ran without KYTY_DRAW_RUN");
+       }
++      if (mrt && !bench && DrawPrep::GetMode() != DrawPrep::Mode::Off &&
++          DrawPrep::BindingPartEnabled(DrawPrep::BindingParts(), DrawPrep::BindingPart::Statics) &&
++          DrawPrep::BindingsVerifyMode() == 0 && Live::ParseDefaultOn(std::getenv("KYTY_MRT_SPLIT"))) {
++        // RG and BA alias the same surface. Only the first pass has a validated preparation.
++        clear();
++        registers.SetColorBase(1, {.addr = base + target_offset});
++        registers.SetRenderTargetMask(0xfffc3);
++        const auto &binding = DrawPrep::GetBindingTotals();
++        const auto plans = binding.used.load();
++        const auto statics = binding.statics_used.load();
++        stream(0, draws_per_stream);
++        const auto pixels = read();
++        Require(name, "split RG and BA", pixels.size() == serial.size() &&
++                    pixels[0] == std::bit_cast<u32>(1.25f) && pixels[3] == std::bit_cast<u32>(0.75f),
++                "split passes lost a channel or used the wrong buffer");
++        const auto accepted = binding.used.load() - plans;
++        const auto uses = binding.statics_used.load() - statics;
++        Require(name, "split plan lifetime", accepted > 0 && uses == accepted,
++                std::to_string(uses) + " uses of " + std::to_string(accepted) + " validated plans");
++      }
+       if (bench) {
+         constexpr u32 count = 1024;
+         std::string disabled, candidate;
