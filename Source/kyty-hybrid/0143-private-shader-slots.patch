@@ -1,0 +1,721 @@
+From 8d9aa1df1b086a6bcf08fca5d3f0cf922001d941 Mon Sep 17 00:00:00 2001
+From: AstroHybrid-contributors <noreply@localhost>
+Date: Tue, 15 Dec 2026 18:46:30 +0100
+Subject: [PATCH] perf(spirv): opt in to compact private fragment shader arrays
+
+Use constant slots for proven subgroup-relative Function accesses.
+Validate the rewrite and retry ordinary shrinking on failure.
+Keep the journal portable while keying driver probes on the variant.
+Enable with KYTY_PRIVATE_LANE_SLOTS=1; disabled by default.
+---
+ .../renderer/pipeline/pipelineCache.cpp       |  86 +++++++----
+ src/graphics/host_gpu/spirvLocalArrays.cpp    | 125 +++++++++++++++-
+ src/graphics/host_gpu/spirvLocalArrays.h      |   8 +-
+ src/graphics/host_gpu/vulkanCommon.cpp        |  33 ++++-
+ src/graphics/host_gpu/vulkanCommon.h          |   5 +-
+ tests/SpirvLocalArraysTests.cpp               | 137 +++++++++++++++++-
+ 6 files changed, 351 insertions(+), 43 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index ed4cf596..482fdc6d 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -440,8 +440,8 @@ void FlushCompileStall() {
+ class ShaderModuleRegistry {
+ public:
+-	void Add(vk::ShaderModule module, std::span<const uint32_t> spirv) {
++	void Add(vk::ShaderModule module, std::span<const uint32_t> spirv, uint64_t compact_hash) {
+ 		const auto hash = XXH3_64bits(spirv.data(), spirv.size_bytes());
+ 		std::scoped_lock lock(m_mutex);
+-		m_modules[static_cast<VkShaderModule>(module)] = {hash};
++		m_modules[static_cast<VkShaderModule>(module)] = {hash, compact_hash};
+ 		m_by_hash.try_emplace(hash, static_cast<VkShaderModule>(module));
+ 	}
+@@ -472,15 +472,19 @@ public:
+ 		return found->second;
+ 	}
+-	[[nodiscard]] uint64_t HashOf(vk::ShaderModule module) const {
++	[[nodiscard]] uint64_t HashOf(vk::ShaderModule module, uint64_t* compact_hash = nullptr) const {
+ 		std::scoped_lock lock(m_mutex);
+ 		const auto       found = m_modules.find(static_cast<VkShaderModule>(module));
+-		return found != m_modules.end() && !found->second.doomed ? found->second.hash : 0;
++		if (found == m_modules.end() || found->second.doomed) return 0;
++		if (compact_hash != nullptr && found->second.compact_hash != 0) *compact_hash = found->second.compact_hash;
++		return found->second.hash;
+ 	}
+ 	// A live module created from code with this hash, pinned until Unpin; null if none.
+-	[[nodiscard]] vk::ShaderModule Pin(uint64_t hash) {
++	[[nodiscard]] vk::ShaderModule Pin(uint64_t hash, uint64_t& compact_hash) {
+ 		std::scoped_lock lock(m_mutex);
+ 		const auto       found = m_by_hash.find(hash);
+ 		if (found == m_by_hash.end()) return nullptr;
+-		m_modules[found->second].pins++;
++		auto& info = m_modules.at(found->second);
++		if (info.compact_hash != 0) compact_hash = info.compact_hash;
++		info.pins++;
+ 		return found->second;
+ 	}
+@@ -527,4 +531,5 @@ private:
+ 	struct Info {
+ 		uint64_t hash     = 0;
++		uint64_t compact_hash = 0;
+ 		uint64_t identity = 0;
+ 		uint64_t bindings = 0;
+@@ -539,12 +544,22 @@ private:
+ ShaderModuleRegistry g_shader_modules;
+ 
++// Preserve the journal and unmodified driver keys. Only the fragment stage can
++// have a lane-compacted variant; key its driver entry on the validated words.
++uint64_t KnownGraphicsKey(uint64_t key, uint64_t compact_hash) {
++	if (key == 0 || compact_hash == 0) return key;
++	const auto variant = XXH3_64bits_withSeed(&key, sizeof(key), compact_hash);
++	return variant == 0 ? 1 : variant;
++}
++
+ // Cross-process identity of a graphics pipeline: its create info serialized with module content
+ // hashes (GraphicsPipelineSnapshot::Serialize), the layout signature appended, and the XXH3-64 of
+-// those words. key 0: no identity (an unhashed module, or a create info the snapshot cannot copy).
++// those words. Keep the portable journal key separate from the key used by driver-cache probes.
++// Zero means no identity (an unhashed module, or a create info the snapshot cannot copy).
+ struct GraphicsContent {
+ 	std::shared_ptr<GraphicsPipelineSnapshot> snapshot;
+ 	std::vector<uint32_t>                     words; // snapshot words, then the layout signature
+ 	uint32_t                                  snapshot_words = 0;
+-	uint64_t                                  key            = 0;
++	uint64_t                                  journal_key    = 0; // emitted words, before driver rewrites
++	uint64_t                                  key            = 0; // driver variant, including private lane slots
+ 	// Per stage (snapshot order): the module's permutation identity and bindings hash (0 if unknown).
+ 	std::vector<std::pair<uint64_t, uint64_t>> identities;
+@@ -556,6 +571,8 @@ GraphicsContent DescribeGraphicsPipeline(const vk::GraphicsPipelineCreateInfo& i
+ 	content.snapshot = GraphicsPipelineSnapshot::Capture(info, true);
+ 	if (content.snapshot == nullptr) return content;
+-	if (!content.snapshot->Serialize(content.words,
+-	                                 [](vk::ShaderModule module) { return g_shader_modules.HashOf(module); })) {
++	uint64_t compact_hash = 0;
++	if (!content.snapshot->Serialize(content.words, [&](vk::ShaderModule module) {
++		    return g_shader_modules.HashOf(module, &compact_hash);
++	    })) {
+ 		content.words.clear();
+ 		return content;
+@@ -564,6 +581,7 @@ GraphicsContent DescribeGraphicsPipeline(const vk::GraphicsPipelineCreateInfo& i
+ 	content.words.push_back(static_cast<uint32_t>(layout_signature.size()));
+ 	content.words.insert(content.words.end(), layout_signature.begin(), layout_signature.end());
+-	content.key = XXH3_64bits(content.words.data(), content.words.size() * sizeof(uint32_t));
+-	if (content.key == 0) content.key = 1;
++	content.journal_key = XXH3_64bits(content.words.data(), content.words.size() * sizeof(uint32_t));
++	if (content.journal_key == 0) content.journal_key = 1;
++	content.key = KnownGraphicsKey(content.journal_key, compact_hash);
+ 	const auto& created = content.snapshot->Info();
+ 	for (uint32_t i = 0; i < created.stageCount; i++) {
+@@ -2003,9 +2021,10 @@ struct PipelineCache::ProgramCache {
+ 		const auto       module_begin = CompileClockNs();
+ 		vk::ShaderModule module       = nullptr;
++		uint64_t         compact_hash = 0;
+ 		{
+ 			KYTY_PROFILER_BLOCK("Shader::CreateModule");
+-			module = CompileSPV(emitted.spirv, device);
++			module = CompileSPV(emitted.spirv, device, &compact_hash);
+ 		}
+-		g_shader_modules.Add(module, emitted.spirv);
++		g_shader_modules.Add(module, emitted.spirv, compact_hash);
+ 		times.module_ns = CompileClockNs() - module_begin;
+ 		EXIT_IF(module == nullptr);
+@@ -2030,7 +2049,7 @@ struct PipelineCache::ProgramCache {
+ 				}
+ 			}
+-			const auto plain_module = CompileSPV(emitted.spirv_plain, device);
++			const auto plain_module = CompileSPV(emitted.spirv_plain, device, &compact_hash);
+ 			EXIT_IF(plain_module == nullptr);
+-			g_shader_modules.Add(plain_module, emitted.spirv_plain);
++			g_shader_modules.Add(plain_module, emitted.spirv_plain, compact_hash);
+ 			if (validator != nullptr) {
+ 				validator->Submit(options.dump_label, stage_name, options.shader_hash,
+@@ -5250,10 +5269,13 @@ struct PipelineCache::JournalReplay {
+ 			return;
+ 		}
+-		if (!item.from_list && CanSkip(record.key)) {
++		const bool check_variant = PrivateLaneSlotsEnabled();
++		const auto skip_known = [&](uint64_t key) {
++			if (item.from_list || !CanSkip(key)) return false;
+ 			skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 			g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 			NoteReplayKey(record.key);
+-			return;
+-		}
++			return true;
++		};
++		if (!check_variant && skip_known(record.key)) return;
+ 		const std::span<const uint32_t> words(payload.words);
+ 		const auto                      snapshot_words = words.first(payload.snapshot_words);
+@@ -5268,7 +5290,8 @@ struct PipelineCache::JournalReplay {
+ 		bool                                               found      = true;
+ 		bool                                               retargeted = false;
++		uint64_t                                           compact_hash = 0;
+ 		const auto hashes = GraphicsPipelineSnapshot::SerializedModules(snapshot_words);
+ 		for (size_t i = 0; i < hashes.size(); i++) {
+-			auto module = hashes[i] != 0 ? g_shader_modules.Pin(hashes[i]) : vk::ShaderModule {};
++			auto module = hashes[i] != 0 ? g_shader_modules.Pin(hashes[i], compact_hash) : vk::ShaderModule {};
+ 			if (module == nullptr && (retarget || hashes[i] == 0) && i < payload.identities.size() &&
+ 			    payload.identities[i].first != 0) {
+@@ -5292,4 +5315,11 @@ struct PipelineCache::JournalReplay {
+ 			for (const auto& [hash, module]: modules) g_shader_modules.Unpin(device, module);
+ 		};
++		// A known raw journal key does not prove that the current module variant is warm.
++		// Retargeted entries need the new content key calculated below.
++		if (check_variant && found && !modules.empty() && !retargeted &&
++		    skip_known(KnownGraphicsKey(record.key, compact_hash))) {
++			unpin();
++			return;
++		}
+ 		// The layout from its signature (pipeline/shaders.cpp: interned flag, push descriptors, push
+ 		// stages, push size, then binding, type, count and stages per binding).
+@@ -5324,5 +5354,5 @@ struct PipelineCache::JournalReplay {
+ 			// The rebuilt create info must describe the journaled pipeline exactly.
+ 			const auto check = DescribeGraphicsPipeline(snapshot->Info(), signature.subspan(0));
+-			if (check.key != 0) NoteReplayKey(check.key);
++			if (check.journal_key != 0) NoteReplayKey(check.journal_key);
+ 			if (retargeted && check.key != 0 && CanSkip(check.key)) {
+ 				skipped_known.fetch_add(1, std::memory_order_relaxed);
+@@ -5332,5 +5362,5 @@ struct PipelineCache::JournalReplay {
+ 				skipped_full.fetch_add(1, std::memory_order_relaxed);
+ 				ok = true;
+-			} else if (check.key == record.key || (retargeted && check.key != 0)) {
++			} else if (check.journal_key == record.key || (retargeted && check.journal_key != 0)) {
+ 				if (retargeted && !item.from_list) retargets.fetch_add(1, std::memory_order_relaxed);
+ 				const auto          begin = CompileClockNs();
+@@ -7759,5 +7789,5 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	EXIT_IF(!inserted);
+ 	if (prefetched) ready_from->Complete(key);
+-	if (prefetched && ready.content.key != 0) content = std::move(ready.content); // journaled below
++	if (prefetched && ready.content.journal_key != 0) content = std::move(ready.content); // journaled below
+ 	const bool built_fast = fast_result.snapshot != nullptr; // EnqueueGraphics takes the snapshot
+ 	if (built_fast) {
+@@ -7775,8 +7805,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 		const bool snapshot = m_saver && ((snapshot_epoch & 1u) != 0 ||
+ 		    snapshot_epoch != m_saver->snapshot_epoch.load(std::memory_order_relaxed));
+-		const char* recipe = !m_journal_replay || content.key == 0 ? "unknown" :
+-		    (m_journal_replay->loaded_keys.contains(content.key) ? "present" : "absent");
++		const char* recipe = !m_journal_replay || content.journal_key == 0 ? "unknown" :
++		    (m_journal_replay->loaded_keys.contains(content.journal_key) ? "present" : "absent");
+ 		PipelineCacheLog("Slow graphics pipeline: key={:016x} VS={:016x} PS={:016x} CP={:.2f} ms "
+-		                 "worker={:.2f} ms startup journal={} cache snapshot during lookup={}", content.key,
++		                 "worker={:.2f} ms startup journal={} cache snapshot during lookup={}", content.journal_key,
+ 		                 vs_hash, ps_hash, create_ns / 1e6, ready.compile_ns / 1e6, recipe, snapshot);
+ 	}
+@@ -7823,6 +7853,6 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	// hit added nothing to it.
+ 	if (!prefetched && !built_fast && !fast_result.cache_hit) NotePipelineCreated(create_ns);
+-	if (content.key != 0 && (m_journal != nullptr || m_journal_replay != nullptr)) {
+-		NoteJournalPipeline(content.key, content.words, content.snapshot_words, content.identities, guest);
++	if (content.journal_key != 0 && (m_journal != nullptr || m_journal_replay != nullptr)) {
++		NoteJournalPipeline(content.journal_key, content.words, content.snapshot_words, content.identities, guest);
+ 	}
+ 	return remember(*iter->second);
+diff --git a/src/graphics/host_gpu/spirvLocalArrays.cpp b/src/graphics/host_gpu/spirvLocalArrays.cpp
+index 7c7e3d95..31403b06 100644
+--- a/src/graphics/host_gpu/spirvLocalArrays.cpp
++++ b/src/graphics/host_gpu/spirvLocalArrays.cpp
+@@ -8,4 +8,5 @@
+ #include <cstring>
+ #include <limits>
++#include <optional>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -77,4 +78,11 @@ public:
+ 				m_builtins[m_words[offset + 1]] = m_words[offset + 3];
+ 			}
++			if (op == spv::OpEntryPoint && count >= 4) {
++				++m_entry_count;
++				m_fragment = m_words[offset + 1] == spv::ExecutionModelFragment;
++			}
++			if (op == spv::OpMemoryModel && count == 3) {
++				m_logical = m_words[offset + 1] == spv::AddressingModelLogical;
++			}
+ 			if (op == spv::OpName && count >= 3) {
+ 				const auto* text = reinterpret_cast<const char*>(&m_words[offset + 2]);
+@@ -115,4 +123,55 @@ public:
+ 	}
+ 
++	// Kyty may encode Memory Access None explicitly, while other emitters omit it.
++	bool PlainAccess(const Instruction& inst, uint32_t count) const {
++		return inst.count == count || (inst.count == count + 1 && Word(inst, count) == 0);
++	}
++
++	bool PrivateLaneCandidate(uint32_t element) const {
++		const auto* type = Def(element);
++		return m_entry_count == 1 && m_fragment && m_logical && type != nullptr &&
++		       type->opcode == spv::OpTypeInt && type->count == 4 && Word(*type, 2) == 32 &&
++		       Word(*type, 3) == 0;
++	}
++
++	// Match lane + k, or the recompiler's byte-address form ((lane << 2) + 4*k) >> 2.
++	// ValueRange already required an in-bounds index without overflow. Only match the
++	// actual subgroup input, not a varying or another expression with the same range.
++	std::optional<uint32_t> LaneOffset(uint32_t index, uint32_t uint_type) const {
++		auto* expr = Def(index);
++		const auto matches = [&](spv::Op op, uint32_t count) {
++			return expr != nullptr && expr->opcode == op && expr->count == count &&
++			       Word(*expr, 1) == uint_type;
++		};
++		const auto shift_two = [&] {
++			uint32_t shift = 0;
++			return Constant(Word(*expr, 4), shift) && shift == 2;
++		};
++		const bool bytes = matches(spv::OpShiftRightLogical, 5);
++		if (bytes) {
++			if (!shift_two()) return {};
++			expr = Def(Word(*expr, 3));
++		}
++		uint32_t offset = 0;
++		if (matches(spv::OpIAdd, 5)) {
++			if (!Constant(Word(*expr, 4), offset)) return {};
++			expr = Def(Word(*expr, 3));
++		}
++		if (bytes) {
++			if (!matches(spv::OpShiftLeftLogical, 5) || !shift_two() || (offset & 3u) != 0) return {};
++			offset >>= 2;
++			expr = Def(Word(*expr, 3));
++		}
++		if (expr == nullptr || expr->opcode != spv::OpLoad || !PlainAccess(*expr, 4) ||
++		    Word(*expr, 1) != uint_type) return {};
++		const auto id = Word(*expr, 3);
++		const auto* var = Def(id);
++		const auto builtin = m_builtins.find(id);
++		if (var == nullptr || var->opcode != spv::OpVariable || var->count != 4 ||
++		    Word(*var, 3) != spv::StorageClassInput || builtin == m_builtins.end() ||
++		    builtin->second != spv::BuiltInSubgroupLocalInvocationId) return {};
++		return offset;
++	}
++
+ 	// Bytes of a scalar, vector or array type (0: unknown).
+ 	uint64_t TypeBytes(uint32_t id, int depth = 0) const {
+@@ -281,4 +340,7 @@ private:
+ 
+ 	std::span<const uint32_t>                      m_words;
++	uint32_t                                       m_entry_count = 0;
++	bool                                           m_fragment = false;
++	bool                                           m_logical = false;
+ 	std::vector<Instruction>                       m_insts;
+ 	std::unordered_map<uint32_t, Instruction>      m_defs;
+@@ -410,5 +472,5 @@ void SetMaxSubgroupSize(uint32_t size) noexcept {
+ }
+ 
+-Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init init) {
++Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init init, bool compact_lanes) {
+ 	Result result;
+ 	out.clear();
+@@ -429,4 +491,7 @@ Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init
+ 		bool               bounded   = true;
+ 		bool               used      = false;
++		bool               compact   = false;
++		std::vector<uint32_t> offsets;
++		std::vector<std::pair<uint32_t, uint32_t>> slot_uses; // access chain offset, slot
+ 	};
+ 	std::unordered_map<uint32_t, Candidate> candidates; // variable id -> candidate
+@@ -455,4 +520,6 @@ Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init
+ 		// An initializer has the old array type.
+ 		candidate.bounded = inst.count == 4;
++		candidate.compact = compact_lanes && candidate.bounded && candidate.length <= 8192 &&
++		                    analysis.PrivateLaneCandidate(candidate.element);
+ 		const auto bytes  = analysis.TypeBytes(candidate.array);
+ 		result.bytes_before += bytes;
+@@ -463,4 +530,5 @@ Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init
+ 	}
+ 	// Every use of a candidate must be an access chain with a bounded first index.
++	std::unordered_map<uint32_t, Candidate*> element_pointers;
+ 	for (const auto& inst: analysis.Instructions()) {
+ 		if (CannotUseVariable(inst.opcode)) {
+@@ -486,4 +554,38 @@ Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init
+ 			candidate.used      = true;
+ 			candidate.max_index = std::max(candidate.max_index, range.hi);
++			if (candidate.compact) {
++				const auto offset = analysis.LaneOffset(analysis.Word(inst, 4), candidate.element);
++				if (inst.count != 5 || !offset) {
++					candidate.compact = false;
++					continue;
++				}
++				auto& offsets = candidate.offsets;
++				const auto slot = static_cast<uint32_t>(std::find(offsets.begin(), offsets.end(), *offset) -
++				                                        offsets.begin());
++				if (slot == offsets.size()) {
++					if (slot >= 16) {
++						candidate.compact = false;
++						continue;
++					}
++					offsets.push_back(*offset);
++				}
++				candidate.slot_uses.emplace_back(inst.offset, slot);
++				element_pointers.emplace(analysis.Word(inst, 2), &candidate);
++			}
++		}
++	}
++	// Only plain scalar accesses can observe the remapped addresses. Check all uses, even
++	// forward references in phis, and reject pointer escapes or alignment promises.
++	if (!element_pointers.empty()) {
++		for (const auto& inst: analysis.Instructions()) {
++			if (CannotUseVariable(inst.opcode)) continue;
++			const auto [first, end] = IdOperands(inst.opcode, inst.count);
++			for (uint32_t index = first; index < end; ++index) {
++				const auto found = element_pointers.find(analysis.Word(inst, index));
++				if (found == element_pointers.end()) continue;
++				if ((inst.opcode == spv::OpLoad && index == 3 && analysis.PlainAccess(inst, 4)) ||
++				    (inst.opcode == spv::OpStore && index == 1 && analysis.PlainAccess(inst, 3))) continue;
++				found->second->compact = false;
++			}
+ 		}
+ 	}
+@@ -493,4 +595,5 @@ Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init
+ 	std::unordered_map<uint32_t, uint32_t>              new_type_of;   // variable id -> pointer id
+ 	std::unordered_map<uint32_t, uint32_t>              init_of;       // variable id -> initializer id
++	std::unordered_map<uint32_t, uint32_t>              index_of;      // access chain offset -> constant id
+ 	for (auto& [id, candidate]: candidates) {
+ 		if (!candidate.bounded) {
+@@ -499,5 +602,7 @@ Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init
+ 			continue;
+ 		}
+-		const auto new_length = static_cast<uint32_t>(candidate.used ? candidate.max_index + 1u : 1u);
++		const bool compact = candidate.compact && candidate.used;
++		const auto new_length = compact ? static_cast<uint32_t>(candidate.offsets.size())
++		                                : static_cast<uint32_t>(candidate.used ? candidate.max_index + 1u : 1u);
+ 		const auto element_bytes = analysis.TypeBytes(candidate.element);
+ 		if (new_length >= candidate.length) {
+@@ -511,4 +616,13 @@ Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init
+ 		const auto* pointer = analysis.Def(analysis.Word(*candidate.variable, 1));
+ 		auto&       words   = insert_after[pointer->offset];
++		if (compact) {
++			// A Function variable is private to one invocation. Subtracting its fixed lane
++			// from every index preserves aliasing, even if the lane is loaded repeatedly.
++			const auto base = bound;
++			for (uint32_t slot = 0; slot < new_length; ++slot) {
++				words.insert(words.end(), {(4u << 16u) | spv::OpConstant, candidate.element, bound++, slot});
++			}
++			for (const auto& [offset, slot]: candidate.slot_uses) index_of.emplace(offset, base + slot);
++		}
+ 		words.insert(words.end(), {(4u << 16u) | spv::OpConstant, candidate.int_type, constant_id, new_length});
+ 		words.insert(words.end(), {(4u << 16u) | spv::OpTypeArray, array_id, candidate.element, constant_id});
+@@ -535,5 +649,5 @@ Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init
+ 		}
+ 		result.arrays.push_back({id, analysis.Name(id), candidate.length, new_length,
+-		                         static_cast<uint32_t>(element_bytes)});
++		                         static_cast<uint32_t>(element_bytes), compact});
+ 		result.bytes_after += element_bytes * new_length;
+ 	}
+@@ -563,4 +677,9 @@ Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init
+ 		}
+ 		out.insert(out.end(), begin, begin + inst.count);
++		if (inst.opcode == spv::OpAccessChain || inst.opcode == spv::OpInBoundsAccessChain) {
++			if (const auto index = index_of.find(inst.offset); index != index_of.end()) {
++				out.back() = index->second; // leave the original index and all bounds checks intact
++			}
++		}
+ 		if (const auto extra = insert_after.find(inst.offset); extra != insert_after.end()) {
+ 			out.insert(out.end(), extra->second.begin(), extra->second.end());
+diff --git a/src/graphics/host_gpu/spirvLocalArrays.h b/src/graphics/host_gpu/spirvLocalArrays.h
+index acc9c9dc..8eead8b6 100644
+--- a/src/graphics/host_gpu/spirvLocalArrays.h
++++ b/src/graphics/host_gpu/spirvLocalArrays.h
+@@ -23,5 +23,7 @@
+ // type of that length. It changes nothing when any use of the variable is not an access chain with
+ // a provably bounded first index, so every load and store keeps its element: the module behaves the
+-// same. Only the module given to the driver changes (the program cache keeps the emitted words).
++// same. With compact_lanes, private fragment arrays indexed exclusively by lane + literal can
++// instead have one constant slot per distinct offset. Only the module given to the driver changes
++// (the program cache keeps the emitted words).
+ namespace Libs::Graphics::SpirvLocalArrays {
+ 
+@@ -32,4 +34,5 @@ struct Shrunk {
+ 	uint32_t    new_length = 0;
+ 	uint32_t    element_bytes = 0;
++	bool        compacted     = false;
+ };
+ 
+@@ -52,5 +55,6 @@ enum class Init : uint8_t { None, Zero, Poison };
+ 
+ // `out` receives the rewritten module when Result::changed, else it is left empty.
+-Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init init = Init::None);
++Result Shrink(std::span<const uint32_t> module, std::vector<uint32_t>& out, Init init = Init::None,
++              bool compact_lanes = false);
+ 
+ } // namespace Libs::Graphics::SpirvLocalArrays
+diff --git a/src/graphics/host_gpu/vulkanCommon.cpp b/src/graphics/host_gpu/vulkanCommon.cpp
+index 3bc6766d..846bf5a7 100644
+--- a/src/graphics/host_gpu/vulkanCommon.cpp
++++ b/src/graphics/host_gpu/vulkanCommon.cpp
+@@ -13,4 +13,5 @@
+ 
+ #include <spirv-tools/libspirv.hpp>
++#include <xxhash.h>
+ 
+ #include <algorithm>
+@@ -168,4 +169,5 @@ namespace {
+ struct ShrinkMode {
+ 	bool                   enabled = false;
++	bool                   compact_lanes = false;
+ 	SpirvLocalArrays::Init init    = SpirvLocalArrays::Init::None;
+ };
+@@ -179,4 +181,6 @@ const ShrinkMode& FunctionArrayShrinkMode() {
+ 		}
+ 		result.enabled = std::strcmp(value, "0") != 0;
++		const auto* slots = std::getenv("KYTY_PRIVATE_LANE_SLOTS");
++		result.compact_lanes = result.enabled && slots != nullptr && std::strcmp(slots, "1") == 0;
+ 		if (!result.enabled) {
+ 			Log::WriteToConsoleAndLog("Kyty Function-storage arrays: not shrunk (KYTY_FUNCTION_ARRAY_SHRINK=0)\n");
+@@ -205,7 +209,7 @@ const ShrinkMode& FunctionArrayShrinkMode() {
+ // module's Function-storage bytes per invocation before and as given to the driver.
+ std::vector<uint32_t> ShrinkFunctionArrays(std::span<const uint32_t> code, uint64_t& declared,
+-                                           uint64_t& created) {
++                                           uint64_t& created, bool compact_lanes, uint64_t* compact_hash) {
+ 	std::vector<uint32_t> shrunk;
+-	const auto            result = SpirvLocalArrays::Shrink(code, shrunk, FunctionArrayShrinkMode().init);
++	const auto result = SpirvLocalArrays::Shrink(code, shrunk, FunctionArrayShrinkMode().init, compact_lanes);
+ 	declared                     = result.bytes_before;
+ 	created                      = result.bytes_before;
+@@ -229,8 +233,11 @@ std::vector<uint32_t> ShrinkFunctionArrays(std::span<const uint32_t> code, uint6
+ 	static std::set<std::string>        logged;
+ 	std::string                         arrays;
++	bool                                compacted = false;
+ 	for (const auto& array: result.arrays) {
+ 		char part[160];
+-		std::snprintf(part, sizeof(part), "%s%s %u -> %u", arrays.empty() ? "" : ", ",
+-		              array.name.empty() ? "array" : array.name.c_str(), array.old_length, array.new_length);
++		compacted |= array.compacted;
++		std::snprintf(part, sizeof(part), "%s%s %u -> %u%s", arrays.empty() ? "" : ", ",
++		              array.name.empty() ? "array" : array.name.c_str(), array.old_length, array.new_length,
++		              array.compacted ? " (private lane slots)" : "");
+ 		arrays += part;
+ 	}
+@@ -243,5 +250,5 @@ std::vector<uint32_t> ShrinkFunctionArrays(std::span<const uint32_t> code, uint6
+ 			            arrays.c_str(), static_cast<unsigned long long>(result.bytes_before),
+ 			            static_cast<unsigned long long>(result.bytes_after),
+-			            valid ? "" : "; the rewritten module failed validation, the original is used: ",
++			            valid ? "" : "; validation failed, falling back: ",
+ 			            valid ? "" : messages.c_str());
+ 			Log::WriteToConsoleAndLog(text);
+@@ -250,4 +257,11 @@ std::vector<uint32_t> ShrinkFunctionArrays(std::span<const uint32_t> code, uint6
+ 	if (valid) {
+ 		created = result.bytes_after;
++		if (compacted && compact_hash != nullptr) {
++			*compact_hash = XXH3_64bits(shrunk.data(), shrunk.size() * sizeof(uint32_t));
++			if (*compact_hash == 0) *compact_hash = 1;
++		}
++	} else if (compacted) {
++		// Keep the original size reduction even if the more specific rewrite failed.
++		return ShrinkFunctionArrays(code, declared, created, false, compact_hash);
+ 	}
+ 	return valid ? shrunk : std::vector<uint32_t> {};
+@@ -256,10 +270,15 @@ std::vector<uint32_t> ShrinkFunctionArrays(std::span<const uint32_t> code, uint6
+ } // namespace
+ 
+-vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device) {
++bool PrivateLaneSlotsEnabled() {
++	return FunctionArrayShrinkMode().compact_lanes;
++}
++
++vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device, uint64_t* compact_hash) {
++	if (compact_hash != nullptr) *compact_hash = 0;
+ 	std::vector<uint32_t> shrunk;
+ 	uint64_t              declared = 0;
+ 	uint64_t              created  = 0;
+ 	if (FunctionArrayShrinkMode().enabled) {
+-		shrunk = ShrinkFunctionArrays(code, declared, created);
++		shrunk = ShrinkFunctionArrays(code, declared, created, PrivateLaneSlotsEnabled(), compact_hash);
+ 		if (!shrunk.empty()) {
+ 			code = shrunk;
+diff --git a/src/graphics/host_gpu/vulkanCommon.h b/src/graphics/host_gpu/vulkanCommon.h
+index d9450fa4..4e70c42b 100644
+--- a/src/graphics/host_gpu/vulkanCommon.h
++++ b/src/graphics/host_gpu/vulkanCommon.h
+@@ -27,5 +27,8 @@ namespace Libs::Graphics {
+ vk::Format  VulkanFormat(Prospero::BufferFormat guest_format);
+ void        RequireVulkanSuccess(vk::Result result, const char* operation);
+-vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device);
++// KYTY_PRIVATE_LANE_SLOTS=1 opts into constant slots within the existing array shrink pass.
++[[nodiscard]] bool PrivateLaneSlotsEnabled();
++// A nonzero compact_hash identifies the validated lane-compacted variant for driver-cache probes.
++vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device, uint64_t* compact_hash = nullptr);
+ 
+ [[nodiscard]] constexpr bool IsHdrSwapchainFormat(vk::Format format) {
+diff --git a/tests/SpirvLocalArraysTests.cpp b/tests/SpirvLocalArraysTests.cpp
+index 83d3f348..7a13d0ec 100644
+--- a/tests/SpirvLocalArraysTests.cpp
++++ b/tests/SpirvLocalArraysTests.cpp
+@@ -5,4 +5,5 @@
+ 
+ #include <spirv-tools/libspirv.hpp>
++#include <spirv/unified1/spirv.hpp>
+ 
+ #include <chrono>
+@@ -13,4 +14,5 @@
+ #include <iterator>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+@@ -61,5 +63,6 @@ std::string Disassemble(const std::vector<uint32_t>& binary) {
+ // (SubgroupLocalInvocationId * 4 + 256) / 4 and SubgroupLocalInvocationId, behind a bounds check.
+ // `index_source` replaces the lane load for the unbounded variants.
+-std::string LdsModule(const std::string& index_source, bool whole_array_load) {
++std::string LdsModule(const std::string& index_source, bool whole_array_load, const std::string& extra = {},
++                      bool initialized = false) {
+ 	std::string text = R"(
+                OpCapability Shader
+@@ -80,5 +83,7 @@ std::string LdsModule(const std::string& index_source, bool whole_array_load) {
+      %uint_0 = OpConstant %uint 0
+      %uint_2 = OpConstant %uint 2
++    %uint_64 = OpConstant %uint 64
+    %uint_256 = OpConstant %uint 256
++  %uint_1280 = OpConstant %uint 1280
+   %uint_8192 = OpConstant %uint 8192
+     %arr8192 = OpTypeArray %uint %uint_8192
+@@ -90,7 +95,16 @@ std::string LdsModule(const std::string& index_source, bool whole_array_load) {
+      %in_var = OpVariable %ptr_in_uint Input
+     %out_var = OpVariable %ptr_out_uint Output
++)";
++	if (initialized) {
++		text += "       %init = OpConstantNull %arr8192\n";
++	}
++	text += R"(
+        %main = OpFunction %void None %fn
+       %entry = OpLabel
+-        %lds = OpVariable %ptr_fn_arr Function
++        %lds = OpVariable %ptr_fn_arr Function)";
++	if (initialized) {
++		text += " %init";
++	}
++	text += R"(
+        %lane = OpLoad %uint )";
+ 	text += index_source;
+@@ -111,4 +125,5 @@ std::string LdsModule(const std::string& index_source, bool whole_array_load) {
+       %value = OpLoad %uint %element2
+ )";
++	text += extra;
+ 	if (whole_array_load) {
+ 		text += "      %whole = OpLoad %arr8192 %lds\n";
+@@ -166,4 +181,120 @@ void TestInitModes() {
+ }
+ 
++// Validation alone cannot detect two distinct offsets coalesced into one valid slot.
++void CheckLaneSlots(const std::vector<uint32_t>& module) {
++	if (!Validate(module)) {
++		Expect(false, "compact module validates");
++		return;
++	}
++	std::unordered_map<uint32_t, uint32_t> constants;
++	std::vector<uint32_t> slots;
++	bool guest_guard = false;
++	for (size_t i = 5; i < module.size(); i += module[i] >> 16u) {
++		const auto op = static_cast<spv::Op>(module[i] & 0xffffu);
++		if (op == spv::OpConstant) {
++			constants[module[i + 2]] = module[i + 3];
++		} else if (op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) {
++			const auto found = constants.find(module[i + 4]);
++			Expect(found != constants.end(), "constant lane slot");
++			if (found != constants.end()) {
++				Expect(found->second < 3, "dense lane slot");
++				slots.push_back(found->second);
++			}
++		} else if (op == spv::OpULessThan) {
++			const auto limit = constants.find(module[i + 4]);
++			guest_guard = !constants.contains(module[i + 3]) && limit != constants.end() &&
++			              limit->second == 8192;
++		}
++	}
++	Expect(guest_guard, "bounds check still uses the guest index and size");
++	// Access order: lane + 64, lane, lane + 320, lane + 64, lane, lane + 64.
++	Expect(slots.size() == 6 && slots[0] != slots[1] && slots[0] != slots[2] &&
++	           slots[1] != slots[2] && slots[3] == slots[0] && slots[4] == slots[1] &&
++	           slots[5] == slots[0],
++	       "slot aliases match the original offsets");
++}
++
++void TestLaneCompaction() {
++	using Libs::Graphics::SpirvLocalArrays::Init;
++	const auto module = Assemble(LdsModule("%lane_var", false, R"(
++       %lane2 = OpLoad %uint %lane_var None
++    %shifted2 = OpShiftLeftLogical %uint %lane2 %uint_2
++       %addr3 = OpIAdd %uint %shifted2 %uint_1280
++      %index3 = OpShiftRightLogical %uint %addr3 %uint_2
++    %element3 = OpAccessChain %ptr_fn_uint %lds %index3
++               OpStore %element3 %lane2 None
++       %addr4 = OpIAdd %uint %shifted2 %uint_256
++      %index4 = OpShiftRightLogical %uint %addr4 %uint_2
++    %element4 = OpAccessChain %ptr_fn_uint %lds %index4
++      %value4 = OpLoad %uint %element4 None
++    %element5 = OpAccessChain %ptr_fn_uint %lds %lane2
++               OpStore %element5 %value4
++      %index6 = OpIAdd %uint %lane2 %uint_64
++    %element6 = OpInBoundsAccessChain %ptr_fn_uint %lds %index6
++      %value6 = OpLoad %uint %element6
++)"));
++	Expect(Validate(module), "lane compaction input validates");
++	for (const auto width: {32u, 64u, 128u}) {
++		SetMaxSubgroupSize(width);
++		std::vector<uint32_t> out;
++		const auto ordinary = Shrink(module, out);
++		Expect(ordinary.arrays.size() == 1 && !ordinary.arrays[0].compacted &&
++		           ordinary.bytes_after == (320u + width) * 4u, "ordinary shrink keeps lane spacing");
++		for (const auto init: {Init::None, Init::Zero, Init::Poison}) {
++			const auto result = Shrink(module, out, init, true);
++			Expect(result.changed && result.arrays.size() == 1 && result.arrays[0].compacted &&
++			           result.arrays[0].new_length == 3 &&
++			           result.bytes_after == 12, "one private dword per distinct lane offset");
++			CheckLaneSlots(out);
++			if (init != Init::None) {
++				const auto fill = init == Init::Zero ? "OpConstantNull" : "OpConstantComposite";
++				Expect(Disassemble(out).find(fill) != std::string::npos, "compact array retains fill mode");
++			}
++		}
++	}
++}
++
++void TestLaneFallbacks() {
++	SetMaxSubgroupSize(32);
++	const auto check = [](const std::string& source, const char* message) {
++		const auto module = Assemble(source);
++		Expect(Validate(module), "fallback input validates");
++		std::vector<uint32_t> expected, actual;
++		const auto ordinary = Shrink(module, expected);
++		const auto result = Shrink(module, actual, Libs::Graphics::SpirvLocalArrays::Init::None, true);
++		Expect(ordinary.changed == result.changed && expected == actual, message);
++	};
++	check(LdsModule("%in_var", false), "varying is not a lane");
++	check(LdsModule("%lane_var", true), "whole-array use prevents compaction");
++	check(LdsModule("%lane_var", false, {}, true), "declared array initializer prevents compaction");
++	check(LdsModule("%lane_var", false, "OpStore %element2 %lane Volatile\n"),
++	      "volatile store keeps the original addressing");
++	check(LdsModule("%lane_var", false, "%aligned = OpLoad %uint %element2 Aligned 4\n"),
++	      "aligned load keeps the original addressing");
++	check(LdsModule("%lane_var", false, R"(
++       %bytes = OpIAdd %uint %shifted %uint_2
++       %other = OpShiftRightLogical %uint %bytes %uint_2
++         %ptr = OpAccessChain %ptr_fn_uint %lds %other
++               OpStore %ptr %lane
++)"), "unaligned byte offset rejects the entire candidate");
++	check(LdsModule("%lane_var", false, R"(
++       %other = OpIAdd %uint %lane %uint_8192
++         %ptr = OpAccessChain %ptr_fn_uint %lds %other
++)"), "a lane offset must fit in the original array");
++	check(LdsModule("%lane_var", false, R"(
++       %other = OpBitwiseXor %uint %lane %uint_2
++         %ptr = OpAccessChain %ptr_fn_uint %lds %other
++               OpStore %ptr %lane
++)"), "another bounded lane expression is not a constant offset");
++	check(LdsModule("%lane_var", false, R"(
++       %fixed = OpAccessChain %ptr_fn_uint %lds %uint_0
++               OpStore %fixed %lane
++)"), "fixed index aliases lane zero only");
++	check(LdsModule("%lane_var", false, R"(
++       %other = OpAccessChain %ptr_fn_uint %lds %index
++               OpCopyMemory %other %element2
++)"), "derived pointer used outside scalar loads and stores");
++}
++
+ void TestUnboundedIndex() {
+ 	// The index comes from an input varying: no bound, no change.
+@@ -274,4 +405,6 @@ int main(int argc, char** argv) {
+ 	TestBoundedLds();
+ 	TestInitModes();
++	TestLaneCompaction();
++	TestLaneFallbacks();
+ 	TestUnboundedIndex();
+ 	TestWholeArrayUse();
